@@ -67,9 +67,20 @@ export function createGatewayHub({
 
   const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
   const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
-  const resolvedAgendaPath = agendaStorePath || (statePath ? `${statePath}.agenda.sqlite` : null);
-  const ownsAgendaScheduler = !agendaScheduler && Boolean(resolvedAgendaPath);
-  const activeAgendaScheduler = agendaScheduler || (resolvedAgendaPath ? openAgendaScheduler(resolvedAgendaPath) : null);
+  const agendaStatePath = activeStateStore?.statePath || statePath;
+  const resolvedAgendaPath = agendaStorePath || (agendaStatePath ? `${agendaStatePath}.agenda.sqlite` : null);
+  let activeAgendaScheduler = agendaScheduler;
+  let agendaUnavailable = null;
+  if (!activeAgendaScheduler && resolvedAgendaPath) {
+    try {
+      activeAgendaScheduler = openAgendaScheduler(resolvedAgendaPath);
+    } catch (error) {
+      if (error.code !== 'unsupported-schema') throw error;
+      agendaUnavailable = error;
+      reportStateError(error, { store: 'agenda' });
+    }
+  }
+  const ownsAgendaScheduler = !agendaScheduler && Boolean(activeAgendaScheduler);
   const resolveArtifactScope = (actor) => {
     const raw = typeof actor.scopeKey === 'string' && actor.scopeKey.length > 0
       ? `scope:${actor.scopeKey}`
@@ -319,8 +330,12 @@ export function createGatewayHub({
     },
     openHubStream,
     statePolicy,
-    getAgendaScheduler: () => activeAgendaScheduler,
+    getAgendaScheduler: () => {
+      if (agendaUnavailable) throw agendaUnavailable;
+      return activeAgendaScheduler;
+    },
   }) : null;
+  const stopAgendaDeadlines = controlPlane && activeAgendaScheduler?.configureDeadlineStop?.(controlPlane.stopExpiredAgendaWorker);
 
   function reportStateError(err, ctx) {
     if (err?.code === 'standby-writer') return;
@@ -1432,6 +1447,7 @@ export function createGatewayHub({
     },
     close() {
       clearInterval(sweepTimer);
+      stopAgendaDeadlines?.();
       if (browserAuthHandler) {
         try { browserAuthHandler.close(); } catch {}
       }

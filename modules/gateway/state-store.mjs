@@ -1072,6 +1072,7 @@ export function createGatewayStateStore({
     activity = undefined,
     title = undefined,
     metadata = undefined,
+    agendaProvenance = undefined,
     expectedRevision = undefined,
   }) {
     assertWritable();
@@ -1091,7 +1092,11 @@ export function createGatewayStateStore({
       updatedAt: nowIso,
       revision: existing.revision + 1,
     };
-    doc.sessions[sessionId] = deepMergePreservingUnknown(existing, patch);
+    const nextSession = deepMergePreservingUnknown(existing, patch);
+    if (agendaProvenance !== undefined) {
+      nextSession.agendaProvenance = assertBoundedJson(agendaProvenance, 'agendaProvenance');
+    }
+    doc.sessions[sessionId] = nextSession;
     commitMutation(() => { doc.sessions[sessionId] = existing; });
     return structuredClone(doc.sessions[sessionId]);
   }

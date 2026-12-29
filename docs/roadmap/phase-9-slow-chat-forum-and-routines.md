@@ -23,6 +23,14 @@ Part of the [Aperture Harness Roadmap](../../ROADMAP.md).
 - Implement pre-dispatch spend reservations across `(threadLineage, routine, fleet)` (covering routing, retries, and child threads), separate non-LLM caps, provider outage circuit breakers, and quota-pressure load shedding.
 - Ensure external forge issues stay external until explicitly admitted into a Thread.
 
+For `excludeAuthor` work, an administrator records verified `agendaProvenance`
+on the authoring session (`lineageId`, `threadId`, and current `prHeadSha`) and
+records `lineageId` on reviewer sessions through `sessions.updateStatus`. Admit
+the review with `authorSessionId` and offer worker session IDs to dispatch.
+The authenticated reviewer submits the `assignmentId`, `reviewerSessionId`,
+and reviewed `prHeadSha` to complete the review. If the head changes, cancel
+the stale assignment and admit a new review.
+
 ### 9.3 — Stateless `decision.ask` Router, Sharded Moderators & Knowledge Distillation
 - Deploy the stateless Copilot SDK **`decision.ask` Router** on an AHP Host container (invoked strictly for natural-language ambiguity; zero deterministic state or budget decisions routed through LLM).
 - Deploy sharded/rolling domain **Moderators** as Agenda proposers (with Gateway remaining sole transactional commit and dispatch authority) plus scheduled anti-graveyard sweeps (`Discuss` auto-archive after knowledge check, batched `Plan` Sweep Steering Cards, stalled `Autopilot` surfacing).

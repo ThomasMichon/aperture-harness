@@ -219,6 +219,9 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}) {
         break;
       }
       case 'sessions.updateStatus': {
+        if (params.agendaProvenance !== undefined && !admin) {
+          throw new StateStoreError('forbidden', 'Only an admin can record Agenda session provenance');
+        }
         const existing = stateStore.getSession(params.sessionId);
         if (existing && !admin && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
           throw new StateStoreError(

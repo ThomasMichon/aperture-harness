@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 let cachedDatabaseSync = null;
 function loadDatabaseSync() {
@@ -35,13 +36,17 @@ export const WORK_CLASSES = Object.freeze(new Set([
 ]));
 
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:/-]{0,127}$/iu;
+const TERMINAL_STATUSES = new Set(['verified', 'failed', 'canceled', 'superseded', 'parked']);
 
-function makeError(code, message, detail = null) {
-  const err = new Error(message);
-  err.code = code;
-  if (detail) err.detail = detail;
-  return err;
+export class AgendaSchedulerError extends Error {
+  constructor(code, message, detail = null) {
+    super(message);
+    this.code = code;
+    if (detail) this.detail = detail;
+  }
 }
+
+const makeError = (code, message, detail) => new AgendaSchedulerError(code, message, detail);
 
 function isPlainObject(v) {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
@@ -77,12 +82,29 @@ export function openAgendaScheduler(dbPath, {
   nonLlmCaps = { maxAttempts: 5, maxConcurrent: 4, maxWallClockMs: 300_000 },
   onEvent = null,
 } = {}) {
+  const maxAttempts = assertFiniteNonNeg(nonLlmCaps.maxAttempts ?? 5, 'nonLlmCaps.maxAttempts');
+  const maxNonLlmConcurrent = assertFiniteNonNeg(nonLlmCaps.maxConcurrent ?? 4, 'nonLlmCaps.maxConcurrent');
+  const maxWallClockMs = assertFiniteNonNeg(nonLlmCaps.maxWallClockMs ?? 300_000, 'nonLlmCaps.maxWallClockMs');
+  if (!Number.isSafeInteger(maxAttempts) || !Number.isSafeInteger(maxNonLlmConcurrent)) {
+    throw makeError('invalid-input', 'Non-LLM attempt and concurrency caps must be integers');
+  }
   const DatabaseSync = loadDatabaseSync();
   const isMemory = dbPath === ':memory:';
   if (!isMemory) {
-    const absPath = resolve(dbPath);
-    mkdirSync(dirname(absPath), { recursive: true, mode: 0o700 });
-    dbPath = absPath;
+    dbPath = resolve(dbPath);
+    if (existsSync(dbPath)) {
+      const readOnly = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        const hasMeta = readOnly.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agenda_meta'").get();
+        const version = hasMeta && readOnly.prepare("SELECT value FROM agenda_meta WHERE key = 'schemaVersion'").get();
+        if (version && Number(version.value) !== AGENDA_SCHEMA_VERSION) {
+          throw makeError('unsupported-schema', `Unsupported agenda schemaVersion ${version.value}`);
+        }
+      } finally {
+        readOnly.close();
+      }
+    }
+    mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
   }
   const db = new DatabaseSync(dbPath);
   if (!isMemory) {
@@ -151,17 +173,12 @@ export function openAgendaScheduler(dbPath, {
       dedup_key TEXT PRIMARY KEY,
       item_id TEXT NOT NULL,
       progress_digest TEXT NOT NULL,
-      seen_at TEXT NOT NULL
+      seen_at TEXT NOT NULL,
+      accepted INTEGER NOT NULL DEFAULT 1
     );
   `);
 
-  const curVer = db.prepare('SELECT value FROM agenda_meta WHERE key = ?').get('schemaVersion');
-  if (!curVer) {
-    db.prepare('INSERT INTO agenda_meta (key, value) VALUES (?, ?)').run('schemaVersion', String(AGENDA_SCHEMA_VERSION));
-  } else if (Number(curVer.value) > AGENDA_SCHEMA_VERSION) {
-    db.close();
-    throw makeError('unsupported-schema', `Unsupported agenda schemaVersion ${curVer.value}`);
-  }
+  db.prepare('INSERT OR IGNORE INTO agenda_meta (key, value) VALUES (?, ?)').run('schemaVersion', String(AGENDA_SCHEMA_VERSION));
 
   // Seed default fleet budget cap if absent.
   const nowInit = new Date(nowMs()).toISOString();
@@ -172,11 +189,36 @@ export function openAgendaScheduler(dbPath, {
 
   let quotaPressureLevel = 'normal'; // 'normal' | 'elevated' | 'critical'
   const currentIso = () => new Date(nowMs()).toISOString();
+  // Hub is the sole execution writer. Keep in-flight Host calls outside SQLite transactions.
+  const transitions = new Map();
+  let deadlineTimer = null;
+  let deadlineStop = null;
+  let deadlineSweep = false;
+  let closed = false;
   const emit = (type, detail = {}) => {
     if (typeof onEvent === 'function') {
       try { onEvent({ type, timestamp: currentIso(), ...detail }); } catch {}
     }
   };
+
+  function transaction(fn) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    transaction(() => {
+      if (!db.prepare("PRAGMA table_info('wake_dedup')").all().some(column => column.name === 'accepted')) {
+        db.exec('ALTER TABLE wake_dedup ADD COLUMN accepted INTEGER NOT NULL DEFAULT 1');
+      }
+      db.exec('CREATE INDEX IF NOT EXISTS idx_wake_accepted_item ON wake_dedup(item_id) WHERE accepted = 1');
+    });
+  }
 
   function getItem(itemId) {
     const row = db.prepare('SELECT doc_json FROM agenda_items WHERE item_id = ?').get(assertSafeId(itemId, 'itemId'));
@@ -409,12 +451,12 @@ export function openAgendaScheduler(dbPath, {
     requiredVenueLocks = [],
     preferredWorkerId = null,
     excludeAuthor = false,
+    authorSessionId = null,
     authorProvenance = null,
     providerId = 'default',
     evictable = true,
     isExternalTrackerIssue = false,
     explicitAdmission = false,
-    nonLlmAttempts = 0,
   } = {}) {
     // External forge issues stay external until explicitly admitted into a Thread!
     if (isExternalTrackerIssue && !explicitAdmission) {
@@ -435,18 +477,8 @@ export function openAgendaScheduler(dbPath, {
     const children = Array.isArray(childIds) ? [...new Set(childIds.map(c => assertSafeId(c, 'childIds')))] : [];
     const locks = Array.isArray(requiredVenueLocks) ? [...new Set(requiredVenueLocks.map(l => assertSafeId(l, 'requiredVenueLocks')))] : [];
 
-    if (wouldCreateCycle(id, deps)) {
-      throw makeError('dag-cycle', `Admitting "${id}" with dependsOn=[${deps.join(',')}] would introduce a dependency cycle`);
-    }
-
-    // Check WIP backpressure cap for Autopilot items!
-    const activeAutopilot = db.prepare(
-      "SELECT COUNT(*) AS cnt FROM agenda_items WHERE mode = 'Autopilot' AND status IN ('queued', 'running', 'blocked-on-dep')",
-    ).get()?.cnt || 0;
-    const backpressure = mode === 'Autopilot' && activeAutopilot >= maxConcurrentAutopilot;
-
     const nowIso = currentIso();
-    const doc = {
+    const contract = {
       schemaVersion: AGENDA_SCHEMA_VERSION,
       itemId: id,
       threadId: safeThreadId,
@@ -462,20 +494,41 @@ export function openAgendaScheduler(dbPath, {
       requiredVenueLocks: locks,
       preferredWorkerId: preferredWorkerId ? assertSafeId(preferredWorkerId, 'preferredWorkerId') : null,
       excludeAuthor: Boolean(excludeAuthor),
+      authorSessionId: authorSessionId ? assertSafeId(authorSessionId, 'authorSessionId') : null,
       authorProvenance: isPlainObject(authorProvenance) ? authorProvenance : null,
       providerId: assertSafeId(providerId || 'default', 'providerId'),
       evictable: Boolean(evictable),
-      preemptRequested: false,
-      status: 'queued',
-      workerId: null,
-      activeReservationId: null,
-      nonLlmAttempts: Number(nonLlmAttempts || 0),
-      createdAt: nowIso,
-      updatedAt: nowIso,
     };
-    saveItem(doc);
-    emit('agenda.item.admitted', { itemId: id, threadId: safeThreadId, backpressure });
-    return { item: doc, backpressure, activeAutopilot, maxConcurrentAutopilot };
+    const result = transaction(() => {
+      const existing = getItem(id);
+      if (wouldCreateCycle(id, deps)) {
+        throw makeError('dag-cycle', `Admitting "${id}" with dependsOn=[${deps.join(',')}] would introduce a dependency cycle`);
+      }
+      const activeAutopilot = db.prepare(
+        "SELECT COUNT(*) AS cnt FROM agenda_items WHERE mode = 'Autopilot' AND status IN ('queued', 'running', 'blocked-on-dep')",
+      ).get().cnt;
+      const backpressure = mode === 'Autopilot' && activeAutopilot >= maxConcurrentAutopilot;
+      const wip = { backpressure, activeAutopilot, maxConcurrentAutopilot };
+      if (existing) {
+        const matches = Object.entries(contract).every(([key, value]) => isDeepStrictEqual(existing[key] ?? null, value));
+        if (!matches) throw makeError('conflicting-admission', `Agenda item "${id}" already has a different execution contract`);
+        return { item: existing, ...wip, deduplicated: true };
+      }
+      const item = saveItem({
+        ...contract,
+        preemptRequested: false,
+        status: 'queued',
+        workerId: null,
+        activeReservationId: null,
+        nonLlmAttempts: 0,
+        nonLlmActiveMs: 0,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      return { item, ...wip };
+    });
+    if (!result.deduplicated) emit('agenda.item.admitted', { itemId: id, threadId: safeThreadId, backpressure: result.backpressure });
+    return result;
   }
 
   function areDependenciesSatisfied(item) {
@@ -524,10 +577,10 @@ export function openAgendaScheduler(dbPath, {
     return conflicts;
   }
 
-  function selectEligibleWorker(item, availableWorkers = []) {
+  function selectEligibleWorker(item, availableWorkers, authorProvenance) {
     if (item.excludeAuthor) {
-      const prov = item.authorProvenance;
-      const hasTrustedAuthor = Boolean(prov && (prov.authoringLineageId || prov.authoringPrincipal));
+      const prov = authorProvenance;
+      const hasTrustedAuthor = Boolean(prov?.prHeadSha && (prov.authoringLineageId || prov.authoringPrincipal));
       if (!hasTrustedAuthor) {
         return {
           worker: null,
@@ -554,270 +607,385 @@ export function openAgendaScheduler(dbPath, {
   /**
    * Rechecks trusted authorship provenance AND exact PR head SHA before accepting review evidence!
    */
-  function acceptReviewEvidence({ itemId, reviewerWorker, prHeadSha }) {
+  function acceptReviewEvidence({ itemId, reviewerWorker, prHeadSha, resolveAuthor = savedAuthor }) {
     const item = getItem(itemId);
     if (!item) throw makeError('not-found', `Agenda item not found: ${itemId}`);
     if (item.excludeAuthor) {
-      const prov = item.authorProvenance;
-      if (!prov || (!prov.authoringLineageId && !prov.authoringPrincipal)) {
-        throw makeError('missing-provenance', 'Cannot accept review evidence without trusted author provenance');
+      const prov = resolveAuthor(item);
+      if (!prov?.prHeadSha || (!prov.authoringLineageId && !prov.authoringPrincipal)) {
+        throw makeError('missing-provenance', 'Cannot accept review evidence without trusted author provenance and PR head SHA');
       }
-      if (prov.authoringLineageId && (!reviewerWorker?.lineageId || reviewerWorker.lineageId === prov.authoringLineageId)) {
-        throw makeError('separation-of-duties-violation', 'Reviewer shares authoring lineage (fresh session ID is not independent)');
+      for (const author of [prov, item.assignedAuthorProvenance].filter(Boolean)) {
+        if (author.authoringLineageId && (!reviewerWorker?.lineageId || reviewerWorker.lineageId === author.authoringLineageId)) {
+          throw makeError('separation-of-duties-violation', 'Reviewer shares authoring lineage (fresh session ID is not independent)');
+        }
+        if (author.authoringPrincipal && (!reviewerWorker?.principal || reviewerWorker.principal === author.authoringPrincipal)) {
+          throw makeError('separation-of-duties-violation', 'Reviewer principal matches author principal');
+        }
       }
-      if (prov.authoringPrincipal && (!reviewerWorker?.principal || reviewerWorker.principal === prov.authoringPrincipal)) {
-        throw makeError('separation-of-duties-violation', 'Reviewer principal matches author principal');
-      }
-      if (prov.prHeadSha && prov.prHeadSha !== prHeadSha) {
-        throw makeError('stale-head-sha', `Review evidence targets SHA "${prHeadSha}", expected PR head "${prov.prHeadSha}"`);
+      const assignedHead = item.assignedAuthorProvenance?.prHeadSha;
+      if (prov.prHeadSha !== prHeadSha || (assignedHead && assignedHead !== prHeadSha)) {
+        throw makeError('stale-head-sha', 'Review evidence must match both the assigned and current PR head');
       }
     }
     return { accepted: true, itemId: item.itemId, prHeadSha: prHeadSha || null };
   }
 
-  /**
-   * Deterministic next-item dispatch with atomic pre-dispatch spend reservation & Venue lock acquisition!
-   * Runs inside `BEGIN IMMEDIATE` so concurrent dispatch calls can NEVER oversubscribe lineage/routine/fleet
-   * budgets or double-acquire an exclusive Venue lock!
-   */
-  function dispatchNext({ availableWorkers = [] } = {}) {
-    const nowIso = currentIso();
-    let dispatched = null;
-    let skipped = [];
+  const savedAuthor = item => item.authorProvenance;
+  const workerIdentity = worker => ({ principal: worker.principal ?? null, lineageId: worker.lineageId ?? null });
+  const isNonLlm = item => item.estimatedCostUsd === 0;
+  const elapsedMs = (item, now) => (item.nonLlmActiveMs ?? 0) + (item.status === 'running'
+    ? Math.max(0, now - (item.activeSinceMs ?? Date.parse(item.updatedAt))) : 0);
+  const sameExecution = (a, b) => Boolean(a && b && a.status === b.status
+    && a.assignmentId === b.assignmentId && a.workerId === b.workerId && a.activeReservationId === b.activeReservationId);
+  const executionItems = () => [...listItems({ status: 'running' }), ...listItems({ status: 'suspended' })];
 
-    db.exec('BEGIN IMMEDIATE');
+  function eligibility(item, options, executions, victims = new Set()) {
+    const { availableWorkers = [], resolveWorker = worker => worker, resolveAuthor = savedAuthor, resumeWorkerFn } = options;
+    const running = executions.filter(e => e.status === 'running' && !victims.has(e.itemId));
+    if (isShedUnderQuotaPressure(item.workClass)) return { reason: `shed-under-quota-pressure:${quotaPressureLevel}` };
+    if (isProviderCircuitOpen(item.providerId)) return { reason: `provider-circuit-open:${item.providerId}`, blocker: 'circuit-breaker' };
+    if (isNonLlm(item)) {
+      if ((item.nonLlmAttempts ?? 0) >= maxAttempts) return { reason: 'non-llm-attempt-cap-reached' };
+      if (elapsedMs(item, nowMs()) >= maxWallClockMs) return { reason: 'non-llm-wall-clock-cap-reached' };
+    }
+    const depCheck = areDependenciesSatisfied(item);
+    if (!depCheck.satisfied) return { reason: 'dependencies-unsatisfied', blocker: 'dependency', status: 'blocked-on-dep', blockingDeps: depCheck.blockingDeps };
+    const lockConflicts = getVenueLockConflicts(item.requiredVenueLocks, victims);
+    if (lockConflicts.length) return { reason: 'venue-lock-held', blocker: 'venue-lock', lockConflicts };
+    const continuing = item.status === 'suspended';
+    if (continuing && (!item.workerId || !item.activeReservationId || typeof resumeWorkerFn !== 'function')) {
+      return { reason: 'continuation-unavailable' };
+    }
+    // An evicted session is still reserved for its own continuation, not a new task.
+    const busy = new Set(executions.filter(e => e.itemId !== item.itemId).map(e => e.workerId));
+    for (const [id, workerId] of transitions) if (id !== item.itemId && workerId) busy.add(workerId);
+    const workers = availableWorkers.map(resolveWorker).filter(w => w?.workerId && !busy.has(w.workerId)
+      && (continuing ? w.workerId === item.workerId && (!w.status || w.status === 'suspended') : (!w.status || w.status === 'active')));
+    const author = item.excludeAuthor ? resolveAuthor(item) : null;
+    if (continuing && item.excludeAuthor && !isDeepStrictEqual(item.assignedAuthorProvenance, author)) {
+      return { reason: 'stale-head-sha' };
+    }
+    const pick = selectEligibleWorker(item, workers, author);
+    if (pick.pauseSelfDispatch) return { reason: pick.reason, status: 'paused-missing-provenance' };
+    if (!pick.worker) return { reason: pick.reason };
+    if (continuing && item.excludeAuthor && !isDeepStrictEqual(item.assignedReviewerIdentity, workerIdentity(pick.worker))) {
+      return { reason: 'reviewer-identity-changed' };
+    }
+    if (running.length >= maxPoolWorkers) return { reason: 'pool-concurrency-full' };
+    if (isNonLlm(item) && running.filter(isNonLlm).length >= maxNonLlmConcurrent) {
+      return { reason: 'non-llm-concurrency-cap-reached' };
+    }
+    const budget = continuing
+      ? { allowed: true, softLimitExceeded: Boolean(item.softLimitAlerts?.length), softAlerts: item.softLimitAlerts ?? [] }
+      : checkBudgetAvailability(item);
+    if (!budget.allowed) return { reason: budget.reason, blocker: 'budget', status: 'blocked-on-budget', blockedScope: budget.blockedScope, budget };
+    return { worker: pick.worker, budget, continuing, author };
+  }
+
+  function recordBlocker(item, check, preemptRequested = item.preemptRequested) {
+    const status = item.status === 'suspended' ? item.status : (check.status ?? item.status);
+    if (item.status !== status || item.preemptRequested !== preemptRequested) {
+      saveItem({
+        ...item, status, preemptRequested, updatedAt: currentIso(),
+        ...(status === 'paused-missing-provenance' ? { diagnosticNote: check.reason } : {}),
+      });
+    }
+  }
+
+  // The reservation, locks, and execution identity change in the same transaction.
+  function startItem(item, { worker, budget, continuing, author }) {
+    const now = nowMs();
+    const nowIso = new Date(now).toISOString();
+    const assignmentId = randomUUID();
+    const reservationId = continuing ? item.activeReservationId : `bres-${assignmentId}`;
+    if (!continuing) {
+      db.prepare(`
+        INSERT INTO budget_reservations (reservation_id, item_id, lineage_id, routine_id, reserved_usd, settled_usd, status, outcome, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, NULL, 'reserved', NULL, ?, ?)
+      `).run(reservationId, item.itemId, item.lineageId, item.routineId, item.estimatedCostUsd, nowIso, nowIso);
+    }
+    for (const lockKey of item.requiredVenueLocks) {
+      db.prepare(`
+        INSERT INTO venue_locks (venue_lock_key, item_id, worker_id, evictable, acquired_at) VALUES (?, ?, ?, ?, ?)
+      `).run(lockKey, item.itemId, worker.workerId, item.evictable ? 1 : 0, nowIso);
+    }
+    const runningItem = saveItem({
+      ...item, status: 'running', workerId: worker.workerId, assignmentId, activeReservationId: reservationId,
+      activeSinceMs: now, assignedAuthorProvenance: author, resumePending: continuing, preemptRequested: false,
+      assignedReviewerIdentity: item.excludeAuthor ? workerIdentity(worker) : null,
+      nonLlmAttempts: (item.nonLlmAttempts ?? 0) + (isNonLlm(item) ? 1 : 0),
+      softLimitAlerts: budget.softAlerts, updatedAt: nowIso,
+    });
+    return { item: runningItem, worker, reservationId, softLimitExceeded: budget.softLimitExceeded, softAlerts: budget.softAlerts };
+  }
+
+  function suspendAssignment(item) {
+    const current = getItem(item.itemId);
+    if (!sameExecution(current, item)) return false;
+    db.prepare('DELETE FROM venue_locks WHERE item_id = ?').run(item.itemId);
+    saveItem({
+      ...current, status: 'suspended', resumePending: false,
+      nonLlmActiveMs: isNonLlm(current) ? elapsedMs(current, nowMs()) : 0,
+      activeSinceMs: null, updatedAt: currentIso(),
+    });
+    return true;
+  }
+
+  async function callWorker(fn, item, reason, code) {
+    if (typeof fn !== 'function') throw makeError(code, `No Host callback for ${item.workerId}`);
+    const ack = await fn({ itemId: item.itemId, workerId: item.workerId, reason });
+    if (ack === false || ack?.ok === false) throw makeError(ack?.code || code, ack?.message || `Host did not confirm ${reason}`);
+  }
+
+  function publishDispatch(dispatched) {
+    emit('agenda.item.dispatched', { itemId: dispatched.item.itemId, workerId: dispatched.worker.workerId, reservationId: dispatched.reservationId });
+    armDeadline();
+    return dispatched;
+  }
+
+  async function resumeDispatch(dispatched, options) {
+    const { item } = dispatched;
+    transitions.set(item.itemId, item.workerId);
     try {
-      const runningCount = db.prepare("SELECT COUNT(*) AS cnt FROM agenda_items WHERE status = 'running'").get()?.cnt || 0;
-      if (runningCount >= maxPoolWorkers) {
-        db.exec('COMMIT');
-        return { dispatched: null, reason: 'pool-concurrency-full', runningCount, maxPoolWorkers, skipped };
+      await callWorker(options.resumeWorkerFn, item, 'agenda-continuation', 'resume-unconfirmed');
+      dispatched.item = transaction(() => {
+        const current = getItem(item.itemId);
+        if (!sameExecution(current, item)) throw makeError('execution-changed', 'Agenda execution changed while resuming');
+        return saveItem({ ...current, resumePending: false, updatedAt: currentIso() });
+      });
+      return publishDispatch(dispatched);
+    } catch (err) {
+      // A lost resume acknowledgement is not proof the session is still suspended.
+      try {
+        await callWorker(options.suspendWorkerFn, item, 'resume-recovery', 'suspend-unconfirmed');
+        transaction(() => suspendAssignment(item));
+      } catch {
+        emit('agenda.resume.unconfirmed', { itemId: item.itemId, workerId: item.workerId });
       }
+      throw err;
+    } finally {
+      transitions.delete(item.itemId);
+      armDeadline();
+    }
+  }
 
+  function dispatchNext(options = {}) {
+    const skipped = [];
+    const result = transaction(() => {
+      const executions = executionItems();
+      const runningCount = executions.filter(e => e.status === 'running').length;
+      if (runningCount >= maxPoolWorkers) return { dispatched: null, reason: 'pool-concurrency-full', runningCount, maxPoolWorkers, skipped };
       const candidates = db.prepare(`
         SELECT doc_json FROM agenda_items
-        WHERE status IN ('queued', 'blocked-on-dep', 'blocked-on-budget')
-        ORDER BY (CASE WHEN json_extract(doc_json, '$.preemptRequested') = 1 THEN 1 ELSE 0 END) DESC,
-                 priority DESC, created_at ASC
-      `).all().map(r => JSON.parse(String(r.doc_json)));
-
+        WHERE status IN ('queued', 'blocked-on-dep', 'blocked-on-budget', 'suspended', 'paused-missing-provenance')
+        ORDER BY json_extract(doc_json, '$.preemptRequested') DESC, priority DESC, created_at ASC, rowid ASC
+      `).all().map(r => JSON.parse(r.doc_json));
       for (const item of candidates) {
-        if (isShedUnderQuotaPressure(item.workClass)) {
-          skipped.push({ itemId: item.itemId, reason: `shed-under-quota-pressure:${quotaPressureLevel}` });
-          continue;
-        }
-        if (isProviderCircuitOpen(item.providerId)) {
-          skipped.push({ itemId: item.itemId, reason: `provider-circuit-open:${item.providerId}` });
-          continue;
-        }
-        if (item.nonLlmAttempts >= Number(nonLlmCaps.maxAttempts ?? 5)) {
-          skipped.push({ itemId: item.itemId, reason: 'non-llm-attempt-cap-reached' });
-          continue;
-        }
-        const depCheck = areDependenciesSatisfied(item);
-        if (!depCheck.satisfied) {
-          if (item.status !== 'blocked-on-dep') {
-            saveItem({ ...item, status: 'blocked-on-dep', updatedAt: nowIso });
-          }
-          skipped.push({ itemId: item.itemId, reason: 'dependencies-unsatisfied', blockingDeps: depCheck.blockingDeps });
-          continue;
-        }
-        const lockConflicts = getVenueLockConflicts(item.requiredVenueLocks);
-        if (lockConflicts.length > 0) {
-          skipped.push({ itemId: item.itemId, reason: 'venue-lock-held', lockConflicts });
-          continue;
-        }
-        const workerPick = selectEligibleWorker(item, availableWorkers);
-        if (workerPick.pauseSelfDispatch) {
-          saveItem({
-            ...item,
-            status: 'paused-missing-provenance',
-            diagnosticNote: 'Paused automated self-dispatch due to missing/ambiguous author provenance; other fleet items remain unblocked.',
-            updatedAt: nowIso,
-          });
-          skipped.push({ itemId: item.itemId, reason: workerPick.reason });
-          continue;
-        }
-        if (!workerPick.worker) {
-          skipped.push({ itemId: item.itemId, reason: workerPick.reason });
-          continue;
-        }
-        const budget = checkBudgetAvailability({
-          lineageId: item.lineageId,
-          routineId: item.routineId,
-          estimatedCostUsd: item.estimatedCostUsd,
-          workClass: item.workClass,
-        });
-        if (!budget.allowed) {
-          if (item.status !== 'blocked-on-budget') {
-            saveItem({ ...item, status: 'blocked-on-budget', updatedAt: nowIso });
-          }
-          skipped.push({ itemId: item.itemId, reason: budget.reason, blockedScope: budget.blockedScope });
-          continue;
-        }
-
-        // Atomically reserve spend + acquire all exclusive Venue locks + mark item running!
-        const reservationId = `bres-${randomUUID().slice(0, 12)}`;
-        db.prepare(`
-          INSERT INTO budget_reservations (reservation_id, item_id, lineage_id, routine_id, reserved_usd, settled_usd, status, outcome, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, NULL, 'reserved', NULL, ?, ?)
-        `).run(reservationId, item.itemId, item.lineageId, item.routineId || null, item.estimatedCostUsd, nowIso, nowIso);
-
-        for (const lockKey of (item.requiredVenueLocks || [])) {
-          db.prepare(`
-            INSERT INTO venue_locks (venue_lock_key, item_id, worker_id, evictable, acquired_at)
-            VALUES (?, ?, ?, ?, ?)
-          `).run(lockKey, item.itemId, workerPick.worker.workerId, item.evictable ? 1 : 0, nowIso);
-        }
-
-        const runningItem = {
-          ...item,
-          status: 'running',
-          workerId: workerPick.worker.workerId,
-          activeReservationId: reservationId,
-          preemptRequested: false,
-          softLimitAlerts: budget.softAlerts || [],
-          updatedAt: nowIso,
-        };
-        saveItem(runningItem);
-        dispatched = {
-          item: runningItem,
-          worker: workerPick.worker,
-          reservationId,
-          softLimitExceeded: budget.softLimitExceeded,
-          softAlerts: budget.softAlerts,
-        };
-        break;
+        if (transitions.has(item.itemId)) continue;
+        const check = eligibility(item, options, executions);
+        if (check.worker) return { dispatched: startItem(item, check), skipped };
+        recordBlocker(item, check);
+        const { reason, blockingDeps, lockConflicts, blockedScope } = check;
+        skipped.push({ itemId: item.itemId, reason, ...(blockingDeps && { blockingDeps }), ...(lockConflicts && { lockConflicts }), ...(blockedScope && { blockedScope }) });
       }
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
-
-    if (dispatched) {
-      emit('agenda.item.dispatched', { itemId: dispatched.item.itemId, workerId: dispatched.worker.workerId, reservationId: dispatched.reservationId });
-    }
-    return { dispatched, skipped };
-  }
-
-  /**
-   * Eligibility-checked Preempt:
-   * - Verifies the preempting item is strictly runnable BEFORE suspending any running worker:
-   *   1. All `dependsOn` prerequisites satisfied (NEVER suspending an active dependency of itself!).
-   *   2. Provider circuit closed & budget available across `(threadLineage, routine, fleet)`.
-   *   3. Required exclusive Venue locks are not held by a non-evictable owner.
-   * - If ineligible: holds item at head of queue (`preemptRequested: true`) and reports exact blocker!
-   * - If eligible: suspends lowest-priority compatible evictable worker (releasing its Venue locks)
-   *   and dispatches the preempting item immediately!
-   */
-  async function requestPreempt({ itemId, availableWorkers = [], suspendWorkerFn = null } = {}) {
-    const item = getItem(itemId);
-    if (!item) throw makeError('not-found', `Agenda item not found: ${itemId}`);
-
-    const depCheck = areDependenciesSatisfied(item);
-    if (!depCheck.satisfied) {
-      saveItem({ ...item, preemptRequested: true, status: 'blocked-on-dep', updatedAt: currentIso() });
-      return { preempted: false, heldAtHead: true, blocker: 'dependency', detail: depCheck.blockingDeps };
-    }
-    if (isProviderCircuitOpen(item.providerId)) {
-      saveItem({ ...item, preemptRequested: true, updatedAt: currentIso() });
-      return { preempted: false, heldAtHead: true, blocker: 'circuit-breaker', detail: { providerId: item.providerId } };
-    }
-    const budget = checkBudgetAvailability({
-      lineageId: item.lineageId,
-      routineId: item.routineId,
-      estimatedCostUsd: item.estimatedCostUsd,
-      workClass: item.workClass,
+      return { dispatched: null, skipped };
     });
-    if (!budget.allowed) {
-      saveItem({ ...item, preemptRequested: true, status: 'blocked-on-budget', updatedAt: currentIso() });
-      return { preempted: false, heldAtHead: true, blocker: 'budget', detail: budget };
+    if (!result.dispatched) return result;
+    if (result.dispatched.item.resumePending) {
+      return resumeDispatch(result.dispatched, options).then(dispatched => ({ dispatched, skipped }));
     }
-
-    const lockConflicts = getVenueLockConflicts(item.requiredVenueLocks);
-    const nonEvictable = lockConflicts.filter(c => !c.evictable);
-    if (nonEvictable.length > 0) {
-      saveItem({ ...item, preemptRequested: true, updatedAt: currentIso() });
-      return { preempted: false, heldAtHead: true, blocker: 'venue-lock', detail: nonEvictable };
-    }
-
-    // Choose lowest-priority evictable running item (never an active dependency of `item`!).
-    const depSet = new Set(item.dependsOn || []);
-    const running = listItems({ status: 'running' })
-      .filter(r => r.itemId !== item.itemId && r.evictable !== false && !depSet.has(r.itemId))
-      .sort((a, b) => (a.priority - b.priority) || String(b.createdAt).localeCompare(String(a.createdAt)));
-
-    // If a lock conflict exists on an evictable holder, suspend that holder; otherwise suspend lowest-priority running worker if pool is full.
-    const mustSuspendIds = new Set(lockConflicts.map(c => c.holderItemId));
-    const victims = mustSuspendIds.size > 0
-      ? running.filter(r => mustSuspendIds.has(r.itemId))
-      : (running.length >= maxPoolWorkers ? running.slice(0, 1) : []);
-
-    if (mustSuspendIds.size > 0 && victims.length < mustSuspendIds.size) {
-      saveItem({ ...item, preemptRequested: true, updatedAt: currentIso() });
-      return { preempted: false, heldAtHead: true, blocker: 'venue-lock', detail: lockConflicts };
-    }
-
-    const suspendedItems = [];
-    for (const v of victims) {
-      if (typeof suspendWorkerFn === 'function') {
-        await suspendWorkerFn({ itemId: v.itemId, workerId: v.workerId, reason: `preempted-by:${item.itemId}` });
-      }
-      const nowIso = currentIso();
-      db.exec('BEGIN IMMEDIATE');
-      try {
-        db.prepare('DELETE FROM venue_locks WHERE item_id = ?').run(v.itemId);
-        saveItem({ ...v, status: 'suspended', workerId: null, updatedAt: nowIso });
-        db.exec('COMMIT');
-      } catch (err) {
-        db.exec('ROLLBACK');
-        throw err;
-      }
-      suspendedItems.push(v.itemId);
-    }
-
-    saveItem({ ...item, preemptRequested: true, status: 'queued', updatedAt: currentIso() });
-    const dispatchRes = dispatchNext({ availableWorkers });
-    return {
-      preempted: Boolean(dispatchRes.dispatched && dispatchRes.dispatched.item.itemId === item.itemId),
-      suspendedItems,
-      dispatched: dispatchRes.dispatched,
-    };
+    publishDispatch(result.dispatched);
+    return result;
   }
 
-  function completeItem({ itemId, status = 'verified', actualCostUsd = null, outcome = 'confirmed' }) {
-    if (!['verified', 'failed', 'canceled', 'superseded', 'parked'].includes(status)) {
-      throw makeError('invalid-input', `Invalid completion status "${status}"`);
-    }
-    const nowIso = currentIso();
-    let updated;
-    let settlement = null;
-    db.exec('BEGIN IMMEDIATE');
-    try {
+  async function requestPreempt(options = {}) {
+    const { itemId, suspendWorkerFn } = options;
+    const blocked = check => ({
+      preempted: false, heldAtHead: true, blocker: check.blocker ?? check.reason,
+      detail: check.blockingDeps ?? check.lockConflicts ?? check.budget,
+    });
+    const plan = transaction(() => {
       const item = getItem(itemId);
       if (!item) throw makeError('not-found', `Agenda item not found: ${itemId}`);
-      db.prepare('DELETE FROM venue_locks WHERE item_id = ?').run(item.itemId);
-      if (item.activeReservationId) {
-        settlement = settleReservation({
-          reservationId: item.activeReservationId,
-          actualCostUsd,
-          outcome,
-        });
+      if (item.status === 'running') return { done: { preempted: false, alreadyRunning: true, item } };
+      if (TERMINAL_STATUSES.has(item.status)) throw makeError('conflict', `Cannot preempt terminal Agenda item "${itemId}"`);
+      if (transitions.has(itemId)) return { done: blocked({ reason: 'preempt-in-progress' }) };
+      const executions = executionItems();
+      const evictable = executions.filter(e => e.status === 'running' && e.evictable && e.workerId
+        && !item.dependsOn.includes(e.itemId) && !transitions.has(e.itemId)).sort((a, b) => a.priority - b.priority || b.createdAt.localeCompare(a.createdAt));
+      const locks = getVenueLockConflicts(item.requiredVenueLocks);
+      const needed = new Set(locks.map(lock => lock.holderItemId));
+      let victims = evictable.filter(e => needed.has(e.itemId));
+      let check = victims.length !== needed.size
+        ? { reason: 'venue-lock-held', blocker: 'venue-lock', lockConflicts: locks }
+        : eligibility(item, options, executions, needed);
+      if (['pool-concurrency-full', 'non-llm-concurrency-cap-reached'].includes(check.reason)) {
+        for (const candidate of evictable) {
+          if (needed.has(candidate.itemId)) continue;
+          const attempt = eligibility(item, options, executions, new Set([...needed, candidate.itemId]));
+          if (attempt.worker) {
+            victims = [...victims, candidate];
+            check = attempt;
+            break;
+          }
+        }
       }
-      updated = {
-        ...item,
-        status,
-        workerId: null,
-        activeReservationId: null,
-        updatedAt: nowIso,
-      };
-      saveItem(updated);
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
+      if (!check.worker || (victims.length && typeof suspendWorkerFn !== 'function')) {
+        if (check.worker) check = { reason: 'suspend-callback-unavailable' };
+        recordBlocker(item, check, true);
+        return { done: blocked(check) };
+      }
+      if (victims.length === 0) return { dispatched: startItem(item, check) };
+      recordBlocker(item, check, true);
+      return { item: getItem(itemId), victims, workerId: check.worker.workerId };
+    });
+    if (plan.done) return plan.done;
+    const suspendedItems = [];
+    let dispatched = plan.dispatched;
+    if (!dispatched) {
+      transitions.set(itemId, plan.workerId);
+      for (const victim of plan.victims) transitions.set(victim.itemId, victim.workerId);
+      try {
+        for (const [index, victim] of plan.victims.entries()) {
+          const check = transaction(() => {
+            const item = getItem(itemId);
+            if (!sameExecution(item, plan.item)) return null;
+            const remaining = plan.victims.slice(index).filter(v => sameExecution(getItem(v.itemId), v));
+            return eligibility(item, options, executionItems(), new Set(remaining.map(v => v.itemId)));
+          });
+          if (!check?.worker) break;
+          if (!sameExecution(getItem(victim.itemId), victim)) continue;
+          await callWorker(suspendWorkerFn, victim, `preempted-by:${itemId}`, 'suspend-unconfirmed');
+          if (transaction(() => suspendAssignment(victim))) suspendedItems.push(victim.itemId);
+        }
+        const outcome = transaction(() => {
+          const item = getItem(itemId);
+          if (!sameExecution(item, plan.item)) return { reason: 'execution-changed' };
+          const check = eligibility(item, options, executionItems());
+          if (!check.worker) recordBlocker(item, check, true);
+          return check.worker ? { dispatched: startItem(item, check) } : check;
+        });
+        if (!outcome.dispatched) return { ...blocked(outcome), suspendedItems };
+        dispatched = outcome.dispatched;
+      } finally {
+        transitions.delete(itemId);
+        for (const victim of plan.victims) transitions.delete(victim.itemId);
+        armDeadline();
+      }
     }
+    dispatched = dispatched.item.resumePending ? await resumeDispatch(dispatched, options) : publishDispatch(dispatched);
+    return { preempted: true, suspendedItems, dispatched };
+  }
+
+  function finishItem(item, { status, actualCostUsd = null, outcome = 'confirmed', reviewEvidence } = {}) {
+    db.prepare('DELETE FROM venue_locks WHERE item_id = ?').run(item.itemId);
+    const settlement = item.activeReservationId
+      ? settleReservation({ reservationId: item.activeReservationId, actualCostUsd, outcome }) : null;
+    const updated = saveItem({
+      ...item, status, workerId: null, activeReservationId: null, activeSinceMs: null, resumePending: false,
+      nonLlmActiveMs: isNonLlm(item) ? elapsedMs(item, nowMs()) : 0,
+      ...(reviewEvidence && { reviewEvidence }),
+      updatedAt: currentIso(),
+    });
     return { item: updated, settlement };
+  }
+
+  function completeItem({
+    itemId, status = 'verified', actualCostUsd = null, outcome = 'confirmed',
+    reviewerWorker, prHeadSha, assignmentId, resolveAuthor = savedAuthor,
+  }) {
+    if (!TERMINAL_STATUSES.has(status)) {
+      throw makeError('invalid-input', `Invalid completion status "${status}"`);
+    }
+    const result = transaction(() => {
+      const item = getItem(itemId);
+      if (!item) throw makeError('not-found', `Agenda item not found: ${itemId}`);
+      if (TERMINAL_STATUSES.has(item.status)) {
+        if (item.status === status) return { item, settlement: null, deduplicated: true };
+        throw makeError('conflict', `Cannot change terminal Agenda item "${itemId}" from ${item.status} to ${status}`);
+      }
+      if (item.resumePending) throw makeError('resume-unconfirmed', `Cannot complete Agenda item "${itemId}" before resume is confirmed`);
+      let reviewEvidence;
+      if (status === 'verified') {
+        const children = evaluateParentCompletion(itemId);
+        if (!children.satisfied) throw makeError('child-success-unsatisfied', 'Required child success predicate is not satisfied', children);
+        if (isNonLlm(item) && elapsedMs(item, nowMs()) >= maxWallClockMs) {
+          throw makeError('non-llm-wall-clock-cap-reached', 'Non-LLM work exceeded its active wall-clock limit');
+        }
+        if (item.excludeAuthor) {
+          if (item.status !== 'running' || !item.assignedAuthorProvenance?.prHeadSha || !assignmentId || assignmentId !== item.assignmentId
+            || !reviewerWorker?.workerId || reviewerWorker.workerId !== item.workerId
+            || !isDeepStrictEqual(item.assignedReviewerIdentity, workerIdentity(reviewerWorker))) {
+            throw makeError('review-evidence-required', 'Review evidence must identify the reviewer and current execution assignment');
+          }
+          acceptReviewEvidence({ itemId, reviewerWorker, prHeadSha, resolveAuthor });
+          reviewEvidence = { assignmentId, reviewerSessionId: reviewerWorker.workerId, prHeadSha };
+        }
+      }
+      return finishItem(item, { status, actualCostUsd, outcome, reviewEvidence });
+    });
+    armDeadline();
+    return result;
+  }
+
+  async function expireNonLlmWork(suspendWorkerFn = deadlineStop) {
+    if (closed || !suspendWorkerFn || deadlineSweep) return [];
+    deadlineSweep = true;
+    const expired = [];
+    let retry = false;
+    try {
+      for (const item of listItems({ status: 'running' })) {
+        if (closed || transitions.has(item.itemId) || !isNonLlm(item) || elapsedMs(item, nowMs()) < maxWallClockMs
+          || !sameExecution(getItem(item.itemId), item)) continue;
+        transitions.set(item.itemId, item.workerId);
+        try {
+          await callWorker(suspendWorkerFn, item, 'non-llm-wall-clock-cap-reached', 'suspend-unconfirmed');
+          if (!closed && transaction(() => {
+            const latest = getItem(item.itemId);
+            if (!sameExecution(latest, item)) return false;
+            finishItem(latest, { status: 'failed', outcome: 'non-llm-wall-clock-cap-reached' });
+            return true;
+          })) expired.push(item.itemId);
+        } catch (error) {
+          retry = true;
+          emit('agenda.deadline.unconfirmed', { itemId: item.itemId, workerId: item.workerId, code: error.code });
+        } finally {
+          transitions.delete(item.itemId);
+        }
+      }
+    } finally {
+      deadlineSweep = false;
+      armDeadline(retry ? 5000 : 0);
+    }
+    return expired;
+  }
+
+  function armDeadline(minDelayMs = 0) {
+    clearTimeout(deadlineTimer);
+    if (closed || !deadlineStop || deadlineSweep) return;
+    const now = nowMs();
+    const remaining = listItems({ status: 'running' }).filter(item => isNonLlm(item) && !transitions.has(item.itemId))
+      .reduce((min, item) => Math.min(min, maxWallClockMs - elapsedMs(item, now)), Infinity);
+    if (!Number.isFinite(remaining)) return;
+    const delay = Math.min(2_147_483_647, Math.max(minDelayMs, remaining));
+    deadlineTimer = setTimeout(() => {
+      expireNonLlmWork().catch(error => {
+        emit('agenda.deadline.unconfirmed', { code: error.code });
+      });
+    }, delay);
+    deadlineTimer.unref();
+  }
+
+  function configureDeadlineStop(suspendWorkerFn) {
+    deadlineStop = suspendWorkerFn;
+    armDeadline();
+    return () => {
+      if (deadlineStop === suspendWorkerFn) {
+        deadlineStop = null;
+        armDeadline();
+      }
+    };
   }
 
   /**
@@ -827,20 +995,22 @@ export function openAgendaScheduler(dbPath, {
     const safeKey = assertSafeId(dedupKey, 'dedupKey');
     const safeItem = assertSafeId(itemId, 'itemId');
     const digest = String(progressDigest || '').trim();
-    const existing = db.prepare('SELECT progress_digest FROM wake_dedup WHERE dedup_key = ?').get(safeKey);
-    if (existing) {
-      return { accepted: false, reason: 'duplicate-event-delivery' };
-    }
-    const lastForItem = db.prepare('SELECT progress_digest FROM wake_dedup WHERE item_id = ? ORDER BY seen_at DESC LIMIT 1').get(safeItem);
-    if (lastForItem && digest && lastForItem.progress_digest === digest) {
-      return { accepted: false, reason: 'no-progress-self-wake-suppressed' };
-    }
-    db.prepare('INSERT INTO wake_dedup (dedup_key, item_id, progress_digest, seen_at) VALUES (?, ?, ?, ?)')
-      .run(safeKey, safeItem, digest, currentIso());
-    return { accepted: true, reason: null };
+    return transaction(() => {
+      const existing = db.prepare('SELECT 1 FROM wake_dedup WHERE dedup_key = ?').get(safeKey);
+      if (existing) return { accepted: false, reason: 'duplicate-event-delivery' };
+      const last = db.prepare(`
+        SELECT progress_digest FROM wake_dedup WHERE item_id = ? AND accepted = 1 ORDER BY rowid DESC LIMIT 1
+      `).get(safeItem);
+      const accepted = !digest || last?.progress_digest !== digest;
+      db.prepare('INSERT INTO wake_dedup (dedup_key, item_id, progress_digest, seen_at, accepted) VALUES (?, ?, ?, ?, ?)')
+        .run(safeKey, safeItem, digest, currentIso(), Number(accepted));
+      return { accepted, reason: accepted ? null : 'no-progress-self-wake-suppressed' };
+    });
   }
 
   function close() {
+    closed = true;
+    clearTimeout(deadlineTimer);
     try { db.close(); } catch {}
   }
 
@@ -861,6 +1031,8 @@ export function openAgendaScheduler(dbPath, {
     dispatchNext,
     requestPreempt,
     completeItem,
+    configureDeadlineStop,
+    expireNonLlmWork,
     shouldAcceptWake,
     close,
   };
