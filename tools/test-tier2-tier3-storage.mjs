@@ -6,7 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { createArtifactApiHandler, openArtifactStore } from '../modules/gateway/artifact-store.mjs';
+import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { openWorkingWiki } from '../modules/gateway/working-wiki.mjs';
+
+const HAS_GIT = spawnSync('git', ['--version'], { windowsHide: true }).status === 0;
 
 const tempDirs = [];
 function makeTmp(prefix) {
@@ -49,6 +52,9 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
       assert.deepEqual(pin.hashes, [p1.sha256]);
 
       // Even if fleet-a deletes p1 while pinned by backup export, blob bytes survive until unpin + GC!
+      const pinRetry = store.pinForBackup('backup-cut-1', { scopeKey: 'fleet-a', includeCache: false });
+      assert.equal(pinRetry.reusedCut, true);
+      assert.deepEqual(pinRetry.hashes, [p1.sha256]);
       const delPinned = store.remove(p1.sha256, { scopeKey: 'fleet-a' });
       assert.equal(delPinned.deleted, true);
       assert.equal(delPinned.blobReclaimed, false, 'Pinned blob must NOT be unlinked during active backup export');
@@ -138,12 +144,36 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
       await new Promise(r => server.close(r));
       store.close();
     }
+
+    // Live Gateway Hub integration: verify createGatewayHub mounts /api/v1/artifacts cleanly.
+    const hubDir = makeTmp('tier2-hub-');
+    const hub = createGatewayHub({
+      artifactStoreDir: join(hubDir, 'cas'),
+      verifyAuth: async (token) => (token === 'valid-tok' ? { ok: true, principal: 'op-1', roles: ['admin'] } : { ok: false }),
+    });
+    const addr = await hub.listen(0, '127.0.0.1');
+    try {
+      const hubUp = await fetch(`http://127.0.0.1:${addr.port}/api/v1/artifacts`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer valid-tok', 'content-type': 'text/plain' },
+        body: 'via-gateway-hub',
+      });
+      assert.equal(hubUp.status, 201);
+      const hubMeta = await hubUp.json();
+      const hubGet = await fetch(`http://127.0.0.1:${addr.port}/api/v1/artifacts/${hubMeta.sha256}`, {
+        headers: { authorization: 'Bearer valid-tok' },
+      });
+      assert.equal(hubGet.status, 200);
+      assert.equal(await hubGet.text(), 'via-gateway-hub');
+    } finally {
+      await hub.close();
+    }
   });
 
   let sharedWiki = null;
   let sharedC1 = null;
 
-  test('[os-boundary] Tier 3 Working Wiki commits atomically in bare Git with optimistic concurrency', () => {
+  test('[os-boundary] Tier 3 Working Wiki commits atomically in bare Git with optimistic concurrency', { skip: !HAS_GIT }, () => {
     const dir = makeTmp('tier3-wiki-shared-');
     const repoDir = join(dir, 'working-wiki.git');
     sharedWiki = openWorkingWiki(repoDir);
@@ -160,7 +190,7 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
     }), /conflict/iu);
   });
 
-  test('[os-boundary] Tier 3 Working Wiki 3-way reverts degraded edits while preserving later unrelated edits', () => {
+  test('[os-boundary] Tier 3 Working Wiki 3-way reverts degraded edits while preserving later unrelated edits', { skip: !HAS_GIT }, () => {
     // c2 degrades Section A; c3 adds Section C. Reverting c2 must restore Section A WITHOUT losing Section C!
     const c2 = sharedWiki.putPage('topics/brief.md', 'Section A: degraded.\n\nSection B: baseline.\n', { expectedCommitOid: sharedC1.commitOid });
     const c3 = sharedWiki.putPage('topics/brief.md', 'Section A: degraded.\n\nSection B: baseline.\n\nSection C: later valid addition.\n', { expectedCommitOid: c2.commitOid });
@@ -177,7 +207,7 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
     assert.ok(c3.commitOid.length === 40);
   });
 
-  test('[os-boundary] Tier 3 Working Wiki exports read-only Search docs, creates verified git bundles, and refuses remotes', () => {
+  test('[os-boundary] Tier 3 Working Wiki exports read-only Search docs, creates verified git bundles, and refuses remotes', { skip: !HAS_GIT }, () => {
     const dir = makeTmp('tier3-wiki-bundle-');
     const docs = sharedWiki.readIndexableDocuments({ prefix: 'topics' });
     assert.equal(docs.length, 1);

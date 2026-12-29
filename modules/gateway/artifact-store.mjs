@@ -167,11 +167,17 @@ export function openArtifactStore(rootDir, {
       CREATE INDEX IF NOT EXISTS idx_artifact_refs_expires ON artifact_refs(expires_at);
       CREATE INDEX IF NOT EXISTS idx_artifact_refs_retention ON artifact_refs(scope_key, retention_class);
 
+      CREATE TABLE IF NOT EXISTS pin_cuts (
+        pin_id TEXT PRIMARY KEY,
+        created_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS pins (
         pin_id TEXT NOT NULL,
         sha256 TEXT NOT NULL,
         created_at TEXT NOT NULL,
         PRIMARY KEY (pin_id, sha256),
+        FOREIGN KEY (pin_id) REFERENCES pin_cuts(pin_id),
         FOREIGN KEY (sha256) REFERENCES blobs(sha256)
       );
     `);
@@ -228,7 +234,6 @@ export function openArtifactStore(rootDir, {
     let effectiveMediaType = safeMedia;
     let effectiveRetentionClass = safeRet;
     let effectiveExpiresAt = expiresAt;
-    let wroteNewFile = false;
 
     // Serialize existence check, budget enforcement, blob publication, and metadata commit inside
     // BEGIN IMMEDIATE so concurrent uploads cannot exceed maxStoreBytes or race with remove()/runGc().
@@ -239,12 +244,12 @@ export function openArtifactStore(rootDir, {
         if (totalStoredBytes() + buf.length > maxStoreBytes) {
           throw new Error(`Artifact store budget exceeded (${totalStoredBytes() + buf.length} > ${maxStoreBytes})`);
         }
-        wroteNewFile = atomicWriteBlob(targetPath, buf);
+        atomicWriteBlob(targetPath, buf);
         db.prepare('INSERT INTO blobs (sha256, size_bytes, created_at) VALUES (?, ?, ?)').run(hash, buf.length, nowIso);
       } else {
         deduplicated = true;
         if (!existsSync(targetPath)) {
-          wroteNewFile = atomicWriteBlob(targetPath, buf);
+          atomicWriteBlob(targetPath, buf);
         }
       }
 
@@ -276,9 +281,8 @@ export function openArtifactStore(rootDir, {
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
-      if (wroteNewFile) {
-        try { rmSync(targetPath, { force: true }); } catch { /* Best-effort rollback cleanup. */ }
-      }
+      // Never unlink a published blob after releasing the write lock (a concurrent upload may have
+      // already committed a reference to it); transaction-protected orphan GC reclaims unused files safely.
       throw err;
     }
 
@@ -334,11 +338,33 @@ export function openArtifactStore(rootDir, {
     return { ...meta, data };
   }
 
+  function reclaimUnreferencedFiles(candidateHashes) {
+    // Re-verify under a fresh write lock AFTER metadata deletion has committed so neither a crash
+    // before commit nor a concurrent re-upload can ever leave a committed reference missing its bytes.
+    if (!candidateHashes || candidateHashes.length === 0) return [];
+    const unlinked = [];
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const stmtHasBlob = db.prepare('SELECT 1 FROM blobs WHERE sha256 = ?');
+      for (const hash of candidateHashes) {
+        if (!stmtHasBlob.get(hash)) {
+          try { rmSync(blobPathFor(hash), { force: true }); } catch { /* Best-effort file cleanup. */ }
+          unlinked.push(hash);
+        }
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    return unlinked;
+  }
+
   function remove(sha256, { scopeKey = 'default' } = {}) {
     assertWritable();
     const safeScope = assertSafeScope(scopeKey);
     const hash = assertSha256(sha256);
-    let blobReclaimed = false;
+    let candidateForReclaim = false;
     db.exec('BEGIN IMMEDIATE');
     try {
       const existing = db.prepare('SELECT 1 FROM artifact_refs WHERE scope_key = ? AND sha256 = ?').get(safeScope, hash);
@@ -351,56 +377,87 @@ export function openArtifactStore(rootDir, {
       const remPins = db.prepare('SELECT COUNT(*) AS cnt FROM pins WHERE sha256 = ?').get(hash).cnt;
       if (remRefs === 0 && remPins === 0) {
         db.prepare('DELETE FROM blobs WHERE sha256 = ?').run(hash);
-        // Unlink INSIDE the write transaction so no concurrent put() can reuse and lose bytes.
-        try { rmSync(blobPathFor(hash), { force: true }); } catch { /* Best-effort file cleanup. */ }
-        blobReclaimed = true;
+        candidateForReclaim = true;
       }
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
       throw err;
     }
-    return { deleted: true, sha256: hash, blobReclaimed };
+    const unlinked = candidateForReclaim ? reclaimUnreferencedFiles([hash]) : [];
+    return { deleted: true, sha256: hash, blobReclaimed: unlinked.length > 0 };
   }
 
   function pinForBackup(pinId, { scopeKey = null, includeCache = false } = {}) {
     assertWritable();
     if (typeof pinId !== 'string' || !SAFE_SCOPE_RE.test(pinId)) throw new Error('Invalid pinId');
     const nowIso = currentIso();
-    const where = ['(r.expires_at IS NULL OR r.expires_at > ?)'];
-    const params = [nowIso];
-    if (scopeKey) { where.push('r.scope_key = ?'); params.push(assertSafeScope(scopeKey)); }
-    if (!includeCache) { where.push("r.retention_class = 'non-regenerable'"); }
 
-    const rows = db.prepare(`
-      SELECT DISTINCT r.sha256, b.size_bytes
-      FROM artifact_refs r
-      JOIN blobs b ON b.sha256 = r.sha256
-      WHERE ${where.join(' AND ')}
-      ORDER BY r.sha256 ASC
-    `).all(...params);
-
+    // Run selection AND pin persistence inside ONE write transaction, persisting each cut
+    // (including empty cuts) so retries return the exact original backup cut idempotently.
     db.exec('BEGIN IMMEDIATE');
     try {
+      const existingCut = db.prepare('SELECT pin_id FROM pin_cuts WHERE pin_id = ?').get(pinId);
+      if (existingCut) {
+        const stored = db.prepare(`
+          SELECT p.sha256, b.size_bytes FROM pins p
+          JOIN blobs b ON b.sha256 = p.sha256
+          WHERE p.pin_id = ?
+          ORDER BY p.sha256 ASC
+        `).all(pinId);
+        db.exec('COMMIT');
+        return {
+          pinId,
+          reusedCut: true,
+          pinnedCount: stored.length,
+          totalBytes: stored.reduce((s, r) => s + r.size_bytes, 0),
+          hashes: stored.map(r => r.sha256),
+        };
+      }
+
+      const where = ['(r.expires_at IS NULL OR r.expires_at > ?)'];
+      const params = [nowIso];
+      if (scopeKey) { where.push('r.scope_key = ?'); params.push(assertSafeScope(scopeKey)); }
+      if (!includeCache) { where.push("r.retention_class = 'non-regenerable'"); }
+
+      const rows = db.prepare(`
+        SELECT DISTINCT r.sha256, b.size_bytes
+        FROM artifact_refs r
+        JOIN blobs b ON b.sha256 = r.sha256
+        WHERE ${where.join(' AND ')}
+        ORDER BY r.sha256 ASC
+      `).all(...params);
+
+      db.prepare('INSERT INTO pin_cuts (pin_id, created_at) VALUES (?, ?)').run(pinId, nowIso);
       const ins = db.prepare('INSERT OR IGNORE INTO pins (pin_id, sha256, created_at) VALUES (?, ?, ?)');
       for (const r of rows) ins.run(pinId, r.sha256, nowIso);
       db.exec('COMMIT');
+
+      return {
+        pinId,
+        reusedCut: false,
+        pinnedCount: rows.length,
+        totalBytes: rows.reduce((s, r) => s + r.size_bytes, 0),
+        hashes: rows.map(r => r.sha256),
+      };
     } catch (err) {
       db.exec('ROLLBACK');
       throw err;
     }
-    return {
-      pinId,
-      pinnedCount: rows.length,
-      totalBytes: rows.reduce((s, r) => s + r.size_bytes, 0),
-      hashes: rows.map(r => r.sha256),
-    };
   }
 
   function unpin(pinId) {
     assertWritable();
     if (typeof pinId !== 'string' || !SAFE_SCOPE_RE.test(pinId)) throw new Error('Invalid pinId');
-    db.prepare('DELETE FROM pins WHERE pin_id = ?').run(pinId);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare('DELETE FROM pins WHERE pin_id = ?').run(pinId);
+      db.prepare('DELETE FROM pin_cuts WHERE pin_id = ?').run(pinId);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
     return { unpinned: true, pinId };
   }
 
@@ -428,9 +485,8 @@ export function openArtifactStore(rootDir, {
   function runGc() {
     assertWritable();
     const nowIso = currentIso();
-    const reclaimedHashes = [];
+    const candidateHashes = [];
     let expiredRefs = 0;
-    let reclaimedOrphanFiles = 0;
     db.exec('BEGIN IMMEDIATE');
     try {
       const exp = db.prepare('SELECT scope_key, sha256 FROM artifact_refs WHERE expires_at IS NOT NULL AND expires_at <= ?').all(nowIso);
@@ -445,10 +501,18 @@ export function openArtifactStore(rootDir, {
       `).all();
       for (const o of orphans) {
         db.prepare('DELETE FROM blobs WHERE sha256 = ?').run(o.sha256);
-        // Unlink INSIDE the write transaction so no concurrent put() can reuse and lose bytes.
-        try { rmSync(blobPathFor(o.sha256), { force: true }); } catch { /* Best-effort file cleanup. */ }
-        reclaimedHashes.push(o.sha256);
+        candidateHashes.push(o.sha256);
       }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    // Reclaim committed orphan files AND any untracked disk files under a fresh write lock.
+    const reclaimedHashes = reclaimUnreferencedFiles(candidateHashes);
+    let reclaimedOrphanFiles = 0;
+    db.exec('BEGIN IMMEDIATE');
+    try {
       reclaimedOrphanFiles = reconcileUntrackedBlobFilesInTx();
       db.exec('COMMIT');
     } catch (err) {
@@ -547,14 +611,30 @@ export function createArtifactApiHandler(store, {
   maxObjectBytes = DEFAULT_MAX_OBJECT_BYTES,
 } = {}) {
   async function readBoundedBody(req, limit) {
-    const chunks = [];
-    let total = 0;
-    for await (const chunk of req) {
-      total += chunk.length;
-      if (total > limit) throw Object.assign(new Error('Artifact payload too large'), { statusCode: 413 });
-      chunks.push(chunk);
-    }
-    return Buffer.concat(chunks);
+    // Drain oversized requests completely instead of throwing inside `for await` so HTTP clients
+    // receive a clean 413 response rather than an abrupt TCP connection reset.
+    return new Promise((resolveBody, rejectBody) => {
+      const chunks = [];
+      let total = 0;
+      let oversized = false;
+      req.on('data', (chunk) => {
+        total += chunk.length;
+        if (total > limit) {
+          oversized = true;
+          chunks.length = 0;
+          return;
+        }
+        if (!oversized) chunks.push(chunk);
+      });
+      req.on('end', () => {
+        if (oversized) {
+          rejectBody(Object.assign(new Error('Artifact payload too large'), { statusCode: 413 }));
+        } else {
+          resolveBody(Buffer.concat(chunks));
+        }
+      });
+      req.on('error', rejectBody);
+    });
   }
 
   function sendJson(res, status, obj) {

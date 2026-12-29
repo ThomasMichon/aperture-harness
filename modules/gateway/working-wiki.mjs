@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
 // Tier 3 Internal Working Wiki for Aperture Gateway:
@@ -88,12 +88,20 @@ export function openWorkingWiki(repoDir, {
     runGit(absRepoDir, ['config', 'receive.denyDeleteCurrent', 'true']);
   }
 
+  let verifiedConfigMtimeMs = -1;
   function assertLocalOnlyNoRemotes() {
-    // Query Git's effective remote list so remotes supplied via include/includeIf or legacy sections cannot bypass the guard.
+    // Query Git's effective remote list via `git remote` on open and whenever repo config changes,
+    // catching include/includeIf and legacy remote sections while avoiding redundant spawns when unchanged.
+    const cfgPath = join(absRepoDir, 'config');
+    let curMtime = -2;
+    try { curMtime = statSync(cfgPath).mtimeMs; } catch { curMtime = -2; }
+    if (verifiedConfigMtimeMs >= 0 && curMtime === verifiedConfigMtimeMs) return;
     const out = runGit(absRepoDir, ['remote']).stdout.trim();
     if (out.length > 0) {
+      verifiedConfigMtimeMs = -1;
       throw new Error(`Working Wiki must remain local-only with zero Git remotes (found: ${out.split(/\r?\n/u).join(', ')})`);
     }
+    verifiedConfigMtimeMs = curMtime;
   }
   assertLocalOnlyNoRemotes();
 
@@ -240,7 +248,19 @@ export function openWorkingWiki(repoDir, {
     if (!currentHead) throw new Error('Cannot revert commit on an empty Working Wiki');
 
     const parentsOut = runGit(absRepoDir, ['rev-list', '--parents', '-n', '1', targetCommitOid]).stdout.trim().split(/\s+/u);
-    const targetParent = parentsOut[1] || EMPTY_TREE_OID;
+    let targetParent = parentsOut[1] || null;
+    if (!targetParent) {
+      // Materialize an empty synthetic parent commit so `git merge-tree --write-tree` supports root-commit reverts.
+      const emptyTree = runGit(absRepoDir, ['mktree'], { input: '' }).stdout.trim() || EMPTY_TREE_OID;
+      targetParent = runGit(absRepoDir, ['commit-tree', emptyTree, '-m', 'synthetic empty root'], {
+        envExtra: {
+          GIT_AUTHOR_NAME: authorName,
+          GIT_AUTHOR_EMAIL: authorEmail,
+          GIT_COMMITTER_NAME: authorName,
+          GIT_COMMITTER_EMAIL: authorEmail,
+        },
+      }).stdout.trim();
+    }
 
     // 3-way inverse merge: base=targetCommitOid, branch1=currentHead, branch2=targetParent.
     const mergeRes = runGit(

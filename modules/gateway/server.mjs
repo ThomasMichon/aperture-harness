@@ -14,6 +14,7 @@ import {
   GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
 import { createGatewayStateStore } from './state-store.mjs';
+import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
 import { createWs101SubprotocolInjector, renderObservatoryHtml } from './web-ui.mjs';
 
 // Aperture Gateway Tunnel Hub (container-ready, zero external dependencies).
@@ -33,6 +34,8 @@ export function createGatewayHub({
   stateStore = null,
   statePath = null,
   stateBackupDir = null,
+  artifactStore = null,
+  artifactStoreDir = null,
   statePolicy = {},
   providerPolicy = {},
   hubMachineId = 'gateway-hub',
@@ -52,6 +55,21 @@ export function createGatewayHub({
     ? createGatewayStateStore({ statePath, backupDir: stateBackupDir })
     : null);
   const shouldCloseStore = closeStateStore ?? ownsStateStore;
+
+  const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
+  const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
+  const handleArtifactsHttp = activeArtifactStore
+    ? createArtifactApiHandler(activeArtifactStore, {
+      authenticate: async (req) => {
+        const authRes = await authenticateHttpActor(req);
+        if (!authRes.ok) return null;
+        return {
+          scopeKey: authRes.actor.scopeKey || authRes.actor.principal || 'default',
+          admin: isAdminActor(authRes.actor, statePolicy),
+        };
+      },
+    })
+    : null;
 
   const builtinStateProvider = activeStateStore ? {
     registrationId: 'builtin-gateway-state',
@@ -954,6 +972,10 @@ export function createGatewayHub({
         }));
         return;
       }
+      if (handleArtifactsHttp && reqPath.startsWith('/api/v1/artifacts')) {
+        const handled = await handleArtifactsHttp(req, res);
+        if (handled) return;
+      }
       if (controlPlane && req.method === 'GET' && (reqPath === '/ui' || reqPath === '/ui/')) {
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
@@ -1224,6 +1246,7 @@ export function createGatewayHub({
   return {
     server,
     stateStore: activeStateStore,
+    artifactStore: activeArtifactStore,
     reconcileLivePresence,
     listProviders,
     attachStdio(readable, writable) {
@@ -1281,6 +1304,9 @@ export function createGatewayHub({
         } catch (err) {
           storeErr = err;
         }
+      }
+      if (ownsArtifactStore && activeArtifactStore) {
+        try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
       }
       return new Promise((resolve, reject) => {
         server.close(() => {
