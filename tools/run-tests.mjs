@@ -35,6 +35,7 @@ const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-chronicle.mjs'),
   join(REPO_ROOT, 'tools', 'test-telemetry.mjs'),
   join(REPO_ROOT, 'tools', 'test-telemetry-pod.mjs'),
+  join(REPO_ROOT, 'tools', 'test-multiforge-prs.mjs'),
 ];
 
 function parseArgs(argv) {

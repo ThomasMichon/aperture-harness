@@ -524,6 +524,245 @@ export const CONTROL_OPERATIONS = Object.freeze([
       },
     },
   },
+  // --- Phase 8.2: Multi-Forge Repository Normalization, Working Sets, Projects & PRs-as-Conversations ---
+  {
+    op: 'repos.resolve',
+    mcpName: 'aperture_repos_resolve',
+    mutating: false,
+    description: 'Normalize a GitHub, Azure DevOps, or Gitea/Forgejo repository specifier into canonical repoKey and scoped Vault accountBinding.',
+    inputSchema: {
+      type: 'object',
+      required: ['repo'],
+      properties: {
+        repo: { type: 'string' },
+        defaultForgeKind: { type: 'string', enum: ['github', 'ado', 'gitea'] },
+        defaultHost: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'repos.upsert',
+    mcpName: 'aperture_repos_upsert',
+    mutating: true,
+    description: 'Register or update a canonical multi-forge repository descriptor (accountBinding, visibility, defaultBranch, prProfile).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoKey: { type: 'string' },
+        repo: { type: 'string' },
+        forgeKind: { type: 'string', enum: ['github', 'ado', 'gitea'] },
+        visibility: { type: 'string', enum: ['public', 'internal', 'private'] },
+        defaultBranch: { type: 'string' },
+        accountBinding: { type: 'string' },
+        prProfile: { type: 'object' },
+      },
+    },
+  },
+  {
+    op: 'workingSet.list',
+    mcpName: 'aperture_working_set_list',
+    mutating: false,
+    description: 'List the compact Working Set short-list of favorite (pinned) and high-recency repositories across all forges.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer' },
+        forgeKind: { type: 'string', enum: ['github', 'ado', 'gitea'] },
+        projectId: { type: 'string' },
+        pinnedOnly: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    op: 'workingSet.pin',
+    mcpName: 'aperture_working_set_pin',
+    mutating: true,
+    description: 'Pin a repository into the operator Working Set favorites list.',
+    inputSchema: { type: 'object', required: ['repo'], properties: { repo: { type: 'string' } } },
+  },
+  {
+    op: 'workingSet.unpin',
+    mcpName: 'aperture_working_set_unpin',
+    mutating: true,
+    description: 'Unpin a repository from the operator Working Set favorites list.',
+    inputSchema: { type: 'object', required: ['repo'], properties: { repo: { type: 'string' } } },
+  },
+  {
+    op: 'projects.upsert',
+    mcpName: 'aperture_projects_upsert',
+    mutating: true,
+    description: 'Create or update a named multi-forge Project grouping related repositories with directional roles and sequencing.',
+    inputSchema: {
+      type: 'object',
+      required: ['projectId'],
+      properties: {
+        projectId: { type: 'string' },
+        name: { type: 'string' },
+        repos: { type: 'array' },
+        links: { type: 'array' },
+        docs: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'projects.list',
+    mcpName: 'aperture_projects_list',
+    mutating: false,
+    description: 'List named multi-forge Projects and their directional related-repo graphs.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    op: 'prs.open',
+    mcpName: 'aperture_prs_open',
+    mutating: true,
+    description: 'Open a normalized pull request across GitHub, ADO, or Gitea and bind durable PR custody to the owning Thread.',
+    inputSchema: {
+      type: 'object',
+      required: ['repo', 'title', 'headRef'],
+      properties: {
+        repo: { type: 'string' },
+        title: { type: 'string' },
+        body: { type: 'string' },
+        headRef: { type: 'string' },
+        baseRef: { type: 'string' },
+        draft: { type: 'boolean' },
+        threadId: { type: 'string' },
+        prProfile: { type: 'object' },
+        linkedRepoKeys: { type: 'array', items: { type: 'string' } },
+      },
+    },
+  },
+  {
+    op: 'prs.update',
+    mcpName: 'aperture_prs_update',
+    mutating: true,
+    description: 'Update an open pull request title, body, base branch, checks, or state.',
+    inputSchema: {
+      type: 'object',
+      required: ['prId'],
+      properties: {
+        prId: { type: 'string' },
+        title: { type: 'string' },
+        body: { type: 'string' },
+        state: { type: 'string' },
+        baseRef: { type: 'string' },
+        headSha: { type: 'string' },
+        checks: { type: 'array' },
+      },
+    },
+  },
+  {
+    op: 'prs.list',
+    mcpName: 'aperture_prs_list',
+    mutating: false,
+    description: 'List normalized pull requests across GitHub, ADO, and Gitea with Thread custody and check summaries.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoKey: { type: 'string' },
+        forgeKind: { type: 'string', enum: ['github', 'ado', 'gitea'] },
+        state: { type: 'string', enum: ['open', 'merged', 'closed'] },
+        threadId: { type: 'string' },
+        limit: { type: 'integer' },
+      },
+    },
+  },
+  {
+    op: 'prs.get',
+    mcpName: 'aperture_prs_get',
+    mutating: false,
+    description: 'Read a normalized pull request conversation snapshot (read-only; never triggers forge writes or claim mutations).',
+    inputSchema: {
+      type: 'object',
+      required: ['prId'],
+      properties: { prId: { type: 'string' }, refresh: { type: 'boolean' } },
+    },
+  },
+  {
+    op: 'prs.threads',
+    mcpName: 'aperture_prs_threads',
+    mutating: false,
+    description: 'List normalized inline and discussion review threads on a pull request.',
+    inputSchema: { type: 'object', required: ['prId'], properties: { prId: { type: 'string' } } },
+  },
+  {
+    op: 'prs.reply',
+    mcpName: 'aperture_prs_reply',
+    mutating: true,
+    description: 'Post a reply comment to a pull request conversation thread.',
+    inputSchema: {
+      type: 'object',
+      required: ['prId', 'body'],
+      properties: {
+        prId: { type: 'string' },
+        threadId: { type: 'string' },
+        body: { type: 'string' },
+        path: { type: 'string' },
+        line: { type: 'integer' },
+        blocking: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    op: 'prs.resolve',
+    mcpName: 'aperture_prs_resolve',
+    mutating: true,
+    description: 'Resolve or unresolve a pull request review thread.',
+    inputSchema: {
+      type: 'object',
+      required: ['prId', 'threadId'],
+      properties: { prId: { type: 'string' }, threadId: { type: 'string' }, resolved: { type: 'boolean' } },
+    },
+  },
+  {
+    op: 'prs.review',
+    mcpName: 'aperture_prs_review',
+    mutating: true,
+    description: 'Submit a structured review verdict (approve, comment, request-changes); forbids self-approval.',
+    inputSchema: {
+      type: 'object',
+      required: ['prId', 'verdict'],
+      properties: {
+        prId: { type: 'string' },
+        verdict: { type: 'string', enum: ['approve', 'comment', 'request-changes'] },
+        body: { type: 'string' },
+        comments: { type: 'array' },
+      },
+    },
+  },
+  {
+    op: 'prs.wait',
+    mcpName: 'aperture_prs_wait',
+    mutating: false,
+    description: 'Cursor-based coalesced wait for pull request comments, review verdicts, check updates, or merge/close events.',
+    inputSchema: {
+      type: 'object',
+      required: ['prId'],
+      properties: {
+        prId: { type: 'string' },
+        sinceCursor: { type: 'integer' },
+        until: { type: 'string' },
+        timeoutMs: { type: 'integer' },
+      },
+    },
+  },
+  {
+    op: 'prs.merge',
+    mcpName: 'aperture_prs_merge',
+    mutating: true,
+    description: 'Merge a pull request strictly honoring required checks, blocking threads, and self-merge/consent/human-only gates, settling Thread PR custody on merge.',
+    inputSchema: {
+      type: 'object',
+      required: ['prId'],
+      properties: {
+        prId: { type: 'string' },
+        method: { type: 'string', enum: ['squash', 'merge', 'rebase'] },
+        operatorConsent: { type: 'boolean' },
+        commitTitle: { type: 'string' },
+        expectedHeadSha: { type: 'string' },
+      },
+    },
+  },
 ]);
 
 const OP_MAP = new Map(CONTROL_OPERATIONS.map(entry => [entry.op, entry]));
@@ -543,6 +782,7 @@ export function createControlPlane({
   openHubStream = null,
   statePolicy = {},
   onEvent = null,
+  getForgeStore = null,
 }) {
   const sseListeners = new Set();
   const inFlightInstantiations = new Map(); // `${principal}\0${idempotencyKey}` -> Promise<result>
@@ -2835,6 +3075,139 @@ export function createControlPlane({
             checks,
           };
           emitChange('connection.validated', { ok: allOk, hops: checks.length });
+          break;
+        }
+        // --- Phase 8.2: Multi-Forge Repository Normalization, Working Sets, Projects & PRs-as-Conversations ---
+        case 'repos.resolve': {
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = forge.resolveRepo(params.repo, {
+            defaultForgeKind: params.defaultForgeKind || 'github',
+            defaultHost: params.defaultHost || 'github.com',
+          });
+          break;
+        }
+        case 'repos.upsert': {
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = forge.upsertRepo(params);
+          emitChange('repo.upserted', { repoKey: result.repoKey, forgeKind: result.forgeKind });
+          break;
+        }
+        case 'workingSet.list': {
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = { repos: forge.listWorkingSet(params) };
+          break;
+        }
+        case 'workingSet.pin': {
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = forge.pinRepo(params.repo);
+          emitChange('workingSet.pinned', { repoKey: result.repoKey });
+          break;
+        }
+        case 'workingSet.unpin': {
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = forge.unpinRepo(params.repo);
+          emitChange('workingSet.unpinned', { repoKey: result.repoKey });
+          break;
+        }
+        case 'projects.upsert': {
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = forge.upsertProject(params);
+          emitChange('project.upserted', { projectId: result.projectId });
+          break;
+        }
+        case 'projects.list': {
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = { projects: forge.listProjects() };
+          break;
+        }
+        case 'prs.open': {
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = await forge.openPr({ ...params, actor: actor.principal });
+          emitChange('pr.opened', { prId: result.pr.prId, repoKey: result.pr.repoKey, threadId: result.pr.threadId });
+          break;
+        }
+        case 'prs.update': {
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = await forge.updatePr(params);
+          emitChange('pr.updated', { prId: result.pr.prId, state: result.pr.state });
+          break;
+        }
+        case 'prs.list': {
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = { prs: forge.listPrs(params) };
+          break;
+        }
+        case 'prs.get': {
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          const got = await forge.getPr(params.prId, { refresh: Boolean(params.refresh) });
+          if (!got) throw new StateStoreError('not-found', `Pull request not found: ${params.prId}`);
+          result = got;
+          break;
+        }
+        case 'prs.threads': {
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = { prId: params.prId, threads: forge.listPrThreads(params.prId) };
+          break;
+        }
+        case 'prs.reply': {
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = await forge.replyToPrThread({ ...params, author: actor.principal });
+          emitChange('pr.replied', { prId: result.pr.prId, threadId: result.thread.threadId });
+          break;
+        }
+        case 'prs.resolve': {
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = await forge.resolvePrThread({
+            prId: params.prId,
+            threadId: params.threadId,
+            resolved: params.resolved !== false,
+          });
+          emitChange('pr.thread.resolved', { prId: result.pr.prId, threadId: result.thread.threadId, resolved: result.thread.resolved });
+          break;
+        }
+        case 'prs.review': {
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = await forge.submitPrReview({ ...params, reviewer: actor.principal });
+          emitChange('pr.reviewed', { prId: result.pr.prId, verdict: result.review.verdict });
+          break;
+        }
+        case 'prs.wait': {
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = await forge.waitForPrEvents({
+            prId: params.prId,
+            sinceCursor: params.sinceCursor ?? 0,
+            until: params.until || 'any',
+            timeoutMs: Math.min(60_000, Math.max(50, Number(params.timeoutMs || 5000))),
+          });
+          break;
+        }
+        case 'prs.merge': {
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          const actorKind = Array.isArray(actor.roles) && actor.roles.includes('human') ? 'human' : 'agent';
+          result = await forge.mergePr({
+            ...params,
+            actor: actor.principal,
+            actorKind,
+            operatorConsent: Boolean(params.operatorConsent && admin),
+          });
+          emitChange('pr.merged', { prId: result.pr.prId, mergeSha: result.pr.mergeSha, claimSettled: Boolean(result.claim) });
           break;
         }
         default:

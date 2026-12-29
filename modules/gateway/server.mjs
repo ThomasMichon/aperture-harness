@@ -14,6 +14,7 @@ import {
   GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
 import { createGatewayStateStore } from './state-store.mjs';
+import { openForgeStore } from './forge-store.mjs';
 import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
 import { createBrowserAuthHandler } from './browser-auth.mjs';
 import { createWs101SubprotocolInjector, renderObservatoryHtml } from './web-ui.mjs';
@@ -38,6 +39,10 @@ export function createGatewayHub({
   stateBackupDir = null,
   artifactStore = null,
   artifactStoreDir = null,
+  forgeStore = null,
+  forgeStorePath = null,
+  forgeAdapterRegistry = null,
+  forgeAccountBindings = {},
   statePolicy = {},
   providerPolicy = {},
   hubMachineId = 'gateway-hub',
@@ -64,6 +69,10 @@ export function createGatewayHub({
 
   const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
   const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
+  const ownsForgeStore = !forgeStore && Boolean(forgeStorePath);
+  const activeForgeStore = forgeStore || (forgeStorePath
+    ? openForgeStore(forgeStorePath, { adapterRegistry: forgeAdapterRegistry, accountBindings: forgeAccountBindings })
+    : null);
   const resolveArtifactScope = (actor) => {
     const raw = typeof actor.scopeKey === 'string' && actor.scopeKey.length > 0
       ? `scope:${actor.scopeKey}`
@@ -302,6 +311,7 @@ export function createGatewayHub({
     listLiveProviders: filter => listProviders(filter),
     openHubStream,
     statePolicy,
+    getForgeStore: () => activeForgeStore,
   }) : null;
 
   function reportStateError(err, ctx) {
@@ -1386,6 +1396,7 @@ export function createGatewayHub({
     server,
     stateStore: activeStateStore,
     artifactStore: activeArtifactStore,
+    forgeStore: activeForgeStore,
     reconcileLivePresence,
     listProviders,
     attachStdio(readable, writable) {
@@ -1450,6 +1461,9 @@ export function createGatewayHub({
           // Close owned artifact store ONLY after active HTTP requests finish draining.
           if (ownsArtifactStore && activeArtifactStore) {
             try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+          }
+          if (ownsForgeStore && activeForgeStore) {
+            try { activeForgeStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
           }
           if (storeErr) reject(storeErr);
           else resolve();

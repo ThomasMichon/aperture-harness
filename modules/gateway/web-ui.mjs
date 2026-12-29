@@ -367,6 +367,14 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           <div class="alert err" id="chat-error"></div>
         </div>
 
+        <details class="pr-drawer" id="pr-conversations-drawer" style="border-bottom:1px solid var(--border);background:var(--panel2);padding:8px 18px;font-size:12px;">
+          <summary style="cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;font-weight:500;">
+            <span>Pull Requests as Conversations (GitHub · ADO · Gitea)</span>
+            <span id="pr-drawer-summary" class="pill">0 open</span>
+          </summary>
+          <div id="pr-conversations-list" style="display:grid;gap:8px;margin-top:8px;"></div>
+        </details>
+
         <div class="chat-transcript" id="chat-transcript"></div>
 
         <form class="composer" id="form-chat-send">
@@ -1337,6 +1345,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
 
         renderSessionList();
         renderSelectedWorktrees(snap);
+        renderPrConversationsDrawer();
         if (activeTab === 'topology') renderTopology();
 
         // Observatory diagnostics tab
@@ -1376,6 +1385,40 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         log('Refreshed observatory (rev ' + (snap.summary?.revision ?? 0) + ')');
       } catch (err) {
         log('Refresh error: ' + err.message);
+      }
+    }
+
+    // --- PRs-as-Conversations Drawer (Phase 8.2: GitHub / ADO / Gitea) ---
+    async function renderPrConversationsDrawer() {
+      const listEl = document.getElementById('pr-conversations-list');
+      const sumEl = document.getElementById('pr-drawer-summary');
+      if (!listEl || !sumEl) return;
+      try {
+        const res = await rpc('prs.list', { state: 'open', limit: 25 });
+        const prs = Array.isArray(res?.prs) ? res.prs : [];
+        sumEl.textContent = prs.length + ' open';
+        if (prs.length === 0) {
+          listEl.replaceChildren(el('div', 'No open pull requests tracked in Gateway.', 'pill'));
+          return;
+        }
+        const forgeLabel = k => (k === 'github' ? 'GitHub' : (k === 'ado' ? 'ADO' : (k === 'gitea' ? 'Gitea' : String(k || 'Forge'))));
+        listEl.replaceChildren(...prs.map(pr => {
+          const card = el('div', '', 'entity-pill');
+          const top = el('div', '', '');
+          top.style.display = 'flex';
+          top.style.justifyContent = 'space-between';
+          top.style.gap = '8px';
+          top.append(
+            el('strong', '#' + pr.number + ' ' + pr.title),
+            el('span', forgeLabel(pr.forgeKind) + ' · ' + (pr.reviewDecision || 'OPEN'), 'pill'),
+          );
+          const meta = el('div', pr.prId + ' · ' + (pr.unresolvedThreadCount || 0) + ' unresolved · checks ' + (pr.checks || []).filter(c => c.status === 'success').length + '/' + (pr.checks || []).length + (pr.threadId ? ' · thread ' + pr.threadId : ''), '');
+          meta.style.color = 'var(--muted)';
+          card.append(top, meta);
+          return card;
+        }));
+      } catch {
+        sumEl.textContent = 'unavailable';
       }
     }
 
