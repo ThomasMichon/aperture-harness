@@ -18,7 +18,7 @@ import {
   strengthenPrProfile,
 } from './forge-normalize.mjs';
 import {
-  classifyParticipantKind, computeReviewDecision, getForgeRequestContext, runWithForgeRequestContext,
+  classifyParticipantKind, computeReviewDecision, getForgeRequestContext, matchReviewThreadAnchors, runWithForgeRequestContext,
 } from './forge-adapters.mjs';
 
 // Phase 8.2: Centralized Multi-Forge State Manager & PRs-as-Conversations Engine.
@@ -171,6 +171,13 @@ export function openForgeStore(dbPath = ':memory:', {
       identity TEXT NOT NULL,
       blocking INTEGER NOT NULL,
       PRIMARY KEY (pr_id, identity)
+    );
+
+    CREATE TABLE IF NOT EXISTS pr_review_anchors (
+      pr_id TEXT NOT NULL,
+      review_id TEXT NOT NULL,
+      doc_json TEXT NOT NULL,
+      PRIMARY KEY (pr_id, review_id)
     );
 
     CREATE TABLE IF NOT EXISTS pr_idempotency (
@@ -709,6 +716,51 @@ export function openForgeStore(dbPath = ':memory:', {
       .run(prId, identity, Number(thread.blocking));
   }
 
+  function saveReviewAnchors(prId, reviewId, doc) {
+    db.prepare(`INSERT INTO pr_review_anchors (pr_id, review_id, doc_json) VALUES (?, ?, ?)
+      ON CONFLICT(pr_id, review_id) DO UPDATE SET doc_json = excluded.doc_json`)
+      .run(prId, reviewId, JSON.stringify(doc));
+  }
+
+  function reconcileReviewAnchors(prId, threads) {
+    const nativeThreads = threads.filter(thread => !thread.pendingDiscovery);
+    const pendingThreads = [];
+    for (const row of db.prepare('SELECT review_id, doc_json FROM pr_review_anchors WHERE pr_id = ?').all(prId)) {
+      const doc = JSON.parse(row.doc_json);
+      const discovered = new Set(doc.discovered || []);
+      const matches = matchReviewThreadAnchors(nativeThreads.filter(thread => !discovered.has(thread.threadId)), row.review_id, doc.anchors);
+      for (const { thread, anchor } of matches) {
+        discovered.add(thread.threadId);
+        if (typeof anchor.blocking === 'boolean') {
+          saveThreadBlocking(prId, { ...thread, blocking: anchor.blocking }, { stableThreadOnly: true });
+        }
+      }
+      const matched = new Set(matches.map(({ index }) => index));
+      const remaining = doc.anchors.filter((_, index) => !matched.has(index));
+      if (!remaining.length) {
+        db.prepare('DELETE FROM pr_review_anchors WHERE pr_id = ? AND review_id = ?').run(prId, row.review_id);
+      } else if (matched.size) {
+        saveReviewAnchors(prId, row.review_id, { ...doc, anchors: remaining, discovered: [...discovered] });
+      }
+      for (const anchor of remaining) {
+        const id = `pending-review:${row.review_id}:${anchor.index}`;
+        pendingThreads.push({
+          threadId: id,
+          sourceReviewId: row.review_id,
+          pendingDiscovery: true,
+          kind: 'inline',
+          path: anchor.path,
+          line: anchor.line,
+          resolved: false,
+          rawStatus: 'active',
+          blocking: anchor.blocking ?? true,
+          comments: [{ commentId: id, author: doc.author, authorKind: doc.authorKind, body: anchor.body, createdAt: doc.submittedAt }],
+        });
+      }
+    }
+    return [...nativeThreads, ...pendingThreads];
+  }
+
   function savePrDoc(prDoc, { threadId = null } = {}) {
     assertWritable();
     const existing = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(prDoc.prId);
@@ -739,6 +791,7 @@ export function openForgeStore(dbPath = ':memory:', {
       });
     }
     if (Array.isArray(merged.threads)) {
+      merged.threads = reconcileReviewAnchors(merged.prId, merged.threads);
       const flags = new Map(db.prepare('SELECT identity, blocking FROM pr_thread_blocking WHERE pr_id = ?')
         .all(merged.prId).map(row => [row.identity, Boolean(row.blocking)]));
       merged.threads = merged.threads.map(thread => {
@@ -1544,10 +1597,18 @@ export function openForgeStore(dbPath = ':memory:', {
         };
         const reviews = [...(pr.reviews || []).filter(r => r.reviewId !== review.reviewId), review];
         const threads = [...(pr.threads || [])];
+        if (remoteRev?.reviewAnchors?.length) {
+          saveReviewAnchors(parsed.prId, review.reviewId, {
+            author: review.author,
+            authorKind: review.authorKind,
+            submittedAt: review.submittedAt,
+            anchors: remoteRev.reviewAnchors.map((anchor, index) => ({ ...anchor, index })),
+          });
+        }
         if (Array.isArray(remoteRev?.createdThreads) && remoteRev.createdThreads.length > 0) {
           const existingIds = new Set(threads.map(t => t.threadId));
           for (const thread of remoteRev.createdThreads) {
-            saveThreadBlocking(parsed.prId, thread, { stableThreadOnly: true });
+            if (!remoteRev.reviewAnchors?.length) saveThreadBlocking(parsed.prId, thread, { stableThreadOnly: true });
             if (existingIds.has(thread.threadId)) continue;
             existingIds.add(thread.threadId);
             threads.push({

@@ -102,6 +102,72 @@ test('pending PR waits do not delay replies and resolutions on the same control 
   }
 });
 
+test('Thread-bound PR creation and Thread closure use the same lifecycle lock', async () => {
+  const state = createGatewayStateStore({ statePath: null });
+  const forge = openForgeStore(':memory:', { allowOfflineSimulation: true });
+  forge.bindGatewayState(state);
+  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], getForgeStore: () => forge });
+  const actor = { principal: 'writer' };
+  const dispatch = (op, params) => control.dispatch({ op, params }, actor);
+  let finishForgeWrite;
+  const pendingWrite = new Promise(resolveWrite => { finishForgeWrite = resolveWrite; });
+  let markStarted;
+  const started = new Promise(resolveStarted => { markStarted = resolveStarted; });
+  const underlyingOpen = forge.openPr;
+  let attempts = 0;
+  forge.openPr = async params => {
+    attempts++;
+    markStarted();
+    await pendingWrite;
+    return underlyingOpen(params);
+  };
+  try {
+    const repo = forge.upsertRepo({ repoKey: 'github:github.com/example/app' });
+    state.upsertSession({ sessionId: 'thread-1', machineId: 'work-node', owner: actor.principal });
+    state.upsertSession({ sessionId: 'thread-2', machineId: 'work-node', owner: actor.principal });
+    const options = { repo: repo.repoKey, title: 'Feature', headRef: 'feature' };
+    const opening = dispatch('prs.open', { ...options, threadId: 'thread-1' });
+    await started;
+    const closing = dispatch('sessions.close', { sessionId: 'thread-1' });
+    await new Promise(resolveTurn => setImmediate(resolveTurn));
+    assert.notEqual(state.getSession('thread-1').status, 'closed');
+    finishForgeWrite();
+    const opened = await opening;
+    assert.equal(opened.ok, true, opened.message);
+    assert.equal(opened.result.claim.ownerId, 'thread-1');
+    assert.equal((await closing).code, 'requires-settlement');
+    const closedFirst = dispatch('sessions.close', { sessionId: 'thread-2' });
+    const openedSecond = dispatch('prs.open', { ...options, threadId: 'thread-2' });
+    const closed = await closedFirst;
+    assert.equal(closed.ok, true, closed.message);
+    assert.equal((await openedSecond).code, 'invalid-state');
+    assert.equal(attempts, 1);
+  } finally {
+    finishForgeWrite();
+    forge.close();
+    state.close();
+  }
+});
+
+test('repository registration rejects an invalid account binding without exposing it over RPC', async () => {
+  const state = createGatewayStateStore({ statePath: null });
+  const forge = openForgeStore(':memory:', { allowOfflineSimulation: true });
+  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], getForgeStore: () => forge });
+  try {
+    const userinfo = ['fixture-user', 'fixture-value'].join(':');
+    const reply = await control.dispatch({
+      op: 'repos.upsert',
+      params: { repoKey: 'github:github.com/example/app', accountBinding: `https://${userinfo}@example.org/project` },
+    }, { principal: 'writer', roles: ['admin'] });
+    assert.equal(reply.ok, false);
+    assert.match(reply.message, /expected a Vault binding identifier/u);
+    assert.doesNotMatch(JSON.stringify(reply), /fixture-user|fixture-value|example\.org/u);
+  } finally {
+    forge.close();
+    state.close();
+  }
+});
+
 test('Service-API-First gateway-control/1: Observatory, authorization, zero-inference & prefix invariants', async () => {
   const tmp = makeTempDir('ap-ctrl-obs-');
   const { hub, wsUrl } = await startFixtureHub(tmp);

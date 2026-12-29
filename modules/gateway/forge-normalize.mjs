@@ -65,7 +65,7 @@ export function assertSafeVaultBindingId(val, label = 'accountBinding') {
     throw new Error(`${label} must reference a Vault binding ID, never an inline secret or token`);
   }
   if (!SAFE_VAULT_BINDING_RE.test(trimmed)) {
-    throw new Error(`Invalid ${label} reference "${trimmed}": expected Vault binding identifier (e.g. vault:github-personal)`);
+    throw new Error(`Invalid ${label}: expected a Vault binding identifier (e.g. vault:github-personal)`);
   }
   return trimmed;
 }

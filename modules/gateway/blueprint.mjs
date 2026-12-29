@@ -164,7 +164,7 @@ function assertSafeVaultBinding(val, label = 'accountBinding') {
   const trimmed = val.trim();
   assertNoRawSecret(trimmed, label);
   if (!isVaultBindingReference(trimmed)) {
-    throw new Error(`Invalid ${label} reference "${trimmed}": expected Vault binding identifier (e.g. vault:github-personal)`);
+    throw new Error(`Invalid ${label}: expected a Vault binding identifier (e.g. vault:github-personal)`);
   }
   return trimmed;
 }

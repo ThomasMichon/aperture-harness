@@ -26,6 +26,31 @@ export function classifyParticipantKind(login, explicitBot = false) {
   return BOT_AUTHOR_RE.test(clean) ? 'bot' : 'human';
 }
 
+export function matchReviewThreadAnchors(threads, reviewId, anchors) {
+  const unused = new Set(anchors.keys());
+  const matches = [];
+  for (const thread of threads) {
+    if (thread.sourceReviewId !== String(reviewId)) continue;
+    const root = thread.comments?.[0];
+    const index = [...unused].find(i => {
+      const anchor = anchors[i];
+      return thread.path === anchor.path && (thread.originalLine === anchor.line || thread.line === anchor.line)
+        && root?.body?.trim() === anchor.body.trim();
+    });
+    if (index !== undefined) {
+      matches.push({ thread, index, anchor: anchors[index] });
+      unused.delete(index);
+    }
+  }
+  return matches;
+}
+
+function applySubmittedBlockingFlags(threads, reviewId, anchors) {
+  const flags = new Map(matchReviewThreadAnchors(threads, reviewId, anchors)
+    .filter(({ anchor }) => typeof anchor.blocking === 'boolean').map(({ thread, anchor }) => [thread.threadId, anchor.blocking]));
+  return threads.map(thread => flags.has(thread.threadId) ? { ...thread, blocking: flags.get(thread.threadId) } : thread);
+}
+
 function buildApiBaseUrl(repo) {
   const scheme = repo.scheme === 'http' ? 'http' : 'https';
   const portPart = repo.port ? `:${repo.port}` : '';
@@ -457,6 +482,7 @@ function computeNormalizedPr({
     threadId: String(t.threadId || t.id || `thr-${idx + 1}`),
     ...(t.replyTargetId ? { replyTargetId: String(t.replyTargetId) } : {}),
     ...(t.sourceReviewId ? { sourceReviewId: String(t.sourceReviewId) } : {}),
+    ...(Number.isInteger(t.originalLine) ? { originalLine: t.originalLine } : {}),
     kind: t.kind === 'inline' ? 'inline' : 'discussion',
     resolved: Boolean(t.resolved),
     rawStatus: t.rawStatus || (t.resolved ? 'resolved' : 'active'),
@@ -595,6 +621,7 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
                 pageInfo { hasNextPage endCursor }
                 nodes {
                   databaseId
+                  pullRequestReview { databaseId }
                   body
                   createdAt
                   author { login __typename }
@@ -612,6 +639,7 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
             pageInfo { hasNextPage endCursor }
             nodes {
               databaseId
+              pullRequestReview { databaseId }
               body
               createdAt
               author { login __typename }
@@ -677,13 +705,16 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
         const rootDbId = commentNodes[0]?.databaseId !== undefined && commentNodes[0]?.databaseId !== null
           ? String(commentNodes[0].databaseId)
           : null;
+        const sourceReviewId = commentNodes[0]?.pullRequestReview?.databaseId;
         threads.push({
           threadId: String(node.id),
           ...(rootDbId ? { replyTargetId: rootDbId } : {}),
+          ...(sourceReviewId != null ? { sourceReviewId: String(sourceReviewId) } : {}),
           kind: 'inline',
           resolved: Boolean(node.isResolved),
           path: node.path || null,
           line: Number.isInteger(node.line) ? node.line : (Number.isInteger(node.originalLine) ? node.originalLine : null),
+          originalLine: node.originalLine,
           comments: commentNodes.map((c, idx) => ({
             commentId: String(c.databaseId ?? `${node.id}-c-${idx + 1}`),
             author: c.author?.login || 'unknown',
@@ -924,13 +955,26 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
           ...(formattedComments.length > 0 ? { comments: formattedComments } : {}),
         },
       }));
+      const reviewId = String(data?.id || `rev-${Date.now()}`);
+      const submittedAt = data?.submitted_at || new Date().toISOString();
+      const reviewAnchors = formattedComments.map((comment, index) => ({ ...comment, blocking: comments[index]?.blocking }));
+      const createdThreads = reviewAnchors.length && data?.id != null
+        ? (await fetchGitHubReviewThreadsGraphql(repo, number, headers, submittedAt).catch(() => []))
+          .filter(thread => thread.sourceReviewId === reviewId)
+        : [];
       return {
-        reviewId: String(data?.id || `rev-${Date.now()}`),
+        reviewId,
         author: data?.user?.login || cred.username || null,
         authorIsBot: data?.user?.type === 'Bot',
         verdict,
         body,
-        submittedAt: data?.submitted_at || new Date().toISOString(),
+        submittedAt,
+        reviewAnchors,
+        createdThreads: applySubmittedBlockingFlags(createdThreads.map(thread => ({
+          ...thread,
+          blocking: !thread.resolved,
+          rawStatus: thread.resolved ? 'resolved' : 'active',
+        })), reviewId, reviewAnchors),
       };
     },
     async mergePr(repo, number, { method = 'squash', commitTitle = null, expectedHeadSha = null, explicitBinding = null }) {
@@ -1002,7 +1046,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
         };
       });
     const reviews = (Array.isArray(raw.reviewers) ? raw.reviewers : [])
-      .filter(r => Number(r.vote || 0) !== 0)
+      .filter(r => r.isContainer !== true && Number(r.vote || 0) !== 0)
       .map(r => ({
         reviewId: `ado-rev-${r.id}`,
         author: r.uniqueName || r.displayName || 'unknown',
@@ -1310,6 +1354,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       resolved: isCommentResolved(c),
       path: c.path || null,
       line: Number.isInteger(c.line) ? c.line : (Number.isInteger(c.position) ? c.position : (Number.isInteger(c.original_position) ? c.original_position : null)),
+      originalLine: c.original_position,
       comments: [{
         commentId: String(c.id),
         author: c.user?.login || 'unknown',
@@ -1529,27 +1574,26 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       }));
       const author = data?.user?.login || cred.username || null;
       const authorIsBot = Boolean(data?.user?.is_bot);
+      const reviewId = String(data?.id || `rev-${Date.now()}`);
+      const reviewAnchors = formattedComments.map((comment, index) => ({
+        path: comment.path, line: comment.new_position, body: comment.body, blocking: comments[index]?.blocking,
+      }));
       let createdThreads = [];
       if (formattedComments.length > 0 && data?.id !== undefined && data?.id !== null) {
         const postedComments = await requestPaginatedItems(fetchFn, `${root}/pulls/${number}/reviews/${encodeURIComponent(data.id)}/comments`, { headers }).catch(() => []);
-        const unmatched = new Set(formattedComments.keys());
         createdThreads = postedComments.map(c => {
           const line = [c.line, c.position, c.original_position].find(Number.isInteger) ?? null;
-          const index = [...unmatched].find(i => {
-            const submitted = formattedComments[i];
-            return submitted.path === c.path && submitted.new_position === line && submitted.body === c.body;
-          });
-          if (index !== undefined) unmatched.delete(index);
-          const explicitBlocking = index === undefined ? undefined : comments[index].blocking;
           const resolved = isCommentResolved(c);
           return {
             threadId: `gt-rev-thr-${c.id}`,
+            sourceReviewId: reviewId,
             kind: 'inline',
             resolved,
             rawStatus: resolved ? 'resolved' : 'active',
             path: c.path || null,
             line,
-            blocking: typeof explicitBlocking === 'boolean' ? explicitBlocking : (verdict === 'request-changes' || !resolved),
+            originalLine: c.original_position,
+            blocking: verdict === 'request-changes' || !resolved,
             comments: [{
               commentId: String(c.id),
               author: c.user?.login || author || 'unknown',
@@ -1561,12 +1605,13 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
         });
       }
       return {
-        reviewId: String(data?.id || `rev-${Date.now()}`),
+        reviewId,
         author,
         authorIsBot,
         verdict,
         body,
-        createdThreads,
+        createdThreads: applySubmittedBlockingFlags(createdThreads, reviewId, reviewAnchors),
+        reviewAnchors,
         submittedAt: data?.submitted_at || new Date().toISOString(),
       };
     },

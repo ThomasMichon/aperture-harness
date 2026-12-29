@@ -428,6 +428,113 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
     assert.equal(submitted.createdThreads[0].blocking, false);
   });
 
+  test('GitHub and Gitea retain submitted review anchors until native thread discovery can match them', async () => {
+    for (const forgeKind of ['github', 'gitea']) {
+      for (const initiallyAvailable of [true, false]) {
+        const repo = normalizeForgeRepo(`${forgeKind}:${forgeKind === 'github' ? 'github.com' : 'forge.example.org'}/team/app`);
+        const github = forgeKind === 'github';
+        const nativeId = github ? 'native-thread-40' : 'gt-rev-thr-40';
+        const body = 'Informational inline note';
+        const rawPr = {
+          number: 1, title: 'Feature', state: 'open', user: { login: 'author' },
+          head: { ref: 'feature' }, base: { ref: 'main' },
+        };
+        let discover = initiallyAvailable;
+        let reviewPosts = 0;
+        const adapterRegistry = createForgeAdapterRegistry({
+          accountBindings: { [repo.repoKey]: 'example-forge' },
+          resolveVaultCredential: async () => ({ token: 'fixture-token' }),
+          async fetchFn(url, { method }) {
+            const path = new URL(url).pathname;
+            if (path.endsWith('/reviews') && method === 'POST') {
+              reviewPosts++;
+              return makeJsonResponse(200, { id: 20, user: { login: 'reviewer' } });
+            }
+            if (path.endsWith('/graphql')) {
+              if (!discover) return makeJsonResponse(503, {});
+              const thread = (id, reviewId) => ({
+                id, path: 'source.mjs', line: 7, originalLine: 3,
+                comments: { nodes: [{ databaseId: reviewId === 20 ? 40 : 41, body, pullRequestReview: { databaseId: reviewId }, author: { login: 'reviewer' } }] },
+              });
+              return makeJsonResponse(200, { data: { repository: { pullRequest: {
+                reviewThreads: { pageInfo: {}, nodes: [thread('other-review-thread', 99), thread(nativeId, 20)] },
+              } } } });
+            }
+            if (path.endsWith('/reviews/20/comments')) {
+              return discover ? makeJsonResponse(200, [{ id: 40, path: 'source.mjs', line: 7, original_position: 3, body }])
+                : makeJsonResponse(503, {});
+            }
+            if (path.endsWith('/reviews')) return makeJsonResponse(200, [{ id: 20, state: 'COMMENT', user: { login: 'reviewer' } }]);
+            if (path.endsWith('/comments')) return makeJsonResponse(200, []);
+            if (path.includes('/protection/') || path.includes('/rules/branches/')) return makeJsonResponse(404, {});
+            return makeJsonResponse(200, rawPr);
+          },
+        });
+        const store = openForgeStore(':memory:', { adapterRegistry });
+        try {
+          store.upsertRepo(repo);
+          const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: rawPr.title, headRef: rawPr.head.ref });
+          const request = {
+            prId, reviewer: 'writer', verdict: 'comment', idempotencyKey: 'inline-review',
+            comments: [{ path: 'source.mjs', line: 3, body, blocking: false }],
+          };
+          const initial = await store.submitPrReview(request);
+          assert.equal(initial.pr.threads.length, 1);
+          assert.equal(initial.pr.threads[0].threadId, initiallyAvailable ? nativeId : 'pending-review:20:0');
+          assert.equal(initial.pr.threads[0].blocking, false);
+          assert.equal(initial.pr.unresolvedThreadCount, 1);
+          assert.equal(initial.pr.unresolvedBlockingCount, 0);
+          assert.deepEqual(await store.submitPrReview(request), initial);
+          assert.equal(reviewPosts, 1);
+          discover = true;
+          for (let index = 0; index < 2; index++) {
+            const { pr } = await store.getPr(prId, { refresh: true });
+            const native = pr.threads.find(thread => thread.threadId === nativeId);
+            assert.equal(native?.blocking, false);
+            assert.equal(native?.comments[0].body, body);
+            assert.equal(pr.threads.some(thread => thread.pendingDiscovery), false);
+            if (github) assert.equal(pr.threads.find(thread => thread.threadId === 'other-review-thread')?.blocking, true);
+          }
+        } finally { store.close(); }
+      }
+    }
+  });
+
+  test('Azure DevOps team rollups do not satisfy individual approval gates', async () => {
+    const repo = normalizeForgeRepo('ado:dev.azure.com/example/web/app');
+    const raw = {
+      pullRequestId: 1, title: 'Feature', status: 'active', createdBy: { uniqueName: 'author' },
+      reviewers: [
+        { id: 'member-a', uniqueName: 'member-a', vote: 10 },
+        { id: 'team', uniqueName: 'review-team', vote: 10, isContainer: true },
+      ],
+    };
+    let mergeWrites = 0;
+    const adapterRegistry = createForgeAdapterRegistry({
+      accountBindings: { [repo.repoKey]: 'example-ado' },
+      resolveVaultCredential: async () => ({ token: 'fixture-token' }),
+      async fetchFn(url, { method }) {
+        const path = new URL(url).pathname;
+        if (path.endsWith('/statuses') || path.endsWith('/threads')) return makeJsonResponse(200, { value: [] });
+        if (method === 'PATCH') {
+          mergeWrites++;
+          return makeJsonResponse(200, { status: 'completed' });
+        }
+        return makeJsonResponse(200, raw);
+      },
+    });
+    const store = openForgeStore(':memory:', { adapterRegistry });
+    try {
+      store.upsertRepo({ ...repo, prProfile: { mergePolicy: 'self-merge', requiredApprovals: 2 } });
+      const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: raw.title, headRef: 'feature' });
+      await assert.rejects(store.mergePr({ prId }), /requires 2 approval\(s\), found 1/u);
+      assert.equal(mergeWrites, 0);
+      raw.reviewers.push({ id: 'member-b', uniqueName: 'member-b', vote: 10 });
+      assert.equal((await store.mergePr({ prId })).merged, true);
+      assert.equal(mergeWrites, 1);
+    } finally { store.close(); }
+  });
+
   test('centralized prs.* lifecycle: Thread-bound PR custody, no self-approval, coalesced prs.wait, policy-gated merge & Gateway RPC/UI integration', async () => {
     let pollCalls = 0;
     const store = openForgeStore(':memory:', { allowOfflineSimulation: true });
