@@ -29,6 +29,95 @@ function start(store, routine, scheduleSlotKey) {
 }
 
 describe('Routine and Inbox regression cases', () => {
+  test('[os-boundary] Routine registration keys survive reopen and reject conflicting replays', async t => {
+    const path = fixtureDb(t);
+    const params = { idempotencyKey: 'register-daily', title: 'Daily checks', metadata: { owner: 'operator', team: 'example' } };
+    let store = openRoutinesAndInboxStore(path);
+    const stateStore = createGatewayStateStore();
+    try {
+      const admin = { principal: 'operator@example.invalid', roles: ['admin'] };
+      const plane = createControlPlane({ stateStore, listLiveProviders: () => [], getRoutinesStore: () => store });
+      const register = input => plane.dispatch({ op: 'routines.register', params: input }, admin);
+      assert.equal((await register({ title: 'No key' })).code, 'invalid-input');
+      const [first, second] = await Promise.all([register(params), register(params)]);
+      assert.equal(first.ok, true);
+      assert.equal(second.result.routineId, first.result.routineId);
+      store.close();
+      store = openRoutinesAndInboxStore(path);
+      const replay = await register({ ...params, metadata: { team: 'example', owner: 'operator' } });
+      assert.equal(replay.result.routineId, first.result.routineId);
+      assert.equal((await register({ ...params, title: 'Different routine' })).code, 'conflict');
+      assert.equal((await register({ ...params, routineId: 'different-id' })).code, 'conflict');
+      const other = await register({ routineId: 'stable-id', title: 'Initial' });
+      assert.equal(other.result.routineId, 'stable-id');
+      assert.equal((await register({ routineId: 'stable-id', title: 'Updated' })).result.title, 'Updated');
+      const raw = new DatabaseSync(path, { readOnly: true });
+      try {
+        assert.equal(raw.prepare('SELECT count(*) AS count FROM routines').get().count, 2);
+      } finally {
+        raw.close();
+      }
+    } finally {
+      store.close();
+      stateStore.close();
+    }
+  });
+
+  test('[os-boundary] Gateway writer handoff fences late Host start and remediation results', async t => {
+    const path = fixtureDb(t);
+    const statePath = `${path}.json`;
+    let now = Date.now();
+    const options = { statePath, lockTtlMs: 15_000, lockNowMs: () => now };
+    const original = createGatewayStateStore(options);
+    const routinesStore = openRoutinesAndInboxStore(path, { nowMs: () => now });
+    const hub = createGatewayHub({ stateStore: original, routinesStore, closeStateStore: true, verifyAuth: () => ({ ok: false }) });
+    const hostReply = Promise.withResolvers();
+    const remediationReply = Promise.withResolvers();
+    const entered = Promise.withResolvers();
+    let successor;
+    let pending = [];
+    try {
+      const startRoutine = routinesStore.registerRoutine({ routineId: 'late-start', title: 'Start waits for Host' });
+      const retryRoutine = routinesStore.registerRoutine({ routineId: 'late-retry', title: 'Retry waits for Host', remediationBackoffMs: 1000 });
+      const { occurrence } = await start(routinesStore, retryRoutine, 'first');
+      pending = [
+        assert.rejects(routinesStore.startOccurrence({
+          routineId: startRoutine.routineId, scheduleSlotKey: 'first', spawnFreshSessionFn: () => hostReply.promise,
+        }), { code: 'concurrent-writer' }),
+        assert.rejects(routinesStore.evaluateOccurrence({
+          ...makeEvidence(occurrence, { failed: true }), evaluateFn: () => 'fail',
+          dispatchRemediationFn: () => { entered.resolve(); return remediationReply.promise; },
+        }), { code: 'concurrent-writer' }),
+      ];
+      await entered.promise;
+      const readDb = new DatabaseSync(path, { readOnly: true });
+      try {
+        const readRetry = readDb.prepare('SELECT due_at, dispatched FROM routine_remediation WHERE occurrence_id = ?');
+        const reserved = readRetry.get(occurrence.occurrenceId);
+        now += 60_000;
+        successor = createGatewayStateStore(options);
+        successor.assertWritable();
+        hostReply.resolve({ sessionId: 'late-session' });
+        remediationReply.reject(new Error('Host unavailable'));
+        await Promise.all(pending);
+        assert.deepEqual(readRetry.get(occurrence.occurrenceId), reserved);
+        const id = deriveLogicalOccurrenceId(startRoutine.routineId, 'first');
+        assert.equal(routinesStore.getOccurrence(id).state, 'starting');
+        assert.equal(routinesStore.getOccurrence(id).sessionId, null);
+        assert.throws(() => routinesStore.upsertInboxItem({ itemId: 'old-writer', title: 'Do not write' }), { code: 'concurrent-writer' });
+      } finally {
+        readDb.close();
+      }
+    } finally {
+      hostReply.resolve({ sessionId: 'late-session' });
+      remediationReply.resolve({ ok: true });
+      await Promise.allSettled(pending);
+      await hub.close();
+      routinesStore.close();
+      successor?.close();
+    }
+  });
+
   test('newer routine schemas are rejected without altering the database', t => {
     const path = fixtureDb(t);
     const db = new DatabaseSync(path);
@@ -47,7 +136,7 @@ describe('Routine and Inbox regression cases', () => {
     const raw = new DatabaseSync(path);
     try {
       const routine = store.registerRoutine({
-        title: 'Monitor checks', scheduleCron: '0 9 * * *',
+        routineId: 'monitor-checks', title: 'Monitor checks', scheduleCron: '0 9 * * *',
         metadata: { nested: { retained: 'original' } }, maxRemediationAttempts: 1, maxConcurrentOccurrences: 2,
       });
       raw.prepare(`UPDATE routines SET doc_json = json_set(doc_json, '$.futureField', 'preserve',
@@ -117,7 +206,7 @@ describe('Routine and Inbox regression cases', () => {
     const store = openRoutinesAndInboxStore(path);
     const peer = openRoutinesAndInboxStore(path);
     try {
-      const routine = store.registerRoutine({ title: 'Verify checks' });
+      const routine = store.registerRoutine({ routineId: 'verify-checks', title: 'Verify checks' });
       const { occurrence } = await start(store, routine, 'ordered');
       const entered = Promise.withResolvers();
       const gate = Promise.withResolvers();
@@ -165,7 +254,7 @@ describe('Routine and Inbox regression cases', () => {
     const options = { nowMs: () => now };
     let store = openRoutinesAndInboxStore(path, options);
     try {
-      const routine = store.registerRoutine({ title: 'Maintain checks', remediationBackoffMs: 2_000, maxRemediationAttempts: 1 });
+      const routine = store.registerRoutine({ routineId: 'maintain-checks', title: 'Maintain checks', remediationBackoffMs: 2_000, maxRemediationAttempts: 1 });
       const { occurrence } = await start(store, routine, 'retry');
       const evidence = makeEvidence(occurrence, { check: 'failed' });
       const pending = await store.evaluateOccurrence({ ...evidence, evaluateFn: () => 'fail' });
@@ -216,7 +305,7 @@ describe('Routine and Inbox regression cases', () => {
     try {
       await conn.start();
       const routine = await client.call('routines.register', {
-        title: 'Verify daily checks', scheduleCron: '0 9 * 1 1-5', instructions: 'Check the required jobs.',
+        idempotencyKey: 'register-daily-checks', title: 'Verify daily checks', scheduleCron: '0 9 * 1 1-5', instructions: 'Check the required jobs.',
         exitCriteria: [{ kind: 'checks-green' }], remediationBackoffMs: 1000,
       });
       await assert.rejects(client.call('routines.startOccurrence', { routineId: routine.routineId, scheduleSlotKey: 'manual' }),
@@ -330,8 +419,8 @@ describe('Routine and Inbox regression cases', () => {
     let now = Date.UTC(2026, 0, 1, 9);
     const store = openRoutinesAndInboxStore(':memory:', { nowMs: () => now });
     try {
-      const january = store.registerRoutine({ title: 'January', scheduleCron: '0 9 1 1 *' });
-      const december = store.registerRoutine({ title: 'December', scheduleCron: '0 9 1 12 *' });
+      const january = store.registerRoutine({ routineId: 'january', title: 'January', scheduleCron: '0 9 1 1 *' });
+      const december = store.registerRoutine({ routineId: 'december', title: 'December', scheduleCron: '0 9 1 12 *' });
       const options = { spawnFreshSessionFn: ({ occurrenceId }) => ({ sessionId: `session-${occurrenceId}` }) };
       assert.deepEqual((await store.tick(options)).started, [deriveLogicalOccurrenceId(january.routineId, new Date(now).toISOString())]);
       now = Date.UTC(2026, 1, 1, 9);
@@ -349,7 +438,7 @@ describe('Routine and Inbox regression cases', () => {
     const store = openRoutinesAndInboxStore(path, { nowMs: () => now });
     const peer = openRoutinesAndInboxStore(path, { nowMs: () => now });
     try {
-      const routine = store.registerRoutine({ title: 'Every minute', scheduleCron: '* * * * *' });
+      const routine = store.registerRoutine({ routineId: 'every-minute', title: 'Every minute', scheduleCron: '* * * * *' });
       const gate = Promise.withResolvers();
       const pending = store.startOccurrence({
         routineId: routine.routineId, scheduleSlotKey: new Date(now).toISOString(), spawnFreshSessionFn: () => gate.promise,
@@ -443,12 +532,12 @@ describe('Routine and Inbox regression cases', () => {
         sessionId: 'seed-worker', machineId: 'test-machine', provider: 'ahp', status: 'active',
         owner: 'gateway-routines', metadata: { hostId: 'host-one' },
       });
-      const interrupted = routinesStore.registerRoutine({ title: 'Interrupted', triggerKind: 'event' });
+      const interrupted = routinesStore.registerRoutine({ routineId: 'interrupted', title: 'Interrupted', triggerKind: 'event' });
       const { occurrence } = await routinesStore.startOccurrence({
         routineId: interrupted.routineId, scheduleSlotKey: 'manual', spawnFreshSessionFn: () => ({ sessionId: 'seed-worker' }),
       });
       await routinesStore.evaluateOccurrence({ ...makeEvidence(occurrence, { failed: true }), evaluateFn: () => 'fail' });
-      const cron = routinesStore.registerRoutine({ title: 'Every minute', scheduleCron: '* * * * *', maxConcurrentOccurrences: 3 });
+      const cron = routinesStore.registerRoutine({ routineId: 'every-minute', title: 'Every minute', scheduleCron: '* * * * *', maxConcurrentOccurrences: 3 });
       for (let i = 0; i < 3; i++) {
         now += minute;
         const slot = new Date(now).toISOString();
@@ -472,7 +561,7 @@ describe('Routine and Inbox regression cases', () => {
     const now = Date.UTC(2026, 0, 1, 9);
     const reports = [];
     const routinesStore = openRoutinesAndInboxStore(':memory:', { nowMs: () => now });
-    const routine = routinesStore.registerRoutine({ title: 'No live Host', scheduleCron: '* * * * *' });
+    const routine = routinesStore.registerRoutine({ routineId: 'no-live-host', title: 'No live Host', scheduleCron: '* * * * *' });
     let sweep;
     const originalSetInterval = globalThis.setInterval;
     const timer = t.mock.method(globalThis, 'setInterval', (fn, delay) => {
@@ -645,7 +734,7 @@ describe('Routine and Inbox regression cases', () => {
       assert.equal(existsSync(dbPath), false);
       assert.equal((await state.createBackup('before-routines')).routinesBackupPath, undefined);
       assert.equal(existsSync(dbPath), false);
-      routine = await control.call('routines.register', { title: 'Backup test' });
+      routine = await control.call('routines.register', { routineId: 'backup-test', title: 'Backup test' });
       await control.call('inbox.upsert', { itemId: 'test-card', cardId: 'card-backup', kind: 'steering-card', title: 'Proceed?' });
       await control.call('inbox.answerSteeringCard', { cardId: 'card-backup', text: 'Proceed' });
       confirmBackup(await state.createBackup('live-routines'));

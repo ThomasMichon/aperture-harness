@@ -72,6 +72,11 @@ export function createGatewayHub({
   const resolvedRoutinesPath = routinesStorePath || routinesStore?.dbPath || (derivedStatePath ? `${derivedStatePath}.routines.sqlite` : null);
   const ownsRoutinesStore = !routinesStore && Boolean(resolvedRoutinesPath);
   let activeRoutinesStore = routinesStore || null;
+  const writerAuthority = {
+    assertWritable: () => activeStateStore.assertWritable(),
+    withWriterFence: write => activeStateStore.withWriterFence ? activeStateStore.withWriterFence(write) : write(),
+  };
+  if (activeStateStore) activeRoutinesStore?.bindWriterAuthority?.(writerAuthority);
   let routinesReader = null;
   let routinesClosing = false;
   const routinesOpenRetry = new Map();
@@ -84,7 +89,7 @@ export function createGatewayHub({
     const retry = routinesOpenRetry.get(readOnly);
     if (retry && Date.now() < retry.after) return null;
     try {
-      const store = openRoutinesAndInboxStore(resolvedRoutinesPath, { readOnly });
+      const store = openRoutinesAndInboxStore(resolvedRoutinesPath, { readOnly, writerAuthority });
       routinesOpenRetry.delete(readOnly);
       if (readOnly) routinesReader = store;
       else {

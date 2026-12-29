@@ -241,6 +241,32 @@ export function createSendDeduplicator({ maxEntries = AHP_SEND_DEDUPE_MAX } = {}
   };
 }
 
+export function createHostSessionCloseGate(sessions, onClosed) {
+  const closing = new Map();
+  return {
+    isClosing: id => closing.has(id),
+    forSend(id, expected) {
+      const session = sessions.get(id);
+      const code = closing.has(id) ? 'session-closing' : !session || (expected && expected !== session) ? 'session-not-active' : null;
+      if (code) throw Object.assign(new Error(`Session "${id}" is ${code === 'session-closing' ? 'closing' : 'not active'} on this Host`), { code });
+      return session;
+    },
+    close(id) {
+      if (closing.has(id)) return closing.get(id);
+      const record = sessions.get(id);
+      if (!record) return Promise.resolve();
+      const pending = Promise.resolve().then(async () => {
+        if (typeof record.session?.destroy === 'function') await record.session.destroy();
+        else if (typeof record.session?.disconnect === 'function') await record.session.disconnect();
+        if (sessions.get(id) === record) sessions.delete(id);
+        onClosed?.(record);
+      }).finally(() => { closing.delete(id); });
+      closing.set(id, pending);
+      return pending;
+    },
+  };
+}
+
 function waitFor(promise, ms) {
   let timer = null;
   const timeout = new Promise(resolveTimeout => {
@@ -291,6 +317,7 @@ export async function sendAhpChatTurn({
   WebSocketTransport,
   clientId = null,
   idempotencyKey = null,
+  beforeDispatch = null,
 } = {}) {
   if (!hostUrl || !sessionId || typeof text !== 'string' || !text.trim() || !AhpClient || !WebSocketTransport) {
     throw new Error('sendAhpChatTurn requires hostUrl, sessionId, non-empty text, AhpClient, and WebSocketTransport');
@@ -395,6 +422,7 @@ export async function sendAhpChatTurn({
           resolveDone();
         })().catch(() => {});
       }
+      beforeDispatch?.();
       ahp.dispatch(defaultChat, {
         type: 'chat/turnStarted',
         turnId,
@@ -659,6 +687,9 @@ export async function startProductionAhpHost({
   const approveAll = async () => ({ kind: 'approved' });
   const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session }
   const idempotencyMap = new Map(); // idempotencyKey -> sessionId
+  const sessionClose = createHostSessionCloseGate(sessionCache, record => {
+    if (record.idempotencyKey) idempotencyMap.delete(record.idempotencyKey);
+  });
   const inFlightSessionCreates = new Map();
 
   async function acquireCopilotToken() {
@@ -1009,11 +1040,13 @@ export async function startProductionAhpHost({
         const idemKey = typeof req.idempotencyKey === 'string' && req.idempotencyKey.trim() ? req.idempotencyKey.trim() : null;
         if (idemKey && idempotencyMap.has(idemKey)) {
           const existingId = idempotencyMap.get(idemKey);
+          if (sessionClose.isClosing(existingId)) return { ok: false, code: 'session-closing', message: `Session "${existingId}" is closing` };
           const rec = sessionCache.get(existingId);
           if (rec) return { ok: true, sessionId: rec.sessionId, sessionUri: rec.sessionUri, deduplicated: true };
         }
         const requestedId = typeof req.sessionId === 'string' && req.sessionId.trim() ? req.sessionId.trim() : null;
         if (requestedId && sessionCache.has(requestedId)) {
+          if (sessionClose.isClosing(requestedId)) return { ok: false, code: 'session-closing', message: `Session "${requestedId}" is closing` };
           const rec = sessionCache.get(requestedId);
           return { ok: true, sessionId: rec.sessionId, sessionUri: rec.sessionUri, deduplicated: true };
         }
@@ -1048,6 +1081,7 @@ export async function startProductionAhpHost({
       if (req.op === 'session.suspend') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: 'session.suspend requires sessionId' };
+        if (sessionClose.isClosing(sid)) return { ok: false, code: 'session-closing', message: `Session "${sid}" is closing` };
         const rec = sessionCache.get(sid);
         if (rec) {
           sessionCache.delete(sid);
@@ -1064,6 +1098,7 @@ export async function startProductionAhpHost({
         await ensureHostReady();
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: 'session.resume requires sessionId' };
+        if (sessionClose.isClosing(sid)) return { ok: false, code: 'session-closing', message: `Session "${sid}" is closing` };
         const existing = sessionCache.get(sid);
         if (existing) {
           return { ok: true, sessionId: existing.sessionId, sessionUri: existing.sessionUri, resumed: true, alreadyActive: true };
@@ -1076,20 +1111,16 @@ export async function startProductionAhpHost({
         return { ok: true, sessionId: sid, sessionUri, resumed: true };
       }
       if (req.op === 'session.close') {
-        const rec = sessionCache.get(req.sessionId);
-        if (rec) {
-          if (typeof rec.session?.destroy === 'function') await rec.session.destroy();
-          else if (typeof rec.session?.disconnect === 'function') await rec.session.disconnect();
-          sessionCache.delete(req.sessionId);
-          if (rec.idempotencyKey) idempotencyMap.delete(rec.idempotencyKey);
-        }
-        log({ event: 'host-session-closed', hostId, sessionId: req.sessionId });
-        return { ok: true, sessionId: req.sessionId, closed: true };
+        const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
+        if (!sid) return { ok: false, code: 'invalid-input', message: 'session.close requires sessionId' };
+        await sessionClose.close(sid);
+        log({ event: 'host-session-closed', hostId, sessionId: sid });
+        return { ok: true, sessionId: sid, closed: true };
       }
       if (req.op === 'session.send' || req.op === 'session.transcript') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: `${req.op} requires sessionId` };
-        const rec = sessionCache.get(sid);
+        const rec = req.op === 'session.send' ? sessionClose.forSend(sid) : sessionCache.get(sid);
         if (!rec) return { ok: false, code: 'session-not-active', message: `Session "${sid}" is not active on this Host` };
         await ensureHostReady();
         if (!host?.url) return { ok: false, code: 'host-unavailable', message: 'AHP Host loopback URL is unavailable' };
@@ -1101,6 +1132,7 @@ export async function startProductionAhpHost({
           WebSocketTransport: sdkPackages.WebSocketTransport,
         };
         if (req.op === 'session.send') {
+          sessionClose.forSend(sid, rec);
           if (hostDraining) {
             return { ok: false, code: 'host-draining', message: `AHP Host "${hostId}" is briefly paused for upgrade; retry shortly` };
           }
@@ -1115,6 +1147,7 @@ export async function startProductionAhpHost({
           const sendTurn = () => sendAhpChatTurn({
             ...ahpArgs, text: req.text, wait: req.wait === true, timeoutMs,
             idempotencyKey: req.requireAcknowledgement === true ? idemKey : null,
+            beforeDispatch: () => sessionClose.forSend(sid, rec),
           });
           const runPromise = idemKey
             ? sendDeduper.run(sid, idemKey, sendTurn)
@@ -1133,7 +1166,8 @@ export async function startProductionAhpHost({
       }
       return { ok: false, code: 'unknown-op', message: `Unsupported host control op: ${req.op}` };
     } catch (err) {
-      return { ok: false, code: 'host-error', message: err.message || String(err) };
+      const code = ['session-closing', 'session-not-active'].includes(err?.code) ? err.code : 'host-error';
+      return { ok: false, code, message: err.message || String(err) };
     }
   }
 

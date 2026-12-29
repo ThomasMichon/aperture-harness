@@ -768,14 +768,10 @@ export function createGatewayStateStore({
     }
   }
 
-  function writePersistedStateFenced() {
-    if (!resolvedPath) return;
-    if (!lockPath) {
-      writeFileFn(resolvedPath, doc, 0o600);
-      return;
-    }
-    // Serialize the final ownership check + disk write under the reclaim mutex so an expired
-    // writer cannot overwrite a successor's committed snapshot during or after synchronous I/O.
+  function withWriterFence(write) {
+    assertWritable();
+    if (!lockPath) return write();
+    // Keep the writer check and disk write under the same mutex used for lock takeover.
     const reclaimPath = `${resolvedPath}.lock.reclaim`;
     if (!tryAcquireReclaimMutex(reclaimPath, lockOwnerId, lockTtlMs, lockNowMs)) {
       throw new StateStoreError('concurrent-writer', `Gateway state ${resolvedPath} lock takeover is in progress`);
@@ -789,7 +785,7 @@ export function createGatewayStateStore({
           `Gateway state writer lock expired or was superseded before persistence (owner=${holder?.ownerId ?? 'none'})`,
         );
       }
-      writeFileFn(resolvedPath, doc, 0o600);
+      const result = write();
       if (now - lastLockRefreshMs >= Math.max(250, Math.floor(lockTtlMs / 3))) {
         try {
           atomicWriteJsonSecure(lockPath, {
@@ -801,9 +797,14 @@ export function createGatewayStateStore({
           lastLockRefreshMs = now;
         } catch { /* Next write verifies lock ownership explicitly. */ }
       }
+      return result;
     } finally {
       releaseReclaimMutex(reclaimPath, lockOwnerId);
     }
+  }
+
+  function writePersistedStateFenced() {
+    if (resolvedPath) withWriterFence(() => writeFileFn(resolvedPath, doc, 0o600));
   }
 
   function commitMutation(rollback = null) {
@@ -1172,6 +1173,8 @@ export function createGatewayStateStore({
     get standby() { return inStandby; },
     get readOnly() { return readOnly; },
 
+    assertWritable,
+    withWriterFence,
     summary,
     createBackup,
     promoteToWriter,

@@ -513,12 +513,13 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'routines.register',
     mcpName: 'routines_register',
     mutating: true,
-    description: 'Register a Gateway-owned Automated Routine with typed state machine and bounded remediation policy.',
+    description: 'Register an Automated Routine using a stable routineId or registration idempotencyKey.',
     inputSchema: {
       type: 'object',
-      required: ['title'],
+      anyOf: [{ required: ['routineId'] }, { required: ['idempotencyKey'] }],
       properties: {
         routineId: { type: 'string' },
+        idempotencyKey: { type: 'string' },
         title: { type: 'string' },
         sourceThreadId: { type: 'string' },
         triggerKind: { type: 'string' },
@@ -867,6 +868,7 @@ export function createControlPlane({
 
   function routineStore(store) {
     if (store.readOnly || store.standby) throw new StateStoreError('standby-writer', 'Refusing routine or Inbox mutation on a standby Gateway');
+    store.assertWritable?.();
     const rs = getRoutinesStore?.();
     if (!rs) throw new StateStoreError('not-found', 'Routines/Inbox store is not configured on this Gateway Hub');
     return rs;

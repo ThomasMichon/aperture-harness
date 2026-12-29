@@ -24,6 +24,7 @@ const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-postgres-store.mjs'),
   join(REPO_ROOT, 'tools', 'test-tier2-tier3-storage.mjs'),
   join(REPO_ROOT, 'tools', 'test-control-plane.mjs'),
+  join(REPO_ROOT, 'tools', 'test-ahp.mjs'),
   join(REPO_ROOT, 'tools', 'test-ssh-and-broker.mjs'),
   join(REPO_ROOT, 'tools', 'test-containers.mjs'),
   join(REPO_ROOT, 'tools', 'test-gantry.mjs'),

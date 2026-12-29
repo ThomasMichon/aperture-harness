@@ -205,6 +205,7 @@ export function openRoutinesAndInboxStore(dbPath, {
   nowMs = () => Date.now(),
   onEvent = null,
   readOnly = false,
+  writerAuthority = {},
 } = {}) {
   const DatabaseSync = loadDatabaseSync();
   const isMemory = dbPath === ':memory:';
@@ -227,15 +228,17 @@ export function openRoutinesAndInboxStore(dbPath, {
     read(reader => reader.prepare('SELECT 1 FROM inbox_items LIMIT 1').get());
     return { dbPath, queryInbox: opts => read(reader => readInbox(opts, reader)), close() { closed = true; } };
   }
-  if (!isMemory) {
-    if (existsSync(dbPath)) {
-      // The admitted writer may recover SQLite's WAL after a crash, including missing lock sidecars.
-      const probe = new DatabaseSync(dbPath, { readOnly: true });
-      try { checkSchema(probe); } finally { probe.close(); }
+  const db = withWriterFence(() => {
+    if (!isMemory) {
+      if (existsSync(dbPath)) {
+        // The admitted writer may recover SQLite's WAL after a crash, including missing lock sidecars.
+        const probe = new DatabaseSync(dbPath, { readOnly: true });
+        try { checkSchema(probe); } finally { probe.close(); }
+      }
+      mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
     }
-    mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
-  }
-  const db = new DatabaseSync(dbPath);
+    return new DatabaseSync(dbPath);
+  });
   try {
     initializeDatabase();
   } catch (err) {
@@ -245,8 +248,10 @@ export function openRoutinesAndInboxStore(dbPath, {
 
   function initializeDatabase() {
     if (!isMemory) {
-      db.exec('PRAGMA busy_timeout = 500; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
-      tightenPrivateFile(dbPath);
+      withWriterFence(() => {
+        db.exec('PRAGMA busy_timeout = 500; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
+        tightenPrivateFile(dbPath);
+      });
     }
     transaction(() => {
       db.exec(`
@@ -301,6 +306,11 @@ export function openRoutinesAndInboxStore(dbPath, {
       routine_id TEXT NOT NULL,
       PRIMARY KEY (source_thread_id, proposal_key)
     );
+    CREATE TABLE IF NOT EXISTS routine_registrations (
+      idempotency_key TEXT PRIMARY KEY,
+      routine_id TEXT NOT NULL,
+      request_digest TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS steering_responses (
       card_id TEXT PRIMARY KEY,
       doc_json TEXT NOT NULL
@@ -338,16 +348,27 @@ export function openRoutinesAndInboxStore(dbPath, {
 
   const currentIso = () => new Date(nowMs()).toISOString();
   const occurrenceWork = new Map();
+  function withWriterFence(fn) {
+    writerAuthority.assertWritable?.();
+    return writerAuthority.withWriterFence ? writerAuthority.withWriterFence(fn) : fn();
+  }
+
   function transaction(fn, mode = 'IMMEDIATE', connection = db) {
-    connection.exec(`BEGIN ${mode}`);
-    try {
-      const result = fn();
-      connection.exec('COMMIT');
-      return result;
-    } catch (err) {
-      connection.exec('ROLLBACK');
-      throw err;
-    }
+    const writing = mode === 'IMMEDIATE';
+    const run = () => {
+      connection.exec(`BEGIN ${mode}`);
+      try {
+        if (writing) writerAuthority.assertWritable?.();
+        const result = fn();
+        if (writing) writerAuthority.assertWritable?.();
+        connection.exec('COMMIT');
+        return result;
+      } catch (err) {
+        connection.exec('ROLLBACK');
+        throw err;
+      }
+    };
+    return writing ? withWriterFence(run) : run();
   }
 
   function serializeOccurrence(id, fn) {
@@ -440,8 +461,31 @@ export function openRoutinesAndInboxStore(dbPath, {
   }
 
   function registerRoutine(params = {}) {
-    const doc = transaction(() => writeRoutine(params));
-    emit('routine.registered', { routineId: doc.routineId, sourceThreadId: doc.sourceThreadId });
+    const { routineId, idempotencyKey, title, sourceThreadId, triggerKind, scheduleCron, exitCriteria, instructions,
+      maxConcurrentOccurrences, maxRemediationAttempts, remediationBackoffMs, cannotVerifyBackoffMs, owner, metadata, machineScope } = params;
+    const id = routineId == null ? null : assertSafeId(routineId, 'routineId');
+    const key = idempotencyKey == null ? null : assertSafeId(idempotencyKey, 'idempotencyKey');
+    if (!id && !key) throw makeError('invalid-input', 'routines.register requires routineId or idempotencyKey');
+    const registration = {
+      routineId: id, title, sourceThreadId, triggerKind, scheduleCron, exitCriteria, instructions,
+      maxConcurrentOccurrences, maxRemediationAttempts, remediationBackoffMs, cannotVerifyBackoffMs, owner, metadata, machineScope,
+    };
+    const requestDigest = key ? digest(registration) : null;
+    const { doc, replay } = transaction(() => {
+      if (key) {
+        const prior = db.prepare('SELECT routine_id, request_digest FROM routine_registrations WHERE idempotency_key = ?').get(key);
+        if (prior) {
+          if (prior.request_digest !== requestDigest) {
+            throw makeError('conflict', 'Routine registration idempotency key was already used with different inputs');
+          }
+          return { doc: getRoutine(prior.routine_id), replay: true };
+        }
+      }
+      const doc = writeRoutine(registration);
+      if (key) db.prepare('INSERT INTO routine_registrations VALUES (?, ?, ?)').run(key, doc.routineId, requestDigest);
+      return { doc, replay: false };
+    });
+    if (!replay) emit('routine.registered', { routineId: doc.routineId, sourceThreadId: doc.sourceThreadId });
     return doc;
   }
 
@@ -750,8 +794,10 @@ export function openRoutinesAndInboxStore(dbPath, {
       const ack = await dispatch(job);
       if (ack === false || ack?.ok === false) throw makeError('dispatch-rejected', 'Remediation was not acknowledged');
     } catch (err) {
-      db.prepare('UPDATE routine_remediation SET due_at = ? WHERE occurrence_id = ? AND attempt = ? AND dispatched = 0 AND due_at = ?')
-        .run(nowMs() + job.backoffMs, id, row.attempt, row.lease);
+      transaction(() => {
+        db.prepare('UPDATE routine_remediation SET due_at = ? WHERE occurrence_id = ? AND attempt = ? AND dispatched = 0 AND due_at = ?')
+          .run(nowMs() + job.backoffMs, id, row.attempt, row.lease);
+      });
       emit('routine.remediation.pending', { occurrenceId: id, attempt: row.attempt, code: err.code || 'dispatch-failed' });
       return { remediationPending: true, remediationDispatched: false };
     }
@@ -1074,6 +1120,7 @@ export function openRoutinesAndInboxStore(dbPath, {
 
   return {
     dbPath,
+    bindWriterAuthority(authority) { writerAuthority = authority; },
     snapshot: destination => writeSqliteSnapshot(db, destination),
     registerRoutine,
     graduateThreadToRoutine,
