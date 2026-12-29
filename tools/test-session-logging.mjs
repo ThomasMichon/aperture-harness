@@ -188,7 +188,7 @@ describe('Phase 6.3 incremental compressed session logging (Zstd + SQLite/FTS5)'
     }
   });
 
-  test('session-log CLI supports ingest, compact (commit-before-reclaim), query, analytics, export, and delete', () => {
+  test('[os-boundary] session-log CLI supports ingest, compact (commit-before-reclaim), query, analytics, export, and delete', () => {
     const dir = makeTmp('sl-cli-');
     const stateDir = join(dir, 'state');
     const srcPath = join(dir, 'src.jsonl');
@@ -314,7 +314,7 @@ describe('Phase 6.3 incremental compressed session logging (Zstd + SQLite/FTS5)'
     assert.equal(isTerminalBoundaryAccounted(evSpool, 'ev-src'), true, 'Retirement succeeds once eviction omission is durably acknowledged');
   });
 
-  test('regression: scope-isolated gaps & deletion, partial token omissions, expiry replay watermark, and catalog budget enforcement', () => {
+  test('[os-boundary] regression: scope-isolated gaps & deletion, partial token omissions, expiry replay watermark, and catalog budget enforcement', () => {
     const dir = makeTmp('sl-cat-reg-');
     const spoolDir = join(dir, 'spool');
     const dbPath = join(dir, 'cat.sqlite');
@@ -420,7 +420,7 @@ describe('Phase 6.3 incremental compressed session logging (Zstd + SQLite/FTS5)'
       gCat.close();
     }
 
-    // Unicode-escaped secrets in excerpts are decoded and scrubbed; credential-bearing metadata is rejected.
+    // Unicode-escaped secrets, multiline PEM inside headers, and Bearer/Basic KV assignments must never leak!
     const uniEv = sanitizeSessionEvent({
       sessionId: 's-uni', eventId: 'e-uni', ts: '2026-12-28T17:00:00.000Z', eventType: 'turn.user',
       excerpt: '{"pass\\u0077ord":"super_secret_val"} \\u002d\\u002d\\u002d\\u002d\\u002dBEGIN PRIVATE KEY\\u002d\\u002d\\u002d\\u002d\\u002d body',
@@ -428,6 +428,21 @@ describe('Phase 6.3 incremental compressed session logging (Zstd + SQLite/FTS5)'
     assert.equal(uniEv.ok, true);
     assert.ok(!uniEv.event.excerpt.includes('super_secret_val'));
     assert.ok(!uniEv.event.excerpt.includes('BEGIN PRIVATE KEY'));
+
+    const pemHdrEv = sanitizeSessionEvent({
+      sessionId: 's-pemhdr', eventId: 'e-pemhdr', ts: '2026-12-28T17:00:00.000Z', eventType: 'turn.user',
+      excerpt: 'Authorization: -----BEGIN PRIVATE KEY-----\nMIIE_SECRET_PEM_BODY\n-----END PRIVATE KEY-----\nok',
+    }, { sourceId: 'h-pemhdr', allowTextExcerpts: true });
+    assert.equal(pemHdrEv.ok, true);
+    assert.ok(!pemHdrEv.event.excerpt.includes('MIIE_SECRET_PEM_BODY'));
+
+    const authKvEv = sanitizeSessionEvent({
+      sessionId: 's-authkv', eventId: 'e-authkv', ts: '2026-12-28T17:00:00.000Z', eventType: 'turn.user',
+      excerpt: 'authorization=Bearer opaque-bearer-val; proxy=Basic opaque-basic-val',
+    }, { sourceId: 'h-authkv', allowTextExcerpts: true });
+    assert.equal(authKvEv.ok, true);
+    assert.ok(!authKvEv.event.excerpt.includes('opaque-bearer-val'));
+    assert.ok(!authKvEv.event.excerpt.includes('opaque-basic-val'));
 
     const credMeta = sanitizeSessionEvent({
       sessionId: 's-cred', eventId: 'e-cred', ts: '2026-12-28T17:00:00.000Z', eventType: 'model.request',

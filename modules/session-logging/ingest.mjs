@@ -3,7 +3,7 @@ import {
   chmodSync, closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync,
   readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { mergeVersionedState, readVersionedState, writeVersionedStateAtomic } from '../state-contract.mjs';
 import { compressPayload, decompressPayload, SESSION_LOG_SCHEMA_VERSION, sha256Hex } from './codec.mjs';
 
@@ -23,6 +23,8 @@ const MAX_INSPECTABLE_EXCERPT_CHARS = 65_536;
 
 // Source-side secret and user-path scrubbers (applied strictly in memory BEFORE truncation).
 const COMPLETE_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu;
+const UNTERMINATED_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/gu;
+const AUTH_SCHEME_RE = /\b(?:bearer|basic)\s+\S+/giu;
 const URL_PARAM_RE = /([?&#])([^=&#\s]+)=([^&#\s]+)/gu;
 const HEADER_SECRET_RE = /\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*[^\r\n]+/giu;
 const QUOTED_KV_SECRET_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])((?:\\.|(?!\5)[^\\])*)\5/gu;
@@ -32,7 +34,7 @@ const STRUCTURED_CREDENTIAL_VALUE_RE = /(?:token|secret|password|passwd|pwd|api[
 const KV_SECRET_ASSIGN_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["']?)([^,\s;}"']+)(["']?)/gu;
 const SECRET_PARAM_KEY_RE = /(?:token|secret|password|passwd|pwd|apikey|auth|authorization|credential|sig|signature|privatekey|accesskey|sessionkey|cookie)$/u;
 const SCRUB_PATTERNS = [
-  /\b(?:bearer|basic)\s+\S+/giu,
+  AUTH_SCHEME_RE,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/gu,
   /\bgithub_pat_[A-Za-z0-9_]{20,}\b/gu,
   /\bsk-[A-Za-z0-9_-]{12,}\b/gu,
@@ -41,8 +43,7 @@ const SCRUB_PATTERNS = [
   /\bxox[baprs]-[A-Za-z0-9-]{8,}\b/gu,
   /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/gu,
   COMPLETE_PRIVATE_KEY_RE,
-  // Consume the entire remainder of an unmatched private-key block so key material never leaks.
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/gu,
+  UNTERMINATED_PRIVATE_KEY_RE,
   /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s@]+@/gu,
   // Scrub complete private user paths including spaces and Unicode characters (stop only at line/quote/delimiter boundaries).
   /[A-Za-z]:[\\/]Users[\\/][^\r\n"'`{}[\],;]+/giu,
@@ -121,14 +122,35 @@ export function scrubSessionExcerpt(rawText) {
   }
   let redacted = out !== rawText;
 
-  // Scrub HTTP credential headers (Authorization, Cookie, X-API-Key, etc.) regardless of value length.
+  // 1. Scrub complete and unterminated multiline PEM private-key blocks FIRST so header/KV scrubbers
+  //    can never strip the `-----BEGIN ...-----` line and expose subsequent key body lines!
+  COMPLETE_PRIVATE_KEY_RE.lastIndex = 0;
+  out = out.replace(COMPLETE_PRIVATE_KEY_RE, () => {
+    redacted = true;
+    return '[REDACTED]';
+  });
+  UNTERMINATED_PRIVATE_KEY_RE.lastIndex = 0;
+  out = out.replace(UNTERMINATED_PRIVATE_KEY_RE, () => {
+    redacted = true;
+    return '[REDACTED]';
+  });
+
+  // 2. Scrub HTTP credential headers (Authorization, Cookie, X-API-Key, etc.) regardless of value length.
   HEADER_SECRET_RE.lastIndex = 0;
   out = out.replace(HEADER_SECRET_RE, (_m, hdr) => {
     redacted = true;
     return `${hdr}: [REDACTED]`;
   });
 
-  // Scrub URL query/fragment credentials (recognizing api_key, api-key, access_token, etc.) BEFORE truncation.
+  // 3. Scrub full Bearer / Basic scheme + credential pairs BEFORE scalar KV assignments so
+  //    `authorization=Bearer opaque-value` never drops the scheme marker and leaks the token!
+  AUTH_SCHEME_RE.lastIndex = 0;
+  out = out.replace(AUTH_SCHEME_RE, () => {
+    redacted = true;
+    return '[REDACTED]';
+  });
+
+  // 4. Scrub URL query/fragment credentials (recognizing api_key, api-key, access_token, etc.) BEFORE truncation.
   URL_PARAM_RE.lastIndex = 0;
   out = out.replace(URL_PARAM_RE, (match, sep, key) => {
     const norm = safeDecodeUri(key).toLowerCase().replace(/[^a-z0-9]/gu, '');
@@ -760,7 +782,80 @@ function measureCursorDirBytes(spoolDir) {
   return cursorBytes;
 }
 
+const SPOOL_LOCK_DEPTH = new Map();
+const SPOOL_LOCK_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+// Cross-process exclusive spool lock serializing cursor reads, acknowledgement merges,
+// batch reclamation, pruning, and ingestion so concurrent compactors can never overwrite
+// each other's acknowledgement coverage or lose terminal coverage on batch unlink.
+function withSpoolLock(spoolDir, fn, { timeoutMs = 10_000 } = {}) {
+  const absSpool = resolve(spoolDir);
+  const currentDepth = SPOOL_LOCK_DEPTH.get(absSpool) || 0;
+  if (currentDepth > 0) {
+    SPOOL_LOCK_DEPTH.set(absSpool, currentDepth + 1);
+    try { return fn(); } finally { SPOOL_LOCK_DEPTH.set(absSpool, currentDepth); }
+  }
+
+  ensurePrivateDir(absSpool);
+  const lockPath = join(absSpool, '.spool.lock');
+  const deadline = Date.now() + timeoutMs;
+  let acquired = false;
+  while (!acquired) {
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600);
+      try {
+        writeFileSync(fd, JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString() }), 'utf8');
+      } finally {
+        closeSync(fd);
+      }
+      acquired = true;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      // Reclaim stale lock if owning process is dead.
+      try {
+        const raw = readFileSync(lockPath, 'utf8');
+        const info = JSON.parse(raw);
+        let alive = false;
+        if (Number.isInteger(info?.pid) && info.pid > 0) {
+          try { process.kill(info.pid, 0); alive = true; } catch (e) { alive = e?.code === 'EPERM'; }
+        }
+        if (!alive) {
+          rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        // Lock file may be mid-write or vanished; retry after brief backoff.
+        try {
+          const st = statSync(lockPath);
+          if (Date.now() - st.mtimeMs > 5000) rmSync(lockPath, { force: true });
+        } catch { /* Vanished. */ }
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out acquiring session-log spool lock "${lockPath}"`);
+      }
+      Atomics.wait(SPOOL_LOCK_SLEEP_BUF, 0, 0, 10);
+    }
+  }
+
+  SPOOL_LOCK_DEPTH.set(absSpool, 1);
+  try {
+    return fn();
+  } finally {
+    SPOOL_LOCK_DEPTH.delete(absSpool);
+    try { rmSync(lockPath, { force: true }); } catch {}
+  }
+}
+
 export function pruneProducerSpool(spoolDir, {
+  nowMs = Date.now(),
+  maxAgeHours = DEFAULT_PRODUCER_RETENTION_HOURS,
+  maxBytes = DEFAULT_PRODUCER_BUDGET_BYTES,
+  reserveBytes = 0,
+} = {}) {
+  return withSpoolLock(spoolDir, () => pruneProducerSpoolUnlocked(spoolDir, { nowMs, maxAgeHours, maxBytes, reserveBytes }));
+}
+
+function pruneProducerSpoolUnlocked(spoolDir, {
   nowMs = Date.now(),
   maxAgeHours = DEFAULT_PRODUCER_RETENTION_HOURS,
   maxBytes = DEFAULT_PRODUCER_BUDGET_BYTES,
@@ -839,7 +934,11 @@ function scanForLineTerminator(fd, fromOffset, fileSize) {
  * Also seals gap-only batches for malformed-only deltas, oversized omitted records, and
  * prior unacknowledged spool evictions so the catalog never silently misses lost ranges.
  */
-export function ingestSessionSourceDelta({
+export function ingestSessionSourceDelta(opts = {}) {
+  return withSpoolLock(opts.spoolDir, () => ingestSessionSourceDeltaUnlocked(opts));
+}
+
+function ingestSessionSourceDeltaUnlocked({
   spoolDir,
   sourceId,
   sourcePath,
@@ -1170,94 +1269,96 @@ export function ingestSessionSourceDelta({
 }
 
 export function acknowledgeBatchReceipt(spoolDir, batchId) {
-  const safeId = assertSafeBatchId(batchId);
-  const p = join(batchesDir(spoolDir), `${safeId}.json`);
-  if (!existsSync(p)) return { reclaimed: false, reason: 'already-reclaimed' };
-  const batch = readVersionedState(p, { supportedVersion: SESSION_LOG_SCHEMA_VERSION, label: 'session-log batch' });
-  const batchScope = assertSafeId(batch.scopeKey || 'default', 'scopeKey');
-  const cur = loadSourceCursor(spoolDir, batch.sourceId, batchScope);
-  const gen = batch.sourceGeneration ?? cur.sourceGeneration;
-  const patch = {};
+  return withSpoolLock(spoolDir, () => {
+    const safeId = assertSafeBatchId(batchId);
+    const p = join(batchesDir(spoolDir), `${safeId}.json`);
+    if (!existsSync(p)) return { reclaimed: false, reason: 'already-reclaimed' };
+    const batch = readVersionedState(p, { supportedVersion: SESSION_LOG_SCHEMA_VERSION, label: 'session-log batch' });
+    const batchScope = assertSafeId(batch.scopeKey || 'default', 'scopeKey');
+    const cur = loadSourceCursor(spoolDir, batch.sourceId, batchScope);
+    const gen = batch.sourceGeneration ?? cur.sourceGeneration;
+    const patch = {};
 
-  if (Number.isInteger(batch.startOffset) && Number.isInteger(batch.endOffset) && batch.endOffset > batch.startOffset) {
-    const existingRanges = (cur.acknowledgedRanges || []).filter(r => r && r.generation === gen);
-    const otherRanges = (cur.acknowledgedRanges || []).filter(r => r && r.generation !== gen);
-    const mergedGen = mergeIntervals([
-      ...existingRanges.map(r => ({ start: r.startOffset, end: r.endOffset })),
-      { start: batch.startOffset, end: batch.endOffset },
-    ]).map(iv => ({ generation: gen, startOffset: iv.start, endOffset: iv.end }));
-    // Preserve every disjoint acknowledged interval so out-of-order acknowledgements never lose durable coverage.
-    patch.acknowledgedRanges = [...otherRanges, ...mergedGen];
-    if (gen === cur.sourceGeneration) {
-      const zeroCovered = mergedGen.find(r => r.startOffset <= 0);
-      if (zeroCovered && zeroCovered.endOffset > (cur.acknowledgedThroughOffset || 0)) {
-        patch.acknowledgedThroughOffset = zeroCovered.endOffset;
-      }
-    }
-  }
-
-  const ackRanges = Array.isArray(batch.acknowledgedEvictionRanges)
-    ? batch.acknowledgedEvictionRanges.filter(ar => ar && Number.isInteger(ar.startOffset) && Number.isInteger(ar.endOffset) && ar.endOffset > ar.startOffset)
-    : [];
-  const ackIds = new Set(Array.isArray(batch.acknowledgedEvictionBatchIds) ? batch.acknowledgedEvictionBatchIds : []);
-  if (ackRanges.length > 0 || ackIds.size > 0) {
-    // Split eviction ranges strictly at covered receipt boundaries so acknowledging batch A never
-    // accidentally marks an adjacent unacknowledged evicted batch B as covered.
-    const splitResult = [];
-    for (const r of (cur.evictedRanges || [])) {
-      if (!r) continue;
-      if (r.acknowledged === true) {
-        splitResult.push(r);
-        continue;
-      }
-      const matchingArcs = ackRanges.filter(ar => (ar.generation ?? gen) === r.generation);
-      if (matchingArcs.length === 0) {
-        // Legacy fallback when only exact single-batch ID match exists with no coalesced neighbor.
-        const exactSolo = r.batchId && ackIds.has(r.batchId) && (!Array.isArray(r.batchIds) || r.batchIds.length <= 1);
-        splitResult.push(exactSolo ? { ...r, acknowledged: true } : r);
-        continue;
-      }
-      let unackedPieces = [{ start: r.startOffset, end: r.endOffset }];
-      for (const ar of matchingArcs) {
-        const nextUnacked = [];
-        for (const piece of unackedPieces) {
-          const ovStart = Math.max(piece.start, ar.startOffset);
-          const ovEnd = Math.min(piece.end, ar.endOffset);
-          if (ovStart < ovEnd) {
-            splitResult.push({
-              generation: r.generation,
-              startOffset: ovStart,
-              endOffset: ovEnd,
-              acknowledged: true,
-              batchId: null,
-              batchIds: [],
-            });
-            if (piece.start < ovStart) nextUnacked.push({ start: piece.start, end: ovStart });
-            if (ovEnd < piece.end) nextUnacked.push({ start: ovEnd, end: piece.end });
-          } else {
-            nextUnacked.push(piece);
-          }
+    if (Number.isInteger(batch.startOffset) && Number.isInteger(batch.endOffset) && batch.endOffset > batch.startOffset) {
+      const existingRanges = (cur.acknowledgedRanges || []).filter(r => r && r.generation === gen);
+      const otherRanges = (cur.acknowledgedRanges || []).filter(r => r && r.generation !== gen);
+      const mergedGen = mergeIntervals([
+        ...existingRanges.map(r => ({ start: r.startOffset, end: r.endOffset })),
+        { start: batch.startOffset, end: batch.endOffset },
+      ]).map(iv => ({ generation: gen, startOffset: iv.start, endOffset: iv.end }));
+      // Preserve every disjoint acknowledged interval so out-of-order acknowledgements never lose durable coverage.
+      patch.acknowledgedRanges = [...otherRanges, ...mergedGen];
+      if (gen === cur.sourceGeneration) {
+        const zeroCovered = mergedGen.find(r => r.startOffset <= 0);
+        if (zeroCovered && zeroCovered.endOffset > (cur.acknowledgedThroughOffset || 0)) {
+          patch.acknowledgedThroughOffset = zeroCovered.endOffset;
         }
-        unackedPieces = nextUnacked;
-      }
-      for (const rem of unackedPieces) {
-        splitResult.push({
-          generation: r.generation,
-          startOffset: rem.start,
-          endOffset: rem.end,
-          acknowledged: false,
-          batchId: r.batchId || null,
-          batchIds: Array.isArray(r.batchIds) ? r.batchIds : [],
-        });
       }
     }
-    patch.evictedRanges = coalesceEvictedRanges(splitResult);
-  }
 
-  // Persist acknowledgement coverage BEFORE deleting the spool batch file (crash-safe reclamation).
-  if (Object.keys(patch).length > 0) {
-    saveSourceCursor(spoolDir, batch.sourceId, patch, batchScope);
-  }
-  rmSync(p, { force: true });
-  return { reclaimed: true, batchId: safeId };
+    const ackRanges = Array.isArray(batch.acknowledgedEvictionRanges)
+      ? batch.acknowledgedEvictionRanges.filter(ar => ar && Number.isInteger(ar.startOffset) && Number.isInteger(ar.endOffset) && ar.endOffset > ar.startOffset)
+      : [];
+    const ackIds = new Set(Array.isArray(batch.acknowledgedEvictionBatchIds) ? batch.acknowledgedEvictionBatchIds : []);
+    if (ackRanges.length > 0 || ackIds.size > 0) {
+      // Split eviction ranges strictly at covered receipt boundaries so acknowledging batch A never
+      // accidentally marks an adjacent unacknowledged evicted batch B as covered.
+      const splitResult = [];
+      for (const r of (cur.evictedRanges || [])) {
+        if (!r) continue;
+        if (r.acknowledged === true) {
+          splitResult.push(r);
+          continue;
+        }
+        const matchingArcs = ackRanges.filter(ar => (ar.generation ?? gen) === r.generation);
+        if (matchingArcs.length === 0) {
+          // Legacy fallback when only exact single-batch ID match exists with no coalesced neighbor.
+          const exactSolo = r.batchId && ackIds.has(r.batchId) && (!Array.isArray(r.batchIds) || r.batchIds.length <= 1);
+          splitResult.push(exactSolo ? { ...r, acknowledged: true } : r);
+          continue;
+        }
+        let unackedPieces = [{ start: r.startOffset, end: r.endOffset }];
+        for (const ar of matchingArcs) {
+          const nextUnacked = [];
+          for (const piece of unackedPieces) {
+            const ovStart = Math.max(piece.start, ar.startOffset);
+            const ovEnd = Math.min(piece.end, ar.endOffset);
+            if (ovStart < ovEnd) {
+              splitResult.push({
+                generation: r.generation,
+                startOffset: ovStart,
+                endOffset: ovEnd,
+                acknowledged: true,
+                batchId: null,
+                batchIds: [],
+              });
+              if (piece.start < ovStart) nextUnacked.push({ start: piece.start, end: ovStart });
+              if (ovEnd < piece.end) nextUnacked.push({ start: ovEnd, end: piece.end });
+            } else {
+              nextUnacked.push(piece);
+            }
+          }
+          unackedPieces = nextUnacked;
+        }
+        for (const rem of unackedPieces) {
+          splitResult.push({
+            generation: r.generation,
+            startOffset: rem.start,
+            endOffset: rem.end,
+            acknowledged: false,
+            batchId: r.batchId || null,
+            batchIds: Array.isArray(r.batchIds) ? r.batchIds : [],
+          });
+        }
+      }
+      patch.evictedRanges = coalesceEvictedRanges(splitResult);
+    }
+
+    // Persist acknowledgement coverage BEFORE deleting the spool batch file (crash-safe reclamation).
+    if (Object.keys(patch).length > 0) {
+      saveSourceCursor(spoolDir, batch.sourceId, patch, batchScope);
+    }
+    rmSync(p, { force: true });
+    return { reclaimed: true, batchId: safeId };
+  });
 }
