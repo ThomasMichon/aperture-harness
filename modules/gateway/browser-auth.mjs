@@ -254,7 +254,7 @@ function decodeSessionKeyMaterial(raw, label) {
   return buf;
 }
 
-function createReloadableSecret({ inlineValue = null, filePath = null, label = 'secret', fallbackBytes = null, decodeKey = false }) {
+function createReloadableSecret({ inlineValue = null, filePath = null, label = 'secret', fallbackBytes = null, decodeKey = false, onRotate = null }) {
   if (filePath !== undefined && filePath !== null) {
     if (typeof filePath !== 'string' || !filePath.trim()) {
       throw new Error(`${label} file path must be a non-empty string`);
@@ -273,9 +273,13 @@ function createReloadableSecret({ inlineValue = null, filePath = null, label = '
       if (!cur) throw new Error(`${label} file is empty`);
       const nextKey = decodeKey ? decodeSessionKeyMaterial(cur, label) : createHash('sha256').update(cur, 'utf8').digest();
       lastSig = sig;
+      const rotated = lastRaw !== null && cur !== lastRaw;
       if (cur !== lastRaw) {
         lastRaw = cur;
         lastKeyBuf = nextKey;
+      }
+      if (rotated && typeof onRotate === 'function') {
+        try { onRotate(); } catch {}
       }
     }
     return {
@@ -437,6 +441,32 @@ export function createBrowserAuthHandler(config = null) {
     throw new Error('browserAuth requires at least one of "edgeJwt" or "oidc"');
   }
 
+  const revokedSessions = new Map(); // sid -> expMs
+  const revokeListeners = new Set();
+
+  function pruneRevokedSessions(nowMs = Date.now()) {
+    for (const [sid, expMs] of revokedSessions.entries()) {
+      if (expMs <= nowMs) revokedSessions.delete(sid);
+    }
+  }
+
+  function revokeSessionId(sid, expMs) {
+    if (typeof sid !== 'string' || !sid) return;
+    if (sid !== '*') {
+      pruneRevokedSessions();
+      revokedSessions.set(sid, Number.isFinite(expMs) ? expMs : Date.now() + DEFAULT_SESSION_TTL_SEC * 1000);
+    }
+    for (const fn of revokeListeners) {
+      try { fn(sid); } catch {}
+    }
+  }
+
+  function onSessionRevoked(fn) {
+    if (typeof fn !== 'function') return () => {};
+    revokeListeners.add(fn);
+    return () => revokeListeners.delete(fn);
+  }
+
   // --- Edge Identity JWT (e.g. Cloudflare Access Cf-Access-Jwt-Assertion) ---
   let edgeJwtCfg = null;
   if (hasEdgeJwt) {
@@ -520,6 +550,7 @@ export function createBrowserAuthHandler(config = null) {
       label: 'browserAuth.oidc.sessionSecret',
       fallbackBytes: randomBytes(32),
       decodeKey: true,
+      onRotate: () => revokeSessionId('*', null),
     });
     const sessionTtlSec = Number.isSafeInteger(o.sessionTtlSec) && o.sessionTtlSec >= 60 && o.sessionTtlSec <= 7 * 86400
       ? o.sessionTtlSec
@@ -544,6 +575,8 @@ export function createBrowserAuthHandler(config = null) {
     const policyHash = createHash('sha256').update(JSON.stringify({
       issuer: exactIssuer,
       clientId,
+      publicOrigin: publicOriginUrl?.origin || null,
+      redirectUri,
       verificationSource,
       trustedAudiences: [...trustedAudiences].sort(),
       requiredGroup,
@@ -669,30 +702,6 @@ export function createBrowserAuthHandler(config = null) {
     const suffix = createHash('sha256').update(String(stateToken || ''), 'utf8').digest('hex').slice(0, 12);
     const base = `${TX_COOKIE_BASE}_${gatewayCookieTag}_${suffix}`;
     return secure ? `__Host-${base}` : base;
-  }
-
-  const revokedSessions = new Map(); // sid -> expMs
-  const revokeListeners = new Set();
-
-  function pruneRevokedSessions(nowMs = Date.now()) {
-    for (const [sid, expMs] of revokedSessions.entries()) {
-      if (expMs <= nowMs) revokedSessions.delete(sid);
-    }
-  }
-
-  function revokeSessionId(sid, expMs) {
-    if (typeof sid !== 'string' || !sid) return;
-    pruneRevokedSessions();
-    revokedSessions.set(sid, Number.isFinite(expMs) ? expMs : Date.now() + DEFAULT_SESSION_TTL_SEC * 1000);
-    for (const fn of revokeListeners) {
-      try { fn(sid); } catch {}
-    }
-  }
-
-  function onSessionRevoked(fn) {
-    if (typeof fn !== 'function') return () => {};
-    revokeListeners.add(fn);
-    return () => revokeListeners.delete(fn);
   }
 
   async function authenticateRequest(req, { requireCsrf = false, requireSameOrigin = false } = {}) {

@@ -122,10 +122,10 @@ export function createGatewayHub({
   if (browserAuthHandler) {
     browserAuthHandler.onSessionRevoked(sid => {
       for (const proxy of [...activeAhpProxies]) {
-        if (proxy.sessionId === sid) proxy.close();
+        if (sid === '*' ? Boolean(proxy.sessionId) : proxy.sessionId === sid) proxy.close();
       }
       for (const sse of [...activeSseClients]) {
-        if (sse.sessionId === sid) sse.close();
+        if (sid === '*' ? Boolean(sse.sessionId) : sse.sessionId === sid) sse.close();
       }
     });
   }
@@ -1362,9 +1362,7 @@ export function createGatewayHub({
     close() {
       clearInterval(sweepTimer);
       for (const sse of [...activeSseClients]) {
-        activeSseClients.delete(sse);
-        try { sse.unsub(); } catch {}
-        try { if (!sse.res.writableEnded) sse.res.end(); } catch {}
+        try { sse.close(); } catch {}
       }
       for (const proxy of [...activeAhpProxies]) {
         try { proxy.close(); } catch {}

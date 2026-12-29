@@ -331,9 +331,16 @@ export function createAutheliaVerifier({
     const discoveryUrl = `${issuerBaseUrl}/.well-known/openid-configuration`;
     try {
       const meta = await fetchJson(discoveryUrl);
-      if (meta && typeof meta.jwks_uri === 'string' && meta.jwks_uri.trim()) {
-        const verified = assertAllowedAuthUrl(meta.jwks_uri, 'Discovered jwks_uri', { allowInsecureHttp });
-        return { url: verified, cacheable: true };
+      if (meta && typeof meta === 'object') {
+        if (meta.issuer !== expectedIssuer) {
+          const mismatchErr = new Error('OIDC discovery issuer does not match configured issuer');
+          mismatchErr.nonTransient = true;
+          throw mismatchErr;
+        }
+        if (typeof meta.jwks_uri === 'string' && meta.jwks_uri.trim()) {
+          const verified = assertAllowedAuthUrl(meta.jwks_uri, 'Discovered jwks_uri', { allowInsecureHttp });
+          return { url: verified, cacheable: true };
+        }
       }
       return { url: `${issuerBaseUrl}/jwks.json`, cacheable: false };
     } catch (err) {
