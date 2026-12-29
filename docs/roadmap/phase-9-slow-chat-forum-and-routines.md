@@ -36,6 +36,8 @@ Steer, admission, and verification leave the Thread awaiting operator action if 
 
 Plan contracts are read-only. The current Host cannot enforce read-only permissions on an active Session, so Gateway admits Plan contracts without a worker and rejects writable Venue policies. A worker fenced by a downgrade or superseding revision cannot resume with the old grant, even after its Session is no longer active on the Thread. Use a fresh Session for a new Autopilot execution.
 
+Downgrading queued Autopilot work to Plan parks it even when no worker is bound. Admit a new read-only Plan contract before the Thread can queue again.
+
 Verification settles custody only after the worker is quiescent and claims are reconciled with an explicit zero count. If the count is unknown or the worker remains bound, the Thread reports a verified deliverable with unresolved custody.
 
 ### 9.2 — Deterministic Gateway Scheduler, Global Agenda DAG & Budget Governance

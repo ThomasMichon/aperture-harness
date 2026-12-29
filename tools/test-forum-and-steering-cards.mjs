@@ -10,8 +10,9 @@ import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { resolveForumStorePath } from '../modules/gateway/cli.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { CONTROL_OPERATIONS, createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
-import { openForumStore, sanitizeExecutionAttachment } from '../modules/gateway/forum-store.mjs';
+import { forumArtifactScope, openForumStore, sanitizeExecutionAttachment } from '../modules/gateway/forum-store.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
+import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
 import { createGatewayStateStore, restoreGatewayStateBackup } from '../modules/gateway/state-store.mjs';
 
@@ -117,6 +118,9 @@ test('[os-boundary] Host resumes current Sessions and rejects an expired resume 
     await hub.close();
   });
   const rehydrated = Promise.withResolvers();
+  const publishingBoot = Promise.withResolvers();
+  const releasePublication = Promise.withResolvers();
+  const bootSuspensionRequested = Promise.withResolvers();
   const hostDrainStarted = Promise.withResolvers();
   const resumed = [];
   const disconnected = [];
@@ -135,6 +139,7 @@ test('[os-boundary] Host resumes current Sessions and rejects an expired resume 
               stream.onData(chunk => {
                 const request = JSON.parse(chunk.toString('utf8'));
                 if (request.op === 'session.resume') lastResumeRequest = request;
+                if (request.op === 'session.suspend' && request.sessionId === 'boot-session') bootSuspensionRequested.resolve();
                 fn(chunk);
               });
             },
@@ -157,7 +162,16 @@ test('[os-boundary] Host resumes current Sessions and rejects an expired resume 
         async stop() {}
         async startAhpHost(options) {
           callbacks = options;
-          return { url: 'http://127.0.0.1:1', async publishSession() {}, async dispose() {} };
+          return {
+            url: 'http://127.0.0.1:1',
+            async publishSession(sessionId) {
+              if (sessionId === 'boot-session') {
+                publishingBoot.resolve();
+                await releasePublication.promise;
+              }
+            },
+            async dispose() {},
+          };
         }
         async createSession({ sessionId }) {
           if (nativeCreateGate) {
@@ -176,13 +190,20 @@ test('[os-boundary] Host resumes current Sessions and rejects an expired resume 
       if (event.event === 'host-drain-started') hostDrainStarted.resolve();
     },
   });
-  await rehydrated.promise;
   const ctrl = createGatewayControlClient({ connector });
+  await publishingBoot.promise;
+  const stoppingBoot = ctrl.call('sessions.stop', { sessionId: 'boot-session' });
+  await bootSuspensionRequested.promise;
+  releasePublication.resolve();
+  await rehydrated.promise;
+  assert.equal((await stoppingBoot).hostSuspended, true);
+  assert.ok(disconnected.includes('boot-session'));
+  assert.equal((await ctrl.call('sessions.resume', { sessionId: 'boot-session' })).session.status, 'active');
   assert.equal((await ctrl.call('sessions.resume', { sessionId: 'cold-session' })).session.status, 'active');
   await ctrl.call('sessions.resume', { sessionId: 'cold-session' });
   assert.equal((await callbacks.resumeSession({ sessionId: 'cold-session' })).sessionId, 'cold-session');
   assert.equal((await callbacks.resumeSession({ sessionId: 'boot-session' })).sessionId, 'boot-session');
-  assert.deepEqual(resumed, ['boot-session', 'cold-session']);
+  assert.deepEqual(resumed, ['boot-session', 'boot-session', 'cold-session']);
   const expiredResume = lastResumeRequest;
   await ctrl.call('sessions.stop', { sessionId: 'cold-session' });
   const reply = Promise.withResolvers();
@@ -195,9 +216,9 @@ test('[os-boundary] Host resumes current Sessions and rejects an expired resume 
   const denied = await reply.promise;
   assert.equal(denied.ok, false);
   assert.match(denied.message, /not authorized by this Gateway/u);
-  assert.deepEqual(resumed, ['boot-session', 'cold-session']);
+  assert.deepEqual(resumed, ['boot-session', 'boot-session', 'cold-session']);
   assert.equal((await ctrl.call('sessions.resume', { sessionId: 'cold-session' })).session.status, 'active');
-  assert.deepEqual(resumed, ['boot-session', 'cold-session', 'cold-session']);
+  assert.deepEqual(resumed, ['boot-session', 'boot-session', 'cold-session', 'cold-session']);
   const native = await callbacks.createSession({ config: {} });
   assert.equal(stateStore.getSession(native.sessionId).metadata.hostId, 'host');
   assert.equal(await callbacks.resumeSession({ sessionId: native.sessionId }), native);
@@ -239,6 +260,30 @@ test('Steer, admission, and verification retain operator attention for outstandi
   assert.equal(verified.deliverableVerified, true);
   assert.equal(verified.custodyUnresolved, false);
   assert.equal(verified.conversationStatus, 'awaiting-operator');
+});
+
+test('Downgrading queued Autopilot work parks it until a current read-only Plan contract is admitted', async t => {
+  const forum = openForumStore(':memory:');
+  t.after(() => forum.close());
+  const { threadId } = forum.createThread({ title: 'Queued execution', mode: 'Autopilot' });
+  const admitted = forum.admitExecutionContract({ threadId });
+  assert.equal(admitted.executionStatus, 'queued');
+  assert.equal(admitted.contract.readOnly, false);
+
+  const { thread } = await forum.setThreadMode({
+    threadId, mode: 'Plan', stopActiveWritersFn: () => assert.fail('No worker was bound'),
+  });
+  assert.equal(thread.executionStatus, 'parked');
+  assert.equal(thread.executionRevision, admitted.executionRevision + 1);
+  assert.deepEqual(forum.listThreads({ executionStatus: 'queued' }), []);
+  const steer = await forum.postInput({ threadId, inputType: 'steer', body: 'Prepare the plan' });
+  assert.equal(steer.thread.executionStatus, 'parked');
+
+  const plan = forum.admitExecutionContract({ threadId });
+  assert.equal(plan.executionStatus, 'queued');
+  assert.equal(plan.contract.readOnly, true);
+  assert.equal(plan.contract.mode, 'Plan');
+  assert.equal(plan.contract.executionRevision, plan.executionRevision);
 });
 
 test('[os-boundary] Forum snapshots use private staging and publish without replacing the destination', t => {
@@ -535,6 +580,27 @@ test('Steering Card listing paginates and answering one card leaves other decisi
   assert.equal(waitingHandoff.thread.conversationStatus, 'awaiting-operator');
   failHandoff = false;
   assert.equal((await cp.dispatch(answer(ids[1], false), actor)).result.thread.conversationStatus, 'triaged');
+});
+
+test('Steering Card listing limits response bytes even when the row limit is not reached', async t => {
+  const forum = openForumStore(':memory:');
+  t.after(() => forum.close());
+  const { threadId } = forum.createThread({ title: 'Large decision history' });
+  const targetRevisions = Object.fromEntries(
+    Array.from({ length: 1700 }, (_, i) => [`target-${i}-${'x'.repeat(128)}`, 1]),
+  );
+  const ids = [];
+  for (let i = 0; i < 12; i++) {
+    const { card } = await forum.emitSteeringCard({ threadId, ...cardDetails, kind: 'standalone', targetRevisions });
+    ids.push(card.cardId);
+  }
+  const page = forum.listSteeringCards({ threadId, limit: 100 });
+  assert.ok(page.nextCursor);
+  assert.ok(page.cards.length < ids.length);
+  assert.ok(Buffer.byteLength(JSON.stringify(page)) < 2 * 1024 * 1024);
+  const next = forum.listSteeringCards({ threadId, limit: 100, cursor: page.nextCursor });
+  assert.equal(next.nextCursor, null);
+  assert.deepEqual([...page.cards, ...next.cards].map(card => card.cardId), ids);
 });
 
 test('Instantiation rolls back using the Host control service and retries only confirmed compensations', async t => {
@@ -1193,17 +1259,27 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
     }
   });
 
-  test('[os-boundary] Paired Forum backup and restore preserve accepted answers and resume requests', async t => {
+  test('[os-boundary] Gateway state backup RPC and restore preserve Forum answers and resume requests', async t => {
     const statePath = join(makeTmp('forum-backup-'), 'state.json');
     const stateStore = createGatewayStateStore({ statePath });
-    const forum = openForumStore(`${statePath}.forum.sqlite`);
-    t.after(() => { forum.close(); stateStore.close(); });
+    const hub = createGatewayHub({
+      stateStore, closeStateStore: true, forumStorePath: join(makeTmp('forum-custom-'), 'forum.sqlite'),
+      verifyAuth: createStaticTokenVerifier({ 'test-token': { principal: 'operator', roles: ['admin'] } }),
+    });
+    const address = await hub.listen(0, '127.0.0.1');
+    const connector = createGatewayConnector({
+      machineId: 'operator', endpoints: [`ws://127.0.0.1:${address.port}/gw`], auth: { scheme: 'bearer', token: 'test-token' },
+    });
+    const backupClient = createGatewayStateClient({ connector });
+    t.after(async () => { backupClient.close(); await connector.close(); await hub.close(); });
+    await connector.start();
+    const forum = hub.forumStore;
     stateStore.upsertSession({ sessionId: 'worker', machineId: 'host', provider: 'ahp', status: 'suspended' });
     const { threadId } = forum.createThread({ title: 'Back up the steering answer', mode: 'Autopilot' });
     forum.admitExecutionContract({ threadId, activeSessionId: 'worker' });
     const { card: { cardId } } = await forum.emitSteeringCard({ threadId, ...cardDetails, ...boundCard('worker'), suspendWorkerFn: () => true });
     await forum.answerSteeringCard({ cardId, answers: { confirm: true }, queueResumeFn: forum.queueSteeringResume });
-    const backup = stateStore.createBackup('forum', { forumStore: forum });
+    const backup = await backupClient.createBackup('forum');
     assert.equal(backup.forumBackupPath, `${backup.backupPath}.forum.sqlite`);
     const incomplete = join(makeTmp('forum-incomplete-'), 'backup.json');
     copyFileSync(backup.backupPath, incomplete);
@@ -1403,6 +1479,10 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
     const owner = { principal: 'owner', roles: ['user'] };
     const guest = { principal: 'guest', roles: ['readonly'] };
     const admin = { principal: 'operator', roles: ['admin'] };
+    const short = 'x'.repeat(122);
+    assert.equal(forumArtifactScope(short), `forum/${short}`);
+    assert.ok(forumArtifactScope(`${short}a`).length <= 128);
+    assert.notEqual(forumArtifactScope(`${short}a`), forumArtifactScope(`${short}b`));
     const { threadId } = forum.createThread({ threadId: 'x'.repeat(128), title: 'History pages', owner: owner.principal });
     const otherThread = forum.createThread({ title: 'Other thread', owner: owner.principal });
     const { attachment } = forum.attachSanitizedExecutionArtifact({

@@ -966,6 +966,10 @@ export function openForumStore(dbPath, {
       if (downgraded) {
         supersededCardIds = supersedeWorkerBlockingCards(fresh.threadId, fresh.executionRevision, `mode-downgrade:${fresh.mode}->${mode}`, nowIso);
       }
+      const parkExecution = downgraded && (
+        mode === 'Discuss' || fresh.activeSessionId || fresh.deliverableVerified
+        || ['queued', 'running', 'blocked-on-steer', 'blocked-on-dep', 'awaiting-eval'].includes(fresh.executionStatus)
+      );
       const thread = saveThread({
         ...fresh,
         ...(downgraded ? revokeWriters(fresh, nowIso, {
@@ -976,10 +980,11 @@ export function openForumStore(dbPath, {
         mode,
         executionRevision: nextExecRev,
         ...(downgraded ? {
-          executionStatus: mode === 'Discuss' || fresh.activeSessionId || fresh.deliverableVerified ? 'parked' : fresh.executionStatus,
+          executionStatus: parkExecution ? 'parked' : fresh.executionStatus,
           deliverableVerified: false,
         } : {}),
-        statusChip: downgraded && fresh.activeSessionId ? `Downgraded to ${mode} · awaiting quiescence` : `Mode: ${mode}`,
+        statusChip: downgraded && fresh.activeSessionId ? `Downgraded to ${mode} · awaiting quiescence`
+          : parkExecution ? `Parked · ${mode}` : `Mode: ${mode}`,
         updatedAt: nowIso,
       });
       return { thread, downgraded, supersededCardIds };
