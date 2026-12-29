@@ -692,8 +692,8 @@ export function openComputePoolStore(dbPath = ':memory:', {
         if (!matchesExplicitScopes(requestedScopes, matchingByToken)) {
           throw makeError('conflict', 'resumeToken scope does not match requested trust/data/credential scopes');
         }
-        const resumeDriver = getDriver(matchingByToken);
         if (matchingByToken.status === 'ready') return replayIntent(matchingByToken);
+        const resumeDriver = getDriver(matchingByToken);
         if (matchingByToken.status !== 'awaiting-interactive') {
           throw makeError('conflict', `Compute intent "${matchingByToken.intentId}" is "${matchingByToken.status}" and can no longer be resumed`);
         }
@@ -749,6 +749,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
         ) {
           throw makeError('conflict', `idempotencyKey "${rawIdemKey}" was already used with a different profile or trust/data/credential scope`);
         }
+        if (existingIntent.status === 'ready') return replayIntent(existingIntent);
         const retryDriver = getDriver(existingIntent);
         if (isLiveIntentGuarded(existingIntent.intentId)) return replayIntent(existingIntent);
         if (expiredInteractive(existingIntent)) {
@@ -1658,7 +1659,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       trackedPids = [...new Set([...(doc.trackedPids || []), ...finalPids])];
       doc.trackedPids = trackedPids;
       // Teardown retries must use the same workspace retention decision.
-      if (row.mode === 'shared') doc.releaseDirtyState ??= requestedDirtyState;
+      doc.releaseDirtyState ??= requestedDirtyState;
       if (trackedPids.length > 0 && typeof stopAttributablePids !== 'function') {
         missingStopVerifier = true;
         if (finalPids.length) {

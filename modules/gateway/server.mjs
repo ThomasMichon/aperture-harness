@@ -8,7 +8,7 @@ import {
   encodeControl, encodeData, encodeWsFrame, packLengthPrefixed,
 } from './protocol.mjs';
 import {
-  GATEWAY_CONTROL_PROTOCOL, GATEWAY_CONTROL_SERVICE, createControlPlane,
+  GATEWAY_CONTROL_PROTOCOL, GATEWAY_CONTROL_SERVICE, createControlPlane, registerProvisionedVenue,
 } from './control-api.mjs';
 import {
   GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, createGatewayStateStreamSession, isAdminActor,
@@ -417,6 +417,35 @@ export function createGatewayHub({
       function identity(correlationId) {
         return { instanceId: `worktree-${correlationId}`, providerHandle: computeWorktreeBranch(correlationId) };
       }
+      function publishVenue(reply, resource, sourceId, owner) {
+        assertComputeWritable();
+        if (!activeStateStore || !owner || reply?.kind !== 'worktree' || reply.branch !== resource.providerHandle
+          || reply.sourceId !== sourceId || typeof reply.workspace !== 'string' || !reply.workspace.trim()) {
+          throw new StateStoreError('driver-failed', 'Allocator did not confirm the declared worktree Venue');
+        }
+        const source = activeStateStore.getVenueSource(sourceId);
+        if (source && (source.machineId !== machineId || source.kind !== 'worktree-root')) {
+          throw new StateStoreError('conflict', 'The worktree source no longer matches its bound allocator');
+        }
+        const { venue, worktreeAsset } = registerProvisionedVenue(activeStateStore, {
+          source: source || { sourceId, machineId, kind: 'worktree-root' },
+          reply,
+          owner,
+          authorizeExisting(existing) {
+            if (existing.owner !== owner) throw new StateStoreError('conflict', 'Allocated Venue belongs to another owner');
+          },
+        });
+        return {
+          ...resource,
+          metadata: {
+            venueId: venue.venueId,
+            workspace: venue.workspace,
+            service: venue.metadata.service,
+            role: venue.metadata.role,
+            worktreeAssetId: worktreeAsset.assetId,
+          },
+        };
+      }
       return {
         providerMachineId: allocator.machineId,
         driverRole: 'builtin-worktree',
@@ -430,16 +459,14 @@ export function createGatewayHub({
             op: 'venue.provision', sourceId, baseRef, branch: resource.providerHandle,
             worktreeOnly: true, owner: 'gateway-compute', idempotencyKey: correlationId,
           });
-          if (reply?.kind !== 'worktree' || reply.branch !== resource.providerHandle) {
-            throw new StateStoreError('driver-failed', 'Allocator did not confirm the declared worktree');
-          }
-          return resource;
+          return publishVenue(reply, resource, sourceId, actor?.principal);
         },
-        async lookupByCorrelation({ correlationId }) {
+        async lookupByCorrelation({ correlationId, intent }) {
           const reply = await call({ op: 'venue.lookupProvisioned', owner: 'gateway-compute', idempotencyKey: correlationId });
-          const resource = identity(correlationId);
-          return reply?.state === 'running' && reply.kind === 'worktree' && reply.branch === resource.providerHandle
-            ? { exists: true, state: 'running', ...resource }
+          return reply?.state === 'running'
+            ? { exists: true, state: 'running', ...publishVenue(
+              reply, identity(correlationId), intent.profileSnapshot?.sourceId || intent.profileId, intent.actor,
+            ) }
             : (reply?.state === 'starting' ? { exists: true, state: 'starting' } : null);
         },
       };
@@ -448,7 +475,20 @@ export function createGatewayHub({
     if ((machineId && machineId !== hubMachineId) || !isProviderMachineAllowedForActor(hubMachineId, actor)) {
       throw new StateStoreError('engine-unavailable', 'No authorized local OCI runtime is available for the selected machine');
     }
-    return createLocalOciDriver({ engine, machineId: hubMachineId, assertWritable: assertComputeWritable });
+    const machinePolicy = activeStateStore?.getMachine(hubMachineId)?.metadata;
+    const layers = [statePolicy?.allowedEngines, statePolicy?.containerPolicy?.allowedEngines,
+      machinePolicy?.allowedEngines, machinePolicy?.containerPolicy?.allowedEngines];
+    if (layers.some(allowed => Array.isArray(allowed) && !allowed.includes(engine))) {
+      throw new StateStoreError('engine-disallowed', `The ${engine} engine is not permitted on the Gateway host`);
+    }
+    const driver = createLocalOciDriver({ engine, machineId: hubMachineId, assertWritable: assertComputeWritable });
+    return {
+      ...driver,
+      stopAttributablePids: req => {
+        const instance = activeComputePoolStore.getInstance(req.instanceId);
+        return driver.stopAttributablePids({ ...req, correlationId: instance?.correlationId });
+      },
+    };
   }
 
   const effectiveGetComputeDriver = typeof getComputeDriver === 'function'
@@ -886,6 +926,9 @@ export function createGatewayHub({
           try {
             const service = assertValidName(msg.service, 'service');
             const role = assertValidRole(msg.role, service);
+            if (service === 'compute-driver' && (role.toLowerCase() === 'builtin-worktree' || role.toLowerCase().startsWith('builtin-oci-'))) {
+              throw new Error('This compute driver role is reserved by the Gateway Hub');
+            }
             if ((service === GATEWAY_STATE_SERVICE || service === GATEWAY_CONTROL_SERVICE) && role === 'authority') {
               throw new Error(`Service "${service}" role "authority" is reserved by the Gateway Hub`);
             }

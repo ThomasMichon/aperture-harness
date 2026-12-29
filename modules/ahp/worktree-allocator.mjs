@@ -561,7 +561,7 @@ export function createWorktreeAllocator({
         const key = `${req.owner}\0${req.idempotencyKey}`;
         const completed = completedIdempotency.get(key)?.response;
         if (completed && managedVenues.has(completed.venueId)) {
-          return { ok: true, exists: true, state: 'running', branch: completed.branch, kind: completed.kind };
+          return { ...completed, exists: true, state: 'running' };
         }
         if (inFlightIdempotency.has(key)) return { ok: true, exists: true, state: 'starting' };
         return { ok: true }; // Loss of an allocator's in-memory record is not proof of absence.

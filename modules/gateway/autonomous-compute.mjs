@@ -58,13 +58,36 @@ export function createLocalOciDriver({ engine, machineId, assertWritable, run = 
     }
     return {
       exists: true, state: item.State?.Running ? 'running' : 'stopped',
-      instanceId: name, providerHandle: name,
+      instanceId: name, providerHandle: name, containerId: item.Id,
     };
   }
   return {
     driverRole: `builtin-oci-${engine}`,
     providerMachineId: machineId,
     lookupByCorrelation,
+    async stopAttributablePids({ correlationId, instanceId, leaseId, fenceToken, pids }) {
+      if (instanceId !== nameFor(correlationId) || !leaseId || !fenceToken
+        || !Array.isArray(pids) || !pids.every(pid => Number.isSafeInteger(pid) && pid > 0)) {
+        throw new StateStoreError('invalid-input', 'OCI PID verification requires an identified lease and container-local PIDs');
+      }
+      const current = await lookupByCorrelation({ correlationId });
+      if (current.state !== 'running') return;
+      if (!/^[a-f0-9]{64}$/u.test(current.containerId || '')) {
+        throw new StateStoreError('processes-running', 'Unable to verify OCI processes against a stable container ID');
+      }
+      try {
+        // PID reports alone do not authorize signals. Check the container PID namespace, never the host.
+        await command(['exec', current.containerId, 'sh', '-c',
+          'test -r /proc/1/stat || exit 73; for pid do test ! -d "/proc/$pid" || exit 72; done',
+          'aperture-lease-check', ...pids.map(String)]);
+      } catch (err) {
+        if (err instanceof StateStoreError) throw err;
+        if ((await lookupByCorrelation({ correlationId })).state !== 'running') return;
+        throw new StateStoreError('processes-running', err.code === 72
+          ? 'A reported OCI process is still present; stop it in the container and retry release'
+          : 'Unable to verify that reported OCI processes have exited');
+      }
+    },
     async create({ profile, correlationId }) {
       const image = profile.image || profile.imageDigest;
       if (typeof image !== 'string' || !immutableImage.test(image)) {

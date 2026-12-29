@@ -730,6 +730,68 @@ function isPlainObject(v) {
  * Runs inside `createGatewayHub` and serves every management read/mutation identically across
  * multiplexed Gateway streams, authenticated HTTP/SSE routes, CLI, and MCP.
  */
+export function registerProvisionedVenue(store, {
+  source, reply, owner, requestedPrefix = null, metadata = {}, authorizeExisting = () => {},
+}) {
+  if (!reply?.ok || typeof reply.venueId !== 'string' || !reply.venueId.trim()) {
+    throw new StateStoreError('provision-failed',
+      `Venue allocator on "${source.machineId}" failed to provision "${source.sourceId}": ${reply?.message || 'missing venueId'}`);
+  }
+  if (reply.venueModelRequests !== undefined && reply.venueModelRequests !== 0) {
+    throw new StateStoreError('zero-inference-violation',
+      `Provisioned Venue "${reply.venueId}" violated zero-inference invariant (venueModelRequests=${reply.venueModelRequests})`);
+  }
+  const venueId = reply.venueId.trim();
+  const prefix = assertValidVenuePrefix(String(reply.prefix || requestedPrefix || ''), StateStoreError);
+  const codename = typeof reply.codename === 'string' && reply.codename.trim()
+    ? reply.codename.trim() : (typeof reply.metadata?.codename === 'string' ? reply.metadata.codename.trim() : null);
+  const existing = store.getVenue(venueId);
+  if (existing) {
+    authorizeExisting(existing);
+    if (existing.machineId !== source.machineId || existing.sourceId !== source.sourceId) {
+      throw new StateStoreError('conflict', `Allocator returned existing venueId "${venueId}" belonging to another source or machine`);
+    }
+  }
+  let worktreeAsset = null;
+  if (typeof reply.workspace === 'string' && reply.workspace.trim() && (source.kind === 'worktree-root' || reply.kind === 'worktree')) {
+    worktreeAsset = store.upsertAsset({
+      ...(typeof reply.worktreeAssetId === 'string' && reply.worktreeAssetId.trim() ? { assetId: reply.worktreeAssetId.trim() } : {}),
+      machineId: source.machineId,
+      kind: 'worktree',
+      path: reply.workspace.trim(),
+      repo: reply.repo || source.repo || null,
+      branch: reply.branch || null,
+      owner,
+      status: 'active',
+      metadata: { sourceId: source.sourceId, venueId, prefix, ...(codename ? { codename } : {}) },
+    });
+  }
+  const venue = existing || store.upsertVenue({
+    venueId,
+    sourceId: source.sourceId,
+    machineId: source.machineId,
+    kind: 'dynamic',
+    prefix,
+    platform: typeof reply.platform === 'string' ? reply.platform : (source.platform || 'linux'),
+    workspace: typeof reply.workspace === 'string' ? reply.workspace.trim() : null,
+    tools: Array.isArray(reply.tools) ? reply.tools.map(String) : [],
+    state: 'available',
+    venueModelRequests: 0,
+    owner,
+    metadata: {
+      ...(isPlainObject(reply.metadata) ? reply.metadata : {}),
+      service: typeof reply.service === 'string' && reply.service.trim() ? reply.service.trim() : 'venue',
+      role: typeof reply.role === 'string' && reply.role.trim() ? reply.role.trim() : 'provider',
+      repo: reply.repo || source.repo || null,
+      branch: reply.branch || null,
+      ...(codename ? { codename } : {}),
+      worktreeAssetId: worktreeAsset?.assetId || null,
+      ...metadata,
+    },
+  });
+  return { venue, worktreeAsset, finalPrefix: prefix, worktreeCodename: codename };
+}
+
 export function createControlPlane({
   stateStore,
   listLiveProviders,
@@ -2952,79 +3014,12 @@ export function createControlPlane({
                 detail,
               };
             }
-            if (!allocReply.ok || typeof allocReply.venueId !== 'string' || !allocReply.venueId.trim()) {
-              throw new StateStoreError(
-                'provision-failed',
-                `Venue allocator on "${source.machineId}" failed to provision "${source.sourceId}": ${allocReply.message || 'missing venueId'}`,
-              );
-            }
-            if (allocReply.venueModelRequests !== undefined && allocReply.venueModelRequests !== 0) {
-              throw new StateStoreError(
-                'zero-inference-violation',
-                `Provisioned Venue "${allocReply.venueId}" violated zero-inference invariant (venueModelRequests=${allocReply.venueModelRequests})`,
-              );
-            }
-
-            const finalPrefix = assertValidVenuePrefix(String(allocReply.prefix || requestedPrefix || ''), StateStoreError);
-            const venueId = allocReply.venueId.trim();
-            const worktreeCodename = typeof allocReply.codename === 'string' && allocReply.codename.trim()
-              ? allocReply.codename.trim()
-              : (typeof allocReply.metadata?.codename === 'string' ? allocReply.metadata.codename.trim() : null);
-            let worktreeAsset = null;
-            if (typeof allocReply.workspace === 'string' && allocReply.workspace.trim() && (source.kind === 'worktree-root' || allocReply.kind === 'worktree')) {
-              worktreeAsset = store.upsertAsset({
-                ...(typeof allocReply.worktreeAssetId === 'string' && allocReply.worktreeAssetId.trim() ? { assetId: allocReply.worktreeAssetId.trim() } : {}),
-                machineId: source.machineId,
-                kind: 'worktree',
-                path: allocReply.workspace.trim(),
-                repo: allocReply.repo || source.repo || null,
-                branch: allocReply.branch || null,
-                owner: effectiveOwner,
-                status: 'active',
-                metadata: {
-                  sourceId: source.sourceId,
-                  venueId,
-                  prefix: finalPrefix,
-                  ...(worktreeCodename ? { codename: worktreeCodename } : {}),
-                },
-              });
-            }
-
-            const existingVenue = store.getVenue(venueId);
-            if (existingVenue) {
-              assertOwnedOrAdmin(existingVenue, actor, admin, `venue "${venueId}"`);
-              if (existingVenue.machineId !== source.machineId || existingVenue.sourceId !== source.sourceId) {
-                throw new StateStoreError(
-                  'conflict',
-                  `Allocator returned existing venueId "${venueId}" belonging to another source or machine`,
-                );
-              }
-            }
-            const venue = existingVenue
-              ? existingVenue
-              : store.upsertVenue({
-                  venueId,
-                  sourceId: source.sourceId,
-                  machineId: source.machineId,
-                  kind: 'dynamic',
-                  prefix: finalPrefix,
-                  platform: typeof allocReply.platform === 'string' ? allocReply.platform : (source.platform || 'linux'),
-                  workspace: typeof allocReply.workspace === 'string' ? allocReply.workspace.trim() : null,
-                  tools: Array.isArray(allocReply.tools) ? allocReply.tools.map(String) : [],
-                  state: 'available',
-                  venueModelRequests: 0,
-                  owner: effectiveOwner,
-                  metadata: {
-                    service: typeof allocReply.service === 'string' && allocReply.service.trim() ? allocReply.service.trim() : 'venue',
-                    role: typeof allocReply.role === 'string' && allocReply.role.trim() ? allocReply.role.trim() : 'provider',
-                    repo: allocReply.repo || source.repo || null,
-                    branch: allocReply.branch || null,
-                    ...(worktreeCodename ? { codename: worktreeCodename } : {}),
-                    worktreeAssetId: worktreeAsset?.assetId || null,
-                    ...(provIdemKey ? { provisionIdempotencyKey: provIdemKey, provisionFingerprint: provFingerprint } : {}),
-                    ...(isPlainObject(allocReply.metadata) ? allocReply.metadata : {}),
-                  },
-                });
+            const { venue, worktreeAsset, finalPrefix, worktreeCodename } = registerProvisionedVenue(store, {
+              source, reply: allocReply, owner: effectiveOwner, requestedPrefix,
+              authorizeExisting: existing => assertOwnedOrAdmin(existing, actor, admin, `venue "${existing.venueId}"`),
+              metadata: provIdemKey ? { provisionIdempotencyKey: provIdemKey, provisionFingerprint: provFingerprint } : {},
+            });
+            const { venueId } = venue;
 
             let attachment = null;
             if (targetSession) {
