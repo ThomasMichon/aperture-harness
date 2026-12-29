@@ -7,7 +7,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { generateApertureCodename, isApertureCodename } from '../modules/ahp/codenames.mjs';
-import { createSendDeduplicator, dispatchAhpContinuationTurn, projectAhpTurns, schedulePostIdleContinuation, sendAhpChatTurn } from '../modules/ahp/host-runtime.mjs';
+import { createSendDeduplicator, dispatchAhpContinuationTurn, projectAhpTurns, schedulePostIdleContinuation, sendAhpChatTurn, startProductionAhpHost } from '../modules/ahp/host-runtime.mjs';
 import { buildEnrichedVenuePath } from '../modules/ahp/venue-runtime.mjs';
 import { buildCleanGitEnv, createWorktreeAllocator, registerWorktreeAllocatorOnGateway, resolveGitExecutable } from '../modules/ahp/worktree-allocator.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
@@ -17,7 +17,8 @@ import { CONTROL_OPERATIONS, createControlPlane, createGatewayControlClient } fr
 import { createControlMcpHandler, listControlMcpTools } from '../modules/gateway/control-mcp.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
-import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
+import { createGatewayStateStore, StateStoreError } from '../modules/gateway/state-store.mjs';
+import { createKnowledgeDistiller, createModeratorCoordinator } from '../modules/gateway/router-moderator-distiller.mjs';
 import { renderObservatoryHtml, startLocalUiProxy } from '../modules/gateway/web-ui.mjs';
 
 function makeTempDir(prefix) {
@@ -47,18 +48,599 @@ function makeJsonRpcProviderHandler(responder) {
   };
 }
 
-async function startFixtureHub(tmp) {
+async function startFixtureHub(tmp, options = {}) {
   const tokens = {
     'tok-op': { principal: 'operator@example.com', roles: ['admin'] },
     'tok-ro': { principal: 'viewer@example.com', roles: ['readonly'] },
   };
   const hub = createGatewayHub({
     verifyAuth: createStaticTokenVerifier(tokens),
-    statePath: join(tmp, 'gateway-state.json'),
+    statePath: tmp ? join(tmp, 'gateway-state.json') : null,
+    ...options,
   });
   const addr = await hub.listen(0, '127.0.0.1');
   return { hub, wsUrl: `ws://127.0.0.1:${addr.port}/gw` };
 }
+
+test('default Agenda proposals reject without creating any work; validation errors keep their RPC codes', async () => {
+  const tmp = makeTempDir('ap-ctrl-agenda-');
+  const stateStore = createGatewayStateStore();
+  const { hub, wsUrl } = await startFixtureHub(tmp, { stateStore, closeStateStore: true });
+  const conn = createGatewayConnector({
+    machineId: 'operator-box', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' },
+  });
+  const ctrl = createGatewayControlClient({ connector: conn });
+  try {
+    await conn.start();
+    const propose = (params) => ctrl.call('moderator.propose', {
+      proposerId: 'mod-platform', kind: 'archive', threadId: 'thread-1', ...params,
+    });
+    await assert.rejects(propose({ kind: 'invented' }), { code: 'invalid-input' });
+    await assert.rejects(propose({ expectedRevision: '1' }), { code: 'invalid-input' });
+    await assert.rejects(propose({ proposerId: 'unknown-moderator' }), { code: 'forbidden' });
+    for (const kind of ['archive', 'set-priority', 'reorder']) {
+      await assert.rejects(propose({ kind, expectedRevision: 1 }), { code: 'unsupported-mutation' });
+    }
+    assert.deepEqual(hub.stateStore.listTasks(), []);
+    assert.deepEqual(hub.moderatorCoordinator.listProposals(), []);
+    await assert.rejects(ctrl.call('router.route', { eventType: 'invented' }), { code: 'invalid-input' });
+    await assert.rejects(ctrl.call('router.route', { eventType: 'domain-routing' }), { code: 'not-found' });
+  } finally {
+    ctrl.close();
+    await conn.close();
+    await hub.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Agenda RPC forwards a commit revision and preserves backend errors and retry conflicts', async () => {
+  const store = createGatewayStateStore();
+  const distiller = createKnowledgeDistiller({ workingWiki: { putPage() {} }, maxQueueSize: 1 });
+  let item = { threadId: 'thread-1', revision: 3, priority: 10 };
+  const coordinator = createModeratorCoordinator({
+    commitProposalFn: ({ threadId, expectedRevision, payload }) => {
+      if (threadId !== item.threadId) throw new StateStoreError('not-found', 'Thread not found');
+      if (expectedRevision !== item.revision) {
+        throw new StateStoreError('conflict', 'Stale Thread revision', { expectedRevision, actualRevision: item.revision });
+      }
+      item = { ...item, revision: item.revision + 1, priority: payload.priority };
+      return item;
+    },
+  });
+  const plane = createControlPlane({
+    stateStore: store,
+    getModeratorCoordinator: () => coordinator,
+    getKnowledgeDistiller: () => distiller,
+  });
+  const actor = { principal: 'operator@example.com', roles: ['admin'] };
+  const dispatch = (op, params) => plane.dispatch({ op, params }, actor);
+  const params = {
+    proposalId: 'proposal-1', proposerId: 'mod-platform', kind: 'set-priority',
+    threadId: 'thread-1', expectedRevision: 3, payload: { priority: 85 },
+  };
+  try {
+    assert.equal((await dispatch('moderator.propose', { ...params, threadId: 'missing-thread' })).code, 'not-found');
+    const stale = await dispatch('moderator.propose', { ...params, expectedRevision: 2 });
+    assert.equal(stale.code, 'conflict');
+    assert.deepEqual(stale.detail, { expectedRevision: 2, actualRevision: 3 });
+    assert.equal(item.priority, 10);
+    assert.deepEqual(coordinator.listProposals(), []);
+    const committed = await dispatch('moderator.propose', params);
+    assert.deepEqual(committed.result.commitResult, { threadId: 'thread-1', revision: 4, priority: 85 });
+    assert.equal((await dispatch('moderator.propose', params)).result.deduplicated, true);
+    assert.equal((await dispatch('moderator.propose', { ...params, expectedRevision: 4 })).code, 'conflict');
+    assert.equal((await dispatch('moderator.propose', { ...params, payload: { priority: 99 } })).code, 'conflict');
+    assert.equal(item.priority, 85);
+
+    const job = { sourceThreadId: 'thread-1', topicKey: 'routing', summary: 'Reusable context' };
+    assert.equal((await dispatch('distiller.enqueue', { ...job, directExternalWrite: true })).code, 'anti-auto-memory-violation');
+    assert.equal((await dispatch('distiller.enqueue', job)).ok, true);
+    assert.equal((await dispatch('distiller.enqueue', { ...job, sourceThreadId: 'thread-2' })).code, 'queue-full');
+  } finally {
+    store.close();
+  }
+});
+
+test('[os-boundary] an expired Gateway writer lease fences the Agenda commit backend', async () => {
+  const tmp = makeTempDir('ap-agenda-lease-');
+  let leaseClock = Date.now();
+  const store = createGatewayStateStore({
+    statePath: join(tmp, 'state.json'), lockTtlMs: 5_000, lockNowMs: () => leaseClock,
+  });
+  const commits = [];
+  const coordinator = createModeratorCoordinator({ commitProposalFn: proposal => { commits.push(proposal.proposalId); } });
+  const plane = createControlPlane({ stateStore: store, getModeratorCoordinator: () => coordinator });
+  const propose = proposalId => plane.dispatch({
+    op: 'moderator.propose',
+    params: { proposalId, proposerId: 'mod-platform', kind: 'archive', threadId: 'thread-a', expectedRevision: 1 },
+  }, { principal: 'operator@example.com', roles: ['admin'] });
+  try {
+    assert.equal((await propose('before-expiry')).ok, true);
+    leaseClock += 6_000;
+    assert.equal(store.standby, false);
+    assert.equal((await propose('after-expiry')).code, 'concurrent-writer');
+    assert.deepEqual(commits, ['before-expiry']);
+  } finally {
+    store.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[os-boundary] explicitly configured Working Wiki opens on demand and can recover without restarting Gateway', async () => {
+  const tmp = makeTempDir('ap-wiki-recovery-');
+  const workingWikiDir = join(tmp, 'working-wiki');
+  writeFileSync(workingWikiDir, 'Not a directory', 'utf8');
+  const stateStore = createGatewayStateStore();
+  const wikiErrors = [];
+  let hub;
+  let conn;
+  let ctrl;
+  try {
+    const fixture = await startFixtureHub(tmp, {
+      stateStore, workingWikiDir, onStateError: (_err, ctx) => wikiErrors.push(ctx.subsystem),
+    });
+    hub = fixture.hub;
+    conn = createGatewayConnector({
+      machineId: 'operator-box', endpoints: [fixture.wsUrl], auth: { scheme: 'bearer', token: 'tok-op' },
+    });
+    ctrl = createGatewayControlClient({ connector: conn });
+    await conn.start();
+    assert.equal((await ctrl.call('router.route', { eventType: 'budget-check' })).deterministic, true);
+    assert.deepEqual(wikiErrors, [], 'Startup must not open the configured Wiki');
+
+    const params = { sourceThreadId: 'thread-a', topicKey: 'writer-recovery', summary: 'Preserve writer state.' };
+    await assert.rejects(ctrl.call('distiller.enqueue', params), { code: 'not-found' });
+    assert.deepEqual(wikiErrors, ['working-wiki']);
+    assert.equal((await ctrl.call('router.route', { eventType: 'budget-check' })).deterministic, true);
+
+    rmSync(workingWikiDir);
+    const job = await ctrl.call('distiller.enqueue', params);
+    assert.equal(job.summary, params.summary);
+    assert.ok(existsSync(join(workingWikiDir, 'HEAD')));
+  } finally {
+    ctrl?.close();
+    await conn?.close();
+    await hub?.close();
+    stateStore.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[os-boundary] default promotion publisher retains nominations across a Gateway restart', async () => {
+  const tmp = makeTempDir('ap-ctrl-promotions-');
+  const statePath = join(tmp, 'gateway-state.json');
+  const workingWiki = { putPage: () => ({ commitOid: 'a'.repeat(40) }) };
+  const { hub, wsUrl } = await startFixtureHub(tmp, { workingWiki });
+  const conn = createGatewayConnector({
+    machineId: 'operator-box', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' },
+  });
+  const ctrl = createGatewayControlClient({ connector: conn });
+  try {
+    await conn.start();
+    await ctrl.call('distiller.enqueue', {
+      sourceThreadId: 'thread-1', topicKey: 'routing', summary: 'Reusable context', suggestExternalPromotion: true,
+    });
+    const { nominations: [nomination] } = await ctrl.call('distiller.processIdle');
+    assert.equal(nomination.published, true);
+    assert.equal(nomination.card.proposalAction, 'knowledge.promote');
+    assert.equal(nomination.card.questions[0].recommendedDefault, 'keep-local');
+    assert.deepEqual(await ctrl.call('distiller.listNominations'), [nomination.card]);
+    ctrl.close();
+    await conn.close();
+    await hub.close();
+
+    const restored = createGatewayStateStore({ statePath, readOnly: true });
+    try {
+      assert.deepEqual(restored.listPromotionNominations(), [nomination.card]);
+    } finally {
+      restored.close();
+    }
+  } finally {
+    ctrl.close();
+    await conn.close();
+    if (!hub.stateStore.closed) await hub.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[os-boundary] Discuss archival persists the job before acknowledgement and a successor distills it', async () => {
+  const tmp = makeTempDir('ap-sweep-');
+  const statePath = join(tmp, 'gateway-state.json');
+  const store = createGatewayStateStore({ statePath, flushMode: 'manual' });
+  const successor = createGatewayStateStore({ statePath, standby: true });
+  const pages = new Map();
+  const summary = 'Preserve the checkout revision before restarting the writer.';
+  const wiki = { putPage: (path, content) => { pages.set(path, content); return { commitOid: 'a'.repeat(40) }; } };
+  const hub = createGatewayHub({
+    verifyAuth: async () => null,
+    stateStore: store,
+    workingWiki: wiki,
+    askDecisionHostFn: async () => ({ valuable: true }),
+  });
+  const thread = {
+    threadId: 'thr-knowledge', mode: 'Discuss', conversationStatus: 'open',
+    title: 'Writer restart', summary, updatedAt: '2020-01-01T00:00:00.000Z',
+  };
+  const runSweep = (archiveThreadFn) => createControlPlane({
+    stateStore: store,
+    getModeratorCoordinator: () => hub.moderatorCoordinator,
+    getKnowledgeDistiller: () => hub.knowledgeDistiller,
+    archiveSweepThreadFn: archiveThreadFn,
+  }).dispatch({ op: 'moderator.sweep', params: { threads: [thread] } }, { principal: 'operator@example.com', roles: ['admin'] });
+  try {
+    let archived = false;
+    const swept = await runSweep(() => {
+      const snapshot = createGatewayStateStore({ statePath, readOnly: true });
+      try {
+        assert.equal(snapshot.peekDistillationJob().summary, summary);
+        assert.equal(pages.size, 0);
+        archived = true;
+      } finally {
+        snapshot.close();
+      }
+    });
+    assert.equal(swept.ok, true, swept.message);
+    assert.equal(archived, true);
+    assert.deepEqual(swept.result.archivedDiscuss.map(item => item.threadId), [thread.threadId]);
+    assert.equal((await hub.knowledgeDistiller.processIdleBatch({ quotaPressureLevel: 'critical' })).remainingQueue, 1);
+    store.close();
+    successor.promoteToWriter();
+    const newHub = createGatewayHub({ verifyAuth: async () => null, stateStore: successor, workingWiki: wiki });
+    try {
+      const processed = await newHub.knowledgeDistiller.processIdleBatch();
+      assert.equal(processed.remainingQueue, 0);
+      assert.match(pages.get('topics/thr-knowledge.md'), /Preserve the checkout revision/u);
+      const snapshot = createGatewayStateStore({ statePath, readOnly: true });
+      try {
+        assert.equal(snapshot.countDistillationJobs(), 0);
+      } finally {
+        snapshot.close();
+      }
+    } finally {
+      await newHub.close();
+    }
+  } finally {
+    await hub.close();
+    store.close();
+    successor.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[os-boundary] bundled AHP Host routes decisions through its Vault-authenticated SDK, not a session', async (t) => {
+  const tmp = makeTempDir('ap-ctrl-host-decisions-');
+  const stateStore = createGatewayStateStore();
+  const { hub, wsUrl } = await startFixtureHub(tmp, { stateStore, closeStateStore: true });
+  const conn = createGatewayConnector({
+    machineId: 'host-box', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' },
+  });
+  const ctrl = createGatewayControlClient({ connector: conn });
+  const concurrentCtrl = createGatewayControlClient({ connector: conn });
+  const calls = [];
+  const decisionClients = [];
+  let clientCount = 0;
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const refreshStarted = Promise.withResolvers();
+  const resumeRefresh = Promise.withResolvers();
+  const secondDecisionReceived = Promise.withResolvers();
+  const refreshRequests = [];
+  let refuseKnowledge = false;
+  let duplicateOf = 'thread-b';
+  let topicKey = 'writer-recovery';
+  let host;
+  try {
+    await conn.start();
+    await conn.registerProvider({
+      service: 'vault', role: 'user', generation: 1,
+      onStream: makeJsonRpcProviderHandler(req => {
+        assert.equal(req.op, 'token');
+        return { ok: true, token: 'test-copilot-token', expiresAt: new Date(now + 180_000).toISOString() };
+      }),
+    });
+    const hostConnector = {
+      ...conn,
+      registerProvider(config) {
+        if (config.service !== 'custom-host-control') return conn.registerProvider(config);
+        return conn.registerProvider({ ...config, onStream: (stream, meta) => config.onStream({
+          ...stream,
+          onData: handler => stream.onData(chunk => {
+            handler(chunk);
+            if (chunk.toString().includes('concurrent decision during refresh')) {
+              setImmediate(secondDecisionReceived.resolve);
+            }
+          }),
+        }, meta) });
+      },
+    };
+    host = await startProductionAhpHost({
+      connector: hostConnector, hostId: 'host-1', machineId: 'host-box', controlService: 'custom-host-control',
+      workspace: join(tmp, 'workspace'), baseDir: join(tmp, 'host-state'),
+      loadSdkPackages: async () => ({
+        RuntimeConnection: { forDefault: () => ({}) },
+        CopilotClient: class {
+          id = ++clientCount;
+          constructor(config) { assert.equal(config.github.token, 'test-copilot-token'); }
+          start() {}
+          async stop() {
+            if (this.id === 1) {
+              refreshStarted.resolve();
+              await resumeRefresh.promise;
+            }
+          }
+          startAhpHost() { return { url: 'ws://127.0.0.1:1' }; }
+          createSession() { assert.fail('Routing must not create a session'); }
+          decisions = {
+            ask: async (request) => {
+              calls.push(request);
+              decisionClients.push(this.id);
+              return { answers: request.questions.map(({ name, options }) => {
+                if (name === 'domainShard') return { name, kind: 'choice', value: 'platform', confidence: 0.95 };
+                if (name === 'classification') return { name, kind: 'choice', value: options.some(o => o.value === 'duplicate') ? 'duplicate' : 'actionable', confidence: 0.95 };
+                if (name === 'priorityBand') return { name, kind: 'choice', value: 'normal', confidence: 0.95 };
+                if (name === 'duplicateOf') return { name, kind: 'choice', value: duplicateOf, confidence: 0.95 };
+                if (name === 'topicKey') return { name, kind: 'choice', value: topicKey, confidence: 0.95 };
+                if (refuseKnowledge) return { name, kind: 'refused' };
+                return { name, kind: 'boolean', probability: name === 'valuable' ? 0.8 : 0.1 };
+              }) };
+            },
+          };
+        },
+      }),
+    });
+    assert.equal(host.status, 'online');
+    assert.equal((await ctrl.call('router.route', { eventType: 'budget-check' })).deterministic, true);
+    assert.equal(calls.length, 0);
+    const payload = { text: 'Storage topic' };
+    const route = await ctrl.call('router.route', { eventType: 'domain-routing', payload });
+    assert.equal(route.decision.domainShard, 'platform');
+    assert.equal(route.decision.confidence, 0.95);
+    assert.deepEqual(JSON.parse(calls[0].context.text), payload);
+    const topics = { ...payload, topicKey: 'storage-issue', candidateTopicKeys: ['writer-recovery', '../bad'] };
+    const gate = await ctrl.call('router.route', { eventType: 'knowledge-gate', payload: topics });
+    assert.equal(gate.decision.valuable, true);
+    assert.equal(gate.decision.suggestExternalPromotion, false);
+    assert.equal(gate.decision.topicKey, 'writer-recovery');
+    assert.deepEqual(calls.at(-1).questions.find(q => q.name === 'topicKey').options.map(o => o.value),
+      ['writer-recovery', 'storage-issue']);
+    topicKey = '../bad';
+    await assert.rejects(ctrl.call('router.route', { eventType: 'knowledge-gate', payload: topics }), { code: 'invalid-router-output' });
+    refuseKnowledge = true;
+    await assert.rejects(ctrl.call('router.route', { eventType: 'knowledge-gate', payload: topics }), { code: 'invalid-router-output' });
+    const triage = input => ctrl.call('router.route', { eventType: 'triage-overlap', payload: input });
+    const candidates = { threadId: 'thread-self', candidateThreadIds: ['thread-a', 'thread-b', 'thread-a', 'thread-self', 'bad id'] };
+    assert.equal((await triage(candidates)).decision.duplicateOf, 'thread-b');
+    assert.deepEqual(calls.at(-1).questions.find(q => q.name === 'duplicateOf').options.map(o => o.value),
+      ['thread-a', 'thread-b', '__none__']);
+    duplicateOf = 'thread-other';
+    await assert.rejects(triage(candidates), { code: 'invalid-router-output' });
+    assert.deepEqual((await triage(payload)).decision, { classification: 'actionable', priorityBand: 'normal', duplicateOf: null });
+    const priorCalls = calls.length;
+    now += 61_000;
+    const startDecision = (control, text) => control.call('router.route', { eventType: 'domain-routing', payload: { text } });
+    const first = startDecision(ctrl, 'trigger credential refresh');
+    refreshRequests.push(first);
+    await Promise.race([refreshStarted.promise, first.then(() => assert.fail('Expected a credential refresh'))]);
+    const second = startDecision(concurrentCtrl, 'concurrent decision during refresh');
+    refreshRequests.push(second);
+    await Promise.race([secondDecisionReceived.promise, second.then(() => assert.fail('Decision finished before refresh'))]);
+    assert.equal(calls.length, priorCalls, 'Requests must not use the retiring client');
+    resumeRefresh.resolve();
+    await Promise.all(refreshRequests);
+    assert.deepEqual(decisionClients.slice(priorCalls), [2, 2]);
+  } finally {
+    resumeRefresh.resolve();
+    await Promise.allSettled(refreshRequests);
+    await host?.dispose();
+    concurrentCtrl.close();
+    ctrl.close();
+    await conn.close();
+    await hub.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[os-boundary] writer-only recurring sweeps defer inference under pressure and persist Plan sweep cards', async (t) => {
+  const start = Date.parse('2026-01-20T00:00:00.000Z');
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: start });
+  const tmp = makeTempDir('ap-plan-sweep-');
+  const statePath = join(tmp, 'state.json');
+  const store = createGatewayStateStore({ statePath, standby: true, flushMode: 'manual' });
+  const threads = [
+    { threadId: 'quiet-discuss', title: 'Discuss', mode: 'Discuss', updatedAt: '2026-01-01T00:00:00.000Z' },
+    { threadId: 'quiet-plan', title: 'Plan', mode: 'Plan', executionRevision: 2, updatedAt: '2026-01-01T00:00:00.000Z' },
+  ];
+  const locks = [];
+  const archived = [];
+  const errors = [];
+  let pressure = 'critical';
+  let modelCalls = 0;
+  store.listThreads = () => new Promise(resolve => locks.push(() => resolve(threads)));
+  store.archiveDiscussThread = ({ threadId }) => { archived.push(threadId); };
+  const hub = createGatewayHub({
+    stateStore: store, verifyAuth: async () => null, heartbeatTimeoutMs: 15_000, moderatorSweepIntervalMs: 10_000,
+    askDecisionHostFn: async () => { modelCalls += 1; return { valuable: false }; },
+    getQuotaPressureLevel: () => pressure,
+    onStateError: err => { errors.push(err); },
+  });
+  const tick = async ms => {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  try {
+    await tick(5_000);
+    assert.equal(locks.length, 0);
+    store.promoteToWriter();
+    await tick(5_000);
+    assert.equal(locks.length, 1);
+    await tick(10_000);
+    assert.equal(locks.length, 1);
+    locks.shift()();
+    await tick(0);
+    assert.deepEqual(archived, []);
+    assert.equal(modelCalls, 0);
+    const readCard = () => {
+      const snapshot = createGatewayStateStore({ statePath, readOnly: true });
+      try { return snapshot.getPlanSweepCard(); }
+      finally { snapshot.close(); }
+    };
+    const card = readCard();
+    assert.deepEqual(card.targetRevisions, { 'quiet-plan': 2 });
+    assert.equal(card.questions[0].id, 'quiet-plan');
+    const plane = createControlPlane({ stateStore: store });
+    const read = await plane.dispatch({ op: 'moderator.getPlanSweepCard' }, { principal: 'operator@example.com', roles: ['admin'] });
+    assert.deepEqual(read.result, card);
+
+    pressure = 'normal';
+    await tick(5_000);
+    assert.equal(locks.length, 1);
+    locks.shift()();
+    await tick(0);
+    assert.equal(modelCalls, 1);
+    assert.deepEqual(archived, ['quiet-discuss']);
+    assert.deepEqual(readCard(), card, 'An unchanged sweep must not replace the card');
+
+    threads[1].executionRevision = 3;
+    await tick(10_000);
+    assert.equal(locks.length, 1);
+    locks.shift()();
+    await tick(0);
+    assert.equal(readCard().proposalRevision, card.proposalRevision + 1);
+    assert.deepEqual(readCard().targetRevisions, { 'quiet-plan': 3 });
+    assert.deepEqual(errors, []);
+  } finally {
+    await hub.close();
+    store.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[os-boundary] replacing a Plan sweep card preserves fields written by a newer release', () => {
+  const tmp = makeTempDir('ap-plan-card-');
+  const statePath = join(tmp, 'state.json');
+  const base = { kind: 'standalone', proposalAction: 'plan-sweep.apply', title: 'Plan sweep' };
+  let store;
+  try {
+    store = createGatewayStateStore({ statePath });
+    const previous = store.publishPlanSweepCard({ ...base, targetRevisions: { 'thread-a': 1, 'thread-b': 2 } });
+    store.close();
+    const doc = JSON.parse(readFileSync(statePath, 'utf8'));
+    const newerReleaseField = { presentation: 'compact' };
+    doc.latestPlanSweepCard.newerReleaseField = newerReleaseField;
+    writeFileSync(statePath, JSON.stringify(doc), 'utf8');
+
+    store = createGatewayStateStore({ statePath });
+    const updated = store.publishPlanSweepCard({ ...base, targetRevisions: { 'thread-a': 3 } });
+    store.close();
+    store = createGatewayStateStore({ statePath, readOnly: true });
+    const saved = store.getPlanSweepCard();
+    assert.deepEqual(saved, updated);
+    assert.deepEqual(saved.newerReleaseField, newerReleaseField);
+    assert.deepEqual(saved.targetRevisions, { 'thread-a': 3 });
+    assert.equal(saved.proposalRevision, previous.proposalRevision + 1);
+  } finally {
+    store?.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('manual Moderator sweep defers knowledge checks under pressure but reports stalled Autopilot', async () => {
+  const store = createGatewayStateStore();
+  const events = [];
+  const threads = [
+    { threadId: 'quiet-discuss', mode: 'Discuss', updatedAt: '2026-01-01T00:00:00.000Z' },
+    { threadId: 'stalled-run', mode: 'Autopilot', executionStatus: 'running', updatedAt: '2026-01-01T00:00:00.000Z' },
+  ];
+  let modelCalls = 0;
+  const coordinator = createModeratorCoordinator({
+    router: { async routeEvent() { modelCalls += 1; return { decision: { valuable: false } }; } },
+    commitProposalFn: () => assert.fail('Sweep must not commit a proposal'),
+    nowMs: () => Date.parse('2026-01-20T00:00:00.000Z'),
+  });
+  try {
+    for (const pressure of ['elevated', 'critical']) {
+      const plane = createControlPlane({
+        stateStore: store,
+        getModeratorCoordinator: () => coordinator,
+        getQuotaPressureLevel: async () => pressure,
+        onEvent: event => events.push(event),
+      });
+      const response = await plane.dispatch({ op: 'moderator.sweep', params: { threads, quotaPressureLevel: 'normal' } },
+        { principal: 'operator@example.com', roles: ['admin'] });
+      assert.equal(response.ok, true, response.message);
+      assert.deepEqual(response.result.deferredDiscuss, [{ threadId: 'quiet-discuss', reason: `quota-pressure:${pressure}` }]);
+      assert.equal(response.result.stalledAutopilot[0].threadId, 'stalled-run');
+    }
+    assert.equal(modelCalls, 0);
+    assert.deepEqual(events.map(event => [event.type, event.threadId]), [
+      ['moderator.thread-stalled', 'stalled-run'], ['moderator.thread-stalled', 'stalled-run'],
+    ]);
+  } finally {
+    store.close();
+  }
+});
+
+test('distiller.processIdle RPC cannot override Gateway quota pressure', async () => {
+  const stateStore = createGatewayStateStore();
+  let pressure = 'critical';
+  let writes = 0;
+  const { hub, wsUrl } = await startFixtureHub(null, {
+    statePath: null, stateStore, closeStateStore: true,
+    getQuotaPressureLevel: () => pressure,
+    workingWiki: { putPage() { writes += 1; return { commitOid: 'oid-1' }; } },
+  });
+  const conn = createGatewayConnector({
+    machineId: 'operator-box', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' },
+  });
+  const ctrl = createGatewayControlClient({ connector: conn });
+  try {
+    await conn.start();
+    await ctrl.call('distiller.enqueue', { sourceThreadId: 'thread-a', topicKey: 'writer-recovery', summary: 'Preserve the writer state.' });
+    for (const params of [{}, { quotaPressureLevel: 'normal' }]) {
+      const result = await ctrl.call('distiller.processIdle', params);
+      assert.equal(result.reason, 'quota-pressure:critical');
+      assert.equal(result.remainingQueue, 1);
+    }
+    assert.equal(writes, 0);
+    pressure = 'normal';
+    assert.equal((await ctrl.call('distiller.processIdle')).remainingQueue, 0);
+    assert.equal(writes, 1);
+  } finally {
+    ctrl.close();
+    await conn.close();
+    await hub.close();
+  }
+});
+
+test('[os-boundary] coalescing a persisted distillation job preserves newer fields', () => {
+  const tmp = makeTempDir('ap-dist-job-');
+  const statePath = join(tmp, 'state.json');
+  const job = { sourceThreadId: 'thread-a', topicKey: 'writer-recovery', summary: 'Initial summary' };
+  const workingWiki = { putPage() { assert.fail('Coalescing must not write to the Wiki'); } };
+  let store;
+  try {
+    store = createGatewayStateStore({ statePath });
+    const original = createKnowledgeDistiller({ workingWiki, jobStore: store }).enqueueDistillation(job);
+    store.close();
+    const snapshot = JSON.parse(readFileSync(statePath, 'utf8'));
+    const [record] = Object.values(snapshot.distillationJobs);
+    record.newerReleaseHint = { pinned: true };
+    writeFileSync(statePath, JSON.stringify(snapshot), 'utf8');
+    store = createGatewayStateStore({ statePath });
+    const replacement = createKnowledgeDistiller({ workingWiki, jobStore: store }).enqueueDistillation({ ...job, summary: 'Updated summary' });
+    assert.notEqual(original.jobId, replacement.jobId);
+    assert.equal(store.countDistillationJobs(), 1);
+    store.close();
+    store = createGatewayStateStore({ statePath, readOnly: true });
+    const saved = store.peekDistillationJob();
+    assert.deepEqual(saved.newerReleaseHint, { pinned: true });
+    assert.equal(saved.jobId, replacement.jobId);
+    assert.equal(saved.summary, 'Updated summary');
+  } finally {
+    store?.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
 
 test('Service-API-First gateway-control/1: Observatory, authorization, zero-inference & prefix invariants', async () => {
   const tmp = makeTempDir('ap-ctrl-obs-');
