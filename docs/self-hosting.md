@@ -207,7 +207,11 @@ Restore offline to unused state paths. The destination must not contain SQLite s
 aperture gateway state restore <backup.json> --state-file <new-state.json>
 ```
 
-If using a non-default Forum or Routines database path, pass `--forum-store-path <forum.sqlite>` or `--routines-store-path <routines.sqlite>` to restore and to offline backups. To start the Hub on the restored files, set `forumStorePath` and `routinesStorePath` in its config or pass `--forum-store <forum.sqlite>` and `--routines-store-path <routines.sqlite>` to `gateway serve`. Restore copies Gateway state and its SQLite companions, not the separate Tier 2 object store.
+For non-default Forum, Routines, or compute database paths, pass `--forum-store-path <forum.sqlite>`, `--routines-store-path <routines.sqlite>`, or `--compute-pool-db <compute.sqlite>` to state restore and offline state backups. To start the Hub on the restored files, set `forumStorePath`, `routinesStorePath`, and `computePoolStorePath` in its config, or use the corresponding `gateway serve` flags (`--forum-store`, `--routines-store-path`, and `--compute-pool-db`). State restore publishes the SQLite companions before Gateway state; it does not copy the separate Tier 2 object store. Encrypted whole-system backups also include the default compute database when it exists; use `--compute-pool-db` for a custom source. Whole-system restore writes it alongside the restored Gateway state so provisioning can recover its original intents and leases.
+
+Use a real directory for the compute SQLite database. Gateway rejects symbolic links for the database, its containing directory, and its SQLite sidecars during startup and backup.
+
+On Windows, put compute SQLite in a dedicated directory or an existing owner-only state directory. Gateway restricts a dedicated directory, the database, and SQLite sidecars to the current account. It refuses a non-private shared directory rather than changing ACLs on unrelated files. Configure `--compute-pool-db` if the default state directory is shared.
 
 Use real directories and files for the Agenda and Forum databases. Gateway rejects symbolic links at their database, directory, and SQLite sidecar paths.
 Agenda and Forum snapshots are staged in owner-only directories before publication. On Windows this requires a filesystem with access-control lists and Windows PowerShell.

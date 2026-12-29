@@ -493,7 +493,7 @@ export function createAhpControlOps({
     if (!Number.isSafeInteger(epoch) || epoch < 1 || !Number.isSafeInteger(sequence) || sequence < 1) {
       throw new StateStoreError('conflict', 'Venue lease sequence exhausted');
     }
-    return `vlease-${epoch}-${sequence}-${randomUUID().slice(0, 12)}`;
+    return `vlease-${epoch}-${sequence}-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   }
 
   function transitionVenueState(venueId, {

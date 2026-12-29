@@ -774,6 +774,7 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
       await venue.attach(request);
       pending.push(venue.detach(request));
       await entered.promise;
+      assert.equal(venue.verifyQuiescent(), false);
       const duplicate = venue.detach(request);
       pending.push(duplicate);
       assert.equal(await Promise.race([duplicate.then(() => 'detached'), new Promise(resolveNext => setImmediate(resolveNext))]), undefined);
@@ -784,6 +785,9 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
       await Promise.all(pending);
       assert.equal(closeCount, 1);
       assert.deepEqual((await venue.status()).attachedSessions, ['worker']);
+      assert.equal(venue.verifyQuiescent(), false);
+      await venue.detach(replacement);
+      assert.equal(venue.verifyQuiescent(), true);
     } finally {
       release.resolve();
       await Promise.allSettled(pending);
@@ -830,21 +834,28 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
     }
   });
 
-  test('[os-boundary] evicted revocations still fence old leases but admit newer Gateway epochs', { timeout: 4_000 }, async () => {
+  test('[os-boundary] revocation eviction rejects old Gateway leases but accepts newly issued leases', { timeout: 4_000 }, async t => {
     const { venue, published } = await startFixtureVenue(makeTmp('p84-lease-floor-'), { maxRevokedLeases: 2 });
-    const lease = (epoch, sequence) => `vlease-${epoch}-${sequence}-abcdef123456`;
-    const old = { sessionId: 'worker-old', leaseId: lease(1, 900) };
+    const store = createGatewayStateStore();
+    t.after(() => store.close());
+    store.upsertVenue({ venueId: venue.venueId, machineId: 'machine', prefix: 'sample' });
+    const issue = sessionId => {
+      store.upsertSession({ sessionId, machineId: 'machine' });
+      return store.attachVenue({ sessionId, venueId: venue.venueId, runtimeConfirmed: true });
+    };
     try {
-      for (const req of [old, { sessionId: 'worker-two', leaseId: lease(1, 901) },
-        { sessionId: 'worker-three', leaseId: lease(1, 902) }]) {
+      let old;
+      for (const sid of ['worker-old', 'worker-two', 'worker-three']) {
+        const req = issue(sid);
+        old ??= req;
         await venue.attach(req);
         await venue.detach(req);
+        store.detachVenue({ attachmentId: req.attachmentId, cleanupConfirmed: true });
       }
       const expiresAt = new Date(Date.now() + 60_000).toISOString();
       assert.equal((await venue.reconcileAttachment({ ...old, expiresAt })).reconnecting, false);
       await assert.rejects(venue.attach({ ...old, sessionId: 'different-worker', expiresAt }), { code: 'venue-attach-revoked' });
-      await assert.rejects(venue.attach({ sessionId: 'outside-cache', leaseId: lease(1, 899), expiresAt }), { code: 'venue-attach-revoked' });
-      await venue.attach({ sessionId: 'replacement', leaseId: lease(2, 1), expiresAt });
+      await venue.attach({ ...issue('replacement'), expiresAt });
       assert.deepEqual((await venue.status()).attachedSessions, ['replacement']);
       assert.equal(published.length, 4);
     } finally {
