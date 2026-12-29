@@ -240,6 +240,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     .entity-pill { background: var(--panel2); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 7px; padding: 7px 10px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; cursor: pointer; font-size: 12px; min-width: 0; }
     .entity-pill:hover { border-color: #58a6ffaa; }
     .entity-pill .ep-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; font-weight: 600; }
+    .entity-pill .ep-top, .entity-pill .ep-top > :first-child { overflow-wrap: anywhere; word-break: break-word; min-width: 0; }
     .entity-pill .ep-sub { font-size: 11px; color: var(--muted); font-family: ui-monospace, Consolas, monospace; word-break: break-all; }
 
     /* Design A: Spatial Machine Swimlanes */

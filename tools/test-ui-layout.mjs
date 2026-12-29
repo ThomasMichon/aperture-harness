@@ -110,7 +110,7 @@ const FIXTURE_SNAPSHOT = {
     },
   ],
   threads: [
-    { threadId: 'thread-layout', title: 'Verify the layout', status: 'active', executionRevision: 1 },
+    { threadId: 'thread-layout', title: 't'.repeat(128), status: 'active', executionRevision: 1 },
   ],
   claims: [
     { claimId: 'clm-1', sessionId: 'sess-demo-0001-abcd-ef01', venueId: 'venue-knowledge-repo-crimson-1234', status: 'active', resourceKind: 'worktree' },
@@ -370,9 +370,19 @@ async function main() {
           await page.waitForSelector('#view-topology.active');
           const custodyEdge = '#topo-svg path[data-edge-id="own:clm-thread"]';
           await page.waitForSelector(custodyEdge, { state: 'attached' });
+          const threadNode = '[data-topo-node="thread:thread-layout"]';
+          const assertThreadTitleFits = async () => {
+            const fits = await page.locator(`${threadNode} .ep-top > :first-child`).evaluate(title => {
+              const header = title.parentElement;
+              return title.scrollWidth <= title.clientWidth + 1 && header.scrollWidth <= header.clientWidth + 1;
+            });
+            if (!fits) throw new Error('Long Thread title overflows its topology header');
+          };
+          await assertThreadTitleFits();
           report.push(await auditPage(page, `${bName}/${vp.name}/topology-b`));
           await page.click('#topo-mode-a');
-          await page.waitForSelector('.topo-lanes [data-topo-node="thread:thread-layout"]', { state: 'attached' });
+          await page.waitForSelector(`.topo-lanes ${threadNode}`, { state: 'attached' });
+          await assertThreadTitleFits();
           await page.waitForSelector(custodyEdge, { state: 'attached' });
           const beforeToggle = await page.locator(custodyEdge).getAttribute('d');
           await page.locator('.topo-lanes .thread-obligation-drawer summary').click();
