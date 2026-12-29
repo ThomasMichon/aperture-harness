@@ -29,8 +29,9 @@ test('[os-boundary] worker Git can provision from a supervisor-owned source with
     git('init', '-q', anchor);
     writeFileSync(join(anchor, 'README.md'), '# Example\n');
     git('-C', anchor, 'add', 'README.md');
+    git('-C', anchor, 'config', 'core.logAllRefUpdates', 'true');
     git('-C', anchor, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-qm', 'Initial commit');
-    for (const dir of ['.git', '.git/refs/heads']) {
+    for (const dir of ['.git', '.git/refs/heads', '.git/logs/refs/heads']) {
       const path = join(anchor, dir);
       chownSync(path, process.getuid(), workerIdentity.gid);
       chmodSync(path, 0o775);
@@ -43,6 +44,7 @@ test('[os-boundary] worker Git can provision from a supervisor-owned source with
     const result = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'test' });
     assert.equal(result.ok, true, result.message);
     assert.ok(existsSync(join(result.workspace, 'README.md')));
+    assert.ok(existsSync(join(anchor, '.git', 'logs', 'refs', 'heads', result.branch)));
   } finally {
     await allocator?.disposeAll();
     rmSync(root, { recursive: true, force: true });

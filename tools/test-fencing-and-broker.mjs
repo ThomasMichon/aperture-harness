@@ -81,6 +81,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     const dbFile = join(dir, 'fence.sqlite');
     let clock = Date.parse('2026-12-28T12:00:00.000Z');
     const fence = openResourceFence(dbFile, {
+      localMachineId: 'box-a',
       initialIncarnation: 1,
       disconnectGraceMs: 30_000,
       nowMs: () => clock,
@@ -591,6 +592,8 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     assert.deepEqual(workspaceMountRoots('/isolated', '6 1 8:1 /srv/repo/src /isolated rw - ext4 none rw'), [
       { fs: '8:1', path: '/srv/repo/src' },
     ]);
+    one.close();
+    two.close();
   });
 
     test('[os-boundary] resource-only takeover rolls back a staged lock on SQLite failure and recovers a committed stage after restart', async () => {
@@ -598,7 +601,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       const workspace = join(dir, 'workspace');
       mkdirSync(workspace);
       const hostFenceDir = join(dir, 'host');
-      const fence = openResourceFence(join(dir, 'custody.sqlite'));
+      const fence = openResourceFence(join(dir, 'custody.sqlite'), { localMachineId: 'box' });
       const locks = createHostWorkspaceLockManager({ hostFenceDir, machineId: 'box' });
       const createAllocator = () => createWorktreeAllocator({
         machineId: 'box', worktreesRoot: join(dir, 'venues'), launchVenue: async () => assert.fail('No worker launch expected'),
@@ -614,6 +617,9 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         const key = custody.resourceKey;
         const lockPath = locks.acquire(key, custody.ownerId, custody.containmentToken);
         const oldLock = readFileSync(lockPath, 'utf8');
+        const stillLive = await allocator.handleAllocatorRpc({ op: 'custody.takeover', resource: key, operatorId: 'operator-a' });
+        assert.match(stillLive.message, /supervisor is still active/u);
+        locks.close();
         const originalTakeover = fence.operatorTakeover;
         fence.operatorTakeover = opts => originalTakeover({
           ...opts,
@@ -627,25 +633,33 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         const takeover = await allocator.handleAllocatorRpc({ op: 'custody.takeover', resource: key, operatorId: 'operator-a' });
         assert.equal(takeover.ok, true, takeover.message);
         assert.equal(JSON.parse(readFileSync(lockPath, 'utf8')).containmentToken, takeover.custody.containmentToken);
-        const retry = await createAllocator().handleAllocatorRpc({ op: 'custody.takeover', resource: key, operatorId: 'operator-a' });
+        const reviewer = createAllocator();
+        const retry = await reviewer.handleAllocatorRpc({ op: 'custody.takeover', resource: key, operatorId: 'operator-a' });
         assert.equal(retry.deduplicated, true);
         assert.deepEqual(retry.custody, takeover.custody);
-        assert.equal((await createAllocator().handleAllocatorRpc({
+        assert.equal((await reviewer.handleAllocatorRpc({
           op: 'custody.takeover', resource: key, operatorId: 'operator-b',
         })).ok, false);
 
         fence.releaseCustody({ resource: key, proofOfStop: stoppedProof(takeover.custody) });
+        allocator.closeFence();
+        const interrupted = createHostWorkspaceLockManager({ hostFenceDir, machineId: 'box' });
         const staged = fence.operatorTakeover({
           resource: key, operatorId: 'operator-b', settledProof: { stopped: true, method: 'operator-settled' },
           beforeCommitFn(next) {
-            locks.stageTransfer(key, takeover.custody.containmentToken, next.ownerId, next.containmentToken, { scope: 'gateway-a' });
+            interrupted.stageTransfer(key, takeover.custody.containmentToken, next.ownerId, next.containmentToken, { scope: 'gateway-a' });
           },
         });
         const restarted = createHostWorkspaceLockManager({ hostFenceDir, machineId: 'box' });
         assert.throws(() => restarted.acquire(key, 'unrelated', 'ct-unrelated'), /exclusively held/iu);
+        assert.throws(() => fence.withCustodyWriteLock(() => restarted.settleTransfer(key, 'gateway-a', fence.getCustody)), /supervisor is still active/u);
+        interrupted.close();
         fence.withCustodyWriteLock(() => restarted.settleTransfer(key, 'gateway-a', fence.getCustody));
         assert.equal(JSON.parse(readFileSync(lockPath, 'utf8')).containmentToken, staged.custody.containmentToken);
+        reviewer.closeFence();
+        restarted.close();
       } finally {
+        locks.close();
         await allocator.disposeAll();
         fence.close();
       }
@@ -655,23 +669,33 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     const dir = makeTmp('standalone-reserve-');
     const root = join(dir, 'workspace');
     mkdirSync(root);
-    const child = join(realpathSync(root), 'unborn');
+    const parent = join(realpathSync(root), 'missing-parent');
+    const child = join(parent, 'unborn');
     const hostFenceDir = join(dir, 'locks');
     const home = createHostWorkspaceLockManager({ hostFenceDir, machineId: 'box-a' });
     const peer = createHostWorkspaceLockManager({ hostFenceDir, machineId: 'box-b' });
     const parentKey = normalizeResourceKey({ kind: 'worktree', machineId: 'box-a', path: root });
     home.acquire(parentKey, 'held-venue', 'ct-held');
-    const opts = { workspace: child, machineId: 'box-b', hostLockManager: peer, venueId: 'standalone', boundaryId: 'test-boundary' };
+    const owners = [];
+    const modes = [];
+    const opts = {
+      workspace: child, machineId: 'box-b', hostLockManager: peer, venueId: 'standalone', boundaryId: 'test-boundary',
+      workerIdentity: { uid: 65534, gid: 65534 }, setOwner: (...args) => owners.push(args), setMode: (...args) => modes.push(args),
+    };
     assert.throws(() => reserveStandaloneWorkspace(opts), /overlaps a workspace/u);
     assert.equal(existsSync(child), false);
     home.release(parentKey, 'ct-held');
     const setup = reserveStandaloneWorkspace(opts);
     assert.ok(existsSync(child));
+    assert.deepEqual(owners, [[child, 65534, 65534], [parent, 65534, 65534]]);
+    assert.deepEqual(modes, [[child, 0o700], [parent, 0o700]]);
     assert.throws(() => home.acquire(parentKey, 'held-venue', 'ct-held'), /overlaps a workspace/u);
-    try { rmdirSync(child); }
+    try { rmdirSync(child); rmdirSync(parent); }
     finally { peer.releaseReservation(setup.reservation); }
     home.acquire(parentKey, 'held-venue', 'ct-held');
     home.release(parentKey, 'ct-held');
+    home.close();
+    peer.close();
   });
 
   test('[os-boundary] orphan reservation recovery requires supervisor exit and verified boundary shutdown', async () => {
@@ -811,6 +835,49 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       writeFileSync(join(anchor, 'config'), '[core]\n bare = true\n');
       assert.doesNotThrow(() => buildWorkerCredentialEnv({}, { workspaceDir: anchor }));
     } finally { await allocator.disposeAll(); }
+  });
+
+  test('a remote custody key is not resolved through a coincident Gateway symlink', () => {
+    const dir = makeTmp('fence-remote-');
+    const target = join(dir, 'target');
+    const alias = join(dir, 'workspace');
+    mkdirSync(target);
+    symlinkSync(target, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    const fence = openResourceFence(':memory:', { localMachineId: 'gateway-box' });
+    const remotePath = { kind: 'worktree', machineId: 'remote-box', resolvedPath: alias };
+    const remoteKey = normalizeResourceKey(remotePath);
+    try {
+      const synced = fence.reconcileHostCustody({
+        machineId: 'remote-box',
+        custodyEntries: [{
+          resourceKey: remoteKey, ownerId: 'remote-venue', ownerKind: 'worker',
+          containmentToken: 'ct-remote', processGroupId: 'remote-boundary', authorityIncarnation: 1,
+        }],
+      });
+      assert.deepEqual(synced.acceptedKeys, [remoteKey]);
+      assert.equal(fence.getCustody(remoteKey).ownerId, 'remote-venue');
+      assert.equal(fence.canScheduleWork({ resource: remoteKey }).allowed, false);
+      assert.throws(() => fence.getCustody({ ...remotePath, resolvedPath: undefined, path: alias }), /host-resolved/u);
+      const localKey = normalizeResourceKey({ ...remotePath, machineId: 'gateway-box' });
+      assert.throws(() => fence.getCustody(localKey), /symlink alias/u);
+    } finally { fence.close(); }
+  });
+
+  test('worker Git configuration rejects credentials in remote URL parameters and rewrite bases', () => {
+    const workspace = makeTmp('fence-git-url-');
+    mkdirSync(join(workspace, '.git'));
+    const config = join(workspace, '.git', 'config');
+    for (const text of [
+      '[remote "origin"]\n url = "https://forge.example.org/repo.git?%61ccess_token=example-value"\n',
+      '[remote "origin"]\n pushurl = https://forge.example.org/repo.git#token=example-value\n',
+      '[url "https://forge.example.org/repo.git?sig=example-value"]\n insteadOf = repo:\n',
+      '[url "https://forge.example.org/repo.git#callback?client_secret=example-value"]\n pushInsteadOf = repo:\n',
+    ]) {
+      writeFileSync(config, text);
+      assert.throws(() => buildWorkerCredentialEnv({}, { workspaceDir: workspace }), /embedded remote credentials/u);
+    }
+    writeFileSync(config, '[remote "origin"]\n url = "https://forge.example.org/repo.git?format=json"\n');
+    assert.doesNotThrow(() => buildWorkerCredentialEnv({}, { workspaceDir: workspace }));
   });
 
   test('certifying an empty boundary permanently closes spawn and PID admissions', () => {
@@ -1256,6 +1323,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
 
     let clock = Date.parse('2026-12-28T15:00:00.000Z');
     const fence = openResourceFence(join(dir, 'hub-fence.sqlite'), {
+      localMachineId: 'worker-box',
       disconnectGraceMs: 10_000,
       nowMs: () => clock,
     });

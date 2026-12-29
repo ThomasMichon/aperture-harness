@@ -270,16 +270,6 @@ function workspaceLocksOverlap(a, b) {
       && (containsFsPath(x.path, y.path) || containsFsPath(y.path, x.path))));
 }
 
-function isHostPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === 'EPERM';
-  }
-}
-
 /**
  * Shared host-wide exclusive workspace lock manager used by BOTH `createWorktreeAllocator()`
  * and standalone `aperture ahp venue` so separate custody DBs on the same host can never
@@ -292,6 +282,37 @@ export function createHostWorkspaceLockManager({
   const resolvedHostFenceDir = resolve(hostFenceDir || resolveHostFenceDir());
   const heldHostLocks = new Map(); // resourceKey -> { lockPath, ownerId, containmentToken }
   const reservationGuards = new Map();
+  const supervisorId = randomUUID();
+  let supervisorGuard = null;
+  let supervisorClosed = false;
+
+  function supervisorPath(id) {
+    return join(resolvedHostFenceDir, `.supervisor-${id}.sqlite`);
+  }
+
+  function ownSupervisorGuard() {
+    if (supervisorClosed) throw new Error('Workspace supervisor ownership is closed');
+    if (!supervisorGuard) supervisorGuard = tryFileGuard(supervisorPath(supervisorId));
+    if (!supervisorGuard) throw new Error('Unable to acquire workspace supervisor ownership');
+  }
+
+  function assertSupervisorStopped(id, { managedLocally = false } = {}) {
+    if (managedLocally && id === supervisorId && supervisorGuard) return;
+    if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/u.test(id) || !existsSync(supervisorPath(id))) {
+      throw new StateStoreError('custody-conflict', 'Workspace lock has no verifiable supervisor ownership guard');
+    }
+    const probe = tryFileGuard(supervisorPath(id));
+    if (!probe) throw new StateStoreError('custody-conflict', 'Workspace lock supervisor is still active');
+    probe.close();
+  }
+
+  function close() {
+    supervisorClosed = true;
+    supervisorGuard?.close();
+    supervisorGuard = null;
+    for (const guard of reservationGuards.values()) guard.close();
+    reservationGuards.clear();
+  }
 
   function hostLockPathFor(resourceKey) {
     const physicalKey = deriveHostPhysicalLockKey(resourceKey);
@@ -358,8 +379,8 @@ export function createHostWorkspaceLockManager({
     return footprint;
   }
 
-  function tryReservationGuard(lockPath) {
-    const guard = new DatabaseSync(`${lockPath}.supervisor.sqlite`);
+  function tryFileGuard(path) {
+    const guard = new DatabaseSync(path);
     try {
       guard.exec('PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE');
       return guard;
@@ -375,7 +396,7 @@ export function createHostWorkspaceLockManager({
     const lockPath = join(resolvedHostFenceDir, `${token.replaceAll('-', '')}.lock`);
     return withLockMutationGuard(() => {
       const footprint = assertNoOverlap(lockPath, resourceKey, { allowMissing: true });
-      const guard = tryReservationGuard(lockPath);
+      const guard = tryFileGuard(`${lockPath}.supervisor.sqlite`);
       if (!guard) throw new StateStoreError('custody-conflict', 'Workspace reservation supervisor lock is held');
       try {
         writeLock(lockPath, { resourceKey, ownerId, footprint, reservationToken: token, boundaryId });
@@ -423,7 +444,7 @@ export function createHostWorkspaceLockManager({
         const record = readHostLock(path).holder;
         if (!record?.reservationToken || !record.boundaryId || reservationGuards.has(record.reservationToken)
             || !existsSync(`${path}.supervisor.sqlite`)) return null;
-        const guard = tryReservationGuard(path);
+        const guard = tryFileGuard(`${path}.supervisor.sqlite`);
         return guard ? { record, guard } : null;
       });
       if (!claim) continue;
@@ -454,11 +475,12 @@ export function createHostWorkspaceLockManager({
         throw new StateStoreError('custody-conflict', 'Workspace no longer matches its provisioning reservation');
       }
       const footprint = assertNoOverlap(lockPath, resourceKey, { reservationPath: reservation?.lockPath });
+      ownSupervisorGuard();
       try {
         const fd = openSync(lockPath, 'wx', 0o600);
         try {
           writeFileSync(fd, JSON.stringify({
-            pid: process.pid,
+            supervisorId,
             machineId,
             resourceKey,
             ownerId,
@@ -476,13 +498,13 @@ export function createHostWorkspaceLockManager({
         const { holder } = readHostLock(lockPath);
         throw new StateStoreError(
           'custody-conflict',
-          `Workspace "${resourceKey}" is already exclusively held on this host by PID ${holder?.pid ?? 'unknown'} (owner "${holder?.ownerId ?? 'unsettled'}")`,
+          `Workspace "${resourceKey}" is already exclusively held on this host by "${holder?.ownerId ?? 'unsettled'}"`,
         );
       }
     });
   }
 
-  function assertTransferAllowed(resourceKey, oldToken, { managedLocally = false } = {}) {
+  function assertTransferAllowed(resourceKey, oldToken, { managedLocally = false, inspectOnly = false } = {}) {
     const lockPath = hostLockPathFor(resourceKey);
     const { exists, holder } = readHostLock(lockPath);
     if (!exists) return { exists: false, lockPath, holder: null };
@@ -495,17 +517,10 @@ export function createHostWorkspaceLockManager({
     if (!oldToken || holder.containmentToken !== oldToken) {
       throw new StateStoreError(
         'custody-conflict',
-        `Cannot transfer host workspace lock for "${resourceKey}": containmentToken mismatch with active host lock holder "${holder.ownerId ?? 'unknown'}" (PID ${holder.pid ?? 'unknown'})`,
+        `Cannot transfer host workspace lock for "${resourceKey}": containmentToken mismatch with active host lock holder "${holder.ownerId ?? 'unknown'}"`,
       );
     }
-    // If another OS process wrote this host lock, require verified shutdown of that holder PID
-    // (or local custody ownership in this process) before transferring!
-    if (!managedLocally && holder.pid !== process.pid && isHostPidAlive(holder.pid)) {
-      throw new StateStoreError(
-        'custody-conflict',
-        `Cannot transfer host workspace lock for "${resourceKey}": lock holder PID ${holder.pid} is still running`,
-      );
-    }
+    if (!inspectOnly) assertSupervisorStopped(holder.supervisorId, { managedLocally });
     return { exists: true, lockPath, holder };
   }
 
@@ -516,8 +531,9 @@ export function createHostWorkspaceLockManager({
     return withLockMutationGuard(() => {
       const { holder } = assertTransferAllowed(resourceKey, oldToken, { managedLocally });
       const footprint = assertNoOverlap(lockPath, resourceKey, { replacing: Boolean(holder) });
+      ownSupervisorGuard();
       const next = {
-        pid: process.pid,
+        supervisorId,
         machineId,
         resourceKey,
         ownerId: newOwnerId,
@@ -538,6 +554,7 @@ export function createHostWorkspaceLockManager({
       if (!scope || pending.scope !== scope || pending.next?.resourceKey !== resourceKey) {
         throw new StateStoreError('custody-conflict', `Workspace "${resourceKey}" has an unsettled transfer in a different custody store`);
       }
+      assertSupervisorStopped(pending.next.supervisorId, { managedLocally: true });
       const current = readCustody(resourceKey);
       const commit = current?.containmentToken === pending.next.containmentToken;
       if (!commit && pending.previous && current?.containmentToken !== pending.previous.containmentToken) {
@@ -567,7 +584,11 @@ export function createHostWorkspaceLockManager({
   function releaseRecovered(resourceKey, containmentToken) {
     const lockPath = hostLockPathFor(resourceKey);
     withLockMutationGuard(() => {
-      if (readHostLock(lockPath).holder?.containmentToken === containmentToken) rmSync(lockPath, { force: true });
+      const { holder } = readHostLock(lockPath);
+      if (holder?.containmentToken === containmentToken) {
+        assertSupervisorStopped(holder.supervisorId, { managedLocally: true });
+        rmSync(lockPath, { force: true });
+      }
     });
   }
 
@@ -583,6 +604,7 @@ export function createHostWorkspaceLockManager({
     settleTransfer,
     release,
     releaseRecovered,
+    close,
   };
 }
 
@@ -625,7 +647,7 @@ export function createWorktreeAllocator({
 
   const ownsResourceFence = !resourceFence;
   const dbPath = resourceFencePath || defaultVenueCustodyPath(hostLockManager.dir, JSON.stringify([machineId, canonicalRoot]));
-  const activeFence = resourceFence || openResourceFence(dbPath);
+  const activeFence = resourceFence || openResourceFence(dbPath, { localMachineId: machineId });
   const transferScope = custodyScope || (resourceFence ? null : resolve(dbPath));
   const pendingHubReleases = []; // fallback when custom mock fence lacks durable release queue
   const queueHubRelease = (resourceKey, proofOfStop) => {
@@ -1269,7 +1291,7 @@ export function createWorktreeAllocator({
           if (existingCur?.state === 'active' && existingCur.ownerKind === 'operator'
               && existingCur.ownerId === operatorId
               && existingCur.authorityIncarnation === activeFence.authorityIncarnation) {
-            const lock = hostLockManager.assertTransferAllowed(canonicalTargetKey, expectedOldToken, { managedLocally: true });
+            const lock = hostLockManager.assertTransferAllowed(canonicalTargetKey, expectedOldToken, { inspectOnly: true });
             if (!lock.exists) {
               throw new StateStoreError('custody-conflict', 'Operator custody has no matching host workspace lock');
             }
@@ -1590,6 +1612,7 @@ export function createWorktreeAllocator({
   }
 
   function closeFence() {
+    hostLockManager.close();
     if (ownsResourceFence) {
       try { activeFence.close(); } catch {}
     }

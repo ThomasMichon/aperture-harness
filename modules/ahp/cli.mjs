@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmdirSync, statSync } from 'node:fs';
+import { chmodSync, chownSync, existsSync, mkdirSync, readFileSync, realpathSync, rmdirSync, statSync } from 'node:fs';
 import { hostname, homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,18 +17,44 @@ import {
   isRunningInOciContainer, registerWorktreeAllocatorOnGateway, resolveHostFenceDir, resolveWorkspaceLocation,
 } from './worktree-allocator.mjs';
 
-export function reserveStandaloneWorkspace({ workspace, machineId, hostLockManager, venueId, boundaryId }) {
+export function reserveStandaloneWorkspace({
+  workspace, machineId, hostLockManager, venueId, boundaryId, workerIdentity,
+  setOwner = chownSync, setMode = chmodSync,
+}) {
   const location = resolveWorkspaceLocation(workspace);
   if (location.path !== workspace) throw new Error('Standalone workspace path changed during provisioning');
   if (location.existing) return null;
   const resourceKey = normalizeResourceKey({ kind: 'worktree', machineId, resolvedPath: workspace });
   const reservation = hostLockManager.reserve(resourceKey, venueId, boundaryId);
+  const created = [];
   try {
-    const firstCreated = mkdirSync(workspace, { recursive: true });
-    return { reservation, firstCreated };
+    const missing = [];
+    for (let path = workspace; !resolveWorkspaceLocation(path).existing; path = dirname(path)) missing.push(path);
+    for (const path of missing.reverse()) {
+      // A racing creator must not cause us to change the ownership of its directory.
+      mkdirSync(path, { mode: 0o700 });
+      created.push(path);
+    }
+    if (workerIdentity) {
+      for (const path of [...created].reverse()) {
+        setMode(path, 0o700);
+        setOwner(path, workerIdentity.uid, workerIdentity.gid);
+      }
+    }
+    return { reservation, created };
   } catch (err) {
+    removeEmptyStandaloneDirectories(created);
     hostLockManager.releaseReservation(reservation);
     throw err;
+  }
+}
+
+function removeEmptyStandaloneDirectories(created) {
+  for (const path of [...created].reverse()) {
+    try {
+      if (realpathSync(path) !== path) break;
+      rmdirSync(path);
+    } catch { break; }
   }
 }
 
@@ -321,7 +347,7 @@ export async function main(argv) {
     const venueWorkspace = resolveWorkspaceLocation(resolve(flags.workspace)).path;
     const venueId = typeof flags['venue-id'] === 'string' ? flags['venue-id']
       : `venue-${flags.prefix}-${createHash('sha256').update(venueWorkspace).digest('hex').slice(0, 12)}`;
-    const standaloneFence = openResourceFence(custodyOptions.fencePath);
+    const standaloneFence = openResourceFence(custodyOptions.fencePath, { localMachineId: effectiveMachineId });
     const hostLockManager = createHostWorkspaceLockManager({ hostFenceDir: custodyOptions.hostFenceDir, machineId: effectiveMachineId });
     const processBoundary = createLinuxVenueProcessBoundary(custodyOptions.containment);
     const resource = { kind: 'worktree', machineId: effectiveMachineId, path: venueWorkspace, resolvedPath: venueWorkspace };
@@ -388,16 +414,7 @@ export async function main(argv) {
       } catch {
         verifiedStopped = false;
       }
-      if (startupFailed && verifiedStopped && workspaceSetup?.firstCreated) {
-        // Only remove empty directories created by this attempt, while the reservation is held.
-        for (let path = venueWorkspace; ; path = dirname(path)) {
-          try {
-            if (realpathSync(path) !== path) break;
-            rmdirSync(path);
-          } catch { break; }
-          if (path === workspaceSetup.firstCreated) break;
-        }
-      }
+      if (startupFailed && verifiedStopped && workspaceSetup) removeEmptyStandaloneDirectories(workspaceSetup.created);
       if (standaloneCustody && verifiedStopped) {
         try {
           // Persist verified stop-proof outbox BEFORE committing local release so a crash or outbox
@@ -419,6 +436,7 @@ export async function main(argv) {
         hostLockManager.releaseReservation(workspaceSetup.reservation, { settled: verifiedStopped });
         workspaceSetup = null;
       }
+      hostLockManager.close();
       try { standaloneFence.close(); } catch {}
     };
 
@@ -496,6 +514,7 @@ export async function main(argv) {
 
       workspaceSetup = reserveStandaloneWorkspace({
         workspace: venueWorkspace, machineId: effectiveMachineId, hostLockManager, venueId, boundaryId: processBoundary.boundaryId,
+        workerIdentity: processBoundary.workerIdentity,
       });
       const custodyRes = standaloneFence.acquireWriteCustody({
         resource,

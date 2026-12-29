@@ -187,9 +187,11 @@ export function openResourceFence(dbPath = ':memory:', {
   initialIncarnation = undefined,
   disconnectGraceMs = DEFAULT_DISCONNECT_GRACE_MS,
   nowMs = () => Date.now(),
+  localMachineId = null,
   resolvePath = null,
   verifyStopProof = null,
 } = {}) {
+  const localMachine = localMachineId === null ? null : assertSafeId(localMachineId, 'localMachineId').toLowerCase();
   if (initialIncarnation !== undefined && (!Number.isInteger(initialIncarnation) || initialIncarnation < 1)) {
     throw new Error('initialIncarnation must be a positive integer');
   }
@@ -346,7 +348,7 @@ export function openResourceFence(dbPath = ':memory:', {
           if (canon !== parsed.resourceKey) {
             throw new Error(`String resource key "${parsed.resourceKey}" is an alias of "${canon}"`);
           }
-        } else if (existsSync(pathPart)) {
+        } else if (parsed.machineId === localMachine && existsSync(pathPart)) {
           const real = canonicalizePathString(realpathSync(pathPart), 'resourceKey.realpath');
           const canon = `${prefix}${real}`;
           if (canon !== parsed.resourceKey) {
@@ -360,6 +362,12 @@ export function openResourceFence(dbPath = ':memory:', {
         }
       }
       return { resourceKey: parsed.resourceKey, machineId: parsed.machineId };
+    }
+    if (resource && typeof resource === 'object' && typeof resolvePath !== 'function'
+        && String(resource.kind || 'worktree').toLowerCase() !== 'container'
+        && String(resource.machineId || '').toLowerCase() !== localMachine
+        && !(typeof resource.resolvedPath === 'string' && resource.resolvedPath.trim())) {
+      throw new Error('Remote workspace requires a host-resolved resolvedPath');
     }
     const resourceKey = normalizeResourceKey(resource, { resolvePath });
     const parsed = assertCanonicalResourceKey(resourceKey);

@@ -111,9 +111,10 @@ export function createGatewayHub({
   let brokerRecoveryReady = !requireAuthorityActivation;
   const isStateRestricted = () => Boolean(retiring || activeStateStore?.standby || activeStateStore?.readOnly);
   let authorityTransitionError = null;
+  const openLocalResourceFence = path => openResourceFence(path, { localMachineId: hubMachineId });
   // Defer opening file-backed fence/broker handles while in standby or read-only mode so a promoted
   // successor Hub opens them at the latest persisted incarnation and read-only Hubs never mutate them!
-  let activeResourceFence = resourceFence || (resourceFencePath && authorityReady && !isStateRestricted() ? safeOpenAuthorityDb('resource-fence', openResourceFence, resourceFencePath) : null);
+  let activeResourceFence = resourceFence || (resourceFencePath && authorityReady && !isStateRestricted() ? safeOpenAuthorityDb('resource-fence', openLocalResourceFence, resourceFencePath) : null);
   let activeWriteBroker = writeBroker || (writeBrokerPath && authorityReady && !isStateRestricted() ? safeOpenAuthorityDb('write-broker', openWriteBroker, writeBrokerPath) : null);
 
   const isAuthorityAligned = () => {
@@ -1844,7 +1845,7 @@ export function createGatewayHub({
         activeWriteBroker = null;
       }
       if (ownsResourceFence && resourceFencePath && !activeResourceFence) {
-        activeResourceFence = safeOpenAuthorityDb('resource-fence', openResourceFence, resourceFencePath);
+        activeResourceFence = safeOpenAuthorityDb('resource-fence', openLocalResourceFence, resourceFencePath);
       }
       if (ownsWriteBroker && writeBrokerPath && !activeWriteBroker) {
         activeWriteBroker = safeOpenAuthorityDb('write-broker', openWriteBroker, writeBrokerPath);

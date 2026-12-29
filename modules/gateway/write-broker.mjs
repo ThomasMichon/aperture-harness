@@ -113,7 +113,8 @@ function checkGitConfig(raw, cfgPath) {
       if (section === 'include' || section === 'includeif') {
         throw new Error(`Refusing workspace Git config includes: ${cfgPath}`);
       }
-      if (section === 'url' && EMBEDDED_HTTP_CREDENTIAL.test((header[2] ?? header[3] ?? '').replace(/\\(.)/gu, '$1'))) {
+      const rewriteBase = (header[2] ?? header[3] ?? '').replace(/\\(.)/gu, '$1');
+      if (section === 'url' && (EMBEDDED_HTTP_CREDENTIAL.test(rewriteBase) || hasCredentialUrlParams(rewriteBase))) {
         throw new Error(`Refusing workspace Git config with embedded remote credentials: ${cfgPath}`);
       }
       line = line.slice(header[0].length).trim();
@@ -121,7 +122,8 @@ function checkGitConfig(raw, cfgPath) {
     const entry = /^([a-z][a-z0-9-]*)(?:\s*=\s*(.*))?$/iu.exec(line) ?? /^([a-z][a-z0-9-]*)\s*[#;]/iu.exec(line);
     if (!entry) continue;
     const key = entry[1].toLowerCase();
-    if ((key === 'url' || key === 'pushurl') && EMBEDDED_HTTP_CREDENTIAL.test((entry[2] ?? '').replace(/"/gu, ''))) {
+    const value = (entry[2] ?? '').replace(/"/gu, '');
+    if ((key === 'url' || key === 'pushurl') && (EMBEDDED_HTTP_CREDENTIAL.test(value) || hasCredentialUrlParams(value))) {
       throw new Error(`Refusing workspace Git config with embedded remote credentials: ${cfgPath}`);
     }
     if (section === 'credential' && key === 'helper' && !/^(?:"")?\s*(?:[#;].*)?$/u.test(entry[2] ?? '')) {
