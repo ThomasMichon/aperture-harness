@@ -634,6 +634,7 @@ export function createControlPlane({
   onEvent = null,
   getResourceFence = null,
   getWriteBroker = null,
+  isAuthorityRestricted = null,
   executeBrokerWrite = null,
 }) {
   const sseListeners = new Set();
@@ -2948,8 +2949,8 @@ export function createControlPlane({
         case 'fence.sync': {
           const fence = typeof getResourceFence === 'function' ? getResourceFence() : null;
           if (!fence) throw new StateStoreError('not-found', 'Gateway resource fence is not configured on this Hub');
-          if (store.readOnly || store.standby) {
-            throw new StateStoreError('standby-writer', 'Gateway Hub is in standby; refusing fence sync');
+          if (store.readOnly || store.standby || (typeof isAuthorityRestricted === 'function' && isAuthorityRestricted())) {
+            throw new StateStoreError('standby-writer', 'Gateway Hub authority admissions are closed; refusing fence sync');
           }
           const mId = typeof params.machineId === 'string' ? params.machineId.trim().toLowerCase() : '';
           if (!mId) throw new StateStoreError('invalid-input', 'fence.sync requires machineId');
@@ -2965,8 +2966,8 @@ export function createControlPlane({
         case 'broker.grant': {
           const broker = typeof getWriteBroker === 'function' ? getWriteBroker() : null;
           if (!broker) throw new StateStoreError('not-found', 'Gateway write broker is not configured on this Hub');
-          if (store.readOnly || store.standby) {
-            throw new StateStoreError('standby-writer', 'Gateway Hub is in standby; refusing broker grant');
+          if (store.readOnly || store.standby || (typeof isAuthorityRestricted === 'function' && isAuthorityRestricted())) {
+            throw new StateStoreError('standby-writer', 'Gateway Hub authority admissions are closed; refusing broker grant');
           }
           if (!admin) throw new StateStoreError('forbidden', 'Issuing external write broker grants requires admin role');
           result = broker.issueGrant({
@@ -2982,8 +2983,8 @@ export function createControlPlane({
         case 'broker.write': {
           const broker = typeof getWriteBroker === 'function' ? getWriteBroker() : null;
           if (!broker) throw new StateStoreError('not-found', 'Gateway write broker is not configured on this Hub');
-          if (store.readOnly || store.standby) {
-            throw new StateStoreError('standby-writer', 'Gateway Hub is in standby; refusing broker write');
+          if (store.readOnly || store.standby || (typeof isAuthorityRestricted === 'function' && isAuthorityRestricted())) {
+            throw new StateStoreError('standby-writer', 'Gateway Hub authority admissions are closed; refusing broker write');
           }
           if (typeof executeBrokerWrite !== 'function') {
             throw new StateStoreError('unavailable', 'Gateway Hub has no configured provider write executor');
@@ -3003,8 +3004,8 @@ export function createControlPlane({
         case 'broker.reconcile': {
           const broker = typeof getWriteBroker === 'function' ? getWriteBroker() : null;
           if (!broker) throw new StateStoreError('not-found', 'Gateway write broker is not configured on this Hub');
-          if (store.readOnly || store.standby) {
-            throw new StateStoreError('standby-writer', 'Gateway Hub is in standby; refusing broker reconcile');
+          if (store.readOnly || store.standby || (typeof isAuthorityRestricted === 'function' && isAuthorityRestricted())) {
+            throw new StateStoreError('standby-writer', 'Gateway Hub authority admissions are closed; refusing broker reconcile');
           }
           if (!admin) throw new StateStoreError('forbidden', 'Reconciling unknown external write outcomes requires admin role');
           result = broker.reconcileUnknownOutcome(params.intentId, {

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { hostname, homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,7 +8,9 @@ import { createGatewayConnector } from '../gateway/connector.mjs';
 import { createGatewayControlClient } from '../gateway/control-api.mjs';
 import { startProductionAhpHost } from './host-runtime.mjs';
 import { startVenueRuntime } from './venue-runtime.mjs';
-import { createWorktreeAllocator, registerWorktreeAllocatorOnGateway } from './worktree-allocator.mjs';
+import {
+  createHostWorkspaceLockManager, createWorktreeAllocator, registerWorktreeAllocatorOnGateway,
+} from './worktree-allocator.mjs';
 
 function isRunningInOciContainer() {
   return Boolean(
@@ -258,30 +260,38 @@ export async function main(argv) {
       throw new Error('aperture ahp venue requires --prefix <p> and --workspace <dir>');
     }
     const venueId = typeof flags['venue-id'] === 'string' ? flags['venue-id'] : `venue-${flags.prefix}-${process.pid}`;
-    const machineId = typeof flags.machine === 'string' ? flags.machine : `${hostname().toLowerCase()}-venue`;
-    const connOpts = resolveConnectorOptions(flags, machineId);
+    const fallbackMachineId = typeof flags.machine === 'string' ? flags.machine : `${hostname().toLowerCase()}-venue`;
+    const connOpts = resolveConnectorOptions(flags, fallbackMachineId);
+    const effectiveMachineId = connOpts.machineId;
     const connector = createGatewayConnector(connOpts);
     await connector.start();
     const controlClient = createGatewayControlClient({ connector });
 
-    // Acquire exclusive workspace custody before starting a standalone Venue runtime so standalone
-    // Venues obey the exact same resource-boundary fencing as allocator-managed Venues!
+    // Resolve the realpath of the workspace on the host FIRST so symlinks/junctions always collapse
+    // to the exact same canonical custody key, then acquire BOTH local DB custody AND the shared
+    // host-wide workspace lock used by createWorktreeAllocator().
     const { openResourceFence } = await import('../gateway/resource-fence.mjs');
     const { createVenueProcessBoundary } = await import('./process-boundary.mjs');
-    const venueWorkspace = resolve(flags.workspace);
+    const rawWorkspace = resolve(flags.workspace);
+    if (!existsSync(rawWorkspace)) mkdirSync(rawWorkspace, { recursive: true });
+    const venueWorkspace = realpathSync(rawWorkspace);
     const fencePath = typeof flags['resource-fence-db'] === 'string' && flags['resource-fence-db'].trim()
       ? resolve(flags['resource-fence-db'].trim())
       : join(homedir(), '.aperture', 'resource-fence.sqlite');
+    const hostFenceDir = typeof flags['host-fence-dir'] === 'string' && flags['host-fence-dir'].trim()
+      ? resolve(flags['host-fence-dir'].trim())
+      : null;
     const standaloneFence = openResourceFence(fencePath);
+    const hostLockManager = createHostWorkspaceLockManager({ hostFenceDir, machineId: effectiveMachineId });
     const processBoundary = createVenueProcessBoundary({ venueId });
-    const custodyRes = standaloneFence.acquireWriteCustody({
-      resource: { kind: 'worktree', machineId, path: venueWorkspace, resolvedPath: venueWorkspace },
-      ownerId: venueId,
-      ownerKind: 'worker',
-      processGroupId: processBoundary.boundaryId,
-    });
-    const standaloneCustody = custodyRes.custody;
+
+    let standaloneCustody = null;
+    let runtime = null;
+    let fenceSyncTimer = null;
+    let cleanedUp = false;
+
     const isCustodyValid = () => {
+      if (!standaloneCustody) return false;
       try {
         const cur = standaloneFence.getCustody(standaloneCustody.resourceKey);
         if (
@@ -298,80 +308,223 @@ export async function main(argv) {
       }
     };
 
-    const runtime = await startVenueRuntime({
-      venueId,
-      prefix: flags.prefix,
-      workspace: venueWorkspace,
-      repo: typeof flags.repo === 'string' ? flags.repo : null,
-      branch: typeof flags.branch === 'string' ? flags.branch : null,
-      sdkDir,
-      connector,
-      controlClient,
-      processBoundary,
-      isCustodyValid,
-      onLog: log,
-    });
-
-    const venueService = typeof flags.service === 'string' ? flags.service : 'venue';
-    const venueRole = typeof flags.role === 'string' ? flags.role : 'provider';
-    await connector.registerProvider({
-      service: venueService,
-      role: venueRole,
-      generation: flags.generation ? Number(flags.generation) : Math.floor(Date.now() / 1000),
-      capabilities: ['tools-only', 'ahp/1.0', 'zero-inference'],
-      metadata: { venueId, prefix: flags.prefix },
-      async onStream(gwStream, streamMeta) {
-        if (streamMeta?.metadata?.via !== 'hub-control') {
-          return { ok: false, code: 'forbidden', message: 'Venue provider requires Hub gateway-control/1 mediation' };
-        }
-        let buf = '';
-        let chain = Promise.resolve();
-        gwStream.onData(chunk => {
-          buf += (Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)).toString('utf8');
-          let nl;
-          while ((nl = buf.indexOf('\n')) !== -1) {
-            const line = buf.slice(0, nl).trim();
-            buf = buf.slice(nl + 1);
-            if (!line) continue;
-            chain = chain.then(async () => {
-              let req;
-              try { req = JSON.parse(line); } catch (err) {
-                gwStream.write(Buffer.from(`${JSON.stringify({ ok: false, message: err.message })}\n`, 'utf8'));
-                return;
-              }
-              let reply;
-              try {
-                if (req.op === 'status') reply = await runtime.status();
-                else if (req.op === 'venue.attach') reply = { ok: true, ...(await runtime.attach(req)) };
-                else if (req.op === 'venue.detach') { await runtime.detach(req); reply = { ok: true, detached: true }; }
-                else reply = { ok: false, message: `Unsupported op: ${req.op}` };
-              } catch (err) {
-                reply = { ok: false, message: err.message };
-              }
-              gwStream.write(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8'));
-            }).catch(() => {});
-          }
+    const publishStandaloneRelease = async (resourceKey, proofOfStop) => {
+      try {
+        await controlClient.call('fence.sync', {
+          machineId: effectiveMachineId,
+          custodyEntries: [],
+          releasedKeys: [{ resourceKey, proofOfStop }],
         });
-        return { ok: true };
-      },
-    });
+      } catch (err) {
+        log({ event: 'standalone-venue-fence-release-sync-error', venueId, machineId: effectiveMachineId, error: err?.message || String(err) });
+      }
+    };
 
-    await controlClient.call('venues.upsert', {
-      venueId,
-      machineId: connOpts.machineId,
-      kind: 'static',
-      prefix: flags.prefix,
-      platform: process.platform === 'win32' ? 'windows' : (process.platform === 'darwin' ? 'macos' : 'linux'),
-      workspace: resolve(flags.workspace),
-      tools: runtime.tools,
-      state: 'available',
-      venueModelRequests: 0,
-      metadata: { service: venueService, role: venueRole },
-    });
+    const releaseAndCloseStandalone = async () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      if (fenceSyncTimer) {
+        clearInterval(fenceSyncTimer);
+        fenceSyncTimer = null;
+      }
+      let verifiedStopped = !runtime;
+      if (runtime && typeof runtime.dispose === 'function') {
+        try { await runtime.dispose(); verifiedStopped = true; } catch { verifiedStopped = false; }
+      }
+      try {
+        await processBoundary.terminateAll();
+      } catch {
+        verifiedStopped = false;
+      }
+      if (standaloneCustody && verifiedStopped) {
+        try {
+          const proofOfStop = processBoundary.verifyStopped({
+            containmentToken: standaloneCustody.containmentToken,
+            authorityIncarnation: standaloneCustody.authorityIncarnation,
+            processGroupId: standaloneCustody.processGroupId,
+            method: 'process-tree-exit',
+          });
+          standaloneFence.releaseCustody({
+            resource: standaloneCustody.resourceKey,
+            ownerId: standaloneCustody.ownerId,
+            proofOfStop,
+          });
+          hostLockManager.release(standaloneCustody.resourceKey, standaloneCustody.containmentToken);
+          await publishStandaloneRelease(standaloneCustody.resourceKey, proofOfStop);
+          standaloneCustody = null;
+        } catch (err) {
+          log({ event: 'standalone-venue-custody-release-error', venueId, error: err?.message || String(err) });
+        }
+      }
+      try { standaloneFence.close(); } catch {}
+    };
 
-    log({ event: 'standalone-venue-ready', venueId, machineId: connOpts.machineId, prefix: flags.prefix, tools: runtime.tools });
+    const syncStandaloneWithHub = async () => {
+      const activeEntries = standaloneCustody ? standaloneFence.listCustody({ state: 'active', machineId: effectiveMachineId }) : [];
+      const sentTokens = new Map(activeEntries.map(e => [e.resourceKey, e.containmentToken]));
+      const reply = await controlClient.call('fence.sync', {
+        machineId: effectiveMachineId,
+        custodyEntries: activeEntries,
+        releasedKeys: [],
+      });
+      const authInc = Number(reply?.authorityIncarnation);
+      if (Number.isInteger(authInc) && authInc >= 1) {
+        standaloneFence.syncFromAuthority({
+          authorityIncarnation: authInc,
+          fencedResourceKeys: Array.isArray(reply?.fencedResourceKeys) ? reply.fencedResourceKeys : [],
+          fencedTargets: Array.isArray(reply?.fencedTargets) ? reply.fencedTargets : [],
+          expectedTokensByResource: sentTokens,
+        });
+      }
+      if (standaloneCustody) {
+        if (!isCustodyValid()) {
+          // Hub fenced or superseded this standalone Venue: stop boundary and release custody cleanly.
+          log({ event: 'standalone-venue-fenced-by-hub', venueId, resourceKey: standaloneCustody.resourceKey });
+          await releaseAndCloseStandalone();
+          return;
+        }
+        if (
+          Array.isArray(reply?.acceptedKeys)
+          && reply.acceptedKeys.includes(standaloneCustody.resourceKey)
+          && sentTokens.get(standaloneCustody.resourceKey) === standaloneCustody.containmentToken
+        ) {
+          try {
+            standaloneFence.acquireWriteCustody({
+              resource: standaloneCustody.resourceKey,
+              ownerId: standaloneCustody.ownerId,
+              ownerKind: standaloneCustody.ownerKind,
+              processGroupId: standaloneCustody.processGroupId,
+            });
+          } catch {}
+        }
+      }
+    };
+
+    try {
+      // Sync local fence with Hub incarnation BEFORE acquiring custody so the grant starts at Hub's incarnation.
+      await syncStandaloneWithHub().catch(err => {
+        log({ event: 'standalone-venue-initial-fence-sync-error', venueId, machineId: effectiveMachineId, error: err?.message || String(err) });
+      });
+
+      const custodyRes = standaloneFence.acquireWriteCustody({
+        resource: { kind: 'worktree', machineId: effectiveMachineId, path: venueWorkspace, resolvedPath: venueWorkspace },
+        ownerId: venueId,
+        ownerKind: 'worker',
+        processGroupId: processBoundary.boundaryId,
+      });
+      standaloneCustody = custodyRes.custody;
+      try {
+        hostLockManager.acquire(standaloneCustody.resourceKey, venueId, standaloneCustody.containmentToken);
+      } catch (lockErr) {
+        // Roll back local DB custody immediately if another allocator or standalone Venue holds the host lock!
+        try {
+          const rollbackProof = processBoundary.verifyStopped({
+            containmentToken: standaloneCustody.containmentToken,
+            authorityIncarnation: standaloneCustody.authorityIncarnation,
+            processGroupId: standaloneCustody.processGroupId,
+            method: 'process-tree-exit',
+          });
+          standaloneFence.releaseCustody({
+            resource: standaloneCustody.resourceKey,
+            ownerId: venueId,
+            proofOfStop: rollbackProof,
+          });
+        } catch {}
+        standaloneCustody = null;
+        throw lockErr;
+      }
+
+      runtime = await startVenueRuntime({
+        venueId,
+        prefix: flags.prefix,
+        workspace: venueWorkspace,
+        repo: typeof flags.repo === 'string' ? flags.repo : null,
+        branch: typeof flags.branch === 'string' ? flags.branch : null,
+        sdkDir,
+        connector,
+        controlClient,
+        processBoundary,
+        isCustodyValid,
+        onLog: log,
+      });
+
+      const venueService = typeof flags.service === 'string' ? flags.service : 'venue';
+      const venueRole = typeof flags.role === 'string' ? flags.role : 'provider';
+      await connector.registerProvider({
+        service: venueService,
+        role: venueRole,
+        generation: flags.generation ? Number(flags.generation) : Math.floor(Date.now() / 1000),
+        capabilities: ['tools-only', 'ahp/1.0', 'zero-inference'],
+        metadata: { venueId, prefix: flags.prefix },
+        async onStream(gwStream, streamMeta) {
+          if (streamMeta?.metadata?.via !== 'hub-control') {
+            return { ok: false, code: 'forbidden', message: 'Venue provider requires Hub gateway-control/1 mediation' };
+          }
+          let buf = '';
+          let chain = Promise.resolve();
+          gwStream.onData(chunk => {
+            buf += (Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)).toString('utf8');
+            let nl;
+            while ((nl = buf.indexOf('\n')) !== -1) {
+              const line = buf.slice(0, nl).trim();
+              buf = buf.slice(nl + 1);
+              if (!line) continue;
+              chain = chain.then(async () => {
+                let req;
+                try { req = JSON.parse(line); } catch (err) {
+                  gwStream.write(Buffer.from(`${JSON.stringify({ ok: false, message: err.message })}\n`, 'utf8'));
+                  return;
+                }
+                let reply;
+                try {
+                  if (req.op === 'status') reply = await runtime.status();
+                  else if (req.op === 'venue.attach') reply = { ok: true, ...(await runtime.attach(req)) };
+                  else if (req.op === 'venue.detach') { await runtime.detach(req); reply = { ok: true, detached: true }; }
+                  else reply = { ok: false, message: `Unsupported op: ${req.op}` };
+                } catch (err) {
+                  reply = { ok: false, message: err.message };
+                }
+                gwStream.write(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8'));
+              }).catch(() => {});
+            }
+          });
+          return { ok: true };
+        },
+      });
+
+      await controlClient.call('venues.upsert', {
+        venueId,
+        machineId: effectiveMachineId,
+        kind: 'static',
+        prefix: flags.prefix,
+        platform: process.platform === 'win32' ? 'windows' : (process.platform === 'darwin' ? 'macos' : 'linux'),
+        workspace: venueWorkspace,
+        tools: runtime.tools,
+        state: 'available',
+        venueModelRequests: 0,
+        metadata: { service: venueService, role: venueRole },
+      });
+
+      // Publish active standalone custody to Hub and periodically renew lease / pull Hub fencing updates.
+      await syncStandaloneWithHub().catch(err => {
+        log({ event: 'standalone-venue-fence-sync-error', venueId, machineId: effectiveMachineId, error: err?.message || String(err) });
+      });
+      fenceSyncTimer = setInterval(() => {
+        syncStandaloneWithHub().catch(err => {
+          log({ event: 'standalone-venue-fence-sync-error', venueId, machineId: effectiveMachineId, error: err?.message || String(err) });
+        });
+      }, 15_000);
+      fenceSyncTimer.unref();
+    } catch (startupErr) {
+      await releaseAndCloseStandalone();
+      controlClient.close();
+      await connector.close().catch(() => {});
+      throw startupErr;
+    }
+
+    log({ event: 'standalone-venue-ready', venueId, machineId: effectiveMachineId, prefix: flags.prefix, tools: runtime.tools });
     waitForShutdown(async () => {
-      await runtime.dispose();
+      await releaseAndCloseStandalone();
       controlClient.close();
       await connector.close();
     });

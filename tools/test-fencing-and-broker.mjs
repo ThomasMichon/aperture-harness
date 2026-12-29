@@ -498,22 +498,26 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     //    terminates the entire boundary, and emits verified stop proof only after OS confirms ESRCH!
     const boundary = createVenueProcessBoundary({ venueId: 'venue-proc-test' });
     const sleeper = boundary.spawnContained(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
-    assert.ok(Number.isInteger(sleeper.pid) && sleeper.pid > 0);
-    assert.ok(boundary.getLivePids().includes(sleeper.pid));
-    assert.throws(() => boundary.verifyStopped({
-      containmentToken: 'ct-1',
-      authorityIncarnation: 1,
-      processGroupId: boundary.boundaryId,
-    }), /live PIDs still running/iu);
-    await boundary.terminateAll({ graceMs: 1000 });
-    assert.deepEqual(boundary.getLivePids(), []);
-    const proof = boundary.verifyStopped({
-      containmentToken: 'ct-1',
-      authorityIncarnation: 1,
-      processGroupId: boundary.boundaryId,
-    });
-    assert.equal(proof.verifiedBy, 'os-process-boundary');
-    assert.ok(proof.pids.includes(sleeper.pid));
+    try {
+      assert.ok(Number.isInteger(sleeper.pid) && sleeper.pid > 0);
+      assert.ok(boundary.getLivePids().includes(sleeper.pid));
+      assert.throws(() => boundary.verifyStopped({
+        containmentToken: 'ct-1',
+        authorityIncarnation: 1,
+        processGroupId: boundary.boundaryId,
+      }), /live PIDs still running/iu);
+      await boundary.terminateAll({ graceMs: 1000 });
+      assert.deepEqual(boundary.getLivePids(), []);
+      const proof = boundary.verifyStopped({
+        containmentToken: 'ct-1',
+        authorityIncarnation: 1,
+        processGroupId: boundary.boundaryId,
+      });
+      assert.equal(proof.verifiedBy, 'os-process-boundary');
+      assert.ok(proof.pids.includes(sleeper.pid));
+    } finally {
+      await boundary.terminateAll({ graceMs: 1000 });
+    }
 
     // 3. Shared fence & broker SQLite path MUST be rejected before opening/listening.
     const sharedDb = join(dir, 'shared.sqlite');
@@ -647,6 +651,79 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       const writeBody = await writeRes.json();
       assert.equal(writeBody.intent.status, 'committed');
       assert.equal(executedWrites.length, 1);
+
+      // 7. Partial authority incarnation failure MUST keep write admissions closed (503) until re-aligned!
+      const origBrokerAdvance = hub.writeBroker.advanceIncarnation.bind(hub.writeBroker);
+      let failOnce = true;
+      hub.writeBroker.advanceIncarnation = (next) => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error('simulated broker DB failure');
+        }
+        return origBrokerAdvance(next);
+      };
+      assert.throws(() => hub.advanceAuthorityIncarnation(), /simulated broker DB failure/iu);
+      const blockedWrite = await fetch(`${baseUrl}/api/v1/broker/writes`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer worker-tok', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grantId: grant.grantId,
+          idempotencyKey: 'http-broker-blocked-after-partial-inc',
+          target: { provider: 'github', repo: 'example/svc', ref: 'refs/heads/main', expectedRevision: 'rev-100' },
+          operation: 'git.push',
+          payload: { commit: 'rev-102' },
+        }),
+      });
+      assert.equal(blockedWrite.status, 503, 'Broker admissions must stay closed after partial incarnation failure');
+      // Re-advancing aligns both components and re-opens admissions.
+      const recoveredInc = hub.advanceAuthorityIncarnation();
+      assert.equal(hub.resourceFence.authorityIncarnation, recoveredInc);
+      assert.equal(hub.writeBroker.authorityIncarnation, recoveredInc);
+
+      // 8. Host workspace lock transfer MUST reject mismatched containmentToken so another allocator
+      //    cannot clobber a live workspace lock!
+      const sharedHostDir = join(dir, 'shared-host-locks');
+      const allocA = createWorktreeAllocator({
+        machineId: 'shared-box',
+        worktreesRoot: join(dir, 'wt-a'),
+        resourceFencePath: join(dir, 'fence-a.sqlite'),
+        hostFenceDir: sharedHostDir,
+        sources: [{ sourceId: 's-shared', repo: 'example/shared', kind: 'static-dir', path: ws }],
+        launchVenue: async () => ({
+          tools: ['shared_view'],
+          status: async () => ({ venueModelRequests: 0, tools: ['shared_view'] }),
+          dispose: async () => {},
+        }),
+      });
+      const allocB = createWorktreeAllocator({
+        machineId: 'shared-box',
+        worktreesRoot: join(dir, 'wt-b'),
+        resourceFencePath: join(dir, 'fence-b.sqlite'),
+        hostFenceDir: sharedHostDir,
+        sources: [{ sourceId: 's-shared', repo: 'example/shared', kind: 'static-dir', path: ws }],
+        launchVenue: async () => ({
+          tools: ['shared_view'],
+          status: async () => ({ venueModelRequests: 0, tools: ['shared_view'] }),
+          dispose: async () => {},
+        }),
+      });
+      try {
+        const pa = await allocA.handleAllocatorRpc({ op: 'venue.provision', sourceId: 's-shared' });
+        assert.equal(pa.ok, true);
+        const realWs = realpathSync(ws);
+        const key = normalizeResourceKey({ kind: 'worktree', machineId: 'shared-box', path: realWs });
+        // Allocator B (separate custody DB) MUST fail to clobber Allocator A's host lock via takeover!
+        const badTakeover = await allocB.handleAllocatorRpc({
+          op: 'custody.takeover',
+          resource: key,
+          operatorId: 'rogue-op',
+        });
+        assert.equal(badTakeover.ok, false);
+        assert.match(badTakeover.message, /containmentToken mismatch/iu);
+      } finally {
+        await allocA.disposeAll();
+        await allocB.disposeAll();
+      }
     } finally {
       await remoteAllocator.disposeAll();
       await hub.close();

@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync,
+  closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { homedir, hostname, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -148,6 +148,155 @@ function defaultGitRunner(args, { cwd = null, timeoutMs = 30_000 } = {}) {
   });
 }
 
+export function defaultHostFenceDir() {
+  return join(tmpdir(), 'aperture-host-custody-locks');
+}
+
+function isHostPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+/**
+ * Shared host-wide exclusive workspace lock manager used by BOTH `createWorktreeAllocator()`
+ * and standalone `aperture ahp venue` so separate custody DBs on the same host can never
+ * launch concurrent writers against the same canonical workspace!
+ */
+export function createHostWorkspaceLockManager({
+  hostFenceDir = null,
+  machineId = hostname(),
+} = {}) {
+  const resolvedHostFenceDir = resolve(hostFenceDir || defaultHostFenceDir());
+  const heldHostLocks = new Map(); // resourceKey -> { lockPath, ownerId, containmentToken }
+
+  function hostLockPathFor(resourceKey) {
+    const hash = createHash('sha256').update(resourceKey, 'utf8').digest('hex').slice(0, 32);
+    return join(resolvedHostFenceDir, `${hash}.lock`);
+  }
+
+  function readHostLock(lockPath) {
+    if (!existsSync(lockPath)) return { exists: false, holder: null };
+    try {
+      const parsed = JSON.parse(readFileSync(lockPath, 'utf8'));
+      return { exists: true, holder: parsed && typeof parsed === 'object' ? parsed : null };
+    } catch {
+      return { exists: true, holder: null };
+    }
+  }
+
+  function acquire(resourceKey, ownerId, containmentToken) {
+    mkdirSync(resolvedHostFenceDir, { recursive: true, mode: 0o700 });
+    const lockPath = hostLockPathFor(resourceKey);
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600);
+      try {
+        writeFileSync(fd, JSON.stringify({
+          pid: process.pid,
+          machineId,
+          resourceKey,
+          ownerId,
+          containmentToken,
+          acquiredAt: new Date().toISOString(),
+        }), 'utf8');
+      } finally {
+        closeSync(fd);
+      }
+      heldHostLocks.set(resourceKey, { lockPath, ownerId, containmentToken });
+      return lockPath;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      // Fail closed on ANY pre-existing or unreadable host workspace lockfile: a dead allocator PID
+      // does NOT prove detached Venue descendants stopped, and an empty lock may be mid-publication!
+      const { holder } = readHostLock(lockPath);
+      throw new StateStoreError(
+        'custody-conflict',
+        `Workspace "${resourceKey}" is already exclusively held on this host by PID ${holder?.pid ?? 'unknown'} (owner "${holder?.ownerId ?? 'unsettled'}")`,
+      );
+    }
+  }
+
+  function assertTransferAllowed(resourceKey, oldToken, { managedLocally = false } = {}) {
+    const lockPath = hostLockPathFor(resourceKey);
+    const { exists, holder } = readHostLock(lockPath);
+    if (!exists) return { exists: false, lockPath, holder: null };
+    if (!holder || typeof holder.containmentToken !== 'string' || !holder.containmentToken) {
+      throw new StateStoreError(
+        'custody-conflict',
+        `Cannot transfer host workspace lock for "${resourceKey}": existing lockfile is unreadable or unsettled`,
+      );
+    }
+    if (!oldToken || holder.containmentToken !== oldToken) {
+      throw new StateStoreError(
+        'custody-conflict',
+        `Cannot transfer host workspace lock for "${resourceKey}": containmentToken mismatch with active host lock holder "${holder.ownerId ?? 'unknown'}" (PID ${holder.pid ?? 'unknown'})`,
+      );
+    }
+    // If another OS process wrote this host lock, require verified shutdown of that holder PID
+    // (or local custody ownership in this process) before transferring!
+    if (!managedLocally && holder.pid !== process.pid && isHostPidAlive(holder.pid)) {
+      throw new StateStoreError(
+        'custody-conflict',
+        `Cannot transfer host workspace lock for "${resourceKey}": lock holder PID ${holder.pid} is still running`,
+      );
+    }
+    return { exists: true, lockPath, holder };
+  }
+
+  function transfer(resourceKey, oldToken, newOwnerId, newToken, { managedLocally = false } = {}) {
+    mkdirSync(resolvedHostFenceDir, { recursive: true, mode: 0o700 });
+    const { exists, lockPath } = assertTransferAllowed(resourceKey, oldToken, { managedLocally });
+    const payload = JSON.stringify({
+      pid: process.pid,
+      machineId,
+      resourceKey,
+      ownerId: newOwnerId,
+      containmentToken: newToken,
+      transferredFrom: oldToken || null,
+      acquiredAt: new Date().toISOString(),
+    });
+    if (!exists) {
+      // No pre-existing lock: acquire exclusively via `wx` so a racing writer cannot be silently overwritten.
+      const fd = openSync(lockPath, 'wx', 0o600);
+      try { writeFileSync(fd, payload, 'utf8'); } finally { closeSync(fd); }
+    } else {
+      // Atomic replacement via sibling temp file + rename so readers never observe a truncated lockfile.
+      const tmpPath = `${lockPath}.tmp.${process.pid}.${Date.now()}`;
+      const fd = openSync(tmpPath, 'wx', 0o600);
+      try { writeFileSync(fd, payload, 'utf8'); } finally { closeSync(fd); }
+      renameSync(tmpPath, lockPath);
+    }
+    heldHostLocks.set(resourceKey, { lockPath, ownerId: newOwnerId, containmentToken: newToken });
+    return lockPath;
+  }
+
+  function release(resourceKey, containmentToken = null) {
+    const held = heldHostLocks.get(resourceKey);
+    if (!held) return;
+    if (containmentToken && held.containmentToken !== containmentToken) return;
+    heldHostLocks.delete(resourceKey);
+    try {
+      const { exists, holder } = readHostLock(held.lockPath);
+      if (exists && (!holder || holder.containmentToken === held.containmentToken)) {
+        rmSync(held.lockPath, { force: true });
+      }
+    } catch {}
+  }
+
+  return {
+    dir: resolvedHostFenceDir,
+    hostLockPathFor,
+    acquire,
+    assertTransferAllowed,
+    transfer,
+    release,
+  };
+}
+
 /**
  * Pure-Node dynamic Git worktree allocator and managed Venue registry.
  * - Creates durable Git worktrees under a confined `worktreesRoot` using async argv-only `git`
@@ -183,67 +332,18 @@ export function createWorktreeAllocator({
   const ownsResourceFence = !resourceFence;
   const activeFence = resourceFence || openResourceFence(resourceFencePath || ':memory:');
   const pendingHubReleases = [];
-  const resolvedHostFenceDir = resolve(hostFenceDir || join(tmpdir(), 'aperture-host-custody-locks'));
-  const heldHostLocks = new Map(); // resourceKey -> { lockPath, ownerId, containmentToken }
-
-  function hostLockPathFor(resourceKey) {
-    const hash = createHash('sha256').update(resourceKey, 'utf8').digest('hex').slice(0, 32);
-    return join(resolvedHostFenceDir, `${hash}.lock`);
-  }
+  const hostLockManager = createHostWorkspaceLockManager({ hostFenceDir, machineId });
 
   function acquireHostWorkspaceLock(resourceKey, ownerId, containmentToken) {
-    mkdirSync(resolvedHostFenceDir, { recursive: true, mode: 0o700 });
-    const lockPath = hostLockPathFor(resourceKey);
-    try {
-      const fd = openSync(lockPath, 'wx', 0o600);
-      try {
-        writeFileSync(fd, JSON.stringify({
-          pid: process.pid,
-          machineId,
-          resourceKey,
-          ownerId,
-          containmentToken,
-          acquiredAt: new Date().toISOString(),
-        }), 'utf8');
-      } finally {
-        closeSync(fd);
-      }
-      heldHostLocks.set(resourceKey, { lockPath, ownerId, containmentToken });
-      return lockPath;
-    } catch (err) {
-      if (err?.code !== 'EEXIST') throw err;
-      // Fail closed on ANY pre-existing or unreadable host workspace lockfile: a dead allocator PID
-      // does NOT prove detached Venue descendants stopped, and an empty lock may be mid-publication!
-      let holder = null;
-      try { holder = JSON.parse(readFileSync(lockPath, 'utf8')); } catch {}
-      throw new StateStoreError(
-        'custody-conflict',
-        `Workspace "${resourceKey}" is already exclusively held on this host by allocator PID ${holder?.pid ?? 'unknown'} (owner "${holder?.ownerId ?? 'unsettled'}")`,
-      );
-    }
+    return hostLockManager.acquire(resourceKey, ownerId, containmentToken);
   }
 
-  function transferHostWorkspaceLock(resourceKey, oldToken, newOwnerId, newToken) {
-    const lockPath = hostLockPathFor(resourceKey);
-    mkdirSync(resolvedHostFenceDir, { recursive: true, mode: 0o700 });
-    writeFileSync(lockPath, JSON.stringify({
-      pid: process.pid,
-      machineId,
-      resourceKey,
-      ownerId: newOwnerId,
-      containmentToken: newToken,
-      transferredFrom: oldToken || null,
-      acquiredAt: new Date().toISOString(),
-    }), { encoding: 'utf8', mode: 0o600 });
-    heldHostLocks.set(resourceKey, { lockPath, ownerId: newOwnerId, containmentToken: newToken });
+  function transferHostWorkspaceLock(resourceKey, oldToken, newOwnerId, newToken, opts = {}) {
+    return hostLockManager.transfer(resourceKey, oldToken, newOwnerId, newToken, opts);
   }
 
   function releaseHostWorkspaceLock(resourceKey, containmentToken = null) {
-    const held = heldHostLocks.get(resourceKey);
-    if (!held) return;
-    if (containmentToken && held.containmentToken !== containmentToken) return;
-    heldHostLocks.delete(resourceKey);
-    try { rmSync(held.lockPath, { force: true }); } catch {}
+    return hostLockManager.release(resourceKey, containmentToken);
   }
 
   function acquireWorkspaceCustody(venueId, workspacePath, processBoundary) {
@@ -722,6 +822,19 @@ export function createWorktreeAllocator({
       if (req.op === 'custody.takeover') {
         const entry = req.venueId ? managedVenues.get(req.venueId) : null;
         let settledProof = req.settledProof;
+        const targetResource = entry?.custody?.resourceKey || req.resource;
+        const existingCur = activeFence.getCustody(targetResource);
+        const expectedOldToken = entry?.custody?.containmentToken
+          || existingCur?.containmentToken
+          || settledProof?.containmentToken
+          || null;
+        // Verify host-wide workspace lock ownership/token and holder shutdown BEFORE mutating DB custody
+        // so an allocator with a separate custody DB can NEVER clobber another live allocator's host lock!
+        const canonicalTargetKey = existingCur?.resourceKey
+          || (typeof targetResource === 'string' ? targetResource : null);
+        if (canonicalTargetKey) {
+          hostLockManager.assertTransferAllowed(canonicalTargetKey, expectedOldToken, { managedLocally: Boolean(entry) });
+        }
         if (entry) {
           if (typeof entry.runtime?.dispose === 'function') await entry.runtime.dispose();
           await entry.processBoundary.terminateAll();
@@ -733,7 +846,6 @@ export function createWorktreeAllocator({
           });
           managedVenues.delete(entry.venueId);
         }
-        const targetResource = entry?.custody?.resourceKey || req.resource;
         const res = activeFence.operatorTakeover({
           resource: targetResource,
           operatorId: req.operatorId,
@@ -741,13 +853,13 @@ export function createWorktreeAllocator({
           ...(req.ttlMs !== undefined ? { ttlMs: req.ttlMs } : {}),
         });
         if (res?.custody) {
-          // Transfer host-wide lockfile to the operator's new custody token so no other allocator
-          // on this host can launch an automated writer while the operator holds custody!
+          // Transfer host-wide lockfile to the operator's new custody token only after ownership/token checks pass.
           transferHostWorkspaceLock(
             res.custody.resourceKey,
-            entry?.custody?.containmentToken || null,
+            expectedOldToken,
             res.custody.ownerId,
             res.custody.containmentToken,
+            { managedLocally: Boolean(entry) },
           );
         }
         if (entry?.custody && settledProof) {
