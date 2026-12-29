@@ -31,6 +31,7 @@ function parseCsv(raw) {
  */
 export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
   const [sub] = subArgs;
+  const agendaStorePath = flags['agenda-store-path'] ?? process.env.APERTURE_AGENDA_STORE_PATH;
   if (!sub) {
     throw new Error(
       'Usage: gateway state <summary|machines|sessions|session-upsert|tasks|task-create|task-claim|task-renew|task-release|task-complete|task-fail|task-cancel|handoffs|handoff-create|handoff-claim|handoff-consume|handoff-cancel|assets|asset-upsert|asset-reconcile|asset-lease|asset-renew|asset-release|backup|restore>',
@@ -39,7 +40,7 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
   if (sub === 'restore') {
     if (!flags['state-file'] || !flags['backup-file']) throw new Error('State restore requires --state-file and --backup-file');
     const output = restoreGatewayStateBackup({
-      statePath: flags['state-file'], backupPath: flags['backup-file'], agendaStorePath: flags['agenda-store-path'],
+      statePath: flags['state-file'], backupPath: flags['backup-file'], agendaStorePath: agendaStorePath ? resolve(agendaStorePath) : undefined,
     });
     console.log(JSON.stringify(output, null, 2));
     return;
@@ -83,7 +84,7 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
 
       case 'backup':
         output = localStore
-          ? localStore.createBackup(flags.reason || 'cli', { agendaStorePath: flags['agenda-store-path'] ? resolve(flags['agenda-store-path']) : undefined })
+          ? localStore.createBackup(flags.reason || 'cli', { agendaStorePath: agendaStorePath ? resolve(agendaStorePath) : undefined })
           : await client.createBackup(flags.reason || 'cli');
         break;
 

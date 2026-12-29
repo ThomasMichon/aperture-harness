@@ -13,7 +13,7 @@ import { GatewayStateClientError, createGatewayStateClient } from '../modules/ga
 import { GATEWAY_STATE_SERVICE, dispatchStateRpc } from '../modules/gateway/state-service.mjs';
 import {
   GATEWAY_STATE_SCHEMA_VERSION, StateStoreError, canonicalAssetPathKey,
-  createGatewayStateStore, deriveAssetId,
+  createGatewayStateStore, deriveAssetId, restoreGatewayStateBackup,
 } from '../modules/gateway/state-store.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -45,7 +45,7 @@ describe('gateway central state store: schema contracts, backups, and domain inv
     rmSync(workDir, { recursive: true, force: true });
   });
 
-  test('N-1 legacy fixture migrates atomically with automatic pre-migration backup', () => {
+  test('[os-boundary] N-1 legacy fixture restores and migrates with an automatic pre-migration backup', () => {
     const statePath = join(workDir, 'legacy-state.json');
     const backupDir = join(workDir, 'legacy-backups');
     copyFileSync(join(FIXTURES_DIR, 'n-minus-1-legacy-gateway-state.json'), statePath);
@@ -69,6 +69,18 @@ describe('gateway central state store: schema contracts, backups, and domain inv
     const persisted = JSON.parse(readFileSync(statePath, 'utf8'));
     assert.equal(persisted.schemaVersion, 1);
     store.close();
+
+    const restoredPath = join(workDir, 'restored-legacy.json');
+    const restored = restoreGatewayStateBackup({ backupPath: store.lastMigration.backupPath, statePath: restoredPath });
+    assert.equal(restored.schemaVersion, 0);
+    assert.equal(JSON.parse(readFileSync(restoredPath, 'utf8')).schemaVersion, undefined);
+    const migrated = createGatewayStateStore({ statePath: restoredPath });
+    try {
+      assert.equal(migrated.lastMigration.fromVersion, 0);
+      assert.equal(migrated.getMachine('workstation-a').status, 'online');
+    } finally {
+      migrated.close();
+    }
   });
 
   test('N+1 future fixture tolerates and preserves unknown fields at root and across all 5 collections on RMW', () => {

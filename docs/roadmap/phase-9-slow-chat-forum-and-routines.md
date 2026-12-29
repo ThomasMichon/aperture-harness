@@ -53,6 +53,13 @@ is treated as non-LLM work.
 Only `outcome: "confirmed"` can refund unused spend. Other outcomes retain at
 least the reservation, including any known spend above it.
 
+An authenticated administrator or monitoring client can report provider
+outages with `agenda.provider.reportHealth` and quota pressure with
+`agenda.quota.setPressure`. After the provider cooldown, call
+`agenda.provider.claimProbe` to reserve a single recovery probe. Run the probe
+outside the Hub and report the result with its `probeId` before it expires.
+The circuit stays open until an observer confirms recovery.
+
 ### 9.3 — Stateless `decision.ask` Router, Sharded Moderators & Knowledge Distillation
 - Deploy the stateless Copilot SDK **`decision.ask` Router** on an AHP Host container (invoked strictly for natural-language ambiguity; zero deterministic state or budget decisions routed through LLM).
 - Deploy sharded/rolling domain **Moderators** as Agenda proposers (with Gateway remaining sole transactional commit and dispatch authority) plus scheduled anti-graveyard sweeps (`Discuss` auto-archive after knowledge check, batched `Plan` Sweep Steering Cards, stalled `Autopilot` surfacing).

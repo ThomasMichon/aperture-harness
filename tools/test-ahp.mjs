@@ -34,6 +34,10 @@ test('Host only prunes tombstones confirmed closed by Gateway', async t => {
   await lifecycle.pruneClosedTombstones();
   assert.equal(await lifecycle.rehydrate('retired', stillActive), null);
   assert.equal(checked, 1, 'the pruned entry is checked against current Gateway state');
+  assert.equal((await lifecycle.resume('retired', { recoverPendingClose: true })).code, 'conflict');
+  sessionCache.set('retired', { sessionUri: 'stale-cache' });
+  assert.equal((await lifecycle.resume('retired')).code, 'conflict');
+  assert.equal((await lifecycle.resume('missing')).code, 'not-found');
   assert.equal(await lifecycle.rehydrate('paused', () => true), null);
   assert.deepEqual(restored, []);
 });

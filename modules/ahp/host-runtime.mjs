@@ -928,6 +928,11 @@ export function createHostSessionLifecycle({ sessionCache, resumeSession, getSes
 
   function resume(sessionId, { recoverPendingClose = false } = {}) {
     return withSessionLifecycleLock(sessionId, async () => {
+      if (getSessionStatus) {
+        const status = await getSessionStatus(sessionId);
+        if (status === 'closed') return { ok: false, code: 'conflict', message: 'Session is closed' };
+        if (!status) return { ok: false, code: 'not-found', message: 'Gateway has no record for this session' };
+      }
       if (awaitingClosure.has(sessionId) && !recoverPendingClose) {
         return { ok: false, code: 'conflict', message: 'Session is closing' };
       }

@@ -621,6 +621,36 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'agenda.provider.reportHealth',
+    mcpName: 'agenda_report_provider_health',
+    mutating: true,
+    description: 'Report an observed model-provider failure or recovery. Include the probe ID when reporting a claimed recovery probe.',
+    inputSchema: {
+      type: 'object', required: ['healthy'],
+      properties: { providerId: { type: 'string' }, healthy: { type: 'boolean' }, probeId: { type: 'string' }, probeCooldownMs: { type: 'integer' } },
+    },
+  },
+  {
+    op: 'agenda.provider.claimProbe',
+    mcpName: 'agenda_claim_provider_probe',
+    mutating: true,
+    description: 'Claim one bounded recovery probe for an open model-provider circuit without dispatching model work.',
+    inputSchema: {
+      type: 'object',
+      properties: { providerId: { type: 'string' }, probeCooldownMs: { type: 'integer' } },
+    },
+  },
+  {
+    op: 'agenda.quota.setPressure',
+    mcpName: 'agenda_set_quota_pressure',
+    mutating: true,
+    description: 'Report the current provider quota pressure so Agenda can shed lower-priority work.',
+    inputSchema: {
+      type: 'object', required: ['level'],
+      properties: { level: { type: 'string', enum: ['normal', 'elevated', 'critical'] } },
+    },
+  },
+  {
     op: 'agenda.budget.setCap',
     mcpName: 'agenda_set_budget_cap',
     mutating: true,
@@ -2223,7 +2253,6 @@ export function createControlPlane({
             // Detach all live Venues with confirmed runtime cleanup before releasing leases.
             const activeAtts = store.listAttachments({ sessionId: sid }).filter(a => a.status === 'attached' || a.status === 'pending');
             const detachedVenueIds = [];
-            const detachedVenueSpecs = [];
             for (const att of activeAtts) {
               await withVenueLock(att.venueId, async () => {
                 assertAgendaWriter?.();
@@ -2262,9 +2291,17 @@ export function createControlPlane({
                     );
                   }
                 }
+                const latest = store.getSession(sid);
+                const prior = Array.isArray(latest.metadata?.suspendedVenues) ? latest.metadata.suspendedVenues
+                  : Array.isArray(latest.metadata?.suspendedVenueIds)
+                    ? latest.metadata.suspendedVenueIds.map(venueId => ({ venueId, prefix: null })) : [];
+                const saved = new Map(prior.filter(spec => typeof spec?.venueId === 'string').map(spec => [spec.venueId, spec]));
+                saved.set(liveAtt.venueId, { venueId: liveAtt.venueId, prefix: liveAtt.prefix });
+                store.updateSessionStatus(sid, { status: latest.status, metadata: {
+                  suspendedVenues: [...saved.values()], suspendedVenueIds: [...saved.keys()],
+                } });
                 store.detachVenue({ attachmentId: liveAtt.attachmentId, reason: 'session-closed' });
                 detachedVenueIds.push(liveAtt.venueId);
-                detachedVenueSpecs.push({ venueId: liveAtt.venueId, prefix: liveAtt.prefix });
               });
             }
 
@@ -2325,11 +2362,8 @@ export function createControlPlane({
               openClaimsAfterDrain = checkBlockingClaims();
             } catch (error) {
               if (error.code !== 'requires-settlement' || !hostClosed) throw error;
-              const latest = store.getSession(sid);
-              const prior = Array.isArray(latest.metadata?.suspendedVenues) ? latest.metadata.suspendedVenues : [];
-              const saved = [...new Map([...prior, ...detachedVenueSpecs].map(spec => [spec.venueId, spec])).values()];
               store.updateSessionStatus(sid, { status: 'suspended', metadata: {
-                ...latest.metadata, retirementNeedsSettlement: true, suspendedVenues: saved, suspendedVenueIds: saved.map(spec => spec.venueId),
+                retirementNeedsSettlement: true,
               } });
               throw error;
             }
@@ -3607,6 +3641,16 @@ export function createControlPlane({
           if (!admin) throw new StateStoreError('forbidden', 'agenda.budget.setCap requires operator/admin authority');
           const sched = requireAgendaScheduler(store, true);
           result = sched.setBudgetCap(params);
+          break;
+        }
+        case 'agenda.provider.reportHealth':
+        case 'agenda.provider.claimProbe':
+        case 'agenda.quota.setPressure': {
+          if (!admin) throw new StateStoreError('forbidden', `${op} requires operator/admin authority`);
+          const sched = requireAgendaScheduler(store, true);
+          if (op === 'agenda.provider.reportHealth') result = sched.reportProviderHealth(params);
+          else if (op === 'agenda.provider.claimProbe') result = sched.claimProviderProbe(params);
+          else result = sched.setQuotaPressure(params.level);
           break;
         }
         case 'connections.validate': {

@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { createHostSessionLifecycle } from '../modules/ahp/host-runtime.mjs';
 import { AGENDA_SCHEMA_VERSION, openAgendaScheduler } from '../modules/gateway/agenda-scheduler.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
@@ -407,6 +411,56 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(sched.dispatchNext(asWorker('second')).dispatched.item.itemId, 'legacy-zero');
   });
 
+  test('[os-boundary] Running Hub accepts authenticated provider and quota observations and bounds recovery probes', async t => {
+    const store = createGatewayStateStore();
+    let now = 10_000;
+    const sched = openAgendaScheduler(':memory:', { nowMs: () => now });
+    const hub = createGatewayHub({
+      stateStore: store, agendaScheduler: sched, verifyAuth: createStaticTokenVerifier({
+        'health-admin': { principal: 'operator', roles: ['admin'] },
+        'health-observer': { principal: 'observer', roles: ['user'] },
+      }),
+    });
+    t.after(async () => { await hub.close(); sched.close(); store.close(); });
+    const address = await hub.listen(0, '127.0.0.1');
+    const call = async (op, params, token = 'health-admin') => {
+      const reply = await fetch(`http://127.0.0.1:${address.port}/api/v1/rpc`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ op, params }),
+      });
+      return reply.json();
+    };
+    const health = 'agenda.provider.reportHealth';
+    const claim = 'agenda.provider.claimProbe';
+    const quota = 'agenda.quota.setPressure';
+    store.upsertSession({ sessionId: 'worker', machineId: 'host', owner: 'operator' });
+    assert.equal((await call(health, { healthy: false }, 'health-observer')).code, 'forbidden');
+    assert.equal((await call(health, { healthy: 'false' })).code, 'invalid-input');
+    assert.equal((await call(health, { healthy: false, probeCooldownMs: 1000 })).result.state, 'open');
+    admit(sched, 'model');
+    admit(sched, 'background', { workClass: 'background', estimatedCostUsd: 0 });
+    await call(quota, { level: 'critical' });
+    const next = () => call('agenda.dispatchNext', { availableWorkerIds: ['worker'] });
+    const blocked = await next();
+    assert.ok(blocked.result.skipped.some(item => item.reason === 'shed-under-quota-pressure:critical'));
+    assert.equal((await call(claim, {})).result.claimed, false);
+    now += 1000;
+    const { probeId } = (await call(claim, { probeCooldownMs: 1000 })).result;
+    assert.ok(probeId);
+    assert.equal((await call(claim, {})).result.claimed, false);
+    await call(quota, { level: 'normal' });
+    const eligible = await next();
+    assert.equal(eligible.result.dispatched.item.itemId, 'background');
+    assert.equal(eligible.result.skipped[0].reason, 'provider-circuit-open:default');
+    assert.equal((await call(health, { healthy: false, probeId })).result.state, 'open');
+    assert.equal((await call(health, { healthy: true, probeId })).code, 'stale-provider-probe');
+    now += 30_000;
+    const retry = (await call(claim, {})).result;
+    assert.equal((await call(health, { healthy: true, probeId: retry.probeId })).result.state, 'closed');
+    store.upsertSession({ sessionId: 'new-worker', machineId: 'host', owner: 'operator' });
+    assert.equal((await call('agenda.dispatchNext', { availableWorkerIds: ['new-worker'] })).result.dispatched.item.itemId, 'model');
+  });
+
   test('Agenda cannot verify undispatched prerequisites or accept a completion from an unauthorized caller', async t => {
     const store = createGatewayStateStore();
     const sched = openAgendaScheduler(':memory:');
@@ -761,9 +815,10 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
       store.upsertSession({ sessionId, machineId: 'host', owner: actor.principal, metadata: { hostId: 'host' } });
     }
     store.upsertVenue({ venueId: 'venue', machineId: 'host', kind: 'dynamic', prefix: 'agenda_venue', owner: actor.principal });
-    store.attachVenue({ sessionId: 'used', hostId: 'host', venueId: 'venue', owner: actor.principal, runtimeConfirmed: true });
+    store.attachVenue({ sessionId: 'used', hostId: 'host', venueId: 'venue', prefix: 'recovery_prefix', owner: actor.principal, runtimeConfirmed: true });
     const operations = [];
     let confirmed = false;
+    let dirtyDuringDetach = true;
     let dirtyDuringClose = false;
     const updateClaim = dirtyState => store.upsertClaim({
       sessionId: 'used', resourceId: 'worktree', venueId: 'venue', machineId: 'host', owner: actor.principal, dirtyState,
@@ -773,7 +828,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
       stateStore: store, getAgendaScheduler: () => sched,
       ...agendaProviders(req => {
         operations.push(req.op);
-        if (req.op === 'venue.detach') updateClaim('dirty');
+        if (req.op === 'venue.detach' && dirtyDuringDetach) updateClaim('dirty');
         if (req.op === 'session.close' && dirtyDuringClose) updateClaim('dirty');
         if (req.op === 'session.resume') {
           assert.equal(req.recoverPendingClose, true);
@@ -802,8 +857,11 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal((await call('agenda.complete', evidence)).code, 'requires-settlement');
     assert.equal(sched.getItem('done').status, 'running');
     assert.equal(store.getSession('used').status, 'suspended');
-    assert.equal((await call('sessions.resume', { sessionId: 'used' })).result.session.status, 'active');
+    const recovery = (await call('sessions.resume', { sessionId: 'used' })).result;
+    assert.equal(recovery.session.status, 'active');
+    assert.deepEqual(recovery.attachments.map(att => [att.venueId, att.prefix, att.status]), [['venue', 'recovery_prefix', 'attached']]);
     dirtyDuringClose = false;
+    dirtyDuringDetach = false;
     updateClaim('clean');
     assert.equal((await call('agenda.complete', evidence)).result.item.status, 'verified');
     assert.equal(store.getSession('used').status, 'closed');
@@ -1104,6 +1162,62 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
       assert.ok(current.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_wake_accepted_item'").get());
     } finally {
       current.close();
+    }
+  });
+
+  test('[os-boundary] CLI serve reads Agenda restored at a custom path', { timeout: 12_000 }, async t => {
+    const root = scratch(t);
+    const sourcePath = join(root, 'source.json');
+    const sourceStore = createGatewayStateStore({ statePath: sourcePath });
+    const sourceAgenda = openAgendaScheduler(`${sourcePath}.agenda.sqlite`);
+    let backup;
+    try {
+      admit(sourceAgenda, 'restored');
+      backup = sourceStore.createBackup();
+    } finally {
+      sourceAgenda.close();
+      sourceStore.close();
+    }
+    const cli = fileURLToPath(new URL('../modules/gateway/cli.mjs', import.meta.url));
+    const restoredPath = join(root, 'fresh.json');
+    const customAgenda = join(root, 'restored.sqlite');
+    restoreGatewayStateBackup({ backupPath: backup.backupPath, statePath: restoredPath, agendaStorePath: customAgenda });
+    const config = join(root, 'config.json');
+    writeFileSync(config, JSON.stringify({
+      host: '127.0.0.1', port: 0, state: restoredPath,
+      auth: { scheme: 'static-tokens', tokens: { 'fixture-token': { principal: 'operator', roles: ['admin'] } } },
+    }));
+    const child = spawn(process.execPath, [cli, 'serve', '--config', config, '--agenda-store-path', customAgenda], {
+      windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal: t.signal,
+      env: { ...process.env, APERTURE_AGENDA_STORE_PATH: join(root, 'ignored.sqlite') },
+    });
+    const exited = once(child, 'exit');
+    const lines = createInterface({ input: child.stdout });
+    let errors = '';
+    child.stderr.on('data', data => { errors += data; });
+    try {
+      const address = await Promise.race([
+        (async () => {
+          for await (const line of lines) {
+            try {
+              const entry = JSON.parse(line);
+              if (entry.event === 'gateway-hub-listening') return entry;
+            } catch {}
+          }
+          throw new Error('Gateway CLI closed before listening');
+        })(),
+        exited.then(([code]) => { throw new Error(`Gateway CLI exited (${code}): ${errors}`); }),
+      ]);
+      const response = await fetch(`http://127.0.0.1:${address.port}/api/v1/rpc`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer fixture-token' },
+        body: JSON.stringify({ op: 'agenda.list' }),
+      });
+      assert.equal((await response.json()).result[0].itemId, 'restored');
+      assert.equal(existsSync(`${restoredPath}.agenda.sqlite`), false);
+    } finally {
+      lines.close();
+      child.kill();
+      await exited;
     }
   });
 

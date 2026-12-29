@@ -23,8 +23,9 @@ export function restoreGatewayStateBackup({ backupPath, statePath, agendaStorePa
   const target = resolve(statePath);
   const agendaTarget = resolve(agendaStorePath);
   const doc = JSON.parse(readFileSync(source, 'utf8').replace(/^\uFEFF/u, ''));
-  if (!isPlainObject(doc) || !Number.isInteger(doc.schemaVersion) || doc.schemaVersion < 1
-    || doc.schemaVersion > GATEWAY_STATE_SCHEMA_VERSION) {
+  const schemaVersion = doc?.schemaVersion ?? 0;
+  if (!isPlainObject(doc) || !Number.isInteger(schemaVersion)
+    || (doc.schemaVersion != null && schemaVersion < 1) || schemaVersion > GATEWAY_STATE_SCHEMA_VERSION) {
     throw new StateStoreError('invalid-input', 'Backup does not contain a supported Gateway state snapshot');
   }
   const owner = randomUUID();
@@ -47,7 +48,7 @@ export function restoreGatewayStateBackup({ backupPath, statePath, agendaStorePa
       if (hasAgenda) rmSync(agendaTarget, { force: true });
       throw error;
     }
-    return { statePath: target, ...(hasAgenda && { agendaStorePath: agendaTarget }), schemaVersion: doc.schemaVersion };
+    return { statePath: target, ...(hasAgenda && { agendaStorePath: agendaTarget }), schemaVersion };
   } finally {
     releaseExclusiveStoreLock(target, lockPath, owner);
   }

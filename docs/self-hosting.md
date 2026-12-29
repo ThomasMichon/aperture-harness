@@ -53,7 +53,10 @@ renaming them. To restore to a fresh state directory before starting the Hub,
 run `aperture gateway state restore --backup-file <backupPath> --state-file
 <new-state-path>`. The command refuses to overwrite either destination.
 For a custom SQLite path, set `--agenda-store-path` when restoring or making
-an offline backup with `--state-file`.
+an offline backup with `--state-file`. Start the Hub with `gateway serve
+--agenda-store-path <same-path>` or set `APERTURE_AGENDA_STORE_PATH` for both
+restore and startup. The serve flag takes precedence over the environment and
+the `agendaStorePath` setting in the Hub config.
 
 ```bash
 # Create host directories owned by the non-root user running rootless Podman

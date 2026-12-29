@@ -167,6 +167,7 @@ function initializeDatabase(db, dbPath, nowMs, fleetBudgetUsd, fleetSoftBudgetUs
       consecutive_failures INTEGER NOT NULL DEFAULT 0,
       opened_at TEXT,
       next_probe_at TEXT,
+      probe_id TEXT,
       updated_at TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS wake_dedup (
@@ -186,6 +187,9 @@ function initializeDatabase(db, dbPath, nowMs, fleetBudgetUsd, fleetSoftBudgetUs
 
   if (!db.prepare("PRAGMA table_info('wake_dedup')").all().some(column => column.name === 'accepted')) {
     db.exec('ALTER TABLE wake_dedup ADD COLUMN accepted INTEGER NOT NULL DEFAULT 1');
+  }
+  if (!db.prepare("PRAGMA table_info('provider_circuits')").all().some(column => column.name === 'probe_id')) {
+    db.exec('ALTER TABLE provider_circuits ADD COLUMN probe_id TEXT');
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_wake_accepted_item ON wake_dedup(item_id) WHERE accepted = 1');
 
@@ -244,7 +248,6 @@ export function openAgendaScheduler(dbPath, {
     }
   });
 
-  let quotaPressureLevel = 'normal'; // 'normal' | 'elevated' | 'critical'
   const currentIso = () => new Date(nowMs()).toISOString();
   // Hub is the sole execution writer. Keep in-flight Host calls outside SQLite transactions.
   const transitions = new Map();
@@ -433,22 +436,34 @@ export function openAgendaScheduler(dbPath, {
 
   // --- Provider Outage Circuit Breakers & Quota Pressure ---
 
-  function reportProviderHealth({ providerId = 'default', healthy, probeCooldownMs = 30_000 }) {
+  function providerCooldown(ms) {
+    if (!Number.isInteger(ms) || ms < 1000 || ms > 300_000) {
+      throw makeError('invalid-input', 'probeCooldownMs must be an integer from 1000 to 300000');
+    }
+    return ms;
+  }
+
+  function reportProviderHealth({ providerId = 'default', healthy, probeCooldownMs = 30_000, probeId }) {
     const pid = assertSafeId(providerId, 'providerId');
+    if (typeof healthy !== 'boolean') throw makeError('invalid-input', 'healthy must be a boolean');
+    const cooldown = providerCooldown(probeCooldownMs);
     const now = nowMs();
     const nowIso = new Date(now).toISOString();
     const existing = db.prepare('SELECT * FROM provider_circuits WHERE provider_id = ?').get(pid);
+    if (probeId !== undefined && (assertSafeId(probeId, 'probeId') !== existing?.probe_id || Date.parse(existing.next_probe_at) <= now)) {
+      throw makeError('stale-provider-probe', 'Provider probe is no longer current');
+    }
     if (healthy) {
       db.prepare(`
         INSERT INTO provider_circuits (provider_id, state, consecutive_failures, opened_at, next_probe_at, updated_at)
         VALUES (?, 'closed', 0, NULL, NULL, ?)
         ON CONFLICT(provider_id) DO UPDATE SET
-          state = 'closed', consecutive_failures = 0, opened_at = NULL, next_probe_at = NULL, updated_at = excluded.updated_at
+          state = 'closed', consecutive_failures = 0, opened_at = NULL, next_probe_at = NULL, probe_id = NULL, updated_at = excluded.updated_at
       `).run(pid, nowIso);
       return { providerId: pid, state: 'closed', consecutiveFailures: 0 };
     }
     const nextFails = Number(existing?.consecutive_failures || 0) + 1;
-    const nextProbe = new Date(now + Math.max(1000, Number(probeCooldownMs || 30_000))).toISOString();
+    const nextProbe = new Date(now + cooldown).toISOString();
     db.prepare(`
       INSERT INTO provider_circuits (provider_id, state, consecutive_failures, opened_at, next_probe_at, updated_at)
       VALUES (?, 'open', ?, ?, ?, ?)
@@ -457,9 +472,25 @@ export function openAgendaScheduler(dbPath, {
         consecutive_failures = excluded.consecutive_failures,
         opened_at = COALESCE(provider_circuits.opened_at, excluded.opened_at),
         next_probe_at = excluded.next_probe_at,
+        probe_id = NULL,
         updated_at = excluded.updated_at
     `).run(pid, nextFails, nowIso, nextProbe, nowIso);
     return { providerId: pid, state: 'open', consecutiveFailures: nextFails, nextProbeAt: nextProbe };
+  }
+
+  function claimProviderProbe({ providerId = 'default', probeCooldownMs = 30_000 } = {}) {
+    const pid = assertSafeId(providerId, 'providerId');
+    const cooldown = providerCooldown(probeCooldownMs);
+    const circuit = db.prepare('SELECT state, next_probe_at FROM provider_circuits WHERE provider_id = ?').get(pid);
+    const now = nowMs();
+    if (circuit?.state !== 'open' || Date.parse(circuit.next_probe_at) > now) {
+      return { claimed: false, providerId: pid, nextProbeAt: circuit?.next_probe_at ?? null };
+    }
+    const probeId = randomUUID();
+    const nextProbeAt = new Date(now + cooldown).toISOString();
+    db.prepare('UPDATE provider_circuits SET probe_id = ?, next_probe_at = ?, updated_at = ? WHERE provider_id = ?')
+      .run(probeId, nextProbeAt, new Date(now).toISOString(), pid);
+    return { claimed: true, providerId: pid, probeId, nextProbeAt };
   }
 
   function isProviderCircuitOpen(providerId = 'default') {
@@ -472,11 +503,12 @@ export function openAgendaScheduler(dbPath, {
     if (!['normal', 'elevated', 'critical'].includes(level)) {
       throw makeError('invalid-input', `Invalid quotaPressureLevel "${level}" (expected normal|elevated|critical)`);
     }
-    quotaPressureLevel = level;
-    return { quotaPressureLevel };
+    db.prepare("INSERT INTO agenda_meta (key, value) VALUES ('quotaPressureLevel', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(level);
+    return { quotaPressureLevel: level };
   }
 
-  function isShedUnderQuotaPressure(workClass) {
+  function isShedUnderQuotaPressure(workClass, quotaPressureLevel) {
     if (quotaPressureLevel === 'normal') return false;
     if (quotaPressureLevel === 'elevated') {
       return workClass === 'distillation' || workClass === 'sweep' || workClass === 'background';
@@ -732,7 +764,8 @@ export function openAgendaScheduler(dbPath, {
   function eligibility(item, options, executions, victims = new Set(), hold = null) {
     const { availableWorkers = [], resolveWorker = worker => worker, resolveAuthor = savedAuthor, resumeWorkerFn } = options;
     const running = executions.filter(e => e.status === 'running' && !victims.has(e.itemId));
-    if (isShedUnderQuotaPressure(item.workClass)) return { reason: `shed-under-quota-pressure:${quotaPressureLevel}` };
+    const quotaPressureLevel = db.prepare("SELECT value FROM agenda_meta WHERE key = 'quotaPressureLevel'").get()?.value ?? 'normal';
+    if (isShedUnderQuotaPressure(item.workClass, quotaPressureLevel)) return { reason: `shed-under-quota-pressure:${quotaPressureLevel}` };
     if (!isNonLlm(item) && isProviderCircuitOpen(item.providerId)) {
       return { reason: `provider-circuit-open:${item.providerId}`, blocker: 'circuit-breaker' };
     }
@@ -1269,8 +1302,9 @@ export function openAgendaScheduler(dbPath, {
     checkBudgetAvailability,
     settleReservation: input => transaction(() => settleReservation(input)),
     reportProviderHealth: input => transaction(() => reportProviderHealth(input)),
+    claimProviderProbe: input => transaction(() => claimProviderProbe(input)),
     isProviderCircuitOpen,
-    setQuotaPressure: level => captureWriterFence().run(() => setQuotaPressure(level)),
+    setQuotaPressure: level => transaction(() => setQuotaPressure(level)),
     evaluateParentCompletion,
     acceptReviewEvidence,
     dispatchNext,

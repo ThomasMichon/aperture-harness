@@ -872,6 +872,7 @@ export async function main(argv) {
       const artifactStoreDir = flags['artifact-store-dir']
         ? resolve(flags['artifact-store-dir'])
         : (cfg.artifactStoreDir ? resolve(cfg.artifactStoreDir) : null);
+      const agendaPath = flags['agenda-store-path'] ?? process.env.APERTURE_AGENDA_STORE_PATH ?? cfg.agendaStorePath;
 
       const hub = createGatewayHub({
         verifyAuth: buildVerifierFromConfig(cfg.auth),
@@ -880,6 +881,7 @@ export async function main(argv) {
         path: cfg.path || '/gw',
         healthzMode,
         stateStore,
+        agendaStorePath: agendaPath ? resolve(agendaPath) : null,
         artifactStoreDir,
         statePolicy: stateCfg?.policy || {},
         providerPolicy: cfg.providerPolicy || {},
