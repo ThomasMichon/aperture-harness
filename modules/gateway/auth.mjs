@@ -93,11 +93,13 @@ function verifyParsedJwt({
   if (!validSig) return { ok: false, code: 'jwt-signature-invalid', message: 'JWT signature invalid' };
 
   const nowSec = Math.floor(Date.now() / 1000);
-  if (typeof claims.exp !== 'number' || nowSec > claims.exp + clockSkewSec) {
+  if (typeof claims.exp !== 'number' || !Number.isFinite(claims.exp) || nowSec > claims.exp + clockSkewSec) {
     return { ok: false, code: 'jwt-expired', message: 'JWT expired' };
   }
-  if (typeof claims.nbf === 'number' && nowSec + clockSkewSec < claims.nbf) {
-    return { ok: false, code: 'jwt-not-yet-valid', message: 'JWT not yet valid' };
+  if (claims.nbf !== undefined) {
+    if (typeof claims.nbf !== 'number' || !Number.isFinite(claims.nbf) || nowSec + clockSkewSec < claims.nbf) {
+      return { ok: false, code: 'jwt-not-yet-valid', message: 'JWT not yet valid' };
+    }
   }
   if (issuer && claims.iss !== issuer) {
     return { ok: false, code: 'jwt-issuer-mismatch', message: 'JWT issuer mismatch' };
@@ -329,9 +331,16 @@ export function createAutheliaVerifier({
     const discoveryUrl = `${issuerBaseUrl}/.well-known/openid-configuration`;
     try {
       const meta = await fetchJson(discoveryUrl);
-      if (meta && typeof meta.jwks_uri === 'string' && meta.jwks_uri.trim()) {
-        const verified = assertAllowedAuthUrl(meta.jwks_uri, 'Discovered jwks_uri', { allowInsecureHttp });
-        return { url: verified, cacheable: true };
+      if (meta && typeof meta === 'object') {
+        if (meta.issuer !== expectedIssuer) {
+          const mismatchErr = new Error('OIDC discovery issuer does not match configured issuer');
+          mismatchErr.nonTransient = true;
+          throw mismatchErr;
+        }
+        if (typeof meta.jwks_uri === 'string' && meta.jwks_uri.trim()) {
+          const verified = assertAllowedAuthUrl(meta.jwks_uri, 'Discovered jwks_uri', { allowInsecureHttp });
+          return { url: verified, cacheable: true };
+        }
       }
       return { url: `${issuerBaseUrl}/jwks.json`, cacheable: false };
     } catch (err) {
