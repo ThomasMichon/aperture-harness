@@ -171,7 +171,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const syncSinkDir = join(dir, 'sync-root-sink');
     mkdirSync(syncSinkDir, { recursive: true });
     const fixtureEnvelope = (archiveId, createdAt) => encryptBackupEnvelope({}, {
-      archiveId, createdAt, backupKey: vaultKeys.get('vault-backup-2026'),
+      archiveId, createdAt, keyId: 'vault-backup-2026', backupKey: vaultKeys.get('vault-backup-2026'),
     }).envelope;
     writeFileSync(join(syncSinkDir, 'zz-old.apbk'), fixtureEnvelope('zz-old', '2026-12-20T01:00:00Z'));
     writeFileSync(join(syncSinkDir, 'aa-recent.apbk'), fixtureEnvelope('aa-recent', '2026-12-21T01:00:00Z'));
@@ -246,6 +246,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const olderShipRes = await shipBackupToSinks({
       archiveId: 'zz-retry',
       envelope: fixtureEnvelope('zz-retry', '2026-12-01T00:00:00Z'),
+      backupKey: vaultKeys.get('vault-backup-2026'),
       sinks: [{ kind: 'sync-root', dir: syncSinkDir, maxArchives: 2 }],
       nowMs: backupClockMs,
     });
@@ -417,12 +418,12 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const partialRec = await reconcileRestoredGateway({
       recoveryStatePath: restored.paths.recoveryStatePath,
       verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true }),
-      probeForgeState: async ({ prNumber }) => (prNumber === 101 ? { state: 'merged', merged: true } : { state: 'open' }),
+      probeForgeState: async ({ prNumber }) => (prNumber === 101 ? { state: 'unknown', headSha: 'aaa111' } : { headSha: 'bbb222' }),
       nowMs: restoreClockMs + 30_000,
     });
     assert.equal(partialRec.reconciled, false, 'Omitting disk probe must keep reconciliation incomplete');
     assert.equal(partialRec.priorIncarnationGrantsRevoked, false, 'stoppedOrFenced alone must not imply grantsRevoked');
-    assert.ok(partialRec.unresolvedDeltas.some(d => d.kind === 'forge-head-unavailable'), 'Open PR omitting headSha must be flagged as unresolved delta');
+    assert.equal(partialRec.unresolvedDeltas.filter(d => d.kind === 'forge-state-unavailable').length, 2);
 
     // Disk probe omitting headSha when asset has recorded headSha MUST ALSO produce an unresolved delta!
     const noHeadDiskRec = await reconcileRestoredGateway({
@@ -825,7 +826,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     writeFileSync(join(dir, 'unreadable.apbk'), 'not an archive');
     const { envelope } = encryptBackupEnvelope({}, { archiveId: 'retry', backupKey, createdAt: '2026-01-01T00:00:00Z' });
     const [result] = await shipBackupToSinks({
-      archiveId: 'retry', envelope,
+      archiveId: 'retry', envelope, backupKey,
       sinks: [{ dir, maxAgeDays: 1 }], nowMs: Date.parse('2026-01-03T00:00:00Z'),
     });
     assert.deepEqual(result.pruned, ['retry.apbk']);
@@ -844,9 +845,18 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     writeFileSync(join(dir, 'damaged.apbk'), newer);
     const archiveId = 'complete';
     const envelope = fixture(archiveId, '2026-01-03T00:00:00Z');
-    const [kept] = await shipBackupToSinks({ archiveId, envelope, sinks: [{ dir, maxArchives: 1 }] });
+    const badTag = fixture('bad-tag', '2026-01-05T00:00:00Z');
+    const { header, ciphertext } = inspectBackupEnvelopeHeader(badTag);
+    const prefixLength = badTag.length - ciphertext.length - Buffer.byteLength(JSON.stringify(header));
+    const index = badTag.indexOf(Buffer.from(header.authTagB64), prefixLength);
+    badTag[index] = badTag[index] === 65 ? 66 : 65;
+    writeFileSync(join(dir, 'bad-tag.apbk'), badTag);
+    writeFileSync(join(dir, 'key-unavailable.apbk'), encryptBackupEnvelope({}, {
+      archiveId: 'key-unavailable', keyId: 'rotated-key', createdAt: '2026-01-06T00:00:00Z', backupKey: randomBytes(32),
+    }).envelope);
+    const [kept] = await shipBackupToSinks({ archiveId, envelope, resolveBackupKey: id => id === header.keyId ? backupKey : null, sinks: [{ dir, maxArchives: 1 }] });
     assert.equal(kept.retained, true);
-    assert.deepEqual(readdirSync(dir).sort(), ['complete.apbk', 'damaged.apbk', 'truncated.apbk']);
+    assert.deepEqual(readdirSync(dir).sort(), ['bad-tag.apbk', 'complete.apbk', 'damaged.apbk', 'key-unavailable.apbk', 'truncated.apbk']);
     const fs = createRequire(import.meta.url)('node:fs');
     const scan = t.mock.method(fs, 'readdirSync');
     syncBuiltinESMExports();
@@ -867,8 +877,8 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     mkdirSync(sinkDir);
     const outputPath = join(sinkDir, 'multi-chunk.apbk');
     const artifactStoreDir = join(dir, 'artifacts');
-    const data = randomBytes(2 * 1024 * 1024 + 7);
-    const store = openArtifactStore(artifactStoreDir);
+    const data = randomBytes(33 * 1024 * 1024 + 7);
+    const store = openArtifactStore(artifactStoreDir, { maxObjectBytes: data.length });
     const { sha256 } = store.put(data, { scopeKey: 'default', retentionClass: 'non-regenerable' });
     store.close();
     const packed = await createWholeSystemBackup({
@@ -887,6 +897,10 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const restoredStore = openArtifactStore(restored.paths.artifactStoreDir);
     try { assert.deepEqual(restoredStore.get(sha256).data, data); }
     finally { restoredStore.close(); }
+    await assert.rejects(restoreWholeSystemBackup({
+      archivePath: outputPath, backupKey, targetDir: join(dir, 'too-small'),
+      artifactStoreLimits: { maxStoreBytes: data.length - 1 },
+    }), /configured restore byte limits/iu);
     truncateSync(outputPath, packed.archiveBytes - 1);
     const targetDir = join(dir, 'truncated');
     await assert.rejects(restoreWholeSystemBackup({ archivePath: outputPath, backupKey, targetDir }), /truncated archive/iu);
@@ -932,6 +946,12 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.equal(unresolved.recoveryState.externalRefs[0].status, 'skipped-closed');
     await assert.rejects(resumeRestoredAutonomy(rec), /unresolved post-backup delta/iu);
     await reconcileRestoredGateway({ ...rec, probeHostDisk: async () => [{ ...probe, dirty: false }] });
+    const previous = JSON.parse(readFileSync(paths.tier1Path, 'utf8'));
+    const future = JSON.stringify({ ...previous, schemaVersion: 2 });
+    writeFileSync(paths.tier1Path, future);
+    await assert.rejects(resumeRestoredAutonomy(rec), /unsupported Tier 1 JSON schemaVersion 2/iu);
+    assert.equal(readFileSync(paths.tier1Path, 'utf8'), future);
+    writeFileSync(paths.tier1Path, JSON.stringify(previous));
     assert.equal((await resumeRestoredAutonomy(rec)).resumed, true);
     assert.equal(JSON.parse(readFileSync(paths.tier1Path, 'utf8')).tasks.repair.status, 'skipped-on-recovery');
   });
@@ -1044,8 +1064,13 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
         try {
           const deadline = db.prepare('SELECT lease_expires_at FROM gateway_writer_lease WHERE slot_id = 1');
           const before = deadline.get().lease_expires_at;
+          const gatePaths = ['gateway-state.json.lock', 'gateway-state.sqlite.restore.lock', 'recovery-state.json.lock']
+            .map(name => join(targetDir, name));
+          const fileLease = path => JSON.parse(readFileSync(path, 'utf8')).expiresAtMs;
+          const beforeFiles = gatePaths.map(fileLease);
           for (let i = 0; i < 4; i++) t.mock.timers.tick(5000);
           assert.ok(deadline.get().lease_expires_at > before);
+          for (const [index, path] of gatePaths.entries()) assert.ok(fileLease(path) > beforeFiles[index]);
           db.exec("UPDATE gateway_writer_lease SET lease_expires_at = '2000-01-01T00:00:00Z'");
         } finally { db.close(); }
         return null;

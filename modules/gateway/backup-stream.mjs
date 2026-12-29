@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { closeSync, fstatSync, fsyncSync, openSync, readSync, statSync, writeSync } from 'node:fs';
+import { open } from 'node:fs/promises';
 
 export const MAX_PACKED_BYTES = 32 * 1024 ** 3;
 const MAX_INDEX_BYTES = 32 * 1024 ** 2;
@@ -53,6 +54,34 @@ export function writeSource(path, source) {
     visitSource(source, bytes => writeAll(fd, bytes));
     fsyncSync(fd);
   } finally { closeSync(fd); }
+}
+
+export async function writeSourceAsync(path, source) {
+  const out = await open(path, 'wx', 0o600);
+  let input;
+  try {
+    const isBuffer = Buffer.isBuffer(source);
+    if (!isBuffer) input = await open(source.file, 'r');
+    const size = isBuffer ? source.length : source.size;
+    const scratch = input ? Buffer.allocUnsafe(Math.min(size, CHUNK_BYTES)) : null;
+    for (let offset = 0; offset < size;) {
+      let chunk;
+      if (input) {
+        const { bytesRead } = await input.read(scratch, 0, Math.min(size - offset, scratch.length), source.offset + offset);
+        if (!bytesRead) throw new Error('Truncated backup archive');
+        chunk = scratch.subarray(0, bytesRead);
+      } else chunk = source.subarray(offset, offset + CHUNK_BYTES);
+      for (let i = 0; i < chunk.length;) {
+        const { bytesWritten } = await out.write(chunk, i, chunk.length - i);
+        if (!bytesWritten) throw new Error('Short backup write');
+        i += bytesWritten;
+      }
+      offset += chunk.length;
+    }
+    await out.sync();
+  } finally {
+    try { await input?.close(); } finally { await out.close(); }
+  }
 }
 
 export function readSource(source) {

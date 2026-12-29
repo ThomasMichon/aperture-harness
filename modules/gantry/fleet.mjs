@@ -75,7 +75,7 @@ export function computeGatewayRoleConfigHash({
 // Remote/local Linux OCI reconciler script executed via `python3 -` with JSON payload on stdin.
 // Zero secrets in argv/env; respects configurable `allowedEngines` policy (default: podman, nerdctl, docker).
 export const REMOTE_GATEWAY_RECONCILER_PY = String.raw`
-import json, os, shutil, subprocess, sys, time, urllib.request
+import hashlib, json, os, shutil, subprocess, sys, time, urllib.request
 
 payload = json.loads(sys.stdin.read())
 action = payload["action"]
@@ -175,11 +175,54 @@ if existing:
         raise RuntimeError(f"Refusing to modify container '{container_name}' owned by namespace '{existing_ns}' (requested '{namespace}')")
 
 config_hash = payload["configHash"]
+role_dir = os.path.expanduser(f"~/.aperture/gantry/namespaces/{namespace}/roles/{payload['roleId']}")
+adoption_path = os.path.join(role_dir, "restored-state.json")
+adopting = bool(payload.get("restoredStateDir"))
+if adopting:
+    recovery_config = json.loads(payload["hubConfigJson"])
+    adoption = {
+        "schemaVersion": 1,
+        "stateDir": payload["restoredStateDir"],
+        "epoch": payload["recoveryEpochId"],
+        "state": recovery_config.get("state"),
+        "artifactStoreDir": recovery_config.get("artifactStoreDir"),
+        "browserAuth": recovery_config.get("browserAuth"),
+    }
+elif os.path.exists(adoption_path):
+    with open(adoption_path, encoding="utf-8") as fh:
+        adoption = json.load(fh)
+else:
+    adoption = None
+
+if adoption is not None:
+    state_dir = adoption.get("stateDir")
+    if adoption.get("schemaVersion") != 1 or not isinstance(state_dir, str) or not os.path.isabs(state_dir) or not adoption.get("epoch"):
+        raise RuntimeError("Invalid restored Gateway state binding; refusing to deploy against another state directory")
+    for filename in ("gateway-state.json", "recovery-state.json"):
+        if not os.path.isfile(os.path.join(state_dir, filename)):
+            raise RuntimeError(f"Restored Gateway {filename} is missing from its state mount")
+    with open(os.path.join(state_dir, "recovery-state.json"), encoding="utf-8-sig") as fh:
+        if json.load(fh).get("recoveryEpochId") != adoption["epoch"]:
+            raise RuntimeError("Restored Gateway state mount has a different recovery epoch")
+    cfg = json.loads(payload["hubConfigJson"])
+    cfg["state"] = {**(cfg.get("state") or {}), **(adoption.get("state") or {}), "path": "/var/lib/aperture-gateway/gateway-state.json"}
+    cfg["recoveryStatePath"] = "/var/lib/aperture-gateway/recovery-state.json"
+    cfg.pop("artifactStoreDir", None)
+    if adoption.get("artifactStoreDir"):
+        cfg["artifactStoreDir"] = adoption["artifactStoreDir"]
+    if adoption.get("browserAuth") and not cfg.get("browserAuth"):
+        cfg["browserAuth"] = adoption["browserAuth"]
+    payload["hubConfigJson"] = json.dumps(cfg, sort_keys=True)
+    payload["stateMount"] = True
+    payload["restoredStateDir"] = state_dir
+    payload["recoveryEpochId"] = adoption["epoch"]
+    config_hash = hashlib.sha256((config_hash + "\0" + state_dir + "\0" + adoption["epoch"] + "\0" + payload["hubConfigJson"]).encode()).hexdigest()[:16]
+
 dedupe_key = payload.get("dedupeKey")
 replace = bool(payload.get("replace", False))
-if existing and existing["running"] and not replace:
+if existing and existing["running"] and not replace and not adopting:
     same_cfg = existing.get("configHash") == config_hash
-    same_dedupe = bool(dedupe_key) and existing.get("dedupeKey") == dedupe_key
+    same_dedupe = not adoption and bool(dedupe_key) and existing.get("dedupeKey") == dedupe_key
     if same_cfg or same_dedupe:
         healthy, hbody = probe_healthz(port, timeout_s=3)
         if healthy:
@@ -200,7 +243,6 @@ if existing and existing["running"] and not replace:
             }))
             sys.exit(0)
 
-role_dir = os.path.expanduser(f"~/.aperture/gantry/namespaces/{namespace}/roles/{payload['roleId']}")
 ctx_dir = os.path.join(role_dir, "context")
 os.makedirs(ctx_dir, mode=0o700, exist_ok=True)
 os.chmod(role_dir, 0o700)
@@ -291,6 +333,18 @@ try:
     if not healthy:
         _, logs_out, logs_err = run_oci(["logs", "--tail", "30", created_id], timeout=10)
         raise RuntimeError(f"Gateway /healthz check failed on 127.0.0.1:{port}: {hbody} | logs: {(logs_err or logs_out)[-500:]}")
+    if adopting:
+        adoption_tmp = f"{adoption_path}.tmp.{os.getpid()}"
+        try:
+            fd = os.open(adoption_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(adoption, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(adoption_tmp, adoption_path)
+        finally:
+            if os.path.exists(adoption_tmp):
+                os.unlink(adoption_tmp)
 except Exception:
     if created_id:
         run_oci(["rm", "-f", created_id], timeout=20)

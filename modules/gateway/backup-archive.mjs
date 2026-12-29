@@ -1,4 +1,7 @@
 import { spawnSync } from 'node:child_process';
+import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
+import { rename } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import {
   chmodSync, closeSync, copyFileSync, createReadStream, existsSync, fsyncSync, mkdirSync, mkdtempSync,
@@ -7,7 +10,7 @@ import {
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { openArtifactStore } from './artifact-store.mjs';
+import { DEFAULT_MAX_OBJECT_BYTES, DEFAULT_STORE_BUDGET_BYTES, openArtifactStore } from './artifact-store.mjs';
 import { openWorkingWiki } from './working-wiki.mjs';
 import { acquireGatewayFileLock, assertNoInterruptedRestore } from './state-store.mjs';
 import { isInteractiveRecoveryTask, readTaskDispatch } from './state-work.mjs';
@@ -15,7 +18,7 @@ import { openSessionLogCatalog } from '../session-logging/catalog.mjs';
 import { acknowledgeBatchReceipt } from '../session-logging/ingest.mjs';
 import {
   decodePackedIndex, describeSource, encodePackedIndex, fileSource, MAX_PACKED_BYTES,
-  readExact, readSource, visitSource, writeAll, writeSource,
+  readExact, readSource, visitSource, writeAll, writeSource, writeSourceAsync,
 } from './backup-stream.mjs';
 
 let cachedDatabaseSync = null;
@@ -220,7 +223,7 @@ async function readSqliteTier1Incarnation(sqliteBytes) {
   const stageDir = mkdtempSync(join(tmpdir(), 'apbk-t1-inc-'));
   const tmpFile = join(stageDir, 't1.sqlite');
   try {
-    writeSource(tmpFile, sqliteBytes);
+    await writeSourceAsync(tmpFile, sqliteBytes);
     const db = new DatabaseSync(tmpFile, { readOnly: true });
     let maxInc = 1;
     try {
@@ -317,8 +320,8 @@ function formatRpoHuman(rpoMs) {
   return remHrs > 0 ? `${days}d ${remHrs}h` : `${days}d`;
 }
 
-function runGit(args, { cwd = undefined, allowFailure = false } = {}) {
-  const res = spawnSync('git', args, {
+function gitOptions(cwd) {
+  return {
     cwd,
     encoding: 'utf8',
     windowsHide: true,
@@ -332,12 +335,43 @@ function runGit(args, { cwd = undefined, allowFailure = false } = {}) {
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
     },
-  });
+  };
+}
+
+function runGit(args, { cwd = undefined, allowFailure = false } = {}) {
+  const res = spawnSync('git', args, gitOptions(cwd));
   if (res.error) throw res.error;
   if (res.status !== 0 && !allowFailure) {
     throw new Error(`git ${args[0]} failed (${res.status}): ${(res.stderr || res.stdout || '').trim()}`);
   }
+
   return res;
+}
+
+function runRestoreStage(stage, options) {
+  // Keep the publication locks on this thread while a worker stages a tier.
+  return new Promise((resolveStage, reject) => {
+    const worker = new Worker(new URL(import.meta.url), { execArgv: [], workerData: { backupRestoreStage: stage, options } });
+    let result;
+    worker.once('message', message => { result = message; });
+    worker.once('error', reject);
+    worker.once('exit', code => {
+      if (code !== 0 || !result) reject(new Error(`Restore stage ${stage} exited without a result (${code})`));
+      else if (result.error) reject(new Error(result.error));
+      else resolveStage(result.value);
+    });
+  });
+}
+
+async function publishRename(from, to) {
+  for (let i = 0;; i++) {
+    try { return await rename(from, to); }
+    catch (err) {
+      // On Windows, a scanner briefly holding a file can block its parent directory's rename.
+      if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(err.code) || i >= 5) throw err;
+      await delay(30 * (i + 1));
+    }
+  }
 }
 
 /**
@@ -482,14 +516,18 @@ export function inspectBackupFileHeader(path) {
   } finally { closeSync(fd); }
 }
 
-function verifiedCiphertext(path, { header, headerEnd } = inspectBackupFileHeader(path)) {
+function verifiedCiphertext(path, { header, headerEnd } = inspectBackupFileHeader(path), decipher = null) {
   const payload = fileSource(path, headerEnd, statSync(path).size - headerEnd);
   const limit = header.formatVersion === PACKED_VERSION ? MAX_PACKED_BYTES : MAX_ARCHIVE_PAYLOAD_BYTES;
-  if (payload.size <= 0 || payload.size > limit || payload.size !== header.ciphertextBytes
-    || describeSource(payload).sha256 !== header.ciphertextSha256) {
+  if (payload.size <= 0 || payload.size > limit || payload.size !== header.ciphertextBytes) {
     throw new Error('Backup archive ciphertext checksum mismatch (corrupt or truncated archive)');
   }
-  return payload;
+  const hash = createHash('sha256');
+  visitSource(payload, bytes => { hash.update(bytes); decipher?.update(bytes); });
+  if (hash.digest('hex') !== header.ciphertextSha256) {
+    throw new Error('Backup archive ciphertext checksum mismatch (corrupt or truncated archive)');
+  }
+  decipher?.final();
 }
 
 async function createBackupDecipher(header, { backupKey = null, resolveBackupKey = null }) {
@@ -1212,7 +1250,10 @@ export async function createWholeSystemBackup({
   const envelopeSha256 = file?.sha256 || legacy.envelopeSha256;
 
   const sinkResults = Array.isArray(sinks) && sinks.length > 0
-    ? await shipBackupToSinks({ archiveId, envelopePath: file.path, envelopeSha256, createdAt, sinks, nowMs })
+    ? await shipBackupToSinks({
+      archiveId, envelopePath: file.path, envelopeSha256, createdAt, sinks, nowMs,
+      resolveBackupKey: id => id === safeKeyId ? masterKey : resolveBackupKey?.(id),
+    })
     : [];
 
   return {
@@ -1241,6 +1282,8 @@ export async function shipBackupToSinks({
   envelope,
   envelopePath = null,
   envelopeSha256 = null,
+  backupKey = null,
+  resolveBackupKey = null,
   createdAt = new Date().toISOString(),
   sinks = [],
   nowMs = Date.now(),
@@ -1255,6 +1298,7 @@ export async function shipBackupToSinks({
   const expectedSha = envelopeSha256 || describeSource(source).sha256;
   const size = Buffer.isBuffer(source) ? source.length : source.size;
   const results = [];
+  const keyCache = new Map();
 
   for (const sink of sinks) {
     if (!sink || typeof sink !== 'object') continue;
@@ -1287,19 +1331,26 @@ export async function shipBackupToSinks({
       const pruned = [];
       const maxArchives = Number.isInteger(sink.maxArchives) && sink.maxArchives >= 1 ? sink.maxArchives : null;
       const maxAgeDays = Number.isFinite(sink.maxAgeDays) && sink.maxAgeDays > 0 ? sink.maxAgeDays : null;
-      const files = maxArchives === null && maxAgeDays === null ? [] : readdirSync(absDir)
-        .filter(f => f.endsWith('.apbk'))
-        .map(f => {
-          const full = join(absDir, f);
+      const files = [];
+      if ((maxArchives !== null || maxAgeDays !== null) && (backupKey !== null || resolveBackupKey)) {
+        for (const name of readdirSync(absDir).filter(f => f.endsWith('.apbk'))) {
+          const full = join(absDir, name);
           try {
             const parsed = inspectBackupFileHeader(full);
-            verifiedCiphertext(full, parsed);
             const { header } = parsed;
-            return { name: f, full, createdMs: Date.parse(header.createdAt) };
-          } catch { return null; }
-        })
-        .filter(f => f && Number.isFinite(f.createdMs))
-        .sort((a, b) => b.createdMs - a.createdMs || a.name.localeCompare(b.name));
+            const createdMs = Date.parse(header.createdAt);
+            if (!Number.isFinite(createdMs)) continue;
+            if (resolveBackupKey && !keyCache.has(header.keyId)) {
+              keyCache.set(header.keyId, Promise.resolve().then(() => resolveBackupKey(header.keyId)));
+            }
+            const key = resolveBackupKey ? await keyCache.get(header.keyId) : backupKey;
+            const decipher = await createBackupDecipher(header, { backupKey: key });
+            verifiedCiphertext(full, parsed, decipher);
+            files.push({ name, full, createdMs });
+          } catch { /* Never count or delete an archive that could not be authenticated. */ }
+        }
+        files.sort((a, b) => b.createdMs - a.createdMs || a.name.localeCompare(b.name));
+      }
 
       // Apply retention strictly by newest archive creation order across ALL archives (including the incoming one)
       // so retrying an older archive can NEVER evict a newer recovery point!
@@ -1358,6 +1409,95 @@ function assertCleanTargetDir(abs, { allowOverwrite = false } = {}) {
 }
 
 const payloadSource = payload => typeof payload === 'string' ? Buffer.from(payload, 'base64') : payload;
+
+if (!isMainThread && workerData?.backupRestoreStage) {
+  const { backupRestoreStage, options } = workerData;
+  try {
+    let value;
+    switch (backupRestoreStage) {
+      case 'sqlite-tier1': value = await applySafeStartToSqliteTier1(options.path, options); break;
+      case 'artifacts': value = restoreArchivedArtifacts(options); break;
+      case 'wiki': value = restoreArchivedWiki(options); break;
+      case 'session-policy': value = await restoreSessionPolicy(options); break;
+      default: throw new Error('Unknown backup restore stage');
+    }
+    parentPort.postMessage({ value });
+  } catch (err) {
+    parentPort.postMessage({ error: err.message });
+  }
+}
+
+function restoreArchivedArtifacts({ stageDir, tier, blobMap, nowMs, limits }) {
+  const objects = tier.objects || [];
+  const sizes = new Map(objects.map(object => [object.sha256, object.sizeBytes]));
+  let totalBytes = 0;
+  let maxBytes = 0;
+  for (const bytes of sizes.values()) {
+    totalBytes += bytes;
+    maxBytes = Math.max(maxBytes, bytes);
+  }
+  if (!Number.isSafeInteger(totalBytes) || totalBytes > MAX_PACKED_BYTES) throw new Error('Archived artifacts exceed the restore capacity');
+  for (const key of ['maxObjectBytes', 'maxStoreBytes']) {
+    if (limits?.[key] !== undefined && (!Number.isSafeInteger(limits[key]) || limits[key] <= 0)) {
+      throw new Error(`Invalid artifact restore limit: ${key}`);
+    }
+  }
+  if ((limits?.maxObjectBytes !== undefined && maxBytes > limits.maxObjectBytes)
+    || (limits?.maxStoreBytes !== undefined && totalBytes > limits.maxStoreBytes)) {
+    throw new Error('Archived artifacts exceed the configured restore byte limits');
+  }
+  const store = openArtifactStore(stageDir, {
+    nowMs: () => nowMs,
+    maxObjectBytes: Math.max(DEFAULT_MAX_OBJECT_BYTES, maxBytes),
+    // put() admits a new scope against the full object size even if its bytes are already present.
+    maxStoreBytes: Math.max(DEFAULT_STORE_BUDGET_BYTES, totalBytes + maxBytes),
+  });
+  try {
+    const refsByHash = new Map();
+    for (const ref of (tier.refs || [])) {
+      if (!refsByHash.has(ref.sha256)) refsByHash.set(ref.sha256, []);
+      refsByHash.get(ref.sha256).push(ref);
+    }
+    let restored = 0;
+    for (const object of objects) {
+      const refs = refsByHash.get(object.sha256) || (Array.isArray(tier.refs) ? [] : [{ scopeKey: 'default' }]);
+      let any = false;
+      let data;
+      for (const ref of refs) {
+        const ttlSec = ref.expiresAt ? Math.floor((Date.parse(ref.expiresAt) - nowMs) / 1000) : null;
+        if (ttlSec !== null && (!Number.isFinite(ttlSec) || ttlSec <= 0)) continue;
+        data ??= readSource(payloadSource(blobMap[object.sha256]));
+        const scopeKey = ref.scopeKey || 'default';
+        const put = store.put(data, { scopeKey, mediaType: ref.mediaType || 'application/octet-stream', ttlSec });
+        const verified = store.get(object.sha256, { scopeKey, verifyChecksum: true });
+        if (put.sha256 !== object.sha256 || !verified?.data.equals(data)) {
+          throw new Error(`Restored Tier 2 artifact verification failed for ${object.sha256}`);
+        }
+        any = true;
+      }
+      if (any) restored++;
+    }
+    return restored;
+  } finally { store.close(); }
+}
+
+function restoreArchivedWiki({ stageDir, bundleDir, tier, payload }) {
+  const branch = tier.branch || 'refs/heads/main';
+  const wiki = openWorkingWiki(stageDir, { branch });
+  if (tier.empty) return null;
+  const file = join(bundleDir, 'wiki.bundle');
+  writeSource(file, payloadSource(payload));
+  const options = { cwd: stageDir };
+  runGit(['bundle', 'verify', file], options);
+  const [oid, ref] = runGit(['bundle', 'list-heads', file], options).stdout.trim().split(/\s+/u, 2);
+  if (oid !== tier.headOid) throw new Error(`Restored Working Wiki bundle head mismatch: expected ${tier.headOid}, got ${oid}`);
+  runGit(['fetch', '--no-tags', file, `${ref}:${branch}`], options);
+  runGit(['symbolic-ref', 'HEAD', branch], options);
+  wiki.assertLocalOnlyNoRemotes();
+  const head = wiki.headOid();
+  if (head !== tier.headOid) throw new Error(`Restored Working Wiki HEAD ${head} != manifest ${tier.headOid}`);
+  return head;
+}
 
 function verifyRestoredBundleChecksums(bundle) {
   if (!bundle || typeof bundle !== 'object' || !bundle.manifest || !bundle.payloads) {
@@ -1531,6 +1671,35 @@ async function enforceSessionLogDeletionPolicy(sqlitePath, { manifestSessionLog,
     db.close();
   }
   return { purgedExpired, purgedTombstoned, retentionCutoffIso };
+}
+
+async function restoreSessionPolicy({ path, spoolDir, batches, manifestSessionLog, nowMs, findBlobHashes }) {
+  if (batches.length > 0) {
+    const catalog = openSessionLogCatalog(path, { retentionDays: manifestSessionLog.retentionDays });
+    try {
+      for (const { relPath } of batches) {
+        if (relPath.includes('/') || relPath.includes('\\')) throw new Error('Invalid sealed batch filename');
+        const batch = JSON.parse(readFileSync(join(spoolDir, 'batches', relPath), 'utf8'));
+        if (relPath !== `${batch.batchId}.json`) throw new Error('Sealed batch filename does not match its ID');
+        if (!catalog.compactBatch(batch, { nowMs }).accepted) throw new Error('Session Logging batch replay was not committed');
+        if (!acknowledgeBatchReceipt(spoolDir, batch.batchId).reclaimed) throw new Error('Session Logging batch receipt was not recorded');
+      }
+    } finally { catalog.close(); }
+  }
+  const policyResult = await enforceSessionLogDeletionPolicy(path, { manifestSessionLog, nowMs });
+  const permittedBlobHashes = new Set();
+  if (findBlobHashes) {
+    const DatabaseSync = await getDatabaseSync();
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      if (db.prepare('PRAGMA table_info(events)').all().some(col => col.name === 'blob_hash')) {
+        for (const row of db.prepare('SELECT DISTINCT blob_hash FROM events WHERE blob_hash IS NOT NULL').iterate()) {
+          permittedBlobHashes.add(String(row.blob_hash));
+        }
+      }
+    } finally { db.close(); }
+  }
+  return { policyResult, permittedBlobHashes };
 }
 
 /**
@@ -1749,6 +1918,7 @@ async function holdSqliteRestoreLease(path) {
   return {
     incarnation: initial.incarnation,
     writerId,
+    stopRenewing() { clearInterval(timer); },
     assertOwnership() {
       renew();
       const db = new DatabaseSync(path);
@@ -1873,6 +2043,7 @@ async function restoreVerifiedWholeSystemBackup({
   allocateAuthorityIncarnation = null,
   currentRetentionEvidence = null,
   resolveRetentionEvidence = null,
+  artifactStoreLimits = null,
   allowOverwrite = false,
   coalesceMissedTicks = false,
   maxCoalescedTicks = 1,
@@ -2052,6 +2223,7 @@ async function restoreVerifiedWholeSystemBackup({
   if (manifest.tier1) {
     if (manifest.tier1.backendKind === 'json') {
       const stateObj = parsedJsonTier1;
+      stateObj.schemaVersion ??= 1;
       stateObj.authorityIncarnation = freshAuthorityIncarnation;
       stateObj.recoveryEpochId = recoveryEpochId;
       stateObj.authorityIdentity = authorityIdentity;
@@ -2152,8 +2324,8 @@ async function restoreVerifiedWholeSystemBackup({
         sidecarTargets: [`${tier1Out}-wal`, `${tier1Out}-shm`],
       });
       // Transform and validate inside a clean staged SQLite file BEFORE publishing!
-      writeSource(tier1Stage, payloadSource(payloads.tier1B64));
-      const sqliteSafe = await applySafeStartToSqliteTier1(tier1Stage, {
+      await writeSourceAsync(tier1Stage, payloadSource(payloads.tier1B64));
+      const sqliteSafe = await runRestoreStage('sqlite-tier1', { path: tier1Stage,
         freshAuthorityIncarnation,
         recoveryEpochId,
         authorityIdentity,
@@ -2189,51 +2361,9 @@ async function restoreVerifiedWholeSystemBackup({
     const stageArtDir = join(absTarget, `.restore-artifacts-${randomBytes(4).toString('hex')}`);
     ensurePrivateDir(stageArtDir);
     stagedPublications.push({ stagePath: stageArtDir, targetPath: artDir, isDir: true });
-    let store = openArtifactStore(stageArtDir, { nowMs: () => nowMs });
-    try {
-      const blobMap = payloads.tier2BlobsB64 || {};
-      const hasExplicitRefs = Array.isArray(manifest.tier2.refs);
-      const refsByHash = new Map();
-      for (const r of (manifest.tier2.refs || [])) {
-        if (!refsByHash.has(r.sha256)) refsByHash.set(r.sha256, []);
-        refsByHash.get(r.sha256).push(r);
-      }
-      for (const obj of (manifest.tier2.objects || [])) {
-        const data = readSource(payloadSource(blobMap[obj.sha256]));
-        const refs = refsByHash.get(obj.sha256)
-          || (hasExplicitRefs ? [] : [{ scopeKey: 'default', mediaType: 'application/octet-stream', retentionClass: 'non-regenerable', expiresAt: null }]);
-        let restoredAnyRef = false;
-        for (const r of refs) {
-          // Never revive artifact references that already expired after backup!
-          let ttlSec = null;
-          if (r.expiresAt) {
-            const remMs = Date.parse(r.expiresAt) - nowMs;
-            if (!Number.isFinite(remMs) || remMs <= 0) continue;
-            ttlSec = Math.floor(remMs / 1000);
-            if (ttlSec <= 0) continue;
-          }
-          const scopeKey = r.scopeKey || 'default';
-          const putRes = store.put(data, {
-            scopeKey,
-            mediaType: r.mediaType || 'application/octet-stream',
-            retentionClass: 'non-regenerable',
-            ttlSec,
-          });
-          if (putRes.sha256 !== obj.sha256) {
-            throw new Error(`Restored Tier 2 artifact hash mismatch for ${obj.sha256}`);
-          }
-          // Verify actual persisted disk bytes match the archive payload byte-for-byte!
-          const verified = store.get(obj.sha256, { scopeKey, verifyChecksum: true });
-          if (!verified || !verified.data.equals(data)) {
-            throw new Error(`Restored Tier 2 artifact on-disk verification failed for ${obj.sha256}`);
-          }
-          restoredAnyRef = true;
-        }
-        if (restoredAnyRef) tier2RestoredCount++;
-      }
-    } finally {
-      if (store) { try { store.close(); } catch {} }
-    }
+    tier2RestoredCount = await runRestoreStage('artifacts', {
+      stageDir: stageArtDir, tier: manifest.tier2, blobMap: payloads.tier2BlobsB64 || {}, nowMs, limits: artifactStoreLimits,
+    });
     restoredPaths.artifactStoreDir = artDir;
   }
 
@@ -2242,33 +2372,16 @@ async function restoreVerifiedWholeSystemBackup({
   let tier3RestoredHead = null;
   if (manifest.tier3?.included) {
     const wikiDir = join(absTarget, 'working-wiki.git');
-    const targetBranch = manifest.tier3.branch || 'refs/heads/main';
     const stageWikiDir = join(absTarget, `.restore-wiki-repo-${randomBytes(4).toString('hex')}`);
     ensurePrivateDir(stageWikiDir);
     stagedPublications.push({ stagePath: stageWikiDir, targetPath: wikiDir, isDir: true });
-    const wiki = openWorkingWiki(stageWikiDir, { branch: targetBranch });
-    if (!manifest.tier3.empty && payloads.tier3BundleB64) {
-      const stageBundleDir = mkdtempSync(join(absTarget, '.restore-wiki-bundle-'));
-      try {
-        const bundleFile = join(stageBundleDir, 'wiki.bundle');
-        writeSource(bundleFile, payloadSource(payloads.tier3BundleB64));
-        runGit(['bundle', 'verify', bundleFile], { cwd: stageWikiDir });
-        const headsOut = runGit(['bundle', 'list-heads', bundleFile], { cwd: stageWikiDir }).stdout.trim();
-        const firstLine = headsOut.split(/\r?\n/u)[0] || '';
-        const [bundleOid, bundleRef] = firstLine.trim().split(/\s+/u);
-        if (bundleOid !== manifest.tier3.headOid) {
-          throw new Error(`Restored Working Wiki bundle head mismatch: expected ${manifest.tier3.headOid}, got ${bundleOid}`);
-        }
-        runGit(['fetch', '--no-tags', bundleFile, `${bundleRef}:${targetBranch}`], { cwd: stageWikiDir });
-        runGit(['symbolic-ref', 'HEAD', targetBranch], { cwd: stageWikiDir });
-        wiki.assertLocalOnlyNoRemotes();
-        tier3RestoredHead = wiki.headOid();
-        if (tier3RestoredHead !== manifest.tier3.headOid) {
-          throw new Error(`Restored Working Wiki HEAD ${tier3RestoredHead} != manifest ${manifest.tier3.headOid}`);
-        }
-      } finally {
-        try { rmSync(stageBundleDir, { recursive: true, force: true }); } catch {}
-      }
+    const bundleDir = manifest.tier3.empty ? null : mkdtempSync(join(absTarget, '.restore-wiki-bundle-'));
+    try {
+      tier3RestoredHead = await runRestoreStage('wiki', {
+        stageDir: stageWikiDir, bundleDir, tier: manifest.tier3, payload: payloads.tier3BundleB64,
+      });
+    } finally {
+      if (bundleDir) rmSync(bundleDir, { recursive: true, force: true });
     }
     restoredPaths.wikiRepoDir = wikiDir;
   }
@@ -2279,10 +2392,11 @@ async function restoreVerifiedWholeSystemBackup({
   let sessionLogQuarantined = false;
   if (manifest.sessionLogging?.included) {
     const slOut = join(absTarget, 'session-logging.sqlite');
-    const stageSafeFileTree = (filesMeta, b64Map, label) => {
+    const stageSafeFileTree = async (filesMeta, b64Map, label) => {
       if (!Array.isArray(filesMeta) || filesMeta.length === 0) return null;
       const stageDir = join(absTarget, `.restore-${label}-${randomBytes(4).toString('hex')}`);
       ensurePrivateDir(stageDir);
+      stagedTempFiles.push(stageDir);
       for (const f of filesMeta) {
         const safeRel = String(f.relPath || '').replace(/\\/gu, '/');
         if (!safeRel || safeRel.startsWith('/') || safeRel.split('/').includes('..')) {
@@ -2294,7 +2408,7 @@ async function restoreVerifiedWholeSystemBackup({
           throw new Error(`Session Logging path escapes stage directory: ${safeRel}`);
         }
         ensurePrivateDir(dirname(dest));
-        writeSource(dest, payloadSource(b64Map[f.relPath]));
+        await writeSourceAsync(dest, payloadSource(b64Map[f.relPath]));
       }
       return stageDir;
     };
@@ -2332,7 +2446,7 @@ async function restoreVerifiedWholeSystemBackup({
       const DatabaseSync = await getDatabaseSync();
       const slStage = join(absTarget, `.restore-sl-${randomBytes(4).toString('hex')}.sqlite`);
       stagedTempFiles.push(slStage);
-      writeSource(slStage, payloadSource(payloads.sessionLogSqliteB64));
+      await writeSourceAsync(slStage, payloadSource(payloads.sessionLogSqliteB64));
       const archivedRetentionDays = positiveDays(manifest.sessionLogging.retentionDays) ? manifest.sessionLogging.retentionDays : 90;
       const effectiveRetentionDays = positiveDays(effectiveRetentionEvidence.retentionDays)
         ? Math.min(effectiveRetentionEvidence.retentionDays, archivedRetentionDays)
@@ -2396,51 +2510,18 @@ async function restoreVerifiedWholeSystemBackup({
         stagedTempFiles.push(spoolStage);
         ensurePrivateDir(spoolStage);
         for (const [kind, files] of [['cursors', payloads.sessionLogCursorsB64], ['batches', payloads.sessionLogBatchesB64]]) {
-          const stage = stageSafeFileTree(manifest.sessionLogging[kind] || [], files || {}, `sl-${kind}`);
+          const stage = await stageSafeFileTree(manifest.sessionLogging[kind] || [], files || {}, `sl-${kind}`);
           if (stage) {
-            stagedTempFiles.push(stage);
             renameSync(stage, join(spoolStage, kind));
           } else ensurePrivateDir(join(spoolStage, kind));
         }
         const rawBatchesMeta = Array.isArray(manifest.sessionLogging.batches) ? manifest.sessionLogging.batches : [];
-        if (rawBatchesMeta.length > 0) {
-          // Commit sealed deltas with their original receipt IDs before publishing their
-          // cursors. The catalog applies current expiry, watermarks, and tombstones to replay.
-          const catalog = openSessionLogCatalog(slStage, { retentionDays: effectiveRetentionDays });
-          try {
-            for (const { relPath } of rawBatchesMeta) {
-              if (relPath.includes('/') || relPath.includes('\\')) throw new Error('Invalid sealed batch filename');
-              const batch = JSON.parse(readFileSync(join(spoolStage, 'batches', relPath), 'utf8'));
-              if (relPath !== `${batch.batchId}.json`) throw new Error('Sealed batch filename does not match its ID');
-              if (!catalog.compactBatch(batch, { nowMs }).accepted) throw new Error('Session Logging batch replay was not committed');
-              if (!acknowledgeBatchReceipt(spoolStage, batch.batchId).reclaimed) throw new Error('Session Logging batch receipt was not recorded');
-            }
-          } finally {
-            catalog.close();
-          }
-        }
-        sessionLogPolicyResult = await enforceSessionLogDeletionPolicy(slStage, {
-          manifestSessionLog: { ...manifest.sessionLogging, retentionDays: effectiveRetentionDays },
-          nowMs,
+        const { policyResult, permittedBlobHashes } = await runRestoreStage('session-policy', {
+          path: slStage, spoolDir: spoolStage, batches: rawBatchesMeta,
+          manifestSessionLog: { retentionDays: effectiveRetentionDays },
+          nowMs, findBlobHashes: (manifest.sessionLogging.blobs || []).length > 0,
         });
-        // Collect surviving blob hashes from the filtered catalog so expired or tombstoned text blobs
-        // are NEVER restored into the active blobs directory!
-        let permittedBlobHashes = null;
-        if ((manifest.sessionLogging.blobs || []).length > 0) {
-          const slDbCheck = new DatabaseSync(slStage, { readOnly: true });
-          try {
-            const hasEvents = Boolean(slDbCheck.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").get());
-            if (hasEvents) {
-              const cols = slDbCheck.prepare('PRAGMA table_info(events)').all().map(c => c.name);
-              if (cols.includes('blob_hash')) {
-                const rows = slDbCheck.prepare('SELECT DISTINCT blob_hash FROM events WHERE blob_hash IS NOT NULL').all();
-                permittedBlobHashes = new Set(rows.map(r => String(r.blob_hash)));
-              }
-            }
-          } finally {
-            slDbCheck.close();
-          }
-        }
+        sessionLogPolicyResult = policyResult;
         stagedPublications.push({
           stagePath: slStage,
           targetPath: slOut,
@@ -2450,20 +2531,13 @@ async function restoreVerifiedWholeSystemBackup({
 
         // Only publish blobs whose references survived policy enforcement.
         const rawBlobsMeta = Array.isArray(manifest.sessionLogging.blobs) ? manifest.sessionLogging.blobs : [];
-        let filteredBlobsMeta = rawBlobsMeta;
-        if (rawBlobsMeta.length > 0) {
-          if (permittedBlobHashes !== null) {
-            filteredBlobsMeta = rawBlobsMeta.filter(b => {
-              const base = String(b.relPath || '').split('/').pop() || '';
-              const stem = base.replace(/\.(?:zst|json|bin)$/iu, '');
-              return permittedBlobHashes.has(base) || permittedBlobHashes.has(stem) || permittedBlobHashes.has(b.sha256);
-            });
-          } else {
-            filteredBlobsMeta = [];
-          }
-        }
+        const filteredBlobsMeta = rawBlobsMeta.filter(b => {
+          const base = String(b.relPath || '').split('/').pop() || '';
+          const stem = base.replace(/\.(?:zst|json|bin)$/iu, '');
+          return permittedBlobHashes.has(base) || permittedBlobHashes.has(stem) || permittedBlobHashes.has(b.sha256);
+        });
         // Replace managed directories even when empty so no stale files stay active.
-        const blobsStage = stageSafeFileTree(filteredBlobsMeta, payloads.sessionLogBlobsB64 || {}, 'sl-blobs')
+        const blobsStage = await stageSafeFileTree(filteredBlobsMeta, payloads.sessionLogBlobsB64 || {}, 'sl-blobs')
           || (() => { const d = join(absTarget, `.restore-sl-blobs-${randomBytes(4).toString('hex')}`); ensurePrivateDir(d); return d; })();
         const blobsOut = join(absTarget, 'blobs');
         stagedPublications.push({ stagePath: blobsStage, targetPath: blobsOut, isDir: true });
@@ -2484,7 +2558,8 @@ async function restoreVerifiedWholeSystemBackup({
     if (quarantineReason) {
       const quarantinePath = join(absTarget, 'session-logging.quarantined.sqlite');
       const quarantineStage = join(absTarget, `.restore-sl-q-${randomBytes(4).toString('hex')}.sqlite`);
-      writeSource(quarantineStage, payloadSource(payloads.sessionLogSqliteB64));
+      stagedTempFiles.push(quarantineStage);
+      await writeSourceAsync(quarantineStage, payloadSource(payloads.sessionLogSqliteB64));
       stagedPublications.push({
         stagePath: quarantineStage,
         targetPath: quarantinePath,
@@ -2631,13 +2706,15 @@ async function restoreVerifiedWholeSystemBackup({
   for (const mapping of mappings) mapping.hadTarget = existsSync(mapping.targetPath);
   restoreMappings(absTarget, journal);
   persistJournal();
+  // The journal now excludes startups; the SQLite lease must not follow a replaced file.
+  sqliteLease?.stopRenewing();
   try {
     for (const { targetPath, stagePath, backupPath, hadTarget } of mappings) {
       if (hadTarget) {
-        renameSync(targetPath, backupPath);
+        await publishRename(targetPath, backupPath);
         syncDirectory(absTarget);
       }
-      if (stagePath) renameSync(stagePath, targetPath);
+      if (stagePath) await publishRename(stagePath, targetPath);
     }
     if (typeof pgCommitFn === 'function') {
       journal.status = 'verifying-postgres-commit';
@@ -2744,6 +2821,16 @@ export async function reconcileRestoredGateway({
           itemId: ref.itemId,
           detail: `Live forge state unavailable for ${ref.repo}#${ref.prNumber}`,
         });
+      } else if (!['open', 'closed', 'merged'].includes(live.state)) {
+        ref.status = 'ambiguous-delta';
+        delete ref.liveState;
+        nextForgeDeltas.push({
+          deltaId: `forge:${ref.repo}#${ref.prNumber}`,
+          scope: 'forge',
+          kind: 'forge-state-unavailable',
+          itemId: ref.itemId,
+          detail: `Live forge did not report open, closed, or merged for ${ref.repo}#${ref.prNumber}`,
+        });
       } else if (live.state === 'merged' || live.merged === true) {
         ref.status = 'skipped-already-merged';
         ref.liveState = 'merged';
@@ -2771,7 +2858,7 @@ export async function reconcileRestoredGateway({
         });
       } else {
         ref.status = 'reconciled-clean';
-        ref.liveState = live.state || 'open';
+        ref.liveState = 'open';
       }
     }
     state.forgeReconciliationCompleted = true;
@@ -3069,6 +3156,9 @@ export async function resumeRestoredAutonomy({
       const releaseResumeLock = resumeLock.release;
       try {
       const stateObj = JSON.parse(readFileSync(tier1Path, 'utf8').replace(/^\uFEFF/u, ''));
+      if (!stateObj || typeof stateObj !== 'object' || Array.isArray(stateObj) || stateObj.schemaVersion !== 1) {
+        throw new Error(`Cannot resume restored autonomy: unsupported Tier 1 JSON schemaVersion ${String(stateObj?.schemaVersion)}`);
+      }
       // Require recoveryEpochId, authorityIdentity, AND authorityIncarnation to be PRESENT and EQUAL
       // so a stale recovery file can NEVER unpause a replaced or reinitialized JSON state file!
       if (!state.recoveryEpochId || !stateObj.recoveryEpochId || state.recoveryEpochId !== stateObj.recoveryEpochId) {
