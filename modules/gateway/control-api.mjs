@@ -263,12 +263,14 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'sessions.resume',
     mcpName: 'aperture_sessions_resume',
     mutating: true,
-    description: 'Resume a suspended (or cold-restarted Host) agent session and optionally reattach its saved or specified Venues.',
+    description: 'Resume a suspended (or cold-restarted Host) agent session and optionally migrate it to a different online AHP Host (`targetHostId`) and reattach its saved or specified Venues.',
     inputSchema: {
       type: 'object',
       required: ['sessionId'],
       properties: {
         sessionId: { type: 'string' },
+        targetHostId: { type: 'string', description: 'Optional target online AHP Host ID to migrate a suspended session to (exports durable session state from source Host, imports onto target Host, resumes, and reattaches Venues).' },
+        skipStateTransfer: { type: 'boolean', description: 'When migrating with targetHostId, skip host-to-host state export/import if the target Host already shares or received /state out-of-band.' },
         reattachVenues: { type: 'boolean', description: 'Reattach previously attached Venues (default true).' },
         venueIds: { type: 'array', items: { type: 'string' } },
         ttlSec: { type: 'integer' },
@@ -1448,17 +1450,63 @@ export function createControlPlane({
             if (sess.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" is closed (terminal) and cannot be resumed; start a new session instead`);
             }
-            const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
+            const sourceHostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
+            const reqTargetHostId = typeof params.targetHostId === 'string' && params.targetHostId.trim() ? params.targetHostId.trim() : null;
+            const migrating = Boolean(reqTargetHostId && reqTargetHostId !== sourceHostId);
+            if (migrating && sess.status !== 'suspended') {
+              throw new StateStoreError('conflict', `Session "${sid}" must be suspended before migrating to targetHostId "${reqTargetHostId}" (current status: ${sess.status})`);
+            }
+            const hostId = migrating ? reqTargetHostId : sourceHostId;
             const hostRec = hostId ? store.getHost(hostId) : null;
             if (!hostRec) {
               throw new StateStoreError('not-found', `AHP Host not found for session "${sid}" (hostId=${hostId || 'none'})`);
             }
             assertMachineAuthorized(hostRec.machineId, actor, admin);
             assertOwnedOrAdmin(hostRec, actor, admin, `host "${hostRec.hostId}"`);
+            if (migrating && hostRec.status !== 'online') {
+              throw new StateStoreError('conflict', `Target AHP Host "${hostRec.hostId}" is not online (status=${hostRec.status})`);
+            }
 
             const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
               ? hostRec.metadata.controlService.trim()
               : hostRec.service;
+
+            let migratedState = null;
+            if (migrating && params.skipStateTransfer !== true) {
+              const sourceHostRec = sourceHostId ? store.getHost(sourceHostId) : null;
+              if (!sourceHostRec) {
+                throw new StateStoreError('not-found', `Source AHP Host "${sourceHostId}" not found for state export; pass skipStateTransfer: true if state is already present on "${hostRec.hostId}"`);
+              }
+              assertMachineAuthorized(sourceHostRec.machineId, actor, admin);
+              const sourceControlService = typeof sourceHostRec.metadata?.controlService === 'string' && sourceHostRec.metadata.controlService.trim()
+                ? sourceHostRec.metadata.controlService.trim()
+                : sourceHostRec.service;
+              const exported = await requestProviderJsonRpc({
+                service: sourceControlService,
+                role: sourceHostRec.role,
+                machineId: sourceHostRec.machineId,
+                actor,
+                request: { op: 'session.state.export', sessionId: sid },
+                timeoutMs: 30_000,
+                maxReplyBytes: 24 * 1024 * 1024,
+              });
+              if (!exported.ok || !Array.isArray(exported.files)) {
+                throw new StateStoreError('host-unreachable', `Failed exporting session state from "${sourceHostRec.hostId}": ${exported.message || 'unknown error'}`);
+              }
+              const imported = await requestProviderJsonRpc({
+                service: hostControlService,
+                role: hostRec.role,
+                machineId: hostRec.machineId,
+                actor,
+                request: { op: 'session.state.import', sessionId: sid, files: exported.files },
+                timeoutMs: 30_000,
+              });
+              if (!imported.ok) {
+                throw new StateStoreError('host-unreachable', `Failed importing session state onto "${hostRec.hostId}": ${imported.message || 'unknown error'}`);
+              }
+              migratedState = { fileCount: imported.written ?? exported.files.length, totalBytes: imported.totalBytes ?? exported.totalBytes ?? 0 };
+            }
+
             const resumeAck = await requestProviderJsonRpc({
               service: hostControlService,
               role: hostRec.role,
@@ -1475,11 +1523,22 @@ export function createControlPlane({
             if (!latestBeforeWrite || latestBeforeWrite.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" was closed concurrently and cannot be resumed`);
             }
+            const nowIso = new Date().toISOString();
             const updatedSess = store.updateSessionStatus(sid, {
               status: 'active',
+              ...(migrating ? { machineId: hostRec.machineId } : {}),
               metadata: {
                 ...(latestBeforeWrite.metadata || {}),
-                resumedAt: new Date().toISOString(),
+                ...(migrating ? {
+                  hostId: hostRec.hostId,
+                  computeId: hostRec.computeId || hostRec.hostId,
+                  hostService: hostRec.service,
+                  hostRole: hostRec.role,
+                  previousHostId: sourceHostId,
+                  migratedAt: nowIso,
+                  ...(migratedState ? { migratedState } : {}),
+                } : {}),
+                resumedAt: nowIso,
                 sessionUri: typeof resumeAck.sessionUri === 'string' ? resumeAck.sessionUri : (latestBeforeWrite.metadata?.sessionUri || `ahp-session:/${sid}`),
               },
             });

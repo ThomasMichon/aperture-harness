@@ -1,11 +1,112 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { hostname } from 'node:os';
-import { resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createGatewayControlClient } from '../gateway/control-api.mjs';
 import { requestVaultOverGatewayStream } from '../vault/client.mjs';
 import { loadAhpSdkPackages } from './venue-runtime.mjs';
+
+const SAFE_SESSION_DIR_RE = /^[A-Za-z0-9._-]{1,128}$/u;
+const MAX_STATE_BUNDLE_BYTES = 16 * 1024 * 1024;
+const MAX_STATE_BUNDLE_FILES = 512;
+
+function assertSafeSessionDirId(sessionId) {
+  const sid = typeof sessionId === 'string' ? sessionId.trim() : '';
+  if (!SAFE_SESSION_DIR_RE.test(sid) || sid === '.' || sid === '..' || sid.includes('..')) {
+    throw new Error(`Invalid sessionId for state transfer: "${String(sessionId)}"`);
+  }
+  return sid;
+}
+
+/**
+ * Exports a suspended session's portable `/state/session-state/<sessionId>/` files
+ * (excluding transient `*.lock` / `*.hold` files) as bounded base64 payloads so a session
+ * can migrate cleanly between location-agnostic AHP Host containers across machines.
+ */
+export function exportSessionStateFiles(baseDir, sessionId) {
+  const sid = assertSafeSessionDirId(sessionId);
+  const rootDir = resolve(baseDir, 'session-state', sid);
+  if (!existsSync(rootDir)) {
+    throw new Error(`Session state directory not found for "${sid}"`);
+  }
+  const files = [];
+  let totalBytes = 0;
+  function walk(dir) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.endsWith('.lock') || entry.name.endsWith('.hold')) continue;
+      const full = join(dir, entry.name);
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        walk(full);
+      } else if (st.isFile()) {
+        if (files.length >= MAX_STATE_BUNDLE_FILES) {
+          throw new Error(`Session state exceeds max file count (${MAX_STATE_BUNDLE_FILES})`);
+        }
+        const buf = readFileSync(full);
+        totalBytes += buf.length;
+        if (totalBytes > MAX_STATE_BUNDLE_BYTES) {
+          throw new Error(`Session state exceeds max bundle size (${MAX_STATE_BUNDLE_BYTES} bytes)`);
+        }
+        const relPath = relative(rootDir, full).replaceAll('\\', '/');
+        files.push({ relPath, contentBase64: buf.toString('base64') });
+      }
+    }
+  }
+  walk(rootDir);
+  files.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  return { sessionId: sid, totalBytes, fileCount: files.length, files };
+}
+
+/**
+ * Imports a portable session state bundle into `<baseDir>/session-state/<sessionId>/`
+ * with strict relative-path confinement and `0700`/`0600` permissions.
+ */
+export function importSessionStateFiles(baseDir, sessionId, files) {
+  const sid = assertSafeSessionDirId(sessionId);
+  if (!Array.isArray(files) || files.length === 0 || files.length > MAX_STATE_BUNDLE_FILES) {
+    throw new Error(`Session state import requires 1..${MAX_STATE_BUNDLE_FILES} files`);
+  }
+  const stateParent = resolve(baseDir, 'session-state');
+  const rootDir = resolve(stateParent, sid);
+  mkdirSync(rootDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') {
+    try { chmodSync(stateParent, 0o700); chmodSync(rootDir, 0o700); } catch {}
+  }
+
+  let totalBytes = 0;
+  let written = 0;
+  for (const item of files) {
+    if (!item || typeof item.relPath !== 'string' || typeof item.contentBase64 !== 'string') {
+      throw new Error('Invalid file entry in session state bundle');
+    }
+    const cleanRel = item.relPath.replaceAll('\\', '/').trim();
+    if (!cleanRel || cleanRel.startsWith('/') || isAbsolute(cleanRel) || cleanRel.includes('\0')) {
+      throw new Error(`Invalid relative path in session state bundle: "${item.relPath}"`);
+    }
+    if (cleanRel.endsWith('.lock') || cleanRel.endsWith('.hold')) continue;
+    const dest = resolve(rootDir, cleanRel);
+    const relCheck = relative(rootDir, dest);
+    if (!relCheck || relCheck.startsWith('..') || isAbsolute(relCheck)) {
+      throw new Error(`Session state path escapes destination root: "${item.relPath}"`);
+    }
+    const buf = Buffer.from(item.contentBase64, 'base64');
+    totalBytes += buf.length;
+    if (totalBytes > MAX_STATE_BUNDLE_BYTES) {
+      throw new Error(`Session state import exceeds max bundle size (${MAX_STATE_BUNDLE_BYTES} bytes)`);
+    }
+    const parentDir = dirname(dest);
+    mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+    const existingSt = lstatSync(dest, { throwIfNoEntry: false });
+    if (existingSt?.isSymbolicLink()) {
+      throw new Error(`Refusing to overwrite symlink in session state: "${cleanRel}"`);
+    }
+    writeFileSync(dest, buf, { mode: 0o600 });
+    written += 1;
+  }
+  return { sessionId: sid, written, totalBytes };
+}
 
 const AGENT_TOOL_OPS = [
   {
@@ -1031,6 +1132,26 @@ export async function startProductionAhpHost({
         }
         log({ event: 'host-session-suspended', hostId, sessionId: sid });
         return { ok: true, sessionId: sid, suspended: true, resumable: true };
+      }
+      if (req.op === 'session.state.export') {
+        const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
+        if (!sid) return { ok: false, code: 'invalid-input', message: 'session.state.export requires sessionId' };
+        if (sessionCache.has(sid)) {
+          return { ok: false, code: 'session-active', message: `Session "${sid}" is active on "${hostId}"; suspend it before exporting state` };
+        }
+        const exported = exportSessionStateFiles(absBaseDir, sid);
+        log({ event: 'host-session-state-exported', hostId, sessionId: sid, fileCount: exported.fileCount, totalBytes: exported.totalBytes });
+        return { ok: true, ...exported };
+      }
+      if (req.op === 'session.state.import') {
+        const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
+        if (!sid) return { ok: false, code: 'invalid-input', message: 'session.state.import requires sessionId' };
+        if (sessionCache.has(sid)) {
+          return { ok: false, code: 'session-active', message: `Session "${sid}" is already active on "${hostId}"` };
+        }
+        const imported = importSessionStateFiles(absBaseDir, sid, req.files);
+        log({ event: 'host-session-state-imported', hostId, sessionId: sid, written: imported.written, totalBytes: imported.totalBytes });
+        return { ok: true, ...imported };
       }
       if (req.op === 'session.resume') {
         await ensureHostReady();
