@@ -271,6 +271,7 @@ export async function main(argv) {
       createProcessBoundary: () => createLinuxVenueProcessBoundary(custodyOptions.containment),
       createProvisioningBoundary: () => createLinuxVenueProcessBoundary(custodyOptions.containment),
       recoverProcessBoundary: boundaryId => createLinuxVenueProcessBoundary({ ...custodyOptions.containment, boundaryId }),
+      syncOperatorCustody: () => performCustodySync(),
       sources,
       async launchVenue({ venueId, prefix, workspace, repo, branch, processBoundary, isCustodyValid, custody }) {
         const reply = await performCustodySync();

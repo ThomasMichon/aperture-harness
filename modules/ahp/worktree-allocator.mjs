@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  chownSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
+  chownSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { homedir, hostname, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -286,6 +286,7 @@ function workspaceLocksOverlap(a, b) {
 export function createHostWorkspaceLockManager({
   hostFenceDir = null,
   machineId = hostname(),
+  renameLock = renameSync,
 } = {}) {
   const resolvedHostFenceDir = resolve(hostFenceDir || resolveHostFenceDir());
   const heldHostLocks = new Map(); // resourceKey -> { lockPath, ownerId, containmentToken }
@@ -375,7 +376,7 @@ export function createHostWorkspaceLockManager({
     const next = `${lockPath}.${randomUUID()}.new`;
     try {
       writeFileSync(next, JSON.stringify(holder), { flag: 'wx', mode: 0o600, flush: true });
-      renameSync(next, lockPath);
+      renameLock(next, lockPath);
     } finally {
       rmSync(next, { force: true });
     }
@@ -512,31 +513,17 @@ export function createHostWorkspaceLockManager({
       }
       const footprint = assertNoOverlap(lockPath, resourceKey, { reservationPath: reservation?.lockPath });
       ownSupervisorGuard();
-      try {
-        const fd = openSync(lockPath, 'wx', 0o600);
-        try {
-          writeFileSync(fd, JSON.stringify({
-            supervisorId,
-            machineId,
-            resourceKey,
-            ownerId,
-            containmentToken,
-            footprint,
-            acquiredAt: new Date().toISOString(),
-          }), 'utf8');
-        } finally {
-          closeSync(fd);
-        }
-        heldHostLocks.set(resourceKey, { lockPath, ownerId, containmentToken });
-        return lockPath;
-      } catch (err) {
-        if (err?.code !== 'EEXIST') throw err;
-        const { holder } = readHostLock(lockPath);
-        throw new StateStoreError(
-          'custody-conflict',
-          `Workspace "${resourceKey}" is already exclusively held on this host by "${holder?.ownerId ?? 'unsettled'}"`,
-        );
-      }
+      writeLock(lockPath, {
+        supervisorId,
+        machineId,
+        resourceKey,
+        ownerId,
+        containmentToken,
+        footprint,
+        acquiredAt: new Date().toISOString(),
+      });
+      heldHostLocks.set(resourceKey, { lockPath, ownerId, containmentToken });
+      return lockPath;
     });
   }
 
@@ -673,6 +660,7 @@ export function createWorktreeAllocator({
   createProvisioningBoundary = null,
   recoverProcessBoundary = null,
   workerIdentity = null,
+  syncOperatorCustody = null,
 } = {}) {
   if (!worktreesRoot || typeof worktreesRoot !== 'string') {
     throw new Error('createWorktreeAllocator requires worktreesRoot');
@@ -711,6 +699,22 @@ export function createWorktreeAllocator({
   function settleHostTransfer(resourceKey) {
     const settle = () => hostLockManager.settleTransfer(resourceKey, transferScope, activeFence.getCustody);
     return typeof activeFence.withCustodyWriteLock === 'function' ? activeFence.withCustodyWriteLock(settle) : settle();
+  }
+
+  async function acknowledgeOperatorTakeover(result) {
+    if (!syncOperatorCustody) return result;
+    let synced;
+    try { synced = await syncOperatorCustody(); }
+    catch {
+      throw new StateStoreError('custody-sync-pending', 'Operator custody is held locally; retry takeover after Gateway synchronization');
+    }
+    const { resourceKey, containmentToken } = result.custody;
+    const current = activeFence.getCustody(resourceKey);
+    if (!synced?.acceptedKeys?.includes(resourceKey) || current?.containmentToken !== containmentToken
+        || current.state !== 'active' || current.authorityIncarnation !== activeFence.authorityIncarnation) {
+      throw new StateStoreError('custody-sync-pending', 'Gateway has not accepted the operator custody transfer');
+    }
+    return { ...result, custody: current };
   }
 
   function releaseHostWorkspaceLock(resourceKey, containmentToken = null) {
@@ -1467,7 +1471,7 @@ export function createWorktreeAllocator({
                 && req.expectedContainmentToken !== lock.holder.transferredFrom) {
               throw new StateStoreError('custody-conflict', 'Workspace custody changed since takeover was requested');
             }
-            return { ok: true, acquired: true, renewed: false, deduplicated: true, custody: existingCur };
+            return await acknowledgeOperatorTakeover({ ok: true, acquired: true, renewed: false, deduplicated: true, custody: existingCur });
           }
           if (existingCur?.ownerKind === 'operator' && existingCur.state !== 'released') {
             throw new StateStoreError('custody-conflict', 'Current operator must settle and release custody before another takeover');
@@ -1526,7 +1530,7 @@ export function createWorktreeAllocator({
         if (entry) {
           managedVenues.delete(entry.venueId);
         }
-        return { ok: true, ...res };
+        return await acknowledgeOperatorTakeover({ ok: true, ...res });
       }
       return { ok: false, code: 'unknown-op', message: `Unsupported allocator op: ${req.op}` };
     } catch (err) {

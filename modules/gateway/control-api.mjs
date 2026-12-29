@@ -4613,6 +4613,17 @@ export function createControlPlane({
           if (reply?.ok !== true) {
             throw new StateStoreError(reply?.code || 'custody-operation-failed', reply?.message || `Allocator could not complete ${op}`);
           }
+          if (!releasing) {
+            const fence = getResourceFence?.();
+            const current = fence?.getCustody(custody.resourceKey);
+            if (store.readOnly || store.standby || isAuthorityRestricted?.()
+                || current?.ownerKind !== 'operator' || current.ownerId !== operatorId
+                || current.containmentToken !== reply.custody?.containmentToken || current.state !== 'active'
+                || current.authorityIncarnation !== fence.authorityIncarnation) {
+              throw new StateStoreError('custody-sync-pending', 'Gateway has not accepted the operator custody transfer');
+            }
+            reply.custody = current;
+          }
           result = reply;
           if (!reply.deduplicated) emitChange(releasing ? 'custody.released' : 'custody.taken-over', { resourceKey: custody.resourceKey, operatorId });
           break;

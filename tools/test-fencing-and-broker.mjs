@@ -629,6 +629,34 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.notEqual(defaultVenueCustodyPath(root, 'gateway-a'), defaultVenueCustodyPath(root, 'gateway-b'));
     });
 
+  test('workspace lock publication fails without leaving an empty final lock', () => {
+    const dir = makeTmp('fence-atomic-acquire-');
+    const hostFenceDir = join(dir, 'locks');
+    const root = join(dir, 'first');
+    const other = join(dir, 'second');
+    mkdirSync(root);
+    mkdirSync(other);
+    const asResource = path => normalizeResourceKey({ kind: 'worktree', machineId: 'box-a', path });
+    const locks = createHostWorkspaceLockManager({
+      hostFenceDir,
+      renameLock(staged, final) {
+        assert.equal(existsSync(final), false);
+        assert.equal(JSON.parse(readFileSync(staged, 'utf8')).containmentToken, 'ct-first');
+        throw new Error('Simulated interruption before publish');
+      },
+    });
+    const peer = createHostWorkspaceLockManager({ hostFenceDir });
+    try {
+      assert.throws(() => locks.acquire(asResource(root), 'first-owner', 'ct-first'), /before publish/u);
+      assert.equal(existsSync(locks.hostLockPathFor(asResource(root))), false);
+      peer.acquire(asResource(other), 'second-owner', 'ct-second');
+      peer.release(asResource(other), 'ct-second');
+    } finally {
+      locks.close();
+      peer.close();
+    }
+  });
+
   test('[os-boundary] shared host locks reject overlapping roots in either order, even through aliases', () => {
     const dir = makeTmp('fence-overlap-');
     const parent = join(dir, 'tree');
@@ -1643,6 +1671,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         ownerId: 'venue-a', processGroupId: 'boundary-a',
       });
       const calls = [];
+      let reportedCustody;
       const venueA = { venueId: 'venue-a', machineId: 'Box-A', workspace: '/srv/workspace-a', sourceId: 'source-a' };
       const venueB = { ...venueA, venueId: 'venue-b', workspace: '/srv/workspace-b' };
       const plane = createControlPlane({
@@ -1660,7 +1689,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
             onData(fn) { onData = fn; }, onClose() {}, end() {},
             write(buf) {
               calls.push({ service, role, machineId, request: JSON.parse(buf.toString()) });
-              queueMicrotask(() => onData(Buffer.from('{"ok":true,"acquired":true}\n')));
+              queueMicrotask(() => onData(Buffer.from(`${JSON.stringify({ ok: true, acquired: true, custody: reportedCustody })}\n`)));
             },
           } };
         },
@@ -1675,11 +1704,12 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         assert.equal((await take({ ...admin, principal: 'operator with spaces' })).code, 'invalid-input');
         assert.equal((await take(admin, 'venue-b')).code, 'conflict');
         assert.equal(calls.length, 0);
-        assert.equal((await take(admin)).ok, true);
+        assert.equal((await take(admin)).code, 'custody-sync-pending');
         const takeover = fence.operatorTakeover({
           resource: custody.resourceKey, operatorId: admin.principal, settledProof: stoppedProof(custody, 'operator-settled'),
           processGroupId: 'operator-boundary',
         });
+        reportedCustody = takeover.custody;
         assert.equal((await take(admin)).ok, true);
         assert.deepEqual(calls, [custody, takeover.custody].map(({ containmentToken }) => ({
           service: 'workspace-allocator', role: 'custodian', machineId: 'Box-A',
@@ -1699,6 +1729,72 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
           },
         });
       } finally { fence.close(); }
+  });
+
+  test('[os-boundary] takeover retries the signed Hub synchronization before immediate operator release', async () => {
+    const dir = makeTmp('fence-takeover-ack-');
+    const workspace = join(dir, 'workspace');
+    mkdirSync(workspace);
+    const fence = openResourceFence();
+    const key = Buffer.alloc(32, 1);
+    const verifyRelease = createCustodyReleaseVerifier({ 'box-a': 'test-file' }, () => key);
+    let failSync = false;
+    let attempts = 0;
+    const synchronize = payload => fence.reconcileHostCustody({
+      ...payload, releasedKeys: attestCustodyReleases(payload.releasedKeys, key),
+    }, verifyRelease);
+    const allocator = createWorktreeAllocator({
+      machineId: 'box-a', worktreesRoot: join(dir, 'venues'), hostFenceDir: join(dir, 'locks'),
+      sources: [{ sourceId: 'repo', repo: 'example/repo', kind: 'static-dir', path: workspace }],
+      async launchVenue() { return { async dispose() {} }; },
+      async syncOperatorCustody() {
+        attempts += 1;
+        if (failSync) throw new Error('Gateway sync unavailable');
+        return allocator.syncWithHubAuthority({ syncFn: synchronize });
+      },
+    });
+    const plane = createControlPlane({
+      stateStore: {},
+      listLiveProviders: () => [{ machineId: 'box-a' }],
+      getResourceFence: () => fence,
+      async openHubStream() {
+        let onData;
+        return { ok: true, stream: {
+          onData(fn) { onData = fn; }, onClose() {}, end() {},
+          write(buf) {
+            allocator.handleAllocatorRpc(JSON.parse(buf.toString('utf8'))).then(reply => {
+              onData(Buffer.from(`${JSON.stringify(reply)}\n`));
+            });
+          },
+        } };
+      },
+    });
+    const admin = { principal: 'operator-a', roles: ['admin'], allowedMachines: ['box-a'] };
+    try {
+      assert.equal((await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'repo' })).ok, true);
+      await allocator.syncWithHubAuthority({ syncFn: synchronize });
+      const [worker] = fence.listCustody();
+      const dispatch = (op, params = {}) => plane.dispatch({ op, params: { resourceKey: worker.resourceKey, ...params } }, admin);
+      failSync = true;
+      assert.equal((await dispatch('custody.takeover')).code, 'custody-sync-pending');
+      const operator = allocator.resourceFence.getCustody(worker.resourceKey);
+      assert.equal(operator.ownerId, admin.principal);
+      assert.equal(fence.getCustody(worker.resourceKey).containmentToken, worker.containmentToken);
+      assert.ok(allocator.resourceFence.listPendingHubReleases().some(r => r.containmentToken === worker.containmentToken));
+
+      failSync = false;
+      const retry = await dispatch('custody.takeover');
+      assert.equal(retry.ok, true, retry.message);
+      assert.equal(retry.result.deduplicated, true);
+      assert.equal(retry.result.custody.containmentToken, operator.containmentToken);
+      assert.equal(fence.getCustody(worker.resourceKey).ownerId, admin.principal);
+      assert.deepEqual(allocator.resourceFence.listPendingHubReleases(), []);
+      assert.equal((await dispatch('custody.release', { confirmStopped: true })).ok, true);
+      assert.equal(attempts, 2);
+    } finally {
+      await allocator.disposeAll();
+      fence.close();
+    }
   });
 
   test('a missing machine key denies only its release and a restored key can be used without restarting the verifier', () => {
