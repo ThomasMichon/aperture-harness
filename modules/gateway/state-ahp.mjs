@@ -814,7 +814,7 @@ export function createAhpControlOps({
     throw new StateStoreError('invalid-input', 'detachVenue requires attachmentId or (sessionId, venueId)');
   }
 
-  function detachVenue({ attachmentId = null, sessionId = null, venueId = null, reason = null }) {
+  function detachVenue({ attachmentId = null, sessionId = null, venueId = null, reason = null, cleanupConfirmed = false }) {
     assertWritable();
     const target = findAttachmentForDetach({ attachmentId, sessionId, venueId });
     if (!target) throw new StateStoreError('not-found', 'Venue attachment not found');
@@ -834,6 +834,7 @@ export function createAhpControlOps({
       status: 'detached',
       detachedAt: nowIso,
       detachReason: reason ? String(reason) : null,
+      detachCleanupConfirmed: cleanupConfirmed === true,
       updatedAt: nowIso,
       revision: target.revision + 1,
     });
@@ -1017,6 +1018,9 @@ export function createAhpControlOps({
     expectedRevision = undefined,
   } = {}) {
     assertWritable();
+    if (incrementExecutionRevision && (!threadId || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0)) {
+      throw new StateStoreError('invalid-input', 'Advancing executionRevision requires threadId and expectedRevision');
+    }
     const id = threadId ? (assertValidId(threadId, 'threadId'), threadId) : `thr-${randomUUID().slice(0, 12)}`;
     const threads = ensureCollection('threads');
     const existing = threads[id] || null;
@@ -1027,6 +1031,11 @@ export function createAhpControlOps({
     if (status !== undefined) assertValidEnum(status, THREAD_STATUSES, 'thread status');
     if (activeSessionId !== undefined && activeSessionId !== null) {
       assertValidId(activeSessionId, 'activeSessionId');
+      const session = ensureCollection('sessions')[activeSessionId];
+      if (!session) throw new StateStoreError('not-found', `Session not found: ${activeSessionId}`);
+      if (session.status === 'closed') {
+        throw new StateStoreError('conflict', `Closed session "${activeSessionId}" cannot hold a Thread execution lease`);
+      }
     }
 
     const nowIso = currentIso();

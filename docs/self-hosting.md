@@ -458,6 +458,10 @@ A fresh Gateway Hub starts with `Machines` online but `AHP Hosts: 0`, `Repo Sour
 
 ---
 
+### 8.3 Detach or resume a worktree Venue
+
+Set `disposeIfClean: true` on `venues.detach` or `sessions.stop` to let the allocator remove a worktree after its Venue stops writing to it. The allocator keeps the worktree and its ownership claim if it finds local changes, commits missing from a verified upstream, or any other reason it cannot confirm safe removal. `sessions.resume` reattaches preserved Venues and returns cleanly removed ones in `reprovisionRequired`, with the repository key and ref needed to provision a replacement.
+
 ## 9. End-to-End Verification Checklist
 
 1. **Minimal `/healthz`:** `curl -sS https://gateway.example.com/healthz` returns strictly `{"ok":true}`.

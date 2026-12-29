@@ -254,13 +254,14 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'sessions.stop',
     mcpName: 'aperture_sessions_stop',
     mutating: true,
-    description: 'Stop (suspend) an active agent session: gracefully detaches live Venue projections while preserving durable transcripts and open ownership claims. 100% resumable via sessions.resume.',
+    description: 'Suspend a session, detaching its live Venues while preserving the transcript and unsettled claims.',
     inputSchema: {
       type: 'object',
       required: ['sessionId'],
       properties: {
         sessionId: { type: 'string' },
         reason: { type: 'string' },
+        disposeIfClean: { type: 'boolean' },
       },
     },
   },
@@ -268,7 +269,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'sessions.resume',
     mcpName: 'aperture_sessions_resume',
     mutating: true,
-    description: 'Resume a suspended (or cold-restarted Host) agent session and optionally reattach its saved or specified Venues.',
+    description: 'Resume a session, reattach preserved Venues, and report saved repo/ref descriptors that need reprovisioning.',
     inputSchema: {
       type: 'object',
       required: ['sessionId'],
@@ -415,7 +416,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'venues.detach',
     mcpName: 'aperture_venues_detach',
     mutating: true,
-    description: 'Detach a Venue from a Host session and release its lease when unreferenced.',
+    description: 'Detach a Venue and release its lease. Optionally dispose of its worktree only after verifying it is safe to remove.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -423,6 +424,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         sessionId: { type: 'string' },
         venueId: { type: 'string' },
         reason: { type: 'string' },
+        disposeIfClean: { type: 'boolean' },
       },
     },
   },
@@ -449,11 +451,13 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'claims.list',
     mcpName: 'aperture_claims_list',
     mutating: false,
-    description: 'List durable ownership claims connecting sessions to allocated worktrees, containers, Codespaces, and PRs.',
+    description: 'List durable ownership claims for Threads or standalone sessions.',
     inputSchema: {
       type: 'object',
       properties: {
         sessionId: { type: 'string' },
+        threadId: { type: 'string' },
+        ownerKind: { type: 'string', enum: ['thread', 'session'] },
         machineId: { type: 'string' },
         resourceKind: { type: 'string', enum: ['worktree', 'container', 'codespace', 'pr', 'venue', 'external'] },
         status: { type: 'string', enum: ['active', 'requires-settlement', 'released', 'transferred'] },
@@ -467,10 +471,12 @@ export const CONTROL_OPERATIONS = Object.freeze([
     description: 'Create or update an ownership claim (including clean/dirty/ahead settlement state or external Codespace/PR resources).',
     inputSchema: {
       type: 'object',
-      required: ['sessionId', 'resourceId'],
+      required: ['resourceId'],
       properties: {
         claimId: { type: 'string' },
         sessionId: { type: 'string' },
+        threadId: { type: 'string' },
+        ownerKind: { type: 'string', enum: ['thread', 'session'] },
         resourceKind: { type: 'string', enum: ['worktree', 'container', 'codespace', 'pr', 'venue', 'external'] },
         resourceId: { type: 'string' },
         machineId: { type: 'string' },
@@ -554,6 +560,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         status: { type: 'string', enum: ['active', 'paused', 'archived', 'done'] },
         activeSessionId: { type: ['string', 'null'] },
         incrementExecutionRevision: { type: 'boolean' },
+        expectedRevision: { type: 'integer', minimum: 0, description: 'Required with threadId when advancing executionRevision; refresh the Thread before attempting a new advancement.' },
         handback: { type: 'object' },
         metadata: { type: 'object' },
       },
@@ -987,6 +994,66 @@ export function createControlPlane({
       ? hostRec.metadata.controlService.trim()
       : hostRec.service;
     return { sess, hostRec, hostControlService };
+  }
+
+  async function closeHostSession(session, actor, { required = false } = {}) {
+    const hostId = typeof session.metadata?.hostId === 'string' ? session.metadata.hostId.trim() : '';
+    if (!hostId) return;
+    const host = stateStore.getHost(hostId);
+    if (!host) {
+      if (required) throw new StateStoreError('host-close-failed', `AHP Host "${hostId}" is not registered`);
+      return;
+    }
+    const controlService = typeof host.metadata?.controlService === 'string' ? host.metadata.controlService.trim() : '';
+    const ack = await requestProviderJsonRpc({
+      service: controlService || host.service,
+      role: host.role,
+      machineId: host.machineId,
+      actor,
+      request: { op: 'session.close', sessionId: session.sessionId },
+      timeoutMs: 4000,
+    }).catch(err => ({ ok: false, message: err.message }));
+    if (required && !ack.ok) {
+      throw new StateStoreError('host-close-failed', `AHP Host "${hostId}" did not confirm close of session "${session.sessionId}": ${ack.message || 'no reply'}`);
+    }
+  }
+
+  function terminalBoundaryForClose(session, requested) {
+    if (session.metadata?.terminalBoundary != null) return session.metadata.terminalBoundary;
+    if (!isPlainObject(requested)) return null;
+    return {
+      sourceGeneration: Number(requested.sourceGeneration),
+      terminalPosition: requested.terminalPosition == null ? null : Number(requested.terminalPosition),
+      ...(typeof requested.sourceId === 'string' ? { sourceId: requested.sourceId } : {}),
+      ...(typeof requested.scopeKey === 'string' ? { scopeKey: requested.scopeKey } : {}),
+      recordedAt: new Date().toISOString(),
+    };
+  }
+
+  function recordWorktreeDisposal(venue, disposal) {
+    if (!disposal || (disposal.disposed !== true && !['dirty', 'ahead', 'unknown'].includes(disposal.dirtyState))) return;
+    const store = stateStore;
+    const current = store.getVenue(venue.venueId);
+    const assetId = current.metadata?.worktreeAssetId;
+    if (!assetId) return;
+    if (disposal.disposed === true) {
+      store.upsertVenue({
+        ...current,
+        state: 'draining',
+        metadata: { ...current.metadata, disposedClean: true },
+      });
+      const asset = store.getAsset(assetId);
+      if (asset) store.upsertAsset({ ...asset, status: 'archived', headSha: disposal.headSha || asset.headSha });
+    }
+    for (const claim of store.listClaims({ resourceKind: 'worktree', resourceId: assetId })) {
+      if (claim.venueId === venue.venueId && ['active', 'requires-settlement'].includes(claim.status)) {
+        const disposed = disposal.disposed === true;
+        const dirtyState = disposal.dirtyState === 'unknown' && ['dirty', 'ahead'].includes(claim.dirtyState)
+          ? claim.dirtyState : disposal.dirtyState;
+        store.upsertClaim({ ...claim, dirtyState: disposed ? 'clean' : dirtyState, status: disposed ? 'active' : 'requires-settlement' });
+        if (disposed) store.releaseClaim(claim.claimId, { reason: 'verified-clean-worktree-disposed' });
+      }
+    }
   }
 
   async function dispatch(request, actor) {
@@ -1529,6 +1596,9 @@ export function createControlPlane({
           if (typeof params.sessionId !== 'string' || !params.sessionId.trim()) {
             throw new StateStoreError('invalid-input', 'sessions.stop requires sessionId');
           }
+          if (params.disposeIfClean !== undefined && typeof params.disposeIfClean !== 'boolean') {
+            throw new StateStoreError('invalid-input', 'sessions.stop disposeIfClean parameter must be a boolean');
+          }
           const sid = params.sessionId.trim();
           result = await withSessionLifecycleLock(sid, async () => {
             const sess = store.getSession(sid);
@@ -1556,6 +1626,9 @@ export function createControlPlane({
                 if (!liveAtt || liveAtt.status === 'detached') return;
                 const v = store.getVenue(liveAtt.venueId);
                 const requiresRuntimeCleanup = liveAtt.status === 'attached' || (liveAtt.status === 'pending' && v?.state === 'draining');
+                const disposeIfClean = params.disposeIfClean === true && v?.metadata?.worktreeAssetId
+                  && (admin || v.owner === actor.principal);
+                let disposal = null;
                 if (requiresRuntimeCleanup && v) {
                   const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
                   const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
@@ -1572,8 +1645,11 @@ export function createControlPlane({
                     role: venueRole,
                     machineId: v.machineId,
                     actor,
-                    request: { op: 'venue.detach', sessionId: sid, venueId: liveAtt.venueId, leaseId: liveAtt.leaseId },
-                    timeoutMs: 4000,
+                    request: {
+                      op: 'venue.detach', sessionId: sid, venueId: liveAtt.venueId, leaseId: liveAtt.leaseId,
+                      ...(disposeIfClean ? { disposeIfClean: true } : {}),
+                    },
+                    timeoutMs: disposeIfClean ? 20_000 : 4000,
                   });
                   if (detAck.ok !== true) {
                     try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
@@ -1582,8 +1658,10 @@ export function createControlPlane({
                       `Venue "${v.venueId}" did not confirm runtime detach (retained lease as draining): ${detAck.message || 'no reply'}`,
                     );
                   }
+                  if (disposeIfClean) disposal = detAck.disposal;
                 }
-                store.detachVenue({ attachmentId: liveAtt.attachmentId, reason: 'session-suspended' });
+                store.detachVenue({ attachmentId: liveAtt.attachmentId, reason: 'session-suspended', cleanupConfirmed: true });
+                if (disposal) recordWorktreeDisposal(v, disposal);
                 detachedSpecs.push({ venueId: liveAtt.venueId, prefix: liveAtt.prefix });
               });
             }
@@ -1657,7 +1735,8 @@ export function createControlPlane({
                   prefix: sp.prefix || v?.prefix || null,
                   machineId: v?.machineId || cl?.machineId || null,
                   sourceId: v?.sourceId || null,
-                  repoKey: v?.metadata?.repoKey || v?.metadata?.repo || cl?.repo || null,
+                  repoKey: (v?.sourceId ? store.getVenueSource(v.sourceId)?.metadata?.repoKey : null)
+                    || v?.metadata?.repoKey || v?.metadata?.repo || cl?.repo || null,
                   ref: v?.metadata?.branch || v?.metadata?.ref || cl?.branch || null,
                   claimId: cl?.claimId || null,
                   disposedClean: Boolean(v?.metadata?.disposedClean),
@@ -1753,12 +1832,54 @@ export function createControlPlane({
                 savedSpecsMap.set(String(id), { venueId: String(id), prefix: null });
               }
             }
-            const requestedSpecs = Array.isArray(params.venueIds)
-              ? [...new Set(params.venueIds.map(String))].map(vid => savedSpecsMap.get(vid) || { venueId: vid, prefix: null })
-              : (shouldReattach ? [...savedSpecsMap.values()] : []);
-
             const attachments = [];
             const reattachErrors = [];
+            const reprovisionRequired = [];
+            const selectedIds = Array.isArray(params.venueIds) ? new Set(params.venueIds.map(String)) : null;
+            const skipVenueIds = new Set();
+            const isSelected = vid => selectedIds ? selectedIds.has(vid) : shouldReattach;
+            const reportReprovision = descriptor => {
+              if (descriptor.repoKey && descriptor.ref) reprovisionRequired.push(descriptor);
+              else reattachErrors.push({ venueId: descriptor.venueId, descriptorId: descriptor.descriptorId, code: 'missing-reprovision-ref' });
+            };
+            const descriptors = shouldReattach || selectedIds
+              ? normalizeSuspendedVenueDescriptors(latestBeforeWrite.metadata?.suspendedVenueDescriptors)
+              : [];
+            for (const descriptor of descriptors) {
+              try {
+                if (descriptor.disposedClean) {
+                  if (descriptor.venueId) skipVenueIds.add(descriptor.venueId);
+                  if (isSelected(descriptor.venueId)) reportReprovision(descriptor);
+                  continue;
+                }
+                let vid = descriptor.venueId;
+                if (descriptor.claimId) {
+                  const claim = store.getClaim(descriptor.claimId);
+                  const thread = claim?.threadId ? store.getThread(claim.threadId) : null;
+                  if (!claim || !['active', 'requires-settlement'].includes(claim.status)
+                      || (claim.sessionId !== sid && thread?.activeSessionId !== sid)) {
+                    throw new StateStoreError('claim-unavailable', `Saved custody claim "${descriptor.claimId}" is no longer held by this session or its Thread`);
+                  }
+                  assertOwnedOrAdmin(claim, actor, admin, `claim "${claim.claimId}"`);
+                  vid = claim.venueId || (claim.resourceKind === 'worktree' ? store.getAsset(claim.resourceId)?.metadata?.venueId : null) || vid;
+                }
+                if (!vid) throw new StateStoreError('not-found', 'Saved descriptor does not identify a preserved Venue');
+                if (descriptor.venueId && descriptor.venueId !== vid) skipVenueIds.add(descriptor.venueId);
+                if (isSelected(vid) || (descriptor.venueId && isSelected(descriptor.venueId))) {
+                  if (selectedIds) selectedIds.add(vid);
+                  savedSpecsMap.set(vid, { venueId: vid, prefix: descriptor.prefix || savedSpecsMap.get(vid)?.prefix || null });
+                }
+              } catch (err) {
+                if (descriptor.venueId) skipVenueIds.add(descriptor.venueId);
+                if (isSelected(descriptor.venueId)) {
+                  reattachErrors.push({ venueId: descriptor.venueId, descriptorId: descriptor.descriptorId, code: err.code || 'reattach-error', message: err.message });
+                }
+              }
+            }
+            const requestedSpecs = (selectedIds
+              ? [...selectedIds].map(vid => savedSpecsMap.get(vid) || { venueId: vid, prefix: null })
+              : (shouldReattach ? [...savedSpecsMap.values()] : []))
+              .filter(spec => !skipVenueIds.has(spec.venueId));
 
             for (const spec of requestedSpecs) {
               const vid = spec.venueId;
@@ -1768,6 +1889,15 @@ export function createControlPlane({
                   if (!v) throw new StateStoreError('not-found', `Venue not found: ${vid}`);
                   assertMachineAuthorized(v.machineId, actor, admin);
                   assertOwnedOrAdmin(v, actor, admin, `venue "${vid}"`);
+                  if (v.metadata?.disposedClean === true) {
+                    reportReprovision({
+                      kind: 'reprovision-clean', disposedClean: true, venueId: vid,
+                      sourceId: v.sourceId, machineId: v.machineId, prefix: spec.prefix || v.prefix,
+                      repoKey: (v.sourceId ? store.getVenueSource(v.sourceId)?.metadata?.repoKey : null)
+                        || v.metadata.repoKey || v.metadata.repo || null, ref: v.metadata.branch || null,
+                    });
+                    return null;
+                  }
                   const reserved = store.attachVenue({
                     sessionId: sid,
                     hostId: hostRec.hostId,
@@ -1816,7 +1946,7 @@ export function createControlPlane({
                   try { store.transitionVenueState(reserved.venueId, { state: 'draining' }); } catch {}
                   throw new StateStoreError('venue-attach-uncertain', `Venue "${vid}" reattach outcome unknown (retained lease as draining): ${ack.message || 'timeout'}`);
                 });
-                attachments.push(att);
+                if (att) attachments.push(att);
               } catch (err) {
                 reattachErrors.push({ venueId: vid, code: err.code || 'reattach-error', message: err.message });
               }
@@ -1828,6 +1958,7 @@ export function createControlPlane({
               host: hostRec,
               attachments,
               reattachErrors,
+              reprovisionRequired,
               ahpProxyPath: `/api/v1/hosts/${encodeURIComponent(hostRec.hostId)}/ahp`,
             };
           });
@@ -1922,7 +2053,7 @@ export function createControlPlane({
                     );
                   }
                 }
-                store.detachVenue({ attachmentId: liveAtt.attachmentId, reason: 'session-closed' });
+                store.detachVenue({ attachmentId: liveAtt.attachmentId, reason: 'session-closed', cleanupConfirmed: true });
                 detachedVenueIds.push(liveAtt.venueId);
               });
             }
@@ -1945,31 +2076,10 @@ export function createControlPlane({
               }
             }
 
-            // Notify Host to tear down in-memory session handle.
-            const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
-            const hostRec = hostId ? store.getHost(hostId) : null;
-            if (hostRec) {
-              const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
-                ? hostRec.metadata.controlService.trim()
-                : hostRec.service;
-              await requestProviderJsonRpc({
-                service: hostControlService,
-                role: hostRec.role,
-                machineId: hostRec.machineId,
-                actor,
-                request: { op: 'session.close', sessionId: sid },
-                timeoutMs: 4000,
-              }).catch(() => {});
-            }
+            await closeHostSession(sess, actor);
 
             const latestSess = store.getSession(sid) || sess;
-            const terminalBoundary = params.terminalBoundary && typeof params.terminalBoundary === 'object'
-              ? {
-                sourceGeneration: Number(params.terminalBoundary.sourceGeneration),
-                terminalPosition: Number(params.terminalBoundary.terminalPosition),
-                recordedAt: new Date().toISOString(),
-              }
-              : (latestSess.metadata?.terminalBoundary || null);
+            const terminalBoundary = terminalBoundaryForClose(latestSess, params.terminalBoundary);
             const closedSess = store.updateSessionStatus(sid, {
               status: 'closed',
               metadata: {
@@ -1978,6 +2088,7 @@ export function createControlPlane({
                 closeReason: reason,
                 suspendedVenues: [],
                 suspendedVenueIds: [],
+                suspendedVenueDescriptors: [],
                 ...(terminalBoundary ? { terminalBoundary } : {}),
               },
             });
@@ -2029,6 +2140,7 @@ export function createControlPlane({
                 blockingClaims: sessionOnlyDirty,
               };
             }
+            await closeHostSession(sess, actor, { required: true });
             for (const c of openClaims.filter(c => c.ownerKind !== 'thread' && !c.threadId)) {
               store.releaseClaim(c.claimId, { force: false, reason: 'idle-retirement-clean' });
             }
@@ -2037,17 +2149,12 @@ export function createControlPlane({
                 store.upsertThread({ threadId: thr.threadId, activeSessionId: null });
               }
             }
-            const terminalBoundary = params.terminalBoundary && typeof params.terminalBoundary === 'object'
-              ? {
-                sourceGeneration: Number(params.terminalBoundary.sourceGeneration),
-                terminalPosition: Number(params.terminalBoundary.terminalPosition),
-                recordedAt: new Date().toISOString(),
-              }
-              : (sess.metadata?.terminalBoundary || null);
+            const latestSess = store.getSession(sid) || sess;
+            const terminalBoundary = terminalBoundaryForClose(latestSess, params.terminalBoundary);
             const closedSess = store.updateSessionStatus(sid, {
               status: 'closed',
               metadata: {
-                ...(sess.metadata || {}),
+                ...(latestSess.metadata || {}),
                 closedAt: new Date().toISOString(),
                 closeReason: typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : evaluation.reason,
                 ...(terminalBoundary ? { terminalBoundary } : {}),
@@ -2075,9 +2182,8 @@ export function createControlPlane({
             result = { reclaimable: false, reason: 'session-not-closed', unrecoverableGap: false };
             break;
           }
-          const tb = params.terminalBoundary || sess.metadata?.terminalBoundary || null;
           result = evaluateHostStateReclamation({
-            terminalBoundary: tb,
+            terminalBoundary: sess.metadata?.terminalBoundary ?? null,
             accounting: params.accounting || {},
             retentionExpiresAtMs: params.retentionExpiresAtMs ?? null,
           });
@@ -2953,8 +3059,16 @@ export function createControlPlane({
 
             let claim = null;
             if (targetSession && worktreeAsset && typeof store.upsertClaim === 'function') {
+              const currentSession = store.getSession(targetSession.sessionId);
+              const metadataThreadId = currentSession?.metadata?.threadId;
+              const thread = (typeof metadataThreadId === 'string'
+                ? store.listThreads({}).find(t => t.threadId === metadataThreadId && (
+                  t.activeSessionId === targetSession.sessionId || !t.owner || t.owner === currentSession?.owner || admin
+                )) : null)
+                || store.listThreads({ activeSessionId: targetSession.sessionId })[0];
               claim = store.upsertClaim({
                 sessionId: targetSession.sessionId,
+                ...(thread ? { threadId: thread.threadId, ownerKind: 'thread' } : {}),
                 resourceKind: 'worktree',
                 resourceId: worktreeAsset.assetId,
                 machineId: source.machineId,
@@ -3127,6 +3241,9 @@ export function createControlPlane({
           break;
         }
         case 'venues.detach': {
+          if (params.disposeIfClean !== undefined && typeof params.disposeIfClean !== 'boolean') {
+            throw new StateStoreError('invalid-input', 'venues.detach disposeIfClean parameter must be a boolean');
+          }
           const initialAtt = store.findAttachmentForDetach(params);
           const lockVenueId = initialAtt?.venueId || params.venueId || '';
           result = await withVenueLock(lockVenueId, async () => {
@@ -3141,9 +3258,12 @@ export function createControlPlane({
             if (attSession) assertMachineAuthorized(attSession.machineId, actor, admin);
             const v = store.getVenue(existingAtt.venueId);
             if (v) assertMachineAuthorized(v.machineId, actor, admin);
+            const disposeIfClean = params.disposeIfClean === true && Boolean(v?.metadata?.worktreeAssetId);
+            if (disposeIfClean) assertOwnedOrAdmin(v, actor, admin, `venue "${v.venueId}"`);
 
             const requiresRuntimeCleanup = existingAtt.status === 'attached'
               || (existingAtt.status === 'pending' && v?.state === 'draining');
+            let disposal = null;
             if (requiresRuntimeCleanup && v) {
               const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
               const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
@@ -3160,8 +3280,11 @@ export function createControlPlane({
                 role: venueRole,
                 machineId: v.machineId,
                 actor,
-                request: { op: 'venue.detach', sessionId: existingAtt.sessionId, venueId: existingAtt.venueId, leaseId: existingAtt.leaseId },
-                timeoutMs: 3000,
+                request: {
+                  op: 'venue.detach', sessionId: existingAtt.sessionId, venueId: existingAtt.venueId, leaseId: existingAtt.leaseId,
+                  ...(disposeIfClean ? { disposeIfClean: true } : {}),
+                },
+                timeoutMs: disposeIfClean ? 20_000 : 3000,
               });
               if (detAck.ok !== true) {
                 try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
@@ -3170,9 +3293,16 @@ export function createControlPlane({
                   `Venue "${v.venueId}" did not confirm runtime detach (retained lease and marked draining): ${detAck.message || 'no reply'}`,
                 );
               }
+              if (disposeIfClean) disposal = detAck.disposal;
             }
             // Pin detach mutation to the exact authorized attachmentId captured before awaiting runtime detach!
-            return store.detachVenue({ attachmentId: existingAtt.attachmentId, reason: params.reason ?? null });
+            const detached = store.detachVenue({
+              attachmentId: existingAtt.attachmentId,
+              reason: params.reason || 'operator-detach',
+              cleanupConfirmed: !requiresRuntimeCleanup || Boolean(v),
+            });
+            if (disposal) recordWorktreeDisposal(v, disposal);
+            return disposal ? { ...detached, disposal } : detached;
           });
           emitChange('venue.detached', {
             attachmentId: result.attachmentId,
@@ -3239,6 +3369,9 @@ export function createControlPlane({
             if (!sess) throw new StateStoreError('not-found', `Session not found: ${params.activeSessionId}`);
             assertMachineAuthorized(sess.machineId, actor, admin);
             assertOwnedOrAdmin(sess, actor, admin, `session "${params.activeSessionId}"`);
+            if (sess.status === 'closed') {
+              throw new StateStoreError('conflict', `Closed session "${params.activeSessionId}" cannot hold a Thread execution lease`);
+            }
           }
           result = store.upsertThread({
             ...params,

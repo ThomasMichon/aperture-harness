@@ -1739,6 +1739,17 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       return node;
     }
 
+    function makeThreadGroup(model, className) {
+      const box = el('div', '', className);
+      const header = el('div', '', 'machine-hdr');
+      header.append(el('span', '🧵 Durable Threads (Custody Owners)'), el('span', model.threads.length + ' thread(s)', 'pill'));
+      box.append(header);
+      for (const thread of model.threads) {
+        box.append(makeThreadNode(thread, model.claims.filter(c => c.threadId === thread.threadId)));
+      }
+      return box;
+    }
+
     function renderTopology() {
       const canvas = document.getElementById('topo-canvas');
       if (!activeSnap) { canvas.replaceChildren(el('div', 'Loading fleet topology...', 'pill')); return; }
@@ -1762,15 +1773,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         leftCol.append(el('div', 'Threads (Custody Owners) & Host Compute → Sessions', 'topo-col-title'));
 
         if (model.threads.length > 0) {
-          const thrBox = el('div', '', 'machine-box');
-          const thrHdr = el('div', '', 'machine-hdr');
-          thrHdr.append(el('span', '🧵 Durable Threads (Custody Owners)'), el('span', model.threads.length + ' thread(s)', 'pill'));
-          thrBox.append(thrHdr);
-          for (const t of model.threads) {
-            const tClaims = model.claims.filter(c => c.threadId === t.threadId);
-            thrBox.append(makeThreadNode(t, tClaims));
-          }
-          leftCol.append(thrBox);
+          leftCol.append(makeThreadGroup(model, 'machine-box'));
         }
 
         const hostMachines = new Map();
@@ -1841,6 +1844,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       } else if (topoMode === 'a') {
         // DESIGN A: Spatial Machine Swimlanes + Curved SVG Tendrils
         const lanes = el('div', '', 'topo-lanes');
+        if (model.threads.length > 0) lanes.append(makeThreadGroup(model, 'machine-box lane-card'));
         const allMachines = new Set([
           ...(activeSnap.hosts || []).map(h => h.machineId),
           ...model.resources.filter(r => !r.external).map(r => r.machineId),

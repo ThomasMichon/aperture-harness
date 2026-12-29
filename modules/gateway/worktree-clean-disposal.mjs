@@ -1,10 +1,10 @@
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
-  realpathSync, rmSync, statSync, writeFileSync,
+  realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
-import { isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 
 // Phase 8.4: Strict True-Clean Worktree Disposal & Out-of-Worktree Reproducible Cache Manager.
 // Enforces the "losing nothing unique" contract from `visions/ownership-and-topology.md`:
@@ -146,7 +146,7 @@ export async function verifyWorktreeTrueClean({
   if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) {
     throw new Error('verifyWorktreeTrueClean requires workspaceDir');
   }
-  const absWs = resolve(workspaceDir);
+  let absWs = resolve(workspaceDir);
   if (!existsSync(absWs) || !statSync(absWs).isDirectory()) {
     return {
       clean: false,
@@ -165,6 +165,7 @@ export async function verifyWorktreeTrueClean({
       unpushedCommitCount: null,
     };
   }
+  absWs = realpathSync(absWs);
 
   // 1. Stop Venue-owned writers BEFORE probing workspace state!
   if (typeof stopWritersFn === 'function') {
@@ -327,8 +328,9 @@ export async function verifyWorktreeTrueClean({
           await gitRunner(['-C', absWs, 'rev-parse', '--verify', `${cand.ref}^{commit}`]);
           anyRefResolved = true;
           const cntRes = await gitRunner(['-C', absWs, 'rev-list', '--count', `${cand.ref}..HEAD`]);
-          const ahead = Number(cntRes.stdout.trim());
-          if (Number.isInteger(ahead)) {
+          const rawCount = cntRes.stdout.trim();
+          const ahead = Number(rawCount);
+          if (/^\d+$/u.test(rawCount) && Number.isSafeInteger(ahead)) {
             if (minAhead === null || ahead < minAhead) minAhead = ahead;
             if (ahead === 0) {
               coveredByRef = cand.ref;
@@ -396,6 +398,7 @@ export async function disposeCleanWorktree({
   repoPath,
   workspaceDir,
   branch = null,
+  headSha = null,
   deleteBranch = false,
   verification,
   gitRunner = defaultGitRunner,
@@ -407,22 +410,35 @@ export async function disposeCleanWorktree({
     err.code = 'requires-settlement';
     throw err;
   }
-  const absRepo = resolve(repoPath);
-  const absWs = resolve(workspaceDir);
-  if (absRepo.toLowerCase() === absWs.toLowerCase()) {
+  const absRepo = realpathSync(repoPath);
+  const absWs = realpathSync(workspaceDir);
+  if (!relative(absRepo, absWs)) {
     const err = new Error('Refusing to dispose primary repository anchor directory');
     err.code = 'forbidden';
     throw err;
   }
+  if (typeof verification.workspaceDir !== 'string' || relative(realpathSync(verification.workspaceDir), absWs)
+      || (branch != null && branch !== verification.branch) || (headSha != null && headSha !== verification.headSha)) {
+    throw new Error('Refusing worktree disposal: verification does not match target workspace, branch or HEAD');
+  }
+  const safeBranch = deleteBranch ? assertSafeRef(verification.branch === branch ? branch : null, 'branch') : null;
+  if (!verification.headSha) throw new Error('Refusing worktree disposal: no verified HEAD');
+  const currentHead = await gitRunner(['-C', absWs, 'rev-parse', '--verify', 'HEAD']);
+  let currentBranch = null;
+  try { currentBranch = (await gitRunner(['-C', absWs, 'symbolic-ref', '--quiet', '--short', 'HEAD'])).stdout.trim() || null; } catch {}
+  if (currentHead.stdout.trim() !== verification.headSha || currentBranch !== verification.branch) {
+    throw new Error('Refusing worktree disposal: branch or HEAD changed since verification');
+  }
 
   await gitRunner(['-C', absRepo, 'worktree', 'remove', absWs]);
   let branchDeleted = false;
-  if (deleteBranch && typeof branch === 'string' && branch.trim()) {
-    const safeBranch = assertSafeRef(branch, 'branch');
+  if (safeBranch) {
     try {
-      // Strictly lowercase `-d` (merged-only); never force-delete (`-D`) a branch!
-      await gitRunner(['-C', absRepo, 'branch', '-d', safeBranch]);
-      branchDeleted = true;
+      const branchTip = await gitRunner(['-C', absRepo, 'rev-parse', '--verify', `refs/heads/${safeBranch}`]);
+      if (branchTip.stdout.trim() === verification.headSha) {
+        await gitRunner(['-C', absRepo, 'branch', '-d', '--', safeBranch]);
+        branchDeleted = true;
+      }
     } catch {
       branchDeleted = false;
     }
@@ -434,6 +450,26 @@ export async function disposeCleanWorktree({
     headSha: verification.headSha || null,
     upstreamRef: verification.upstreamRef || null,
   };
+}
+
+function realpathWithMissingTail(path) {
+  try { return realpathSync(path); }
+  catch (err) {
+    if (err.code !== 'ENOENT' || lstatSync(path, { throwIfNoEntry: false })) throw err;
+    const parent = dirname(path);
+    if (parent === path) throw err;
+    return join(realpathWithMissingTail(parent), basename(path));
+  }
+}
+
+function atomicCacheWrite(path, data) {
+  const tmp = `${path}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(tmp, data, { mode: 0o600, flag: 'wx', flush: true });
+    renameSync(tmp, path);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
 }
 
 /**
@@ -454,37 +490,73 @@ export function createExternalCachePool({
     throw new Error('createExternalCachePool maxBytes must be >= 1024');
   }
   const absRoot = resolve(cacheRoot);
-  mkdirSync(absRoot, { recursive: true, mode: 0o700 });
   const indexPath = join(absRoot, 'cache-index.json');
+
+  function isScopePart(s) {
+    return SAFE_ID_RE.test(s) && !s.includes('..');
+  }
 
   function assertSafeScopePart(val, label) {
     const s = String(val || '').trim().toLowerCase();
-    if (!SAFE_ID_RE.test(s) || s.includes('..') || s.includes('/') || s.includes('\\')) {
+    if (!isScopePart(s)) {
       throw new Error(`Invalid cache ${label}: "${String(val)}"`);
     }
     return s;
   }
 
   function loadIndex() {
-    if (!existsSync(indexPath)) return { entries: {} };
-    try {
-      const parsed = JSON.parse(readFileSync(indexPath, 'utf8'));
-      return parsed && typeof parsed.entries === 'object' ? parsed : { entries: {} };
-    } catch {
-      return { entries: {} };
+    let savedEntries = {};
+    const indexStat = lstatSync(indexPath, { throwIfNoEntry: false });
+    if (indexStat?.isFile()) {
+      try { savedEntries = JSON.parse(readFileSync(indexPath, 'utf8'))?.entries || {}; }
+      catch (err) {
+        if (!(err instanceof SyntaxError)) throw err;
+        // Only access times are lost; rebuild quota accounting from the artifacts below.
+      }
     }
+    const entries = {};
+    let pendingBytes = 0;
+    const temporaryFile = /^(?:artifact\.bin|cache-index\.json)\.[a-f0-9-]{36}\.tmp$/u;
+    function scan(dir, parts) {
+      if (!existsSync(dir)) return;
+      for (const item of readdirSync(dir, { withFileTypes: true })) {
+        const path = join(dir, item.name);
+        if (item.isFile() && temporaryFile.test(item.name)) {
+          const st = lstatSync(path, { throwIfNoEntry: false });
+          // Avoid racing a writer in another process; expire abandoned atomic writes.
+          if (st && Date.now() - st.mtimeMs > 60_000) rmSync(path, { force: true });
+          else if (st && parts.length === 4 && item.name.startsWith('artifact.bin.')) pendingBytes += st.size;
+        } else if (parts.length < 4 && item.isDirectory()) {
+          const valid = parts.length === 3 ? /^[a-f0-9]{16,64}$/u.test(item.name) : isScopePart(item.name);
+          if (valid) scan(path, [...parts, item.name]);
+        } else if (parts.length === 4 && item.name === 'artifact.bin' && item.isFile()) {
+          const st = lstatSync(path, { throwIfNoEntry: false });
+          if (!st?.isFile()) continue;
+          const [trustScope, platform, toolchain, digest] = parts;
+          const key = parts.join('/');
+          const lastAccessedMs = savedEntries[key]?.lastAccessedMs;
+          entries[key] = {
+            key, relPath: join(...parts, item.name), trustScope, platform, toolchain, digest,
+            sizeBytes: st.size, lastAccessedMs: Number.isFinite(lastAccessedMs) ? lastAccessedMs : st.mtimeMs,
+          };
+        }
+      }
+    }
+    scan(absRoot, []);
+    return { entries, pendingBytes };
   }
 
-  function saveIndex(idx) {
-    writeFileSync(indexPath, `${JSON.stringify(idx, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  function saveIndex({ entries }) {
+    atomicCacheWrite(indexPath, `${JSON.stringify({ entries }, null, 2)}\n`);
   }
 
   function assertOutsideWorktree(worktreeDir) {
     if (!worktreeDir) return;
-    const absWt = resolve(worktreeDir);
-    const rel = relative(absWt, absRoot);
-    if (!rel || (!rel.startsWith('..') && !isAbsolute(rel))) {
-      throw new Error(`External cacheRoot "${absRoot}" must live strictly outside disposable worktree "${absWt}"`);
+    const realWt = realpathWithMissingTail(resolve(worktreeDir));
+    const realRoot = realpathWithMissingTail(absRoot);
+    const rel = relative(realWt, realRoot);
+    if (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`)) {
+      throw new Error(`External cacheRoot "${realRoot}" must live strictly outside disposable worktree "${realWt}"`);
     }
   }
 
@@ -501,18 +573,21 @@ export function createExternalCachePool({
   function put({ trustScope, platform, toolchain, inputManifestHash, payload, worktreeDir = null }) {
     assertOutsideWorktree(worktreeDir);
     const bytes = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload || ''), 'utf8');
-    if (bytes.length > maxBytes) {
-      const err = new Error(`Cache artifact (${bytes.length} bytes) exceeds external cache pool quota (${maxBytes} bytes)`);
+    const idx = loadIndex();
+    if (bytes.length + idx.pendingBytes > maxBytes) {
+      const err = new Error(`Cache artifact (${bytes.length} bytes) and pending writes exceed external cache pool quota (${maxBytes} bytes)`);
       err.code = 'quota-exceeded';
       throw err;
     }
     const sc = scopeKeyFor({ trustScope, platform, toolchain, inputManifestHash });
     const entryDir = join(absRoot, sc.relDir);
+    if (relative(join(realpathWithMissingTail(absRoot), sc.relDir), realpathWithMissingTail(entryDir))) {
+      throw new Error('Cache entry directory must not traverse a symbolic link');
+    }
     mkdirSync(entryDir, { recursive: true, mode: 0o700 });
     const dataFile = join(entryDir, 'artifact.bin');
-    writeFileSync(dataFile, bytes, { mode: 0o600 });
+    atomicCacheWrite(dataFile, bytes);
 
-    const idx = loadIndex();
     idx.entries[sc.key] = {
       key: sc.key,
       relPath: normalize(join(sc.relDir, 'artifact.bin')),
@@ -526,7 +601,7 @@ export function createExternalCachePool({
 
     // Enforce independent external-cache quota via strict LRU eviction!
     const evicted = [];
-    const totalBytes = () => Object.values(idx.entries).reduce((sum, e) => sum + Number(e.sizeBytes || 0), 0);
+    const totalBytes = () => Object.values(idx.entries).reduce((sum, e) => sum + e.sizeBytes, idx.pendingBytes);
     while (totalBytes() > maxBytes) {
       const victims = Object.values(idx.entries)
         .filter(e => e.key !== sc.key)
@@ -534,7 +609,7 @@ export function createExternalCachePool({
       if (victims.length === 0) break;
       const victim = victims[0];
       const victimPath = resolve(absRoot, victim.relPath);
-      try { rmSync(victimPath, { force: true }); } catch {}
+      rmSync(victimPath, { force: true });
       delete idx.entries[victim.key];
       evicted.push(victim.key);
     }
@@ -565,7 +640,7 @@ export function createExternalCachePool({
       cacheRoot: absRoot,
       maxBytes,
       entryCount: entries.length,
-      usedBytes: entries.reduce((sum, e) => sum + Number(e.sizeBytes || 0), 0),
+      usedBytes: entries.reduce((sum, e) => sum + e.sizeBytes, idx.pendingBytes),
     };
   }
 

@@ -916,10 +916,11 @@ export async function startVenueRuntime({
         connectivity,
       };
     },
-    async dispose() {
+    async dispose({ requireWriterStop = false } = {}) {
       await detach({ force: true });
-      try { await venueSdk.stop(); } catch {}
-      try { await new Promise(r => dummyServer.close(() => r())); } catch {}
+      try { await venueSdk.stop(); }
+      catch (err) { if (requireWriterStop) throw err; }
+      finally { try { await new Promise(r => dummyServer.close(() => r())); } catch {} }
     },
   };
 }

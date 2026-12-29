@@ -109,8 +109,12 @@ const FIXTURE_SNAPSHOT = {
       ],
     },
   ],
+  threads: [
+    { threadId: 'thread-layout', title: 'Verify the layout', status: 'active', executionRevision: 1 },
+  ],
   claims: [
     { claimId: 'clm-1', sessionId: 'sess-demo-0001-abcd-ef01', venueId: 'venue-knowledge-repo-crimson-1234', status: 'active', resourceKind: 'worktree' },
+    { claimId: 'clm-thread', threadId: 'thread-layout', status: 'requires-settlement', dirtyState: 'dirty', resourceKind: 'pr', resourceId: 'example-pr' },
   ],
 };
 
@@ -364,8 +368,15 @@ async function main() {
           // 4. Topology tab (Modes B, A, C)
           await page.click('#tab-topology');
           await page.waitForSelector('#view-topology.active');
+          const custodyEdge = '#topo-svg path[data-edge-id="own:clm-thread"]';
+          await page.waitForSelector(custodyEdge, { state: 'attached' });
           report.push(await auditPage(page, `${bName}/${vp.name}/topology-b`));
           await page.click('#topo-mode-a');
+          await page.waitForSelector('.topo-lanes [data-topo-node="thread:thread-layout"]', { state: 'attached' });
+          await page.waitForSelector(custodyEdge, { state: 'attached' });
+          if (shotDir && (vp.name === '1280x800' || vp.name === '390x844')) {
+            await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-topology-a.png`) });
+          }
           report.push(await auditPage(page, `${bName}/${vp.name}/topology-a`));
           await page.click('#topo-mode-c');
           report.push(await auditPage(page, `${bName}/${vp.name}/topology-c`));

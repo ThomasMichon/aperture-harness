@@ -18,6 +18,8 @@ export const CLAIM_OWNER_KINDS = Object.freeze(new Set(['thread', 'session']));
 
 const MAX_HANDBACK_ITEMS = 50;
 const MAX_HANDBACK_TEXT_LEN = 2000;
+const LEGACY_DELIBERATE_DETACH_REASONS = new Set(['session-suspended', 'session-closed', 'upgrade-pause']);
+const AUTOMATIC_DETACH_REASONS = new Set(['lease-expired', 'transport-drop', 'auto-detached']);
 
 function trimBoundedList(items, limit = MAX_HANDBACK_ITEMS) {
   if (!Array.isArray(items)) return [];
@@ -82,8 +84,12 @@ export function evaluateIdleSessionRetirement({
       blockingAttachmentIds: nonDetached.map(a => a.attachmentId),
     };
   }
-  // Also reject if any detached record lacks deliberate detach (e.g. only transport drop without explicit detach).
-  const nonDeliberate = sessionAtts.filter(a => a.status === 'detached' && a.detachReason === 'transport-drop');
+  const nonDeliberate = sessionAtts.filter(a => {
+    if (a.status !== 'detached') return false;
+    const reason = typeof a.detachReason === 'string' ? a.detachReason.trim().toLowerCase() : '';
+    return !reason || AUTOMATIC_DETACH_REASONS.has(reason)
+      || (a.detachCleanupConfirmed !== true && !(a.detachCleanupConfirmed == null && LEGACY_DELIBERATE_DETACH_REASONS.has(reason)));
+  });
   if (nonDeliberate.length > 0) {
     return {
       eligible: false,
@@ -115,9 +121,9 @@ export function evaluateIdleSessionRetirement({
  * Evaluates whether protected Host `/state` for a retired session may be reclaimed safely:
  * - Protects Host `/state` until Session Logging accounts for `(terminalSourceGeneration, terminalPosition)`
  *   through ONE of:
- *     1. A durable sanitized spool batch covering `(sourceGeneration, endPosition >= terminalPosition)`
+ *     1. A durable sanitized spool batch covering `[0, terminalPosition)` in the terminal source and generation
  *        that survives the cleanup being attempted (`survivesCleanup === true`).
- *     2. A confirmed Gateway Session Logging ingest receipt covering `(sourceGeneration, endPosition >= terminalPosition)`.
+ *     2. A confirmed Gateway Session Logging ingest receipt covering the same complete interval.
  *     3. Explicit policy omission (`policyOmitted === true`, e.g. opt-out / metadata-only omission).
  * - If retention expires during prolonged disconnect before coverage arrives, reports an explicit
  *   unrecoverable gap rather than silently dropping turns!
@@ -133,7 +139,7 @@ export function evaluateHostStateReclamation({
   }
   const reqGen = Number(terminalBoundary.sourceGeneration);
   const reqPos = Number(terminalBoundary.terminalPosition);
-  if (!Number.isInteger(reqGen) || reqGen < 1 || !Number.isInteger(reqPos) || reqPos < 0) {
+  if (!Number.isSafeInteger(reqGen) || reqGen < 1 || terminalBoundary.terminalPosition == null || !Number.isSafeInteger(reqPos) || reqPos < 0) {
     return { reclaimable: false, reason: 'invalid-terminal-boundary', unrecoverableGap: false };
   }
 
@@ -142,33 +148,31 @@ export function evaluateHostStateReclamation({
     return { reclaimable: true, reason: 'explicit-policy-omission', unrecoverableGap: false };
   }
 
-  // 2. Confirmed Gateway ingest receipt covering terminal boundary
-  if (accounting.gatewayReceipt && typeof accounting.gatewayReceipt === 'object') {
-    const rGen = Number(accounting.gatewayReceipt.sourceGeneration);
-    const rPos = Number(accounting.gatewayReceipt.endPosition);
-    if (rGen === reqGen && Number.isInteger(rPos) && rPos >= reqPos) {
-      return {
-        reclaimable: true,
-        reason: 'gateway-receipt-covered',
-        receiptId: accounting.gatewayReceipt.batchId || null,
-        unrecoverableGap: false,
-      };
-    }
+  const coversBoundary = evidence => evidence
+    && Number(evidence.sourceGeneration) === reqGen
+    && (terminalBoundary.sourceId == null || evidence.sourceId === terminalBoundary.sourceId)
+    && (terminalBoundary.scopeKey == null || evidence.scopeKey === terminalBoundary.scopeKey)
+    && evidence.startPosition === 0
+    && Number.isSafeInteger(evidence.endPosition) && evidence.endPosition >= reqPos
+    && [accounting.gaps, evidence.gaps, evidence.pendingGaps].every(gaps => gaps == null || (Array.isArray(gaps) && gaps.length === 0));
+
+  if (coversBoundary(accounting.gatewayReceipt)) {
+    return {
+      reclaimable: true,
+      reason: 'gateway-receipt-covered',
+      receiptId: accounting.gatewayReceipt.batchId || null,
+      unrecoverableGap: false,
+    };
   }
 
-  // 3. Durable sanitized batch that survives the attempted Host `/state` cleanup!
-  if (accounting.durableSanitizedBatch && typeof accounting.durableSanitizedBatch === 'object') {
-    const b = accounting.durableSanitizedBatch;
-    const bGen = Number(b.sourceGeneration);
-    const bPos = Number(b.endPosition);
-    if (b.survivesCleanup === true && bGen === reqGen && Number.isInteger(bPos) && bPos >= reqPos) {
-      return {
-        reclaimable: true,
-        reason: 'durable-sanitized-batch-covered',
-        batchId: b.batchId || null,
-        unrecoverableGap: false,
-      };
-    }
+  const batch = accounting.durableSanitizedBatch;
+  if (batch?.survivesCleanup === true && coversBoundary(batch)) {
+    return {
+      reclaimable: true,
+      reason: 'durable-sanitized-batch-covered',
+      batchId: batch.batchId || null,
+      unrecoverableGap: false,
+    };
   }
 
   // 4. Retention expiry during prolonged disconnect -> surface explicit unrecoverable gap!
@@ -209,9 +213,10 @@ export function normalizeSuspendedVenueDescriptors(descriptors = []) {
     const venueId = typeof d.venueId === 'string' && d.venueId.trim() ? d.venueId.trim() : null;
     const claimId = typeof d.claimId === 'string' && d.claimId.trim() ? d.claimId.trim() : null;
     if (!repoKey && !venueId && !claimId) continue;
+    const disposedClean = d.disposedClean === true || d.kind === 'reprovision-clean';
     out.push({
       descriptorId: d.descriptorId || `svd-${randomUUID().slice(0, 8)}`,
-      kind: d.disposedClean ? 'reprovision-clean' : 'reattach-preserved',
+      kind: disposedClean ? 'reprovision-clean' : 'reattach-preserved',
       repoKey,
       ref,
       sourceId: typeof d.sourceId === 'string' ? d.sourceId : null,
@@ -219,7 +224,7 @@ export function normalizeSuspendedVenueDescriptors(descriptors = []) {
       prefix: typeof d.prefix === 'string' ? d.prefix : null,
       venueId,
       claimId,
-      disposedClean: Boolean(d.disposedClean),
+      disposedClean,
     });
   }
   return out;
