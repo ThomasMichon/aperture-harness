@@ -871,9 +871,10 @@ export function openSessionLogCatalog(dbPath, {
               `evicted=${budgetEvicted},droppedStaged=${budgetDroppedStaged}`,
               nowIso,
             );
-            runningExistingBytes += evictionGapBytes;
             stmtCapGaps.run(scopeKey, scopeKey);
             stmtCapBatches.run(scopeKey, scopeKey);
+            // Re-sync exact accounted bytes after orphan-session & capped gap/receipt deletions so zero phantom usage accumulates.
+            runningExistingBytes = measureLogicalScopeBytes(scopeKey);
           }
           if (maxCutoffTs && maxCutoffTs !== budgetEvictedThroughTs) {
             stmtUpsertBudgetWatermark.run(scopeKey, maxCutoffTs, nowIso);
@@ -893,11 +894,14 @@ export function openSessionLogCatalog(dbPath, {
           }
           finalTrackedScopeBytes = runningExistingBytes + exactIncomingBytes;
         } else {
-          // Receipt-only batch (e.g. replay under a new batchId): trim oldest receipts using tracked per-scope bytes.
+          // Receipt-only batch (e.g. replay under a new batchId): trim oldest receipts using exact accounted size.
           stmtCapBatches.run(scopeKey, scopeKey);
+          finalTrackedScopeBytes = measureLogicalScopeBytes(scopeKey);
           while (finalTrackedScopeBytes + exactIncomingBytes > safeMaxBudgetBytes) {
-            const prevBatches = db.prepare('SELECT COUNT(*) AS cnt FROM ingest_batches WHERE scope_key = ?').get(scopeKey)?.cnt || 0;
-            if (prevBatches === 0) {
+            const oldestReceipt = db.prepare(
+              'SELECT batch_id, source_id FROM ingest_batches WHERE scope_key = ? ORDER BY accepted_at ASC LIMIT 1',
+            ).get(scopeKey);
+            if (!oldestReceipt) {
               db.exec('ROLLBACK');
               return {
                 accepted: false,
@@ -908,8 +912,12 @@ export function openSessionLogCatalog(dbPath, {
                 maxBudgetBytes: safeMaxBudgetBytes,
               };
             }
-            stmtTrimOldestReceipt.run(scopeKey);
-            finalTrackedScopeBytes = Math.max(0, finalTrackedScopeBytes - (Buffer.byteLength(scopeKey, 'utf8') + 256));
+            const receiptBytes = Buffer.byteLength(oldestReceipt.batch_id, 'utf8')
+              + Buffer.byteLength(oldestReceipt.source_id, 'utf8')
+              + Buffer.byteLength(scopeKey, 'utf8')
+              + 256;
+            db.prepare('DELETE FROM ingest_batches WHERE batch_id = ?').run(oldestReceipt.batch_id);
+            finalTrackedScopeBytes = Math.max(0, finalTrackedScopeBytes - receiptBytes);
           }
           finalTrackedScopeBytes += exactIncomingBytes;
         }

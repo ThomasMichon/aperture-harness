@@ -26,6 +26,8 @@ const COMPLETE_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?--
 const URL_PARAM_RE = /([?&#])([^=&#\s]+)=([^&#\s]+)/gu;
 const HEADER_SECRET_RE = /\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*[^\r\n]+/giu;
 const QUOTED_KV_SECRET_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])((?:\\.|(?!\5)[^\\])*)\5/gu;
+const UNTERMINATED_QUOTED_KV_SECRET_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])[\s\S]*$/gu;
+const ESCAPED_QUOTE_CODEPOINT_RE = /\\(?:u002[27]|u\{0*2[27]\}|x2[27])/iu;
 const KV_SECRET_ASSIGN_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["']?)([^,\s;}"']+)(["']?)/gu;
 const SECRET_PARAM_KEY_RE = /(?:token|secret|password|passwd|pwd|apikey|auth|authorization|credential|sig|signature|privatekey|accesskey|sessionkey|cookie)$/u;
 const SCRUB_PATTERNS = [
@@ -107,6 +109,11 @@ export function scrubSessionExcerpt(rawText) {
   if (rawText.length > MAX_INSPECTABLE_EXCERPT_CHARS) {
     return { text: '[OMITTED:EXCERPT_EXCEEDS_INSPECTION_BOUND]', redacted: true };
   }
+  // Fail closed on Unicode/hex-escaped quote delimiters (`\u0022`, `\x22`, `\u0027`, etc.) whose decoding
+  // makes JSON/quoted credential boundaries ambiguous and could otherwise bypass or truncate secret scrubbing.
+  if (ESCAPED_QUOTE_CODEPOINT_RE.test(rawText)) {
+    return { text: '[OMITTED:AMBIGUOUS_ESCAPED_QUOTES]', redacted: true };
+  }
   let out = decodeSupportedEscapes(rawText);
   let redacted = out !== rawText;
 
@@ -128,9 +135,20 @@ export function scrubSessionExcerpt(rawText) {
     return match;
   });
 
-  // Scrub complete quoted credential values (including spaces, punctuation, and escapes) BEFORE unquoted matching.
+  // Scrub complete quoted credential values (including spaces, newlines, punctuation, and escapes) BEFORE unquoted matching.
   QUOTED_KV_SECRET_RE.lastIndex = 0;
   out = out.replace(QUOTED_KV_SECRET_RE, (match, lead, kq, key, sep, vq) => {
+    const norm = safeDecodeUri(key).toLowerCase().replace(/[^a-z0-9]/gu, '');
+    if (SECRET_PARAM_KEY_RE.test(norm)) {
+      redacted = true;
+      return `${lead}${kq}${key}${kq}${sep}${vq}[REDACTED]${vq}`;
+    }
+    return match;
+  });
+
+  // Scrub unterminated quoted credential assignments through EOF so trailing secret suffixes never leak!
+  UNTERMINATED_QUOTED_KV_SECRET_RE.lastIndex = 0;
+  out = out.replace(UNTERMINATED_QUOTED_KV_SECRET_RE, (match, lead, kq, key, sep, vq) => {
     const norm = safeDecodeUri(key).toLowerCase().replace(/[^a-z0-9]/gu, '');
     if (SECRET_PARAM_KEY_RE.test(norm)) {
       redacted = true;
