@@ -585,7 +585,10 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
       await admitThread('different-agenda-id', 'prerequisite');
       const first = (await next('worker-one')).result.dispatched;
       assert.equal(first.item.itemId, 'different-agenda-id');
-      assert.equal((await call('agenda.complete', resultFor(sched, first.item.itemId))).ok, true);
+      const verified = resultFor(sched, first.item.itemId, { artifactRevision: forum.getThread('prerequisite').artifactRevision });
+      assert.equal((await call('agenda.complete', verified)).ok, true);
+      assert.equal((await call('agenda.complete', verified)).result.deduplicated, true);
+      assert.equal((await call('agenda.complete', { ...verified, artifactRevision: verified.artifactRevision + 1 })).code, 'stale-revision');
       assert.equal(forum.getThread('prerequisite').activeSessionId, null);
       assert.equal(forum.getThread('prerequisite').executionStatus, 'verified');
       assert.equal(forum.getWorkerBinding('worker-one').threadId, 'prerequisite');
@@ -642,7 +645,62 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     }
   });
 
-  for (const change of ['prerequisite-readmitted', 'worker-revision-changed']) {
+  test('Forum predicates govern child success without a caller override', async t => {
+    const store = createGatewayStateStore();
+    const sched = openAgendaScheduler(':memory:');
+    const fixture = forumFixture(t, 'all', 'any');
+    const forum = fixture.getForumStore();
+    t.after(() => { sched.close(); store.close(); });
+    const actor = { principal: 'operator', roles: ['admin'] };
+    store.upsertHost({ hostId: 'host', machineId: 'host', owner: actor.principal });
+    store.upsertSession({ sessionId: 'worker', machineId: 'host', owner: actor.principal, metadata: { hostId: 'host' } });
+    const api = createControlPlane({ stateStore: store, getAgendaScheduler: () => sched, ...fixture });
+    const call = (op, params) => api.dispatch({ op, params }, actor);
+    admit(sched, 'child');
+    sched.dispatchNext(asWorker('first'));
+    sched.completeItem(resultFor(sched, 'child'));
+    const admitParent = (threadId, params) => call('agenda.admit', {
+      itemId: threadId, threadId, childIds: ['child', 'not-verified'], ...params,
+    });
+    forum.admitExecutionContract({ threadId: 'all', childSuccessPredicate: 'all-verified' });
+    forum.admitExecutionContract({ threadId: 'any', childSuccessPredicate: 'any-verified' });
+    assert.equal((await admitParent('all', { childSuccessPredicate: 'any-verified' })).code, 'invalid-input');
+    assert.equal((await admitParent('any', { childSuccessPredicate: 'all-verified' })).code, 'invalid-input');
+    assert.equal((await admitParent('all')).ok, true);
+    assert.equal((await call('agenda.dispatchNext', { availableWorkerIds: ['worker'] })).result.dispatched, null);
+    assert.equal((await admitParent('any')).ok, true);
+    assert.equal((await call('agenda.dispatchNext', { availableWorkerIds: ['worker'] })).result.dispatched.item.itemId, 'any');
+  });
+
+  test('A Forum dependent cannot preempt its verified prerequisite while its worker holds custody', async t => {
+    const sched = openAgendaScheduler(':memory:', { maxPoolWorkers: 1 });
+    const forum = forumFixture(t, 'prerequisite', 'dependent').getForumStore();
+    t.after(() => sched.close());
+    forum.admitExecutionContract({ threadId: 'dependent', dependsOn: ['prerequisite'] });
+    const options = { ...asWorker('first', 'second'), resolveThread: id => forum.getThread(id) };
+    const prerequisite = forum.getThread('prerequisite');
+    sched.admitAgendaItem({ itemId: 'other-id', threadId: 'prerequisite', executionRevision: prerequisite.executionRevision });
+    assert.equal(sched.dispatchNext({
+      ...options, bindWorker: (workerId, _assignmentId, item) => forum.bindDispatchedWorker(item.threadId, item.executionRevision, workerId),
+    }).dispatched.item.itemId, 'other-id');
+    assert.equal(forum.recordDeliverableVerification({
+      threadId: prerequisite.threadId, executionRevision: prerequisite.executionRevision, artifactRevision: prerequisite.artifactRevision,
+      openCustodyCount: 1,
+    }).custodyUnresolved, true);
+    sched.admitAgendaItem({
+      itemId: 'job', threadId: 'dependent', executionRevision: forum.getThread('dependent').executionRevision, dependsOn: ['prerequisite'],
+    });
+    let suspends = 0;
+    const preempt = await sched.requestPreempt({
+      ...options, itemId: 'job', suspendWorkerFn: async () => { suspends++; return true; },
+    });
+    assert.equal(preempt.preempted, false);
+    assert.equal(preempt.blocker, 'pool-concurrency-full');
+    assert.equal(suspends, 0);
+    assert.equal(sched.getItem('other-id').status, 'running');
+  });
+
+  for (const change of ['prerequisite-readmitted', 'worker-revision-changed', 'artifact-revision-changed']) {
     test(`Agenda refuses verified completion after Host retirement when ${change}`, async t => {
       const store = createGatewayStateStore();
       const sched = openAgendaScheduler(':memory:');
@@ -672,16 +730,27 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
       const next = workerId => call('agenda.dispatchNext', { availableWorkerIds: [workerId] });
       assert.equal((await call('agenda.admit', { itemId: 'first-item', threadId: 'prerequisite' })).ok, true);
       assert.equal((await next('first')).result.dispatched.item.itemId, 'first-item');
-      assert.equal((await call('agenda.complete', resultFor(sched, 'first-item'))).ok, true);
+      assert.equal((await call('agenda.complete', resultFor(sched, 'first-item', {
+        artifactRevision: forum.getThread('prerequisite').artifactRevision,
+      }))).ok, true);
       const locks = { requiredVenueLocks: ['shared'] };
       assert.equal((await call('agenda.admit', { itemId: 'work', threadId: 'dependent', ...locks })).ok, true);
       const running = (await next('second')).result.dispatched;
       assert.equal((await call('agenda.admit', { itemId: 'contender', threadId: 'contender', ...locks })).ok, true);
-      const completion = call('agenda.complete', resultFor(sched, 'work', { actualCostUsd: 0, outcome: 'confirmed' }));
+      const { executionRevision, artifactRevision } = forum.getThread('dependent');
+      assert.equal((await call('agenda.complete', resultFor(sched, 'work'))).code, 'invalid-input');
+      assert.equal((await call('agenda.complete', resultFor(sched, 'work', { artifactRevision: artifactRevision + 1 }))).code, 'stale-revision');
+      const completion = call('agenda.complete', resultFor(sched, 'work', { artifactRevision, actualCostUsd: 0, outcome: 'confirmed' }));
       await Promise.race([closeSent.promise, completion.then(() => assert.fail('Completion returned before Host close'))]);
       try {
         if (change === 'prerequisite-readmitted') forum.admitExecutionContract({ threadId: 'prerequisite' });
-        else await forum.setThreadMode({ threadId: 'dependent', mode: 'Discuss' });
+        else if (change === 'worker-revision-changed') await forum.setThreadMode({ threadId: 'dependent', mode: 'Discuss' });
+        else {
+          forum.attachSanitizedExecutionArtifact({
+            threadId: 'dependent', executionRevision, artifactRevision, bumpArtifactRevision: true, payload: { summary: 'Updated deliverable' },
+          });
+          assert.equal(forum.getThread('dependent').artifactRevision, artifactRevision + 1);
+        }
       } finally {
         closeAck.resolve();
       }
@@ -1166,9 +1235,10 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     store.upsertMachine({ machineId: 'host', principal: 'host-connector', status: 'online' });
     let closing;
     let closeCount = 0;
+    const fixture = forumFixture(t, 'review-thread', 'racing-thread', 'unattributed-thread');
+    const artifactRevision = threadId => fixture.getForumStore().getThread(threadId).artifactRevision;
     const api = createControlPlane({
-      stateStore: store, getAgendaScheduler: () => sched,
-      ...forumFixture(t, 'review-thread', 'racing-thread', 'unattributed-thread'),
+      stateStore: store, getAgendaScheduler: () => sched, ...fixture,
       ...agendaProviders(req => {
         closeCount += 1;
         if (req.sessionId === 'racing-reviewer' && closing) {
@@ -1207,7 +1277,9 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     const result = await call('agenda.dispatchNext', { availableWorkerIds: ['reviewer'] });
     const assignmentId = result.result.dispatched.item.assignmentId;
     const reviewerActor = { principal: 'reviewer-agent', machineId: 'host', allowedMachines: ['host'] };
-    const verified = (params, actor = reviewerActor) => call('agenda.complete', { itemId, status: 'verified', ...params }, actor);
+    const verified = (params, actor = reviewerActor) => call('agenda.complete', {
+      itemId, status: 'verified', artifactRevision: artifactRevision('review-thread'), ...params,
+    }, actor);
     assert.equal((await verified({})).code, 'review-evidence-required');
     assert.equal((await verified({ assignmentId, reviewerSessionId: 'alternate-reviewer', prHeadSha: head }, {
       principal: 'alternate-agent', machineId: 'host', allowedMachines: ['host'],
@@ -1249,7 +1321,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     closing = { started: Promise.withResolvers(), ack: Promise.withResolvers() };
     const completion = call('agenda.complete', {
       itemId: 'racing-review', assignmentId: race.result.dispatched.item.assignmentId,
-      reviewerSessionId: 'racing-reviewer', prHeadSha: nextHead,
+      reviewerSessionId: 'racing-reviewer', prHeadSha: nextHead, artifactRevision: artifactRevision('racing-thread'),
     }, { principal: 'race-agent', machineId: 'host', allowedMachines: ['host'] });
     await closing.started.promise;
     assert.equal(revise('racing-reviewer', { lineageId: 'author-lineage', agentPrincipal: 'race-agent' }).ok, true);
@@ -1262,7 +1334,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     revise('racing-reviewer', { lineageId: 'race-lineage', agentPrincipal: 'race-agent' }, admin, 'closed');
     const retried = await call('agenda.complete', {
       itemId: 'racing-review', assignmentId: race.result.dispatched.item.assignmentId,
-      reviewerSessionId: 'racing-reviewer', prHeadSha: nextHead,
+      reviewerSessionId: 'racing-reviewer', prHeadSha: nextHead, artifactRevision: artifactRevision('racing-thread'),
     }, { principal: 'race-agent', machineId: 'host', allowedMachines: ['host'] });
     assert.equal(retried.result.item.status, 'verified');
     assert.equal(closeCount, closesBeforeRetry);

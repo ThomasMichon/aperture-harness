@@ -639,6 +639,9 @@ export function openAgendaScheduler(dbPath, {
     const deps = assertIdList(dependsOn, 'dependsOn');
     const children = assertIdList(childIds, 'childIds');
     const locks = assertIdList(requiredVenueLocks, 'requiredVenueLocks');
+    if (!['all-verified', 'any-verified'].includes(childSuccessPredicate)) {
+      throw makeError('invalid-input', 'childSuccessPredicate must be all-verified or any-verified');
+    }
 
     const nowIso = currentIso();
     const contract = {
@@ -933,14 +936,31 @@ export function openAgendaScheduler(dbPath, {
     return reservationId;
   }
 
-  async function runRoutingInference(invoke, { workClass = 'interactive' } = {}) {
+  function routingBudgetScope(threadId) {
+    if (threadId === undefined) return { lineageId: 'gateway-router', routineId: null };
+    const id = assertSafeId(threadId, 'threadId');
+    // An admitted Agenda contract, not the routing payload, selects the budget accounts.
+    const scopes = db.prepare(`
+      WITH admitted AS (
+        SELECT lineage_id, routine_id, json_extract(doc_json, '$.executionRevision') AS revision
+        FROM agenda_items WHERE thread_id = ?
+      )
+      SELECT DISTINCT lineage_id AS lineageId, routine_id AS routineId FROM admitted
+      WHERE revision IS (SELECT MAX(revision) FROM admitted)
+    `).all(id);
+    if (scopes.length > 1) throw makeError('conflicting-budget-scope', 'Thread has multiple current Agenda budget scopes');
+    return scopes[0] ?? { lineageId: id, routineId: null };
+  }
+
+  async function runRoutingInference(invoke, { workClass = 'interactive', threadId } = {}) {
     if (!WORK_CLASSES.has(workClass)) throw makeError('invalid-input', 'Invalid routing work class');
     const fence = captureWriterFence();
     const call = {
-      itemId: `route-${randomUUID()}`, lineageId: 'gateway-router', providerId: 'default',
+      itemId: `route-${randomUUID()}`, providerId: 'default',
       workClass, estimatedCostUsd: 1,
     };
     const reservationId = transaction(() => {
+      Object.assign(call, routingBudgetScope(threadId));
       const gate = dispatchGate(call);
       if (gate) throw makeError(gate.code, gate.reason);
       const budget = checkBudgetAvailability(call);
@@ -1248,7 +1268,8 @@ export function openAgendaScheduler(dbPath, {
       if (transitions.has(itemId)) return { done: blocked({ reason: 'preempt-in-progress' }) };
       const executions = executionItems();
       const evictable = executions.filter(e => e.status === 'running' && e.evictable && e.workerId
-        && !item.dependsOn.includes(e.itemId) && !transitions.has(e.itemId)).sort((a, b) => a.priority - b.priority || b.createdAt.localeCompare(a.createdAt));
+        && !item.dependsOn.includes(item.executionRevision == null ? e.itemId : e.threadId)
+        && !transitions.has(e.itemId)).sort((a, b) => a.priority - b.priority || b.createdAt.localeCompare(a.createdAt));
       const locks = getVenueLockConflicts(item.requiredVenueLocks);
       const needed = new Set(locks.map(lock => lock.holderItemId));
       let victims = evictable.filter(e => needed.has(e.itemId));
@@ -1322,17 +1343,18 @@ export function openAgendaScheduler(dbPath, {
     return { preempted: true, suspendedItems, dispatched };
   }
 
-  function finishItem(item, { status, actualCostUsd = null, outcome, reviewEvidence, finishExecution } = {}) {
+  function finishItem(item, { status, actualCostUsd = null, outcome, reviewEvidence, artifactRevision, finishExecution } = {}) {
     db.prepare('DELETE FROM venue_locks WHERE item_id = ?').run(item.itemId);
     const settlement = item.activeReservationId
       ? settleReservation({ reservationId: item.activeReservationId, actualCostUsd, outcome }) : null;
-    if (item.workerId) finishExecution?.(item, status);
+    if (item.workerId) finishExecution?.(item, status, artifactRevision);
     failPendingResumeReceipt(item);
     const updated = saveItem({
       ...item, status, workerId: null, activeReservationId: null, activeSinceMs: null, resumePending: false,
       completedWorkerId: item.workerId,
       nonLlmActiveMs: isNonLlm(item) ? elapsedMs(item, nowMs()) : 0,
       ...(reviewEvidence && { reviewEvidence }),
+      ...(artifactRevision !== undefined && { verifiedArtifactRevision: artifactRevision }),
       updatedAt: currentIso(),
     });
     return { item: updated, settlement };
@@ -1354,9 +1376,16 @@ export function openAgendaScheduler(dbPath, {
     if (!children.satisfied) throw makeError('child-success-unsatisfied', 'Required child success predicate is not satisfied', children);
   }
 
+  function assertEvaluatedForumRevision(item, artifactRevision, resolveThread) {
+    const thread = resolveThread?.(item.threadId);
+    if (thread?.executionRevision !== item.executionRevision || thread.artifactRevision !== artifactRevision) {
+      throw makeError('stale-revision', 'The Forum execution or artifact revision no longer matches the evaluated revision');
+    }
+  }
+
   function completeItem({
     itemId, status = 'verified', actualCostUsd = null, outcome,
-    reviewerWorker, prHeadSha, assignmentId, workerId = reviewerWorker?.workerId,
+    reviewerWorker, prHeadSha, assignmentId, artifactRevision, workerId = reviewerWorker?.workerId,
     operatorOverride = false, suspendWorkerFn, retireWorkerFn, resolveAuthor = savedAuthor, resolveReviewer, resolveThread, finishExecution,
   }) {
     if (!TERMINAL_STATUSES.has(status)) {
@@ -1371,6 +1400,10 @@ export function openAgendaScheduler(dbPath, {
     const completion = transaction(() => {
       const item = getItem(itemId);
       if (!item) throw makeError('not-found', `Agenda item not found: ${itemId}`);
+      const verifyingForum = status === 'verified' && item.executionRevision != null;
+      if (verifyingForum && (!Number.isSafeInteger(artifactRevision) || artifactRevision < 1)) {
+        throw makeError('invalid-input', 'Verified Forum completion requires the evaluated artifactRevision');
+      }
       const expectedWorkerId = item.workerId ?? item.completedWorkerId;
       const executionBound = Boolean(item.assignmentId || expectedWorkerId || item.activeReservationId);
       if (!operatorOverride && (executionBound || assignmentId !== undefined || workerId !== undefined)
@@ -1380,6 +1413,9 @@ export function openAgendaScheduler(dbPath, {
       }
       if (TERMINAL_STATUSES.has(item.status)) {
         if (item.status !== status) throw makeError('conflict', `Cannot change terminal Agenda item "${itemId}" from ${item.status} to ${status}`);
+        if (verifyingForum && artifactRevision !== item.verifiedArtifactRevision) {
+          throw makeError('stale-revision', 'Retry must match the verified Forum artifact revision');
+        }
         if (status === 'verified' && item.excludeAuthor) {
           const evidence = item.reviewEvidence;
           if (!evidence || evidence.assignmentId !== assignmentId || evidence.reviewerSessionId !== reviewerWorker?.workerId
@@ -1405,6 +1441,7 @@ export function openAgendaScheduler(dbPath, {
           const code = item.excludeAuthor ? 'review-evidence-required' : 'execution-not-running';
           throw makeError(code, 'Verified completion requires an active execution assignment and budget reservation');
         }
+        if (verifyingForum) assertEvaluatedForumRevision(item, artifactRevision, resolveThread);
         assertCompletionPredicates(item, resolveThread);
         if (isNonLlm(item) && elapsedMs(item, nowMs()) >= maxWallClockMs) {
           throw makeError('non-llm-wall-clock-cap-reached', 'Non-LLM work exceeded its active wall-clock limit');
@@ -1417,7 +1454,7 @@ export function openAgendaScheduler(dbPath, {
           reviewEvidence = { assignmentId, reviewerSessionId: reviewerWorker.workerId, prHeadSha };
         }
       }
-      const result = { status, actualCostUsd, outcome, reviewEvidence, finishExecution };
+      const result = { status, actualCostUsd, outcome, reviewEvidence, finishExecution, ...(verifyingForum && { artifactRevision }) };
       if (item.workerId && (retireWorkerFn || (interrupting && item.status === 'running'))) {
         if (transitions.has(itemId)) throw makeError('execution-transition-in-progress', `Agenda item "${itemId}" is already changing execution state`);
         return { item, result };
@@ -1444,7 +1481,12 @@ export function openAgendaScheduler(dbPath, {
           const { reviewerSessionId, prHeadSha } = result.reviewEvidence;
           verifyAssignedReview(current, resolveReviewer(reviewerSessionId), prHeadSha, resolveAuthor);
         }
-        if (result.status === 'verified') assertCompletionPredicates(current, resolveThread);
+        if (result.status === 'verified') {
+          assertCompletionPredicates(current, resolveThread);
+          if (result.artifactRevision !== undefined && !result.finishExecution) {
+            assertEvaluatedForumRevision(current, result.artifactRevision, resolveThread);
+          }
+        }
         return finishItem(current, result);
       }, fence);
     } finally {

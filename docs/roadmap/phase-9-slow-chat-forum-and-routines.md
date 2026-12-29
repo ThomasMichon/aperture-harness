@@ -69,7 +69,7 @@ To admit work, supply exactly one stable `itemId` or `idempotencyKey`, and use
 the same value on retries. Admit the execution contract in Forum first.
 Agenda checks the Forum mode and execution revision again before dispatch.
 It waits for the prerequisite Threads to verify their current contracts and
-enforces the admitted Forum budget across the execution. A zero-dollar
+enforces the admitted Forum budget and child-success predicate. A zero-dollar
 contract can run zero-cost non-model work only.
 Dispatch binds the selected session to that same Forum revision, so Forum
 mode changes and Steering Cards can suspend the worker. A worker waiting on
@@ -92,6 +92,9 @@ Resume preempted Agenda work through the scheduler, not `sessions.resume`.
 Stop running Agenda work through preemption or Agenda completion, not
 `sessions.stop`. Dispatch requires a worker with a registered lifecycle Host.
 Use `agenda.complete` rather than `sessions.close` for a live assignment.
+To verify Forum work, pass the `artifactRevision` you evaluated. If the
+artifact changes before retirement finishes, evaluate the new revision before
+retrying verification.
 During a rollout, the scheduler keeps the suspended item's reservation and
 checks eligibility before the worker resumes.
 The Web Workbench uses Agenda for Stop, Resume, and Close on assigned sessions.
@@ -105,6 +108,9 @@ need settlement.
 
 Only `outcome: "confirmed"` can refund unused spend. Other outcomes retain at
 least the reservation, including any known spend above it.
+Model routing for a Thread uses the lineage and routine in its admitted Agenda
+work, or the Thread ID as the lineage when there is no admission. Only routing
+without a Thread uses the shared `gateway-router` lineage.
 
 An authenticated administrator or monitoring client can report provider
 outages with `agenda.provider.reportHealth` and quota pressure with

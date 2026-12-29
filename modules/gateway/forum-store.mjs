@@ -524,12 +524,13 @@ export function openForumStore(dbPath, {
     });
   }
 
-  function finishAgendaExecution(threadId, executionRevision, sessionId, outcome) {
+  function finishAgendaExecution(threadId, executionRevision, sessionId, outcome, artifactRevision) {
     return transaction(() => {
       const thread = getThread(threadId);
       const binding = getWorkerBinding(sessionId);
       if (thread?.executionRevision !== executionRevision || thread.activeSessionId !== sessionId
         || binding?.executionRevision !== executionRevision || binding.threadId !== threadId) return false;
+      if (outcome === 'verified') assertCurrentRevisions(thread, executionRevision, artifactRevision);
       const now = currentIso();
       supersedeWorkerBlockingCards(threadId, executionRevision, 'agenda-execution-finished', now);
       const status = outcome === 'verified' ? 'verified' : ['canceled', 'superseded'].includes(outcome) ? 'canceled' : 'parked';

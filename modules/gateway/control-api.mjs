@@ -826,6 +826,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
       properties: {
         eventType: { type: 'string' },
         task: { type: 'string' },
+        threadId: { type: 'string', description: 'Forum Thread whose Agenda budget accounts for model routing.' },
         payload: { type: 'object' },
       },
     },
@@ -1023,7 +1024,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'agenda.complete',
     mcpName: 'agenda_complete_item',
     mutating: true,
-    description: 'Complete an Agenda item, releasing Venue locks and settling its pre-dispatch budget reservation (ambiguous outcomes never refund).',
+    description: 'Complete an Agenda item, releasing Venue locks and settling its reservation. Verified Forum work requires the evaluated artifactRevision.',
     inputSchema: {
       type: 'object',
       required: ['itemId'],
@@ -1034,6 +1035,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         outcome: { type: 'string' },
         assignmentId: { type: 'string' },
         workerId: { type: 'string' },
+        artifactRevision: { type: 'integer', minimum: 1 },
         operatorOverride: { type: 'boolean' },
         reviewerSessionId: { type: 'string' },
         prHeadSha: { type: 'string' },
@@ -1897,9 +1899,9 @@ export function createControlPlane({
     return getForumStore?.()?.getThread(threadId);
   }
 
-  function finishAgendaExecution(item, status) {
+  function finishAgendaExecution(item, status, artifactRevision) {
     if (item.executionRevision == null) return;
-    const finished = requireForumStore().finishAgendaExecution(item.threadId, item.executionRevision, item.workerId, status);
+    const finished = requireForumStore().finishAgendaExecution(item.threadId, item.executionRevision, item.workerId, status, artifactRevision);
     if (!finished && status === 'verified') {
       throw new StateStoreError('stale-revision', 'The Forum execution revision or worker no longer matches this Agenda assignment');
     }
@@ -4981,12 +4983,16 @@ export function createControlPlane({
           }
           const dependsOn = [...new Set(thread.contract.dependsOn ?? [])];
           const budgetUsd = thread.contract.budgetUsd ?? null;
+          const predicate = thread.contract.childSuccessPredicate;
           if (params.dependsOn !== undefined && (!Array.isArray(params.dependsOn)
             || new Set(params.dependsOn).size !== dependsOn.length || !dependsOn.every(id => params.dependsOn.includes(id)))) {
             throw new StateStoreError('invalid-input', 'Agenda dependencies must match the Forum prerequisite Thread IDs');
           }
           if ([params.budgetUsd, params.contractBudgetUsd].some(value => value !== undefined && value !== budgetUsd)) {
             throw new StateStoreError('invalid-input', 'Agenda budget must match the Forum execution contract');
+          }
+          if (predicate != null && params.childSuccessPredicate !== undefined && params.childSuccessPredicate !== predicate) {
+            throw new StateStoreError('invalid-input', 'Agenda child success predicate must match the Forum execution contract');
           }
           const unvisited = [...dependsOn];
           const visited = new Set();
@@ -4998,7 +5004,8 @@ export function createControlPlane({
             unvisited.push(...(resolveAgendaThread(prerequisite)?.contract?.dependsOn ?? []));
           }
           result = sched.admitAgendaItem({
-            ...params, mode: thread.mode, executionRevision: thread.executionRevision, dependsOn, contractBudgetUsd: budgetUsd, authorProvenance: null,
+            ...params, mode: thread.mode, executionRevision: thread.executionRevision, dependsOn, contractBudgetUsd: budgetUsd,
+            childSuccessPredicate: predicate ?? params.childSuccessPredicate, authorProvenance: null,
           }, { resolveThread: resolveAgendaThread });
           if (!result.deduplicated) emitChange('agenda.item.admitted', { itemId: result.item.itemId, backpressure: result.backpressure });
           break;
@@ -5416,7 +5423,11 @@ export function createControlPlane({
         case 'router.route': {
           const router = typeof getStatelessRouter === 'function' ? getStatelessRouter() : null;
           if (!router) throw new StateStoreError('not-found', 'Stateless decision.ask router is not configured on this Gateway Hub');
-          result = await router.routeEvent({ ...params, actor, workClass: 'interactive' });
+          const { eventType, task, payload, threadId = payload?.threadId } = params;
+          if (payload?.threadId !== undefined && payload.threadId !== threadId) {
+            throw new StateStoreError('invalid-input', 'Routing Thread IDs must match');
+          }
+          result = await router.routeEvent({ eventType, task, payload, threadId, actor, workClass: 'interactive' });
           break;
         }
         case 'moderator.propose': {

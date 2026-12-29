@@ -63,7 +63,7 @@ async function startFixtureHub(tmp, options = {}) {
   return { hub, wsUrl: `ws://127.0.0.1:${addr.port}/gw` };
 }
 
-test('default Agenda proposals reject without creating any work; validation errors keep their RPC codes', async () => {
+test('[os-boundary] default Agenda proposals reject without creating any work; validation errors keep their RPC codes', async () => {
   const tmp = makeTempDir('ap-ctrl-agenda-');
   const stateStore = createGatewayStateStore();
   const { hub, wsUrl } = await startFixtureHub(tmp, { stateStore, closeStateStore: true });
@@ -143,6 +143,60 @@ test('[os-boundary] Model-bound router RPC reserves Agenda spend and honors the 
     assert.equal(hub.agendaScheduler.getAccountedSpendUsd('fleet', 'global'), 2);
     await assert.rejects(route('domain-routing'), { code: 'blocked-on-budget' });
     assert.equal(calls, 2);
+  } finally {
+    ctrl.close();
+    await connector.close();
+    await hub.close();
+    agendaScheduler.close();
+  }
+});
+
+test('[os-boundary] Thread routing and Moderator sweeps charge stored Agenda lineage and routine scopes', async () => {
+  const stateStore = createGatewayStateStore();
+  const agendaScheduler = openAgendaScheduler(':memory:');
+  agendaScheduler.admitAgendaItem({
+    itemId: 'admitted', threadId: 'quiet', lineageId: 'research', routineId: 'daily',
+  });
+  const calls = [];
+  const { hub, wsUrl } = await startFixtureHub(null, {
+    stateStore, agendaScheduler, closeStateStore: true,
+    askDecisionHostFn: ({ task }) => {
+      calls.push(task);
+      return task === 'knowledge-gate' ? { valuable: false } : { domainShard: 'platform', confidence: 1 };
+    },
+  });
+  const connector = createGatewayConnector({
+    machineId: 'operator-box', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' },
+  });
+  const ctrl = createGatewayControlClient({ connector });
+  try {
+    await connector.start();
+    const cap = (scopeKind, scopeId, hardLimitUsd) => ctrl.call('agenda.budget.setCap', { scopeKind, scopeId, hardLimitUsd });
+    const route = params => ctrl.call('router.route', { eventType: 'domain-routing', ...params });
+    const sweep = () => ctrl.call('moderator.sweep', {
+      threads: [{ threadId: 'quiet', title: 'Quiet', mode: 'Discuss', updatedAt: '2000-01-01T00:00:00.000Z' }],
+    });
+    const spoofed = { lineageId: 'cheap', routineId: 'other-routine' };
+    await cap('threadLineage', 'quiet', 0);
+    await cap('threadLineage', 'research', 0);
+    await assert.rejects(route({ threadId: 'quiet', payload: { threadId: 'different' } }), { code: 'invalid-input' });
+    await assert.rejects(route({ threadId: 'quiet', ...spoofed }), { code: 'blocked-on-budget' });
+    assert.match((await sweep()).deferredDiscuss[0].reason, /threadLineage:research/u);
+    await cap('threadLineage', 'research', 2);
+    await cap('routine', 'daily', 0);
+    await assert.rejects(route({ payload: { threadId: 'quiet', ...spoofed } }), { code: 'blocked-on-budget' });
+    assert.deepEqual(calls, []);
+    await cap('routine', 'daily', 2);
+    await route({ payload: { threadId: 'quiet', ...spoofed } });
+    await sweep();
+    assert.deepEqual(calls, ['domain-routing', 'knowledge-gate']);
+    assert.equal(agendaScheduler.getAccountedSpendUsd('threadLineage', 'research'), 2);
+    assert.equal(agendaScheduler.getAccountedSpendUsd('routine', 'daily'), 2);
+    await cap('threadLineage', 'unadmitted', 0);
+    await assert.rejects(route({ threadId: 'unadmitted' }), { code: 'blocked-on-budget' });
+    assert.equal(agendaScheduler.getAccountedSpendUsd('threadLineage', 'gateway-router'), 0);
+    await route();
+    assert.equal(agendaScheduler.getAccountedSpendUsd('threadLineage', 'gateway-router'), 1);
   } finally {
     ctrl.close();
     await connector.close();
