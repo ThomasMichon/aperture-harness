@@ -825,6 +825,7 @@ export function evaluateCandidateTelemetryHealth(records, {
   if (typeof candidateRevision !== 'string' || candidateRevision.trim().length === 0) {
     throw new Error('candidateRevision is required to evaluate candidate telemetry health');
   }
+  const effectiveTrack = typeof track === 'string' && track.trim().length > 0 ? track.trim() : 'current';
   const normCandidateRev = candidateRevision.trim().toLowerCase();
   const safeMinPilots = Number.isInteger(minPilots) && minPilots >= 1 ? minPilots : 1;
   const failureWindowStartMs = Number.isFinite(sinceMs) ? sinceMs : (nowMs - maxAgeMs);
@@ -846,7 +847,7 @@ export function evaluateCandidateTelemetryHealth(records, {
     const recRev = typeof rec.release?.revision === 'string' ? rec.release.revision.trim().toLowerCase() : null;
     if (recRev !== normCandidateRev) continue;
     // Require exact requested track, suite, and artifact digest matches when specified.
-    if (track && rec.release?.track !== track) continue;
+    if (rec.release?.track !== effectiveTrack) continue;
     if (candidateSuite && rec.release?.suite !== candidateSuite) continue;
     if (candidateDigest && rec.release?.digest !== candidateDigest) continue;
 

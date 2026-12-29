@@ -3057,11 +3057,14 @@ export function evaluateFleetPromotionGate({
         detail: 'telemetryEvidence requires non-empty candidateCommit, candidateSuite, and candidateDigest for exact-artifact promotion gating',
       });
     } else {
+      const candTrack = typeof telemetryEvidence.track === 'string' && telemetryEvidence.track.trim()
+        ? telemetryEvidence.track.trim()
+        : 'current';
       telemetryHealth = evaluateCandidateTelemetryHealth(telemetryEvidence.records || [], {
         candidateRevision: candLower,
         candidateSuite: candSuite,
         candidateDigest: candDigest,
-        track: telemetryEvidence.track ?? 'current',
+        track: candTrack,
         minPilots: telemetryEvidence.minPilots ?? 1,
         gaps: telemetryEvidence.gaps || [],
         trustedPilots: telemetryEvidence.trustedPilots ?? null,
