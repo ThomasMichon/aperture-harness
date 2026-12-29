@@ -32,6 +32,57 @@ function makeJsonResponse(status, body) {
 }
 
 describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-Conversations', () => {
+  test('PR and branch parser errors do not expose rejected credentials over Gateway RPC', async () => {
+    const stateStore = createGatewayStateStore({ statePath: null });
+    const store = openForgeStore(':memory:', { allowOfflineSimulation: true });
+    const control = createControlPlane({ stateStore, listLiveProviders: () => [], getForgeStore: () => store });
+    const repo = store.upsertRepo({ repoKey: 'github:github.com/example/app' }).repoKey;
+    const secretUrl = `https://${['example-user', 'fixture-value'].join(':')}@example.org/pulls/1`;
+    const request = (op, params) => control.dispatch({ op, params }, { principal: 'writer' });
+    const check = reply => {
+      assert.equal(reply.ok, false);
+      assert.doesNotMatch(JSON.stringify(reply), /example-user|fixture-value/u);
+    };
+    try {
+      for (const op of ['prs.get', 'prs.reply', 'prs.wait']) {
+        for (const prId of [secretUrl, `${secretUrl}#1`, `${secretUrl}#not-a-number`, [secretUrl]]) {
+          check(await request(op, { prId, body: 'Reply' }));
+        }
+      }
+      for (const field of ['headRef', 'baseRef']) {
+        const reply = await request('prs.open', { repo, title: 'Feature', headRef: 'feature', [field]: secretUrl });
+        check(reply);
+        assert.match(reply.message, new RegExp(`Invalid ${field}: expected a branch name`, 'u'));
+      }
+    } finally {
+      store.close();
+      stateStore.close();
+    }
+  });
+
+  test('upserting an explicit HTTPS clone URL upgrades an existing HTTP repository and its forge requests', async () => {
+    const requests = [];
+    const adapterRegistry = createForgeAdapterRegistry({
+      accountBindings: { default: 'example-gitea' },
+      resolveVaultCredential: async () => ({ token: 'fixture-token' }),
+      async fetchFn(url) {
+        requests.push(url);
+        return makeJsonResponse(200, { number: 1, title: 'Feature', state: 'open' });
+      },
+    });
+    const store = openForgeStore(':memory:', { adapterRegistry });
+    try {
+      const original = store.upsertRepo({ cloneUrl: 'http://forge.example.org/Forge/team/app', forgeKind: 'gitea' });
+      const metadata = store.upsertRepo({ repoKey: original.repoKey, pinned: true });
+      assert.equal(metadata.scheme, 'http');
+      const updated = store.upsertRepo({ repoKey: original.repoKey, cloneUrl: 'HTTPS://forge.example.org/Forge/team/app' });
+      assert.equal(updated.scheme, 'https');
+      assert.equal(updated.cloneUrl, 'https://forge.example.org/Forge/team/app.git');
+      await store.openPr({ repo: updated.repoKey, title: 'Feature', headRef: 'feature' });
+      assert.deepEqual(requests, ['https://forge.example.org/Forge/api/v1/repos/team/app/pulls']);
+    } finally { store.close(); }
+  });
+
   test('repositories.resolve does not expose credentials in malformed remote errors', async () => {
     const stateStore = createGatewayStateStore({ statePath: null });
     const store = openForgeStore();
@@ -549,24 +600,34 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         return makeJsonResponse(200, { number: 1, title: 'Feature', state: 'open' });
       },
     });
+    const stateStore = createGatewayStateStore({ statePath: null });
     const store = openForgeStore(':memory:', { adapterRegistry: adapters });
+    store.bindGatewayState(stateStore);
+    const control = createControlPlane({ stateStore, listLiveProviders: () => [], getForgeStore: () => store });
+    const resolve = (params, principal = 'owner') => control.dispatch({ op: 'prs.resolve', params }, { principal });
     try {
+      stateStore.upsertSession({ sessionId: 'thread-1', machineId: 'example-machine', owner: 'owner' });
       store.upsertRepo(repo);
-      const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: 'Feature', headRef: 'feature' });
+      const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1' });
       await store.getPr(prId, { refresh: true });
       const args = { prId, threadId: 'gt-rev-thr-17' };
-      assert.equal((await store.resolvePrThread(args)).thread.fallbackResolved, true);
+      assert.equal((await resolve(args, 'reviewer')).code, 'forbidden');
+      assert.equal((await store.getPr(prId)).pr.threads[0].resolved, false);
+      assert.equal((await resolve(args)).result.thread.fallbackResolved, true);
       status = 403;
-      await assert.rejects(store.resolvePrThread({ ...args, resolved: false }), { code: 'forge-auth-failed' });
+      assert.equal((await resolve({ ...args, resolved: false }, 'reviewer')).code, 'forge-auth-failed');
       status = 204;
-      assert.equal((await store.resolvePrThread({ ...args, resolved: false })).thread.resolved, false);
+      assert.equal((await resolve({ ...args, resolved: false }, 'reviewer')).result.thread.resolved, false);
       assert.equal((await store.getPr(prId, { refresh: true })).pr.threads[0].resolved, false);
-      const native = await store.resolvePrThread(args);
+      const { result: native } = await resolve(args, 'reviewer');
       assert.equal(native.thread.resolved, true);
       assert.equal(native.thread.fallbackResolved, undefined);
       assert.equal((await store.getPr(prId, { refresh: true })).pr.threads[0].resolved, true);
-      assert.deepEqual(nativeCalls, ['resolve', 'unresolve', 'unresolve', 'resolve'].map(action => `/api/v1/repos/team/app/pulls/comments/17/${action}`));
-    } finally { store.close(); }
+      assert.deepEqual(nativeCalls, ['resolve', 'resolve', 'unresolve', 'unresolve', 'resolve'].map(action => `/api/v1/repos/team/app/pulls/comments/17/${action}`));
+    } finally {
+      store.close();
+      stateStore.close();
+    }
   });
 
   test('GitHub merge gates combine branch protection, active rulesets and the local required check profile', async () => {

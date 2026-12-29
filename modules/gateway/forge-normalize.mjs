@@ -393,7 +393,7 @@ export function resolveVaultAccountBinding(repoInput, bindings = {}, { explicitB
 export function normalizePrId(repoInput, prNumber, opts = {}) {
   const num = Number(prNumber);
   if (!Number.isInteger(num) || num < 1) {
-    throw new Error(`Invalid pull request number: "${String(prNumber)}"`);
+    throw new Error('Invalid pull request number: expected a positive integer');
   }
   const desc = typeof repoInput === 'object' && repoInput?.repoKey ? repoInput : normalizeForgeRepo(repoInput, opts);
   return {
@@ -409,22 +409,22 @@ export function normalizePrId(repoInput, prNumber, opts = {}) {
 
 export function parsePrId(prId) {
   if (typeof prId !== 'string' || !prId.trim()) {
-    throw new Error(`Invalid prId: "${String(prId)}"`);
+    throw new Error('Invalid prId: expected <forge>:<instance>:<slug>#<number>');
   }
   const trimmed = prId.trim();
   const hashIdx = trimmed.lastIndexOf('#');
-  if (hashIdx === -1) throw new Error(`Invalid canonical prId "${prId}": missing #<number>`);
+  if (hashIdx === -1) throw new Error('Invalid canonical prId: missing #<number>');
   const num = Number(trimmed.slice(hashIdx + 1));
-  if (!Number.isInteger(num) || num < 1) throw new Error(`Invalid PR number in prId "${prId}"`);
+  if (!Number.isInteger(num) || num < 1) throw new Error('Invalid PR number in prId: expected a positive integer');
   const head = trimmed.slice(0, hashIdx);
   const firstColon = head.indexOf(':');
-  if (firstColon === -1) throw new Error(`Invalid canonical prId "${prId}": missing forge prefix`);
+  if (firstColon === -1) throw new Error('Invalid canonical prId: missing forge prefix');
   const forgeKind = head.slice(0, firstColon).toLowerCase();
-  if (!ALLOWED_FORGE_KINDS.has(forgeKind)) throw new Error(`Unsupported forge in prId "${prId}"`);
+  if (!ALLOWED_FORGE_KINDS.has(forgeKind)) throw new Error('Unsupported forge in prId: expected github, ado, or gitea');
   const rest = head.slice(firstColon + 1);
   // Normalized slugs never contain ':', so the final colon always separates `<instance>` from `<slug>`.
   const splitIdx = rest.lastIndexOf(':');
-  if (splitIdx <= 0 || splitIdx === rest.length - 1) throw new Error(`Invalid canonical prId "${prId}": missing :<slug> separator`);
+  if (splitIdx <= 0 || splitIdx === rest.length - 1) throw new Error('Invalid canonical prId: missing :<slug> separator');
   const instance = rest.slice(0, splitIdx);
   const slug = rest.slice(splitIdx + 1);
   const repo = normalizeForgeRepo(`${forgeKind}:${instance}/${slug}`);
@@ -440,8 +440,8 @@ export function parsePrId(prId) {
 export function checkCrossRepoLinkVisibility({ sourceVisibility = 'private', targetVisibility = 'private' } = {}) {
   const src = String(sourceVisibility || 'private').trim().toLowerCase();
   const dst = String(targetVisibility || 'private').trim().toLowerCase();
-  if (!ALLOWED_VISIBILITIES.has(src)) throw new Error(`Invalid sourceVisibility "${src}"`);
-  if (!ALLOWED_VISIBILITIES.has(dst)) throw new Error(`Invalid targetVisibility "${dst}"`);
+  if (!ALLOWED_VISIBILITIES.has(src)) throw new Error('Invalid sourceVisibility: expected public, internal, or private');
+  if (!ALLOWED_VISIBILITIES.has(dst)) throw new Error('Invalid targetVisibility: expected public, internal, or private');
   if (src === 'public' && dst !== 'public') {
     return {
       allowed: false,
@@ -523,7 +523,7 @@ export function strengthenPrProfile(repoProfile = {}, overrideProfile = null) {
 
 export function assertValidBranchName(branch, label = 'branch') {
   if (typeof branch !== 'string' || !SAFE_BRANCH_RE.test(branch.trim()) || branch.includes('..') || branch.endsWith('/') || branch.endsWith('.lock')) {
-    throw new Error(`Invalid ${label}: "${String(branch)}"`);
+    throw new Error(`Invalid ${label}: expected a branch name starting with a letter or digit and containing only letters, digits, dots, underscores, hyphens, or slashes`);
   }
   return branch.trim();
 }

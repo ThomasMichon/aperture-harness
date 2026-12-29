@@ -394,7 +394,9 @@ export function openForgeStore(dbPath = ':memory:', {
     });
     const existingRow = db.prepare('SELECT * FROM repos WHERE repo_key = ?').get(preliminaryNorm.repoKey);
     const existingDoc = existingRow ? JSON.parse(String(existingRow.doc_json)) : {};
-    const effectiveScheme = input.scheme || (typeof input.cloneUrl === 'string' && input.cloneUrl.startsWith('http://') ? 'http' : null) || existingDoc.scheme || preliminaryNorm.scheme || 'https';
+    const suppliedUrl = typeof input.cloneUrl === 'string' ? input.cloneUrl : (typeof repoSpecifier === 'string' ? repoSpecifier : '');
+    const urlScheme = /^\s*(https?):\/\//iu.exec(suppliedUrl)?.[1].toLowerCase();
+    const effectiveScheme = urlScheme || input.scheme || existingDoc.scheme || preliminaryNorm.scheme;
     const norm = effectiveScheme !== preliminaryNorm.scheme
       ? normalizeForgeRepo(preliminaryNorm.repoKey, { cloneScheme: effectiveScheme })
       : preliminaryNorm;
@@ -1604,7 +1606,8 @@ export function openForgeStore(dbPath = ':memory:', {
           }
           authorizeClaim(claim);
         };
-        if (desc.forgeKind === 'gitea' || (desc.forgeKind === 'github' && /^gh-disc-\d+$/u.test(threadId))) assertClaim();
+        if ((desc.forgeKind === 'gitea' && /^gt-disc-\d+$/u.test(threadId))
+            || (desc.forgeKind === 'github' && /^gh-disc-\d+$/u.test(threadId))) assertClaim();
 
         const threads = (pr.threads || []).map(t => ({ ...t }));
         const target = threads.find(t => t.threadId === threadId);
