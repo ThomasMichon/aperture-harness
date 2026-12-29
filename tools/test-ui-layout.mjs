@@ -238,6 +238,7 @@ async function installInboxFixture(page) {
   let snapshotRev = 4;
   let loseFirstAdvance = true;
   let prioritizeThreads = false;
+  let triageSnapshotDrifts = 0;
   const oldRequest = Promise.withResolvers();
   const oldResponse = Promise.withResolvers();
   const oldDelivered = Promise.withResolvers();
@@ -259,13 +260,20 @@ async function installInboxFixture(page) {
       } else if (params.lens === 'automated-routines') {
         result = { items: [item('current-lens', 'Current routine')], snapshotRev: 3, nextCursor: null };
       } else if (params.onlySteeringCards) {
+        if (triageSnapshotDrifts) {
+          triageSnapshotDrifts--;
+          snapshotRev++;
+        }
         result = { items: cards.slice(0, 1), snapshotRev, nextCursor: null };
       } else if (params.cursor) {
         pageRequest.resolve();
         await finishPage.promise;
         result = { items: [item('next-page', 'Next Inbox page')], snapshotRev, nextCursor: null };
       } else {
-        const items = prioritizeThreads
+        const items = triageSnapshotDrifts
+          ? [{ itemId: 'stale-card', cardId: 'stale-card',
+            kind: 'steering-card', title: 'Stale card must not render', statusChip: 'Needs answer', priority: 90 }]
+          : prioritizeThreads
           ? Array.from({ length: 25 }, (_, i) => ({ ...item('priority-' + i, 'Priority item ' + i), priority: 99 }))
           : [...cards, exception];
         result = { items, snapshotRev, nextCursor: 'next' };
@@ -286,6 +294,7 @@ async function installInboxFixture(page) {
         result = { snapshotRev: ++snapshotRev, nextCard: cards[0] };
         prioritizeThreads = true;
         snapshotRev++; // A different Inbox change hides the next card beyond the mixed first page.
+        triageSnapshotDrifts = cards.length ? 2 : 1;
       }
     }
     await route.fulfill({ json: error ? { ok: false, message: error } : { ok: true, result } });
@@ -470,11 +479,17 @@ async function main() {
             await page.getByText('Response saved.').waitFor();
             assert.equal(await page.locator('#view-inbox textarea').count(), 1);
             await page.getByRole('button', { name: 'Continue Triage' }).click();
+            await page.getByText('The Inbox changed during triage. Reload Snapshot to continue.').waitFor();
+            assert.equal(await page.getByText('Stale card must not render').count(), 0);
+            assert.equal(await page.getByText('Confirm timing').count(), 0);
+            assert.equal(await page.locator('#btn-inbox-more').isVisible(), false);
+            assert.equal(await page.locator('#inbox-snapshot-rev').textContent(), '—');
+            await page.click('#btn-inbox-reload');
             await page.getByText('Review next steps').waitFor({ state: 'detached' });
             await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Steering response');
             await page.getByText('Confirm timing').waitFor();
             assert.deepEqual(inbox.calls.find(c => c.op === 'inbox.advanceSteeringTriage')?.params, { answeredCardId: 'card-first' });
-            assert.equal(await page.locator('#inbox-snapshot-rev').textContent(), 'rev 7');
+            assert.equal(await page.locator('#inbox-snapshot-rev').textContent(), 'rev 9');
             assert.equal(inbox.calls.filter(c => c.op === 'inbox.answerSteeringCard' && c.params.cardId === 'card-first').length, 2);
             assert.ok(inbox.calls.some(c => c.op === 'inbox.query' && c.params.onlySteeringCards && c.params.limit === 1));
             await page.locator('#view-inbox textarea').fill('Proceed tomorrow');

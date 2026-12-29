@@ -30,6 +30,41 @@ function start(store, routine, scheduleSlotKey) {
 }
 
 describe('Routine and Inbox regression cases', () => {
+  test('partial Inbox upserts retain the stored projection and extension document', async () => {
+    const stateStore = createGatewayStateStore();
+    const routinesStore = openRoutinesAndInboxStore(':memory:');
+    try {
+      const control = createControlPlane({ stateStore, getRoutinesStore: () => routinesStore, listLiveProviders: () => [] });
+      const rpc = (op, params) => control.dispatch({ op, params }, { principal: 'operator@example.invalid', roles: ['admin'] });
+      const original = {
+        itemId: 'routine-card', cardId: 'steer-one', kind: 'steering-card', title: 'Original title', priority: 92,
+        doc: {
+          prompt: 'Keep the original prompt', actions: [{ id: 'proceed', label: 'Proceed' }],
+          future: { retained: 'extension', config: { mode: 'original', anotherField: true } },
+        },
+      };
+      assert.equal((await rpc('inbox.upsert', original)).ok, true);
+      assert.equal((await rpc('inbox.upsert', { itemId: original.itemId, title: 'Updated title' })).ok, true);
+      const [renamed] = (await rpc('inbox.query', { onlySteeringCards: true })).result.items;
+      assert.equal(renamed.title, 'Updated title');
+      assert.equal(renamed.cardId, original.cardId);
+      assert.equal(renamed.priority, original.priority);
+      assert.deepEqual(renamed.doc, original.doc);
+      const patch = { itemId: original.itemId, doc: { future: { config: { mode: 'updated' } } } };
+      const changed = (await rpc('inbox.upsert', patch)).result;
+      const replay = (await rpc('inbox.upsert', patch)).result;
+      assert.deepEqual(replay, changed);
+      const [updated] = (await rpc('inbox.query', { onlySteeringCards: true })).result.items;
+      assert.equal(updated.title, 'Updated title');
+      assert.deepEqual(updated.doc, {
+        ...original.doc, future: { retained: 'extension', config: { mode: 'updated', anotherField: true } },
+      });
+    } finally {
+      routinesStore.close();
+      stateStore.close();
+    }
+  });
+
   test('public session writes cannot forge the Host close receipt', async () => {
     const store = createGatewayStateStore();
     try {

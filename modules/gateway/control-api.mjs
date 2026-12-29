@@ -652,7 +652,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
     description: 'Upsert a projected Slow-Chat Inbox item for a Forum Lens.',
     inputSchema: {
       type: 'object',
-      required: ['itemId', 'title'],
+      required: ['itemId'],
       properties: {
         itemId: { type: 'string' },
         lens: { type: 'string', enum: ['operator-inbox', 'automated-routines', 'global-agenda', 'fleet-topology'] },

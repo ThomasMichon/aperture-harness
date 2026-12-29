@@ -1089,7 +1089,7 @@ export function openRoutinesAndInboxStore(dbPath, {
     cardId = null,
     doc = {},
     nowIso = currentIso(),
-  }) {
+  }, previous) {
     if (!FORUM_LENSES.has(lens)) throw makeError('invalid-input', `Invalid Forum lens "${lens}"`);
     const safeId = assertSafeId(itemId, 'itemId');
     const content = {
@@ -1097,7 +1097,7 @@ export function openRoutinesAndInboxStore(dbPath, {
       title: String(title || safeId).slice(0, 256), status_chip: String(statusChip || 'Open').slice(0, 160),
       thread_id: threadId || null, routine_id: routineId || null, card_id: cardId || null, doc_json: canonicalJson(doc),
     };
-    const previous = db.prepare('SELECT * FROM inbox_items WHERE item_id = ?').get(safeId);
+    if (previous === undefined) previous = db.prepare('SELECT * FROM inbox_items WHERE item_id = ?').get(safeId);
     if (content.kind === 'steering-card' && content.card_id
       && db.prepare('SELECT 1 FROM steering_responses WHERE card_id = ?').get(content.card_id)) {
       return previous ? Number(previous.seq) : null;
@@ -1127,10 +1127,20 @@ export function openRoutinesAndInboxStore(dbPath, {
     return seq;
   }
 
-  function upsertInboxItem(opts) {
+  function upsertInboxItem(opts = {}) {
+    const itemId = assertSafeId(opts.itemId, 'itemId');
+    if (opts.doc !== undefined && !isPlainObject(opts.doc)) throw makeError('invalid-input', 'Inbox doc must be an object');
     return transaction(() => {
-      const seq = upsertInboxItemInternal(opts);
-      return { itemId: opts.itemId, seq, snapshotRev: getInboxSnapshotRev() };
+      const previous = db.prepare('SELECT * FROM inbox_items WHERE item_id = ?').get(itemId);
+      const retained = previous ? {
+        lens: previous.lens, kind: previous.kind, priority: previous.priority, escalated: Boolean(previous.escalated),
+        title: previous.title, statusChip: previous.status_chip,
+        threadId: previous.thread_id, routineId: previous.routine_id, cardId: previous.card_id,
+      } : {};
+      const existingDoc = previous ? JSON.parse(previous.doc_json) : {};
+      const doc = opts.doc === undefined ? existingDoc : mergeFields(existingDoc, opts.doc);
+      const seq = upsertInboxItemInternal({ ...retained, ...opts, itemId, doc }, previous ?? null);
+      return { itemId, seq, snapshotRev: getInboxSnapshotRev() };
     });
   }
 

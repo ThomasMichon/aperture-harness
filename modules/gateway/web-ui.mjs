@@ -650,6 +650,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     let inboxCursor = null;
     let inboxRequest = 0;
     let inboxLoading = false;
+    let reloadSteeringSnapshot = false;
     let steeringSubmitting = false;
     const renderedInboxItems = new Map();
 
@@ -747,7 +748,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       return row;
     }
 
-    async function loadInboxPage(reset = true, restoreSteeringFocus = false) {
+    async function loadInboxPage(reset = true, restoreSteeringFocus = false, retryDrift = true) {
       const listEl = document.getElementById('inbox-list');
       const revEl = document.getElementById('inbox-snapshot-rev');
       const moreBtn = document.getElementById('btn-inbox-more');
@@ -757,10 +758,12 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       const request = ++inboxRequest;
       const isCurrent = () => request === inboxRequest && lens === activeLens && activeTab === 'inbox';
       if (reset) {
+        reloadSteeringSnapshot = false;
         inboxCursor = null;
         listEl.replaceChildren();
         renderedInboxItems.clear();
         moreBtn.style.display = 'none';
+        revEl.textContent = '—';
       }
       inboxLoading = true;
       moreBtn.disabled = true;
@@ -780,16 +783,24 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         let nextCard = null;
         bannerEl.style.display = 'none';
         if (restoreSteeringFocus) {
+          let steering;
           try {
-            const steering = await rpc('inbox.query', { lens, limit: 1, onlySteeringCards: true });
-            nextCard = steering.items[0] || null;
-            focusCardId = nextCard?.itemId ?? null;
+            steering = await rpc('inbox.query', { lens, limit: 1, onlySteeringCards: true });
           } catch (err) {
             if (!isCurrent()) return;
             bannerEl.textContent = 'Could not load the next Steering Card: ' + err.message;
             bannerEl.style.display = 'block';
           }
           if (!isCurrent()) return;
+          if (steering && (steering.reloadRequired || steering.snapshotRev !== res.snapshotRev)) {
+            if (retryDrift) return await loadInboxPage(true, true, false);
+            reloadSteeringSnapshot = true;
+            bannerEl.textContent = 'The Inbox changed during triage. Reload Snapshot to continue.';
+            bannerEl.style.display = 'block';
+            return;
+          }
+          nextCard = steering?.items[0] || null;
+          focusCardId = steering ? nextCard?.itemId ?? null : undefined;
         }
         revEl.textContent = 'rev ' + res.snapshotRev;
         if (reset && !res.items.length && !nextCard) listEl.append(el('div', 'No items in this lens.', 'ep-sub'));
@@ -827,7 +838,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         loadInboxPage(true);
       });
     });
-    document.getElementById('btn-inbox-reload').addEventListener('click', () => loadInboxPage(true));
+    document.getElementById('btn-inbox-reload').addEventListener('click', () => loadInboxPage(true, reloadSteeringSnapshot));
     document.getElementById('btn-inbox-more').addEventListener('click', () => loadInboxPage(false));
 
     function selectTab(which) {
