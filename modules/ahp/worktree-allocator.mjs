@@ -196,7 +196,34 @@ export function createWorktreeAllocator({
   const venueDetachGen = new Map(); // venueId -> monotonic detach generation to cancel stale startup reconciliations
   const completedIdempotency = new Map(); // `${owner}\0${key}` -> { fingerprint, response }
   const inFlightIdempotency = new Map(); // `${owner}\0${key}` -> { fingerprint, promise }
+  const inFlightAllocations = new Set();
   let allocatorDraining = false;
+  let drainEpoch = 0;
+
+  const drainingReply = () => ({
+    ok: false, code: 'allocator-draining', notStarted: true,
+    message: `Allocator on ${machineId} is briefly paused for upgrade; retry shortly`,
+  });
+
+  async function trackAllocation(run) {
+    const pending = Promise.resolve().then(run);
+    inFlightAllocations.add(pending);
+    try { return await pending; } finally { inFlightAllocations.delete(pending); }
+  }
+
+  async function awaitLaunches(waitIdleMs) {
+    const pending = [...inFlightAllocations, ...inFlightRehydrations.values()];
+    if (!pending.length) return true;
+    let timer;
+    try {
+      return await Promise.race([
+        Promise.allSettled(pending).then(() => true),
+        new Promise(resolveWait => { timer = setTimeout(() => resolveWait(false), waitIdleMs); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   function bumpVenueDetachGen(venueId) {
     const next = (venueDetachGen.get(venueId) || 0) + 1;
@@ -234,6 +261,7 @@ export function createWorktreeAllocator({
     if (!venueId) return null;
     if (managedVenues.has(venueId)) return managedVenues.get(venueId);
     if (inFlightRehydrations.has(venueId)) return inFlightRehydrations.get(venueId);
+    if (allocatorDraining) throw new StateStoreError('allocator-draining', 'New Venue launches are paused for upgrade');
 
     const declared = resolveSource({ sourceId: req.sourceId, repo: req.repo });
     const safeWorkspace = isAllowedRehydrationWorkspace(req.workspace, declared);
@@ -603,10 +631,8 @@ export function createWorktreeAllocator({
         };
       }
       if (req.op === 'venue.provision') {
-        if (allocatorDraining) {
-          return { ok: false, code: 'allocator-draining', message: `Allocator on ${machineId} is briefly paused for upgrade; retry shortly` };
-        }
-        return await provision(req);
+        if (allocatorDraining) return drainingReply();
+        return await trackAllocation(() => provision(req));
       }
       if (req.op === 'venue.lookupProvisioned') {
         if (req.owner !== 'gateway-compute') {
@@ -618,28 +644,34 @@ export function createWorktreeAllocator({
           return { ...completed, exists: true, state: 'running' };
         }
         if (inFlightIdempotency.has(key)) return { ok: true, exists: true, state: 'starting' };
-        return await recoverComputeWorktree(req) || { ok: true }; // No matching record is not proof of absence.
+        if (allocatorDraining) return drainingReply();
+        return await trackAllocation(() => recoverComputeWorktree(req)) || { ok: true }; // A miss is not proof of absence.
       }
       if (req.op === 'allocator.drain') {
         allocatorDraining = true;
+        const epoch = drainEpoch;
         const waitIdleMs = Number.isFinite(Number(req.waitIdleMs)) ? Math.max(100, Number(req.waitIdleMs)) : 30_000;
-        const drainedVenues = [];
-        for (const entry of [...managedVenues.values()]) {
-          if (typeof entry.runtime?.drainInFlight === 'function') {
-            drainedVenues.push(await entry.runtime.drainInFlight({ waitIdleMs }));
-          } else {
-            drainedVenues.push({ ok: true, venueId: entry.venueId, drained: true, inFlightAtStart: 0, timedOut: false });
-          }
+        const deadline = performance.now() + waitIdleMs;
+        const launchesDrained = await awaitLaunches(waitIdleMs);
+        if (!launchesDrained || epoch !== drainEpoch) {
+          return { ok: true, machineId, draining: allocatorDraining, drained: false, drainedVenues: [] };
         }
+        const drainedVenues = await Promise.all([...managedVenues.values()].map(entry => {
+          if (typeof entry.runtime?.drainInFlight === 'function') {
+            return entry.runtime.drainInFlight({ waitIdleMs: Math.max(0, Math.floor(deadline - performance.now())) });
+          }
+          return { ok: true, venueId: entry.venueId, drained: true, inFlightAtStart: 0, timedOut: false };
+        }));
         return {
           ok: true,
           machineId,
-          draining: true,
-          drained: drainedVenues.every(v => v.drained),
+          draining: allocatorDraining,
+          drained: epoch === drainEpoch && drainedVenues.every(v => v.drained),
           drainedVenues,
         };
       }
       if (req.op === 'allocator.undrain') {
+        drainEpoch += 1;
         allocatorDraining = false;
         for (const entry of managedVenues.values()) {
           if (typeof entry.runtime?.resumeAdmission === 'function') entry.runtime.resumeAdmission();

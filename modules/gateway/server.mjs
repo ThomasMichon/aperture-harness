@@ -533,7 +533,12 @@ export function createGatewayHub({
         if (!line) return finish(new Error(`Compute driver "${service}" closed without reply`));
         try {
           const parsed = JSON.parse(line);
-          if (parsed?.ok === false) return finish(new StateStoreError(parsed.code || 'driver-failed', parsed.message || `Compute driver "${service}" error`));
+          if (parsed?.ok === false) {
+            const err = new StateStoreError(parsed.code || 'driver-failed', parsed.message || `Compute driver "${service}" error`);
+            const refusedBeforeCreate = payload.op === 'venue.provision'
+              && parsed.code === 'allocator-draining' && parsed.notStarted === true;
+            return finish(refusedBeforeCreate ? preSendError(err) : err);
+          }
           finish(null, parsed?.result !== undefined ? parsed.result : parsed);
         } catch {
           finish(new Error(`Compute driver "${service}" returned invalid JSON`));

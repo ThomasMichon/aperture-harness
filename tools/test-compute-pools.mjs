@@ -1239,6 +1239,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       const operations = [];
       const allocations = new Map();
       let changeSourceBeforeSend = true;
+      let allocatorPaused = true;
       await peer.registerProvider({
         service: 'venue', role: 'provider',
         onStream: async stream => {
@@ -1266,13 +1267,17 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
             operations.push(req);
             let reply = allocations.get(req.idempotencyKey);
             if (req.op === 'venue.provision') {
+              if (allocatorPaused) {
+                stream.write(Buffer.from('{"ok":false,"code":"allocator-draining","notStarted":true}\n'));
+                return;
+              }
               reply = {
                 ok: true, kind: 'worktree', state: 'running', branch: req.branch, sourceId: req.sourceId,
                 venueId: `venue-${req.idempotencyKey}`, workspace: `/workspaces/${req.idempotencyKey}`,
                 prefix: 'compute_wt', service: 'venue', role: 'provider',
               };
               allocations.set(req.idempotencyKey, reply);
-              if (allocations.size === 2) reply = { ok: false, code: 'lost-reply', message: 'Lost first reply' };
+              if (allocations.size === 2) reply = { ok: false, code: 'allocator-draining', message: 'Setup outcome unknown' };
             }
             stream.write(Buffer.from(`${JSON.stringify(reply)}\n`));
           });
@@ -1300,6 +1305,10 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       const [notSent] = pools.listIntents({ profileId: request.profileId });
       assert.equal(notSent.status, 'confirmed-absent');
       assert.deepEqual(operations, []);
+      await assert.rejects(client.call('compute.provision', request), { code: 'allocator-draining' });
+      assert.equal(pools.listIntents({ profileId: request.profileId })[0].status, 'confirmed-absent');
+      assert.equal(allocations.size, 0);
+      allocatorPaused = false;
       const result = await client.call('compute.provision', request);
       assert.equal(result.instance.correlationId, notSent.correlationId);
       assert.equal(result.instance.metadata.driverRole, 'builtin-worktree:custom-allocator:authority');
@@ -1316,7 +1325,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       assert.equal(operations[0].worktreeOnly, true);
       assert.equal(operations[0].idempotencyKey, result.instance.correlationId);
       const recovery = { ...request, idempotencyKey: 'reconcile-worktree' };
-      await assert.rejects(client.call('compute.provision', recovery), { code: 'lost-reply' });
+      await assert.rejects(client.call('compute.provision', recovery), { code: 'allocator-draining' });
       assert.equal(pools.listIntents({ profileId: request.profileId, status: 'pending-create' }).length, 1);
       stateStore.upsertVenueSource({
         sourceId: 'declared-worktree', machineId, kind: 'worktree-root',
@@ -1327,7 +1336,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       assert.equal(stateStore.getVenue(recovered.instance.metadata.venueId).workspace, recovered.instance.metadata.workspace);
       await allocator.deregister();
       assert.equal((await client.call('compute.provision', request)).instance.instanceId, result.instance.instanceId);
-      assert.equal(operations.length, 3);
+      assert.equal(operations.length, 4);
     } finally {
       client.close();
       member.close();
@@ -1501,12 +1510,26 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       assert.equal(result.status, 0, result.stderr);
     };
     const launched = [];
+    const recoveryStarted = Promise.withResolvers();
+    const finishRecovery = Promise.withResolvers();
+    let pauseRecovery = false;
+    const drained = [];
     const options = {
       machineId: 'allocator-test', worktreesRoot,
       sources: [{ sourceId: 'source', kind: 'worktree-root', path: repo }],
       launchVenue: async options => {
         launched.push(options);
-        return { status: () => ({ venueModelRequests: 0 }) };
+        if (pauseRecovery) {
+          recoveryStarted.resolve();
+          await finishRecovery.promise;
+        }
+        return {
+          status: () => ({ venueModelRequests: 0 }),
+          drainInFlight() {
+            drained.push(options.venueId);
+            return { venueId: options.venueId, drained: true };
+          },
+        };
       },
     };
     let first;
@@ -1527,12 +1550,35 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     assert.equal(created.ok, true, created.message);
     await first.disposeAll();
     second = createWorktreeAllocator(options);
-    const recovered = await second.handleAllocatorRpc({ ...request, op: 'venue.lookupProvisioned' });
+    assert.equal((await second.handleAllocatorRpc({ op: 'allocator.drain' })).drained, true);
+    assert.equal((await second.handleAllocatorRpc({ ...request, op: 'venue.lookupProvisioned' })).code, 'allocator-draining');
+    const gated = await second.handleAllocatorRpc({ ...request, op: 'venue.provision', branch: computeWorktreeBranch(key) });
+    assert.equal(gated.notStarted, true);
+    assert.equal(launched.length, 1);
+    await second.handleAllocatorRpc({ op: 'allocator.undrain' });
+
+    pauseRecovery = true;
+    const recovering = second.handleAllocatorRpc({ ...request, op: 'venue.lookupProvisioned' });
+    await recoveryStarted.promise;
+    let drainReturned = false;
+    const drain = second.handleAllocatorRpc({ op: 'allocator.drain', waitIdleMs: 2_000 })
+      .then(result => { drainReturned = true; return result; });
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(drainReturned, false);
+      assert.equal((await second.handleAllocatorRpc({ ...request, op: 'venue.lookupProvisioned' })).code, 'allocator-draining');
+    } finally {
+      finishRecovery.resolve();
+    }
+    const recovered = await recovering;
+    assert.equal((await drain).drained, true);
+    assert.deepEqual(drained, [created.venueId]);
     assert.equal(recovered.state, 'running', recovered.message);
     assert.equal(recovered.venueId, created.venueId);
     assert.equal(recovered.workspace, created.workspace);
     assert.equal(recovered.worktreeAssetId, created.worktreeAssetId);
     assert.equal(launched.length, 2);
+    await second.handleAllocatorRpc({ op: 'allocator.undrain' });
     assert.deepEqual(await second.handleAllocatorRpc({
       ...request, op: 'venue.lookupProvisioned', idempotencyKey: 'corr-12345678-def',
     }), { ok: true });
