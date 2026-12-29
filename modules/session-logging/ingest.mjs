@@ -27,12 +27,22 @@ const UNTERMINATED_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]
 const AUTH_SCHEME_RE = /\b(?:bearer|basic)\s+\S+/giu;
 const URL_PARAM_RE = /([?&#])([^=&#\s]+)=([^&#\s]+)/gu;
 const HEADER_SECRET_RE = /\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*[^\r\n]+/giu;
-const QUOTED_KV_SECRET_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])((?:\\.|(?!\5)[^\\])*)\5/gu;
-const UNTERMINATED_QUOTED_KV_SECRET_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])(?:\\.|(?!\5)[^\\])*\\?$/gu;
+const QUOTED_KV_SECRET_RE = /(^|[\s,;{(\[])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])((?:\\.|(?!\5)[^\\])*)\5/gu;
+const UNTERMINATED_QUOTED_KV_SECRET_RE = /(^|[\s,;{(\[])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])(?:\\.|(?!\5)[^\\])*\\?$/gu;
 const ESCAPED_QUOTE_CODEPOINT_RE = /\\(?:u002[27]|u\{0*2[27]\}|x2[27])|\\["']/iu;
-const STRUCTURED_CREDENTIAL_VALUE_RE = /(?:token|secret|password|passwd|pwd|api[_-]?key|auth(?:orization)?|credential|sig(?:nature)?|private[_-]?key|access[_-]?key|session[_-]?key|cookie)["']?\s*(?:=|:(?!\/\/))\s*[\[{]/iu;
-const KV_SECRET_ASSIGN_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["']?)([^,\s;}"']+)(["']?)/gu;
+const STRUCTURED_KV_CANDIDATE_RE = /(["']?)([A-Za-z0-9._%-]+)\1\s*(?:=|:(?!\/\/))\s*[\[{]/gu;
+const KV_SECRET_ASSIGN_RE = /(^|[\s,;{(\[])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["']?)([^,\s;}"'\)\]]+)(["']?)/gu;
 const SECRET_PARAM_KEY_RE = /(?:token|secret|password|passwd|pwd|apikey|auth|authorization|credential|sig|signature|privatekey|accesskey|sessionkey|cookie)$/u;
+
+function hasStructuredCredentialValue(text) {
+  STRUCTURED_KV_CANDIDATE_RE.lastIndex = 0;
+  let m;
+  while ((m = STRUCTURED_KV_CANDIDATE_RE.exec(text)) !== null) {
+    const norm = safeDecodeUri(m[2]).toLowerCase().replace(/[^a-z0-9]/gu, '');
+    if (SECRET_PARAM_KEY_RE.test(norm)) return true;
+  }
+  return false;
+}
 const SCRUB_PATTERNS = [
   AUTH_SCHEME_RE,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/gu,
@@ -112,12 +122,12 @@ export function scrubSessionExcerpt(rawText) {
     return { text: '[OMITTED:EXCERPT_EXCEEDS_INSPECTION_BOUND]', redacted: true };
   }
   // Fail closed on escaped quote delimiters (`\"`, `\'`, `\u0022`, `\x22`, etc.) or structured
-  // container credential values (`{"password":[...]}`) whose boundaries cannot be safely scrubbed token-by-token.
-  if (ESCAPED_QUOTE_CODEPOINT_RE.test(rawText) || STRUCTURED_CREDENTIAL_VALUE_RE.test(rawText)) {
+  // container credential values (`{"password":[...]}`, `{"%70assword":[...]}`) whose boundaries cannot be safely scrubbed token-by-token.
+  if (ESCAPED_QUOTE_CODEPOINT_RE.test(rawText) || hasStructuredCredentialValue(rawText)) {
     return { text: '[OMITTED:AMBIGUOUS_CREDENTIAL_STRUCTURE]', redacted: true };
   }
   let out = decodeSupportedEscapes(rawText);
-  if (STRUCTURED_CREDENTIAL_VALUE_RE.test(out)) {
+  if (hasStructuredCredentialValue(out)) {
     return { text: '[OMITTED:AMBIGUOUS_CREDENTIAL_STRUCTURE]', redacted: true };
   }
   let redacted = out !== rawText;
