@@ -81,21 +81,88 @@ export function createGatewayHub({
   const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
   const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
   const activeWorkingWiki = workingWiki || (workingWikiDir ? openWorkingWiki(workingWikiDir) : null);
-  const activeStatelessRouter = statelessRouter || (typeof askDecisionHostFn === 'function'
-    ? createStatelessRouter({ askHostFn: askDecisionHostFn })
-    : null);
+  const defaultAskDecisionHostFn = async ({ task, payload, stateless, transcript }) => {
+    const prov = listProviders({ service: 'ahp-host' })[0];
+    if (!prov) {
+      throw new Error('No live AHP Host provider registered for stateless decision.ask routing');
+    }
+    const opened = await openHubStream({
+      service: prov.service,
+      role: prov.role,
+      machineId: prov.machineId,
+      actor: { principal: hubMachineId, roles: ['admin'] },
+      timeoutMs: 10_000,
+    });
+    if (!opened?.ok) {
+      throw new Error(opened?.message || 'AHP Host rejected decision.ask stream');
+    }
+    return new Promise((resolveCall, rejectCall) => {
+      let settled = false;
+      const chunks = [];
+      const finish = (err, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(t);
+        try { opened.stream.end(0, 'done'); } catch {}
+        if (err) rejectCall(err);
+        else resolveCall(val);
+      };
+      const t = setTimeout(() => finish(new Error('decision.ask host RPC timed out')), 15_000);
+      t.unref();
+      opened.stream.onData(buf => {
+        chunks.push(Buffer.isBuffer(buf) ? buf : Buffer.from(buf));
+        const text = Buffer.concat(chunks).toString('utf8');
+        const nl = text.indexOf('\n');
+        if (nl !== -1) {
+          try {
+            const parsed = JSON.parse(text.slice(0, nl).trim());
+            if (parsed?.ok === false) finish(new Error(parsed.message || 'decision.ask failed'));
+            else finish(null, parsed?.result !== undefined ? parsed.result : parsed);
+          } catch {
+            finish(new Error('Invalid JSON from decision.ask AHP Host'));
+          }
+        }
+      });
+      opened.stream.onClose(() => { if (!settled) finish(new Error('decision.ask stream closed without reply')); });
+      try {
+        opened.stream.write(Buffer.from(`${JSON.stringify({ op: 'decision.ask', task, payload, stateless, transcript })}\n`, 'utf8'));
+      } catch (err) {
+        finish(err);
+      }
+    });
+  };
+  const activeStatelessRouter = statelessRouter || createStatelessRouter({
+    askHostFn: typeof askDecisionHostFn === 'function' ? askDecisionHostFn : defaultAskDecisionHostFn,
+  });
   const activeModeratorCoordinator = moderatorCoordinator || (activeStateStore && typeof commitAgendaProposalFn === 'function'
     ? createModeratorCoordinator({
       router: activeStatelessRouter,
       commitProposalFn: commitAgendaProposalFn,
     })
     : null);
-  const activeKnowledgeDistiller = knowledgeDistiller || (activeWorkingWiki
+  let lazyWorkingWiki = activeWorkingWiki;
+  let lazyKnowledgeDistiller = knowledgeDistiller || (activeWorkingWiki
     ? createKnowledgeDistiller({
       workingWiki: activeWorkingWiki,
       ...(typeof emitPromotionCardFn === 'function' ? { emitPromotionCardFn } : {}),
     })
     : null);
+  const derivedWikiDir = workingWikiDir || (statePath ? `${statePath}.working-wiki` : (activeStateStore?.statePath ? `${activeStateStore.statePath}.working-wiki` : null));
+  function getEffectiveKnowledgeDistiller() {
+    if (lazyKnowledgeDistiller) return lazyKnowledgeDistiller;
+    if (!derivedWikiDir) return null;
+    try {
+      lazyWorkingWiki = openWorkingWiki(derivedWikiDir);
+      lazyKnowledgeDistiller = createKnowledgeDistiller({
+        workingWiki: lazyWorkingWiki,
+        ...(typeof emitPromotionCardFn === 'function' ? { emitPromotionCardFn } : {}),
+      });
+      return lazyKnowledgeDistiller;
+    } catch (err) {
+      if (typeof onStateError === 'function') onStateError(err, { subsystem: 'working-wiki' });
+      return null;
+    }
+  }
   const resolveArtifactScope = (actor) => {
     const raw = typeof actor.scopeKey === 'string' && actor.scopeKey.length > 0
       ? `scope:${actor.scopeKey}`
@@ -347,7 +414,7 @@ export function createGatewayHub({
     statePolicy,
     getStatelessRouter: () => activeStatelessRouter,
     getModeratorCoordinator: () => activeModeratorCoordinator,
-    getKnowledgeDistiller: () => activeKnowledgeDistiller,
+    getKnowledgeDistiller: () => getEffectiveKnowledgeDistiller(),
     archiveSweepThreadFn,
     emitPlanSweepCardFn,
   }) : null;
@@ -1427,6 +1494,9 @@ export function createGatewayHub({
     if (browserAuthHandler && (activeAhpProxies.size > 0 || activeSseClients.size > 0)) {
       browserAuthHandler.checkSecretRotation();
     }
+    if (lazyKnowledgeDistiller && lazyKnowledgeDistiller.queueLength() > 0 && activeStateStore && !activeStateStore.closed && !activeStateStore.standby) {
+      lazyKnowledgeDistiller.processIdleBatch({ maxJobs: 2 }).catch(() => {});
+    }
   }, Math.min(30_000, Math.max(5_000, Math.floor(heartbeatTimeoutMs / 3))));
   sweepTimer.unref();
 
@@ -1436,7 +1506,7 @@ export function createGatewayHub({
     artifactStore: activeArtifactStore,
     statelessRouter: activeStatelessRouter,
     moderatorCoordinator: activeModeratorCoordinator,
-    knowledgeDistiller: activeKnowledgeDistiller,
+    get knowledgeDistiller() { return getEffectiveKnowledgeDistiller(); },
     reconcileLivePresence,
     listProviders,
     attachStdio(readable, writable) {

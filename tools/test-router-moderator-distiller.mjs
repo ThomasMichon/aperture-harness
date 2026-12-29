@@ -328,5 +328,24 @@ describe('Phase 9.3 Stateless decision.ask Router, Sharded Moderators & Knowledg
     const reusedRes = await reused.processIdleBatch();
     assert.equal(reusedRes.nominations.length, 1);
     assert.equal(reusedRes.nominations[0].card.targetRevisions['wiki:topics/reuse-topic.md'], 'commit-real-abc123');
+    assert.equal(reusedRes.nominations[0].published, false);
+
+    // CAS expectedCommitOid prevents overwriting intervening wiki edits/reverts!
+    let casHead = 'head-1';
+    const casWiki = {
+      headOid: async () => casHead,
+      getPage: async () => {
+        casHead = 'head-2-concurrent-edit';
+        return { content: '# cas\n\n## Entry from `other`\n\nPrior\n', commitOid: 'head-1' };
+      },
+      putPage: async (_p, _c, opts) => {
+        if (opts.expectedCommitOid !== casHead) throw new Error('Wiki commit conflict');
+        return { commitOid: 'head-3' };
+      },
+    };
+    const casDist = createKnowledgeDistiller({ workingWiki: casWiki });
+    casDist.enqueueDistillation({ sourceThreadId: 'thr-cas', topicKey: 'cas-topic', summary: 'New' });
+    await assert.rejects(() => casDist.processIdleBatch(), /Wiki commit conflict/iu);
+    assert.equal(casDist.queueLength(), 1);
   });
 });

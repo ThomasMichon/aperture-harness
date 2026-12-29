@@ -517,6 +517,14 @@ export function createKnowledgeDistiller({
       let wikiRes = null;
 
       if (!job.wikiWritten) {
+        // Capture HEAD commit OID BEFORE reading page so putPage CAS-checks against intervening edits/reverts!
+        let headBeforeRead = null;
+        if (typeof workingWiki.headOid === 'function') {
+          headBeforeRead = await workingWiki.headOid();
+        } else if (typeof workingWiki.getHeadOid === 'function') {
+          headBeforeRead = await workingWiki.getHeadOid();
+        }
+
         // Propagate transient wiki read errors rather than treating them as a missing page and overwriting accumulated entries!
         let existingContent = '';
         let existingCommitRev = null;
@@ -536,12 +544,7 @@ export function createKnowledgeDistiller({
             if (Array.isArray(hist) && hist[0]?.commitOid) existingCommitRev = hist[0].commitOid;
           } catch {}
         }
-        if (!existingCommitRev && typeof workingWiki.headOid === 'function') {
-          try { existingCommitRev = await workingWiki.headOid(); } catch {}
-        }
-        if (!existingCommitRev && typeof workingWiki.getHeadOid === 'function') {
-          try { existingCommitRev = await workingWiki.getHeadOid(); } catch {}
-        }
+        if (!existingCommitRev && headBeforeRead) existingCommitRev = headBeforeRead;
 
         const sectionHeader = `## Entry from \`${job.sourceThreadId}\``;
         const newSection = [
@@ -572,8 +575,10 @@ export function createKnowledgeDistiller({
 
         if (content !== existingContent) {
           const writePage = typeof workingWiki.putPage === 'function' ? workingWiki.putPage : workingWiki.writeEntry;
+          const expectedOid = headBeforeRead || existingCommitRev || null;
           wikiRes = await writePage(relPath, content, {
             message: `distill(${job.topicKey}): consolidate brief from ${job.sourceThreadId}`,
+            ...(expectedOid ? { expectedCommitOid: expectedOid } : {}),
           });
           job.contentChanged = true;
           job.lastCommitRev = wikiRes?.commitOid || wikiRes?.commitSha || null;
