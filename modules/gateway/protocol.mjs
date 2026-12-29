@@ -18,7 +18,8 @@ export function assertValidName(value, label = 'name') {
   return value;
 }
 
-export function assertValidRole(role) {
+export function assertValidRole(role, service = null) {
+  if (service === 'compute-driver') return assertValidName(role, 'compute driver role');
   if (typeof role !== 'string' || !VALID_ROLES.has(role)) {
     throw new Error(`Invalid role "${role}"; expected one of: ${[...VALID_ROLES].join(', ')}`);
   }

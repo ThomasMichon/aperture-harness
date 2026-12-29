@@ -827,6 +827,11 @@ export async function main(argv) {
               throw new Error('gateway-hub forges.accountBindings must be an object mapping repo rules to Vault binding IDs');
             }
           }
+          if (c.computePoolStorePath !== undefined && c.computePoolStorePath !== null) {
+            if (typeof c.computePoolStorePath !== 'string' || !c.computePoolStorePath.trim()) {
+              throw new Error('gateway-hub computePoolStorePath must be a non-empty string');
+            }
+          }
           if (c.recoveryStatePath !== undefined && c.recoveryStatePath !== null) {
             if (typeof c.recoveryStatePath !== 'string' || !c.recoveryStatePath.trim()) {
               throw new Error('gateway-hub recoveryStatePath must be a non-empty string');
@@ -876,11 +881,25 @@ export async function main(argv) {
       const artifactStoreDir = flags['artifact-store-dir']
         ? resolve(flags['artifact-store-dir'])
         : (cfg.artifactStoreDir ? resolve(cfg.artifactStoreDir) : null);
+      const computePoolStorePath = flags['compute-pool-db']
+        ? resolve(flags['compute-pool-db'])
+        : (cfg.computePoolStorePath
+          ? resolve(cfg.computePoolStorePath)
+          : (statePath ? `${resolve(statePath)}.compute-pools.sqlite` : null));
       const relCfg = cfg.relationalState && typeof cfg.relationalState === 'object' ? cfg.relationalState : null;
       const relSqlitePath = flags['relational-state-sqlite'] || relCfg?.sqlitePath || null;
       const { assertNoInterruptedRestore } = await import('./state-store.mjs');
       assertNoInterruptedRestore(statePath, relSqlitePath, recoveryStatePath, artifactStoreDir, workingWikiDir,
-        forumStorePath, routinesStorePath, agendaStorePath, forgeStorePath);
+        forumStorePath, routinesStorePath, agendaStorePath, forgeStorePath, computePoolStorePath);
+      if (process.platform === 'win32' && computePoolStorePath && existsSync(dirname(computePoolStorePath))) {
+        // Secure an empty default state directory before the other stores create their files.
+        try {
+          const { secureWindowsDatabasePaths } = await import('./forum-store.mjs');
+          secureWindowsDatabasePaths(computePoolStorePath, undefined, { directoryOnly: true });
+        } catch {
+          // The Hub reports compute as unavailable if the configured storage is not private.
+        }
+      }
       let stateStore = null;
       if (statePath) {
         const { createGatewayStateStore } = await import('./state-store.mjs');
@@ -959,6 +978,7 @@ export async function main(argv) {
         forgeVaultService: forgeCfg?.vaultService || 'vault',
         forgeVaultRole: forgeCfg?.vaultRole || null,
         forgeVaultMachineId: forgeCfg?.vaultMachineId || null,
+        computePoolStorePath,
         recoveryStatePath,
         workingWikiDir,
         forumStorePath,

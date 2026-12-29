@@ -199,7 +199,7 @@ If you host Gateway inside an appliance platform (such as a Home Assistant Add-o
 
 ### Back up and restore Gateway state
 
-`aperture gateway state backup` returns a JSON `backupPath` and the available SQLite companions: `agendaBackupPath`, `forumBackupPath`, `routinesBackupPath`, and `forgeBackupPath`. Run it on the active Gateway writer, not a standby. Keep the files together with their original names. The SQLite snapshots include committed updates; you do not need the live databases' WAL files. If the Gateway state contains assigned Agenda sessions, backup refuses to proceed without the Agenda database. Supply `--agenda-store-path` for an offline backup when Agenda uses a custom path.
+`aperture gateway state backup` returns a JSON `backupPath` and the available SQLite companions: `agendaBackupPath`, `forumBackupPath`, `routinesBackupPath`, `forgeBackupPath`, and `computeBackupPath`. Run it on the active Gateway writer, not a standby. Keep the files together with their original names. The SQLite snapshots include committed updates; you do not need the live databases' WAL files. If the Gateway state contains assigned Agenda sessions, backup refuses to proceed without the Agenda database. Supply `--agenda-store-path` for an offline backup when Agenda uses a custom path.
 
 Restore offline to unused state paths. The destination must not contain SQLite sidecar files (`-wal`, `-shm`, or `-journal`).
 
@@ -207,7 +207,13 @@ Restore offline to unused state paths. The destination must not contain SQLite s
 aperture gateway state restore <backup.json> --state-file <new-state.json>
 ```
 
-For a non-default database path, pass `--forum-store-path`, `--routines-store-path`, or `--forge-store-path` to restore and to offline backups. To start the Hub on the restored files, set `forumStorePath`, `routinesStorePath`, and `forges.storePath` in its config as needed. The equivalent `gateway serve` flags are `--forum-store`, `--routines-store-path`, and `--forge-store-file`. Restore does not copy the separate Tier 2 object store.
+For non-default Forum, Routines, or compute database paths, pass `--forum-store-path <forum.sqlite>`, `--routines-store-path <routines.sqlite>`, or `--compute-pool-db <compute.sqlite>` to state restore and offline state backups. To start the Hub on the restored files, set `forumStorePath`, `routinesStorePath`, and `computePoolStorePath` in its config, or use the corresponding `gateway serve` flags (`--forum-store`, `--routines-store-path`, and `--compute-pool-db`). State restore publishes the SQLite companions before Gateway state; it does not copy the separate Tier 2 object store. Encrypted whole-system backups also include the default compute database when it exists; use `--compute-pool-db` for a custom source. Whole-system restore writes it alongside the restored Gateway state so provisioning can recover its original intents and leases.
+
+For a non-default Forge database, use `--forge-store-path` for restore and offline backups. To start the Hub on the restored database, set `forges.storePath` in its config or pass `--forge-store-file` to `gateway serve`.
+
+Use a real directory for the compute SQLite database. Gateway rejects symbolic links for the database, its containing directory, and its SQLite sidecars during startup and backup.
+
+On Windows, put compute SQLite in a dedicated directory or an existing owner-only state directory. Gateway restricts a dedicated directory, the database, and SQLite sidecars to the current account. It refuses a non-private shared directory rather than changing ACLs on unrelated files. Configure `--compute-pool-db` if the default state directory is shared.
 
 Use real directories and files for the Agenda and Forum databases. Gateway rejects symbolic links at their database, directory, and SQLite sidecar paths.
 Agenda and Forum snapshots are staged in owner-only directories before publication. On Windows this requires a filesystem with access-control lists and Windows PowerShell.

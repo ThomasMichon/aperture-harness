@@ -47,6 +47,7 @@ const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-multiforge-prs.mjs'),
   join(REPO_ROOT, 'tools', 'test-forge-prs.mjs'),
   join(REPO_ROOT, 'tools', 'test-gateway-web-ui.mjs'),
+  join(REPO_ROOT, 'tools', 'test-compute-pools.mjs'),
 ];
 
 const INTEGRATION_FILES = [

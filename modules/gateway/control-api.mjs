@@ -1217,6 +1217,141 @@ export const CONTROL_OPERATIONS = Object.freeze([
       },
     },
   },
+  // --- Phase 8.3: Tiered Compute Provisioning & Managed Container/Codespace Reuse Pools ---
+  {
+    op: 'compute.profiles.upsert',
+    mcpName: 'aperture_compute_profiles_upsert',
+    mutating: true,
+    description: 'Register or update a Tier A/B/C compute profile with trust/data/credential scope and quota/budget limits.',
+    inputSchema: {
+      type: 'object',
+      required: ['profileId', 'tier'],
+      properties: {
+        profileId: { type: 'string' },
+        tier: { type: 'string', enum: ['A', 'B', 'C'] },
+        engine: { type: 'string' },
+        driver: { type: 'string' },
+        sourceId: { type: 'string' },
+        machineId: { type: 'string' },
+        image: { type: 'string' },
+        imageDigest: { type: 'string' },
+        estimatedCostUsd: { type: 'number' },
+        trustScope: { type: 'string' },
+        dataScope: { type: 'string' },
+        credentialScope: { type: 'string' },
+        quota: { type: 'object' },
+        permissionGrant: { type: 'boolean' },
+        cleanupPreauthorized: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    op: 'compute.pools.list',
+    mcpName: 'aperture_compute_pools_list',
+    mutating: false,
+    description: 'List managed reusable compute pool instances (containers, Codespaces, cloud VMs) and provisional intents.',
+    inputSchema: {
+      type: 'object',
+      properties: { engine: { type: 'string' }, trustScope: { type: 'string' }, status: { type: 'string' } },
+    },
+  },
+  {
+    op: 'compute.provision',
+    mcpName: 'aperture_compute_provision',
+    mutating: true,
+    description: 'Provision compute. New billable Tier B/C requests require an idempotency key; interactive continuation accepts a resume token alone.',
+    inputSchema: {
+      type: 'object',
+      required: ['profileId'],
+      properties: {
+        profileId: { type: 'string' },
+        idempotencyKey: { type: 'string', minLength: 1, description: 'Required for new Tier B/C requests. Reuse for retries of the same attempt.' },
+        resumeToken: { type: 'string' },
+        estimatedCostUsd: { type: 'number' },
+        ttlSec: { type: 'integer' },
+        operatorGrant: { type: 'boolean' },
+        trustScope: { type: 'string' },
+        dataScope: { type: 'string' },
+        credentialScope: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'compute.lease.exclusive',
+    mcpName: 'aperture_compute_lease_exclusive',
+    mutating: true,
+    description: 'Acquire an Exclusive Commandeer lease on compatible compute. Supply an idempotency key if prior process cleanup is required.',
+    inputSchema: {
+      type: 'object',
+      required: ['instanceId'],
+      properties: {
+        instanceId: { type: 'string' },
+        threadId: { type: 'string' },
+        idempotencyKey: { type: 'string' },
+        trustScope: { type: 'string' },
+        dataScope: { type: 'string' },
+        credentialScope: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'compute.lease.subvenue',
+    mcpName: 'aperture_compute_lease_subvenue',
+    mutating: true,
+    description: 'Materialize and acquire an isolated sub-venue. Reuse the idempotency key to retry a pending setup.',
+    inputSchema: {
+      type: 'object',
+      required: ['instanceId', 'threadId', 'accountBinding', 'idempotencyKey'],
+      properties: {
+        instanceId: { type: 'string' },
+        threadId: { type: 'string' },
+        idempotencyKey: { type: 'string' },
+        repoKey: { type: 'string' },
+        accountBinding: { type: 'string' },
+        trustScope: { type: 'string' },
+        dataScope: { type: 'string' },
+        credentialScope: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'compute.lease.registerProcess',
+    mcpName: 'aperture_compute_lease_register_process',
+    mutating: true,
+    description: 'Record a PID started under your active compute lease so release can stop it.',
+    inputSchema: {
+      type: 'object',
+      required: ['leaseId', 'fenceToken', 'pid'],
+      properties: { leaseId: { type: 'string' }, fenceToken: { type: 'string' }, pid: { type: 'integer', minimum: 1 } },
+    },
+  },
+  {
+    op: 'compute.lease.release',
+    mcpName: 'aperture_compute_lease_release',
+    mutating: true,
+    description: 'Release a compute lease, retaining dirty custody. The owner may supply final lease PIDs with the fence token.',
+    inputSchema: {
+      type: 'object',
+      required: ['leaseId'],
+      properties: {
+        leaseId: { type: 'string' },
+        dirtyState: { type: 'string', enum: ['clean', 'dirty'] },
+        pids: { type: 'array', items: { type: 'integer', minimum: 1 } },
+        fenceToken: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'compute.custody.settle',
+    mcpName: 'aperture_compute_custody_settle',
+    mutating: true,
+    description: 'Settle retained dirty workspace custody after the creating compute provider verifies cleanup or durable relocation.',
+    inputSchema: {
+      type: 'object',
+      required: ['custodyId'],
+      properties: { custodyId: { type: 'string' }, reason: { type: 'string' } },
+    },
+  },
   // --- Phase 8.2: Multi-Forge Repository Normalization, Working Sets, Projects & PRs-as-Conversations ---
   {
     op: 'repos.resolve',
@@ -1549,6 +1684,103 @@ function isPlainObject(v) {
  * Runs inside `createGatewayHub` and serves every management read/mutation identically across
  * multiplexed Gateway streams, authenticated HTTP/SSE routes, CLI, and MCP.
  */
+export function getVenueAllocatorRouting(source) {
+  const { allocatorService, allocatorRole } = source?.metadata || {};
+  return {
+    service: typeof allocatorService === 'string' && allocatorService.trim() ? allocatorService.trim() : 'venue-allocator',
+    role: typeof allocatorRole === 'string' && allocatorRole.trim() ? allocatorRole.trim() : 'provider',
+  };
+}
+
+function computeProviderMachine(instance) {
+  return instance?.providerMachineId || instance?.metadata?.providerMachineId || null;
+}
+
+function computeWorktreeVenue(instance) {
+  return instance?.engine === 'worktree' ? instance.metadata?.venueId : null;
+}
+
+export function assertVenueSourceAllocatable(source, actor, admin) {
+  if (!source) throw new StateStoreError('not-found', 'Declared Venue source not found');
+  // Blueprint sources are available to authorized fleet members; other sources retain their owner restriction.
+  if (source.metadata?.blueprintManaged !== true && !admin && source.owner && source.owner !== actor?.principal) {
+    throw new StateStoreError('forbidden', `Refusing modification of venueSource "${source.sourceId}" owned by "${source.owner}"`);
+  }
+  if (source.metadata?.decommissioned === true) {
+    throw new StateStoreError('forbidden', `Venue source "${source.sourceId}" was removed from the Blueprint (decommissioned); refusing new allocation`);
+  }
+  const role = source.metadata?.role || 'writable';
+  if (role !== 'writable') {
+    throw new StateStoreError('forbidden', `Venue source "${source.sourceId}" has Blueprint role "${role}"; refusing writable allocation`);
+  }
+  const delegateVia = source.metadata?.delegate?.via || 'none';
+  if (delegateVia !== 'none') {
+    throw new StateStoreError('forbidden', `Venue source "${source.sourceId}" is agent-guarded (delegate.via="${delegateVia}"); refusing direct allocation`);
+  }
+}
+
+export function registerProvisionedVenue(store, {
+  source, reply, owner, requestedPrefix = null, metadata = {}, authorizeExisting = () => {},
+}) {
+  if (!reply?.ok || typeof reply.venueId !== 'string' || !reply.venueId.trim()) {
+    throw new StateStoreError('provision-failed',
+      `Venue allocator on "${source.machineId}" failed to provision "${source.sourceId}": ${reply?.message || 'missing venueId'}`);
+  }
+  if (reply.venueModelRequests !== undefined && reply.venueModelRequests !== 0) {
+    throw new StateStoreError('zero-inference-violation',
+      `Provisioned Venue "${reply.venueId}" violated zero-inference invariant (venueModelRequests=${reply.venueModelRequests})`);
+  }
+  const venueId = reply.venueId.trim();
+  const prefix = assertValidVenuePrefix(String(reply.prefix || requestedPrefix || ''), StateStoreError);
+  const codename = typeof reply.codename === 'string' && reply.codename.trim()
+    ? reply.codename.trim() : (typeof reply.metadata?.codename === 'string' ? reply.metadata.codename.trim() : null);
+  const existing = store.getVenue(venueId);
+  if (existing) {
+    authorizeExisting(existing);
+    if (existing.machineId !== source.machineId || existing.sourceId !== source.sourceId) {
+      throw new StateStoreError('conflict', `Allocator returned existing venueId "${venueId}" belonging to another source or machine`);
+    }
+  }
+  let worktreeAsset = null;
+  if (typeof reply.workspace === 'string' && reply.workspace.trim() && (source.kind === 'worktree-root' || reply.kind === 'worktree')) {
+    worktreeAsset = store.upsertAsset({
+      ...(typeof reply.worktreeAssetId === 'string' && reply.worktreeAssetId.trim() ? { assetId: reply.worktreeAssetId.trim() } : {}),
+      machineId: source.machineId,
+      kind: 'worktree',
+      path: reply.workspace.trim(),
+      repo: reply.repo || source.repo || null,
+      branch: reply.branch || null,
+      owner,
+      status: 'active',
+      metadata: { sourceId: source.sourceId, venueId, prefix, ...(codename ? { codename } : {}) },
+    });
+  }
+  const venue = existing || store.upsertVenue({
+    venueId,
+    sourceId: source.sourceId,
+    machineId: source.machineId,
+    kind: 'dynamic',
+    prefix,
+    platform: typeof reply.platform === 'string' ? reply.platform : (source.platform || 'linux'),
+    workspace: typeof reply.workspace === 'string' ? reply.workspace.trim() : null,
+    tools: Array.isArray(reply.tools) ? reply.tools.map(String) : [],
+    state: 'available',
+    venueModelRequests: 0,
+    owner,
+    metadata: {
+      ...(isPlainObject(reply.metadata) ? reply.metadata : {}),
+      service: typeof reply.service === 'string' && reply.service.trim() ? reply.service.trim() : 'venue',
+      role: typeof reply.role === 'string' && reply.role.trim() ? reply.role.trim() : 'provider',
+      repo: reply.repo || source.repo || null,
+      branch: reply.branch || null,
+      ...(codename ? { codename } : {}),
+      worktreeAssetId: worktreeAsset?.assetId || null,
+      ...metadata,
+    },
+  });
+  return { venue, worktreeAsset, finalPrefix: prefix, worktreeCodename: codename };
+}
+
 export function createControlPlane({
   stateStore,
   listLiveProviders,
@@ -1559,6 +1791,9 @@ export function createControlPlane({
   statePolicy = {},
   onEvent = null,
   getForgeStore = null,
+  getComputePoolStore = null,
+  getComputeDriver = null,
+  assertComputeWritable = () => stateStore.assertWritable(),
   getAgendaScheduler = null,
   getRoutinesStore = null,
   getRoutinesStoreForInspection = getRoutinesStore,
@@ -1638,7 +1873,24 @@ export function createControlPlane({
   }
 
   function withVenueLock(venueId, fn) {
-    return withKeyedLock(venueLocks, venueId, fn);
+    return withKeyedLock(venueLocks, typeof venueId === 'string' ? venueId.trim() : venueId, fn);
+  }
+
+  function attachVenueWithComputeGuard(store, params) {
+    const computeManaged = Boolean(store.getVenue(params.venueId)?.metadata?.computeInstanceId);
+    let pools;
+    try {
+      pools = getComputePoolStore?.();
+    } catch (err) {
+      if (err?.code !== 'compute-store-unavailable' || computeManaged) throw err;
+    }
+    if (!pools && computeManaged) {
+      throw new StateStoreError('compute-store-unavailable', 'Cannot attach a compute-managed Venue without its compute store');
+    }
+    if (pools?.hasExclusiveVenueLease(params.venueId)) {
+      throw new StateStoreError('exclusive-lease-held', `Venue "${params.venueId}" is held by an exclusive compute lease`);
+    }
+    return store.attachVenue(params);
   }
 
   function withSessionProvisionLock(sessionId, fn) {
@@ -3181,7 +3433,7 @@ export function createControlPlane({
                 const isNewForAttempt = !preExistingVenueIds.has(vid);
                 const att = await withVenueLock(vid, async () => {
                   assertForumWorkerAuthority(sessionId);
-                  const resAtt = store.attachVenue({
+                  const resAtt = attachVenueWithComputeGuard(store, {
                     sessionId: session.sessionId,
                     hostId: host.hostId,
                     venueId: vid,
@@ -3813,7 +4065,7 @@ export function createControlPlane({
                   assertMachineAuthorized(v.machineId, actor, admin);
                   assertOwnedOrAdmin(v, actor, admin, `venue "${vid}"`);
                   assertForumWorkerAuthority(sid, { resume: true });
-                  const reserved = store.attachVenue({
+                  const reserved = attachVenueWithComputeGuard(store, {
                     sessionId: sid,
                     hostId: hostRec.hostId,
                     venueId: vid,
@@ -4506,22 +4758,7 @@ export function createControlPlane({
           }
 
           assertMachineAuthorized(source.machineId, actor, admin);
-          // Blueprint-declared sources are authorized fleet-wide for machine-authorized agents (never locked
-          // to the admin principal who ran reconciliation); non-Blueprint sources retain per-owner enforcement.
-          if (source.metadata?.blueprintManaged !== true) {
-            assertOwnedOrAdmin(source, actor, admin, `venueSource "${source.sourceId}"`);
-          }
-          if (source.metadata?.decommissioned === true) {
-            throw new StateStoreError('forbidden', `Venue source "${source.sourceId}" was removed from the Blueprint (decommissioned); refusing new allocation`);
-          }
-          const bpRole = source.metadata?.role || 'writable';
-          if (bpRole !== 'writable') {
-            throw new StateStoreError('forbidden', `Venue source "${source.sourceId}" has Blueprint role "${bpRole}"; refusing writable allocation`);
-          }
-          const bpDelegateVia = source.metadata?.delegate?.via || 'none';
-          if (bpDelegateVia !== 'none') {
-            throw new StateStoreError('forbidden', `Venue source "${source.sourceId}" is agent-guarded (delegate.via="${bpDelegateVia}"); refusing direct allocation`);
-          }
+          assertVenueSourceAllocatable(source, actor, admin);
 
           const targetSessionId = typeof params.sessionId === 'string' && params.sessionId.trim() ? params.sessionId.trim() : null;
           const explicitPrefix = typeof params.prefix === 'string' && params.prefix.trim() ? params.prefix.trim() : null;
@@ -4756,12 +4993,7 @@ export function createControlPlane({
               }
             }
 
-            const allocatorSvc = typeof source.metadata?.allocatorService === 'string' && source.metadata.allocatorService.trim()
-              ? source.metadata.allocatorService.trim()
-              : 'venue-allocator';
-            const allocatorRole = typeof source.metadata?.allocatorRole === 'string' && source.metadata.allocatorRole.trim()
-              ? source.metadata.allocatorRole.trim()
-              : 'provider';
+            const { service: allocatorSvc, role: allocatorRole } = getVenueAllocatorRouting(source);
             const liveAllocator = listLiveProviders({ service: allocatorSvc, role: allocatorRole, machineId: source.machineId })[0];
             if (!liveAllocator) {
               throw new StateStoreError(
@@ -4866,85 +5098,18 @@ export function createControlPlane({
                 detail,
               };
             }
-            if (!allocReply.ok || typeof allocReply.venueId !== 'string' || !allocReply.venueId.trim()) {
-              throw new StateStoreError(
-                'provision-failed',
-                `Venue allocator on "${source.machineId}" failed to provision "${source.sourceId}": ${allocReply.message || 'missing venueId'}`,
-              );
-            }
-            if (allocReply.venueModelRequests !== undefined && allocReply.venueModelRequests !== 0) {
-              throw new StateStoreError(
-                'zero-inference-violation',
-                `Provisioned Venue "${allocReply.venueId}" violated zero-inference invariant (venueModelRequests=${allocReply.venueModelRequests})`,
-              );
-            }
-
-            const finalPrefix = assertValidVenuePrefix(String(allocReply.prefix || requestedPrefix || ''), StateStoreError);
-            const venueId = allocReply.venueId.trim();
-            const worktreeCodename = typeof allocReply.codename === 'string' && allocReply.codename.trim()
-              ? allocReply.codename.trim()
-              : (typeof allocReply.metadata?.codename === 'string' ? allocReply.metadata.codename.trim() : null);
-            let worktreeAsset = null;
-            if (typeof allocReply.workspace === 'string' && allocReply.workspace.trim() && (source.kind === 'worktree-root' || allocReply.kind === 'worktree')) {
-              worktreeAsset = store.upsertAsset({
-                ...(typeof allocReply.worktreeAssetId === 'string' && allocReply.worktreeAssetId.trim() ? { assetId: allocReply.worktreeAssetId.trim() } : {}),
-                machineId: source.machineId,
-                kind: 'worktree',
-                path: allocReply.workspace.trim(),
-                repo: allocReply.repo || source.repo || null,
-                branch: allocReply.branch || null,
-                owner: effectiveOwner,
-                status: 'active',
-                metadata: {
-                  sourceId: source.sourceId,
-                  venueId,
-                  prefix: finalPrefix,
-                  ...(worktreeCodename ? { codename: worktreeCodename } : {}),
-                },
-              });
-            }
-
-            const existingVenue = store.getVenue(venueId);
-            if (existingVenue) {
-              assertOwnedOrAdmin(existingVenue, actor, admin, `venue "${venueId}"`);
-              if (existingVenue.machineId !== source.machineId || existingVenue.sourceId !== source.sourceId) {
-                throw new StateStoreError(
-                  'conflict',
-                  `Allocator returned existing venueId "${venueId}" belonging to another source or machine`,
-                );
-              }
-            }
-            const venue = existingVenue
-              ? existingVenue
-              : store.upsertVenue({
-                  venueId,
-                  sourceId: source.sourceId,
-                  machineId: source.machineId,
-                  kind: 'dynamic',
-                  prefix: finalPrefix,
-                  platform: typeof allocReply.platform === 'string' ? allocReply.platform : (source.platform || 'linux'),
-                  workspace: typeof allocReply.workspace === 'string' ? allocReply.workspace.trim() : null,
-                  tools: Array.isArray(allocReply.tools) ? allocReply.tools.map(String) : [],
-                  state: 'available',
-                  venueModelRequests: 0,
-                  owner: effectiveOwner,
-                  metadata: {
-                    service: typeof allocReply.service === 'string' && allocReply.service.trim() ? allocReply.service.trim() : 'venue',
-                    role: typeof allocReply.role === 'string' && allocReply.role.trim() ? allocReply.role.trim() : 'provider',
-                    repo: allocReply.repo || source.repo || null,
-                    branch: allocReply.branch || null,
-                    ...(worktreeCodename ? { codename: worktreeCodename } : {}),
-                    worktreeAssetId: worktreeAsset?.assetId || null,
-                    ...(provIdemKey ? { provisionIdempotencyKey: provIdemKey, provisionFingerprint: provFingerprint } : {}),
-                    ...(isPlainObject(allocReply.metadata) ? allocReply.metadata : {}),
-                  },
-                });
+            const { venue, worktreeAsset, finalPrefix, worktreeCodename } = registerProvisionedVenue(store, {
+              source, reply: allocReply, owner: effectiveOwner, requestedPrefix,
+              authorizeExisting: existing => assertOwnedOrAdmin(existing, actor, admin, `venue "${existing.venueId}"`),
+              metadata: provIdemKey ? { provisionIdempotencyKey: provIdemKey, provisionFingerprint: provFingerprint } : {},
+            });
+            const { venueId } = venue;
 
             let attachment = null;
             if (targetSession) {
               attachment = await withVenueLock(venue.venueId, async () => {
                 assertForumWorkerAuthority(targetSession.sessionId);
-                const reserved = store.attachVenue({
+                const reserved = attachVenueWithComputeGuard(store, {
                   sessionId: targetSession.sessionId,
                   venueId: venue.venueId,
                   hostId: targetSession.metadata?.hostId ?? null,
@@ -5107,7 +5272,7 @@ export function createControlPlane({
             }
 
             // Never trust caller-supplied runtimeConfirmed: reserve as `pending` first, then confirm ONLY after provider ack!
-            const reserved = store.attachVenue({
+            const reserved = attachVenueWithComputeGuard(store, {
               sessionId: params.sessionId,
               venueId: params.venueId,
               hostId: effectiveHostId ?? null,
@@ -6192,6 +6357,223 @@ export function createControlPlane({
           emitChange('pr.merged', { prId: result.pr.prId, mergeSha: result.pr.mergeSha, claimSettled: Boolean(result.claim) });
           break;
         }
+        // --- Phase 8.3: Tiered Compute Provisioning & Managed Container/Codespace Reuse Pools ---
+        case 'compute.profiles.upsert': {
+          assertFleetAdmin(actor, admin, op);
+          const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
+          if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
+          assertComputeWritable();
+          result = pools.upsertProfile(params, { assertWritable: assertComputeWritable });
+          emitChange('compute.profile.upserted', { profileId: result.profileId, tier: result.tier });
+          break;
+        }
+        case 'compute.pools.list': {
+          const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
+          if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
+          result = {
+            profiles: pools.listProfiles(),
+            instances: pools.listInstances(params),
+            intents: pools.listIntents({}).map(intent => {
+              if (admin || intent.actor === actor.principal) {
+                try {
+                  assertMachineAuthorized(intent.providerMachineId, actor, admin);
+                  return intent;
+                } catch (err) {
+                  if (err?.code !== 'forbidden') throw err;
+                }
+              }
+              const { resumeToken, interactivePrompt, profileSnapshot, ...summary } = intent;
+              return summary;
+            }),
+            custodies: pools.listUnsettledCustody(params.instanceId || null),
+          };
+          break;
+        }
+        case 'compute.provision': {
+          const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
+          if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
+          if (params.operatorGrant !== undefined && typeof params.operatorGrant !== 'boolean') {
+            throw new StateStoreError('invalid-input', 'operatorGrant must be a boolean');
+          }
+          result = await pools.provisionCompute({
+            ...params,
+            actor: actor.principal,
+            operatorGrant: params.operatorGrant === true && admin,
+            assertWritable: assertComputeWritable,
+            resolveDriver: intent => {
+              const { providerMachineId = null, driverRole = null, engine = null } = intent || {};
+              if (providerMachineId) assertMachineAuthorized(providerMachineId, actor, admin);
+              const driver = getComputeDriver?.(params.profileId, { actor, providerMachineId, driverRole, engine: engine || intent?.profileSnapshot?.engine });
+              if (driver?.providerMachineId) assertMachineAuthorized(driver.providerMachineId, actor, admin);
+              return driver;
+            },
+          });
+          assertComputeWritable();
+          const intentMachine = result.intent?.providerMachineId || computeProviderMachine(result.instance);
+          if (intentMachine) assertMachineAuthorized(intentMachine, actor, admin);
+          emitChange('compute.provisioned', { profileId: params.profileId, status: result.status });
+          break;
+        }
+        case 'compute.lease.exclusive': {
+          const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
+          if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
+          const inst = params.instanceId ? pools.getInstance(params.instanceId) : null;
+          const instMachineId = computeProviderMachine(inst);
+          if (instMachineId) assertMachineAuthorized(instMachineId, actor, admin);
+          const venueId = computeWorktreeVenue(inst);
+          const acquire = async () => {
+            assertComputeWritable();
+            if (venueId) {
+              const venue = store.getVenue(venueId);
+              if (!venue || (instMachineId && venue.machineId !== instMachineId)) {
+                throw new StateStoreError('venue-not-quiescent', `Cannot establish the runtime bound to Venue "${venueId}"`);
+              }
+              assertMachineAuthorized(venue.machineId, actor, admin);
+              assertOwnedOrAdmin(venue, actor, admin, `venue "${venueId}"`);
+              if (store.listAttachments({ venueId }).some(a => a.status === 'pending' || a.status === 'attached')) {
+                throw new StateStoreError('venue-attached', `Venue "${venueId}" has a session attachment; detach it before taking an exclusive lease`);
+              }
+              const routing = { service: venue.metadata?.service || 'venue', role: venue.metadata?.role || 'provider', machineId: venue.machineId };
+              const providers = () => listLiveProviders?.(routing) || [];
+              const [provider, competing] = providers();
+              if (!provider || competing) {
+                throw new StateStoreError('venue-not-quiescent', `Cannot verify a single live runtime for Venue "${venueId}"`);
+              }
+              const reply = await requestProviderJsonRpc({
+                ...routing, registrationId: provider.registrationId, actor,
+                request: { op: 'venue.verifyQuiescent', venueId },
+              });
+              assertComputeWritable();
+              const [current, overlap] = providers();
+              if (!reply.ok || reply.venueId !== venueId || reply.quiescent !== true
+                || !current || current.registrationId !== provider.registrationId || overlap) {
+                throw new StateStoreError('venue-not-quiescent', `Venue "${venueId}" has not confirmed that its executions have drained`);
+              }
+            }
+            const driver = inst?.profileId && typeof getComputeDriver === 'function'
+              ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null, engine: inst.engine })
+              : null;
+            return pools.acquireExclusiveLease({
+              ...params,
+              ownerId: actor.principal,
+              assertWritable: assertComputeWritable,
+              stopPriorProcesses: typeof driver?.stopPriorProcesses === 'function' ? req => driver.stopPriorProcesses(req) : null,
+            });
+          };
+          result = venueId ? await withVenueLock(venueId, acquire) : await acquire();
+          assertComputeWritable();
+          emitChange('compute.lease.exclusive', { instanceId: params.instanceId, leaseId: result.lease.leaseId });
+          break;
+        }
+        case 'compute.lease.subvenue': {
+          const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
+          if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
+          const inst = params.instanceId ? pools.getInstance(params.instanceId) : null;
+          const instMachineId = computeProviderMachine(inst);
+          if (instMachineId) assertMachineAuthorized(instMachineId, actor, admin);
+          const driver = inst?.profileId && typeof getComputeDriver === 'function'
+            ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null, engine: inst.engine })
+            : null;
+          result = await pools.acquireSubVenueLease({
+            ...params,
+            ownerId: actor.principal,
+            assertWritable: assertComputeWritable,
+            createSubVenue: typeof driver?.createSubVenue === 'function'
+              && typeof (driver.releaseSubVenue ?? driver.deleteSubVenue) === 'function'
+              ? req => driver.createSubVenue(req) : null,
+          });
+          assertComputeWritable();
+          emitChange('compute.lease.subvenue', { instanceId: params.instanceId, leaseId: result.lease.leaseId });
+          break;
+        }
+        case 'compute.lease.registerProcess': {
+          const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
+          if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
+          const lease = pools.getLease(params.leaseId);
+          if (!lease) throw new StateStoreError('not-found', `Compute lease not found: ${params.leaseId}`);
+          if (lease.ownerId !== actor.principal) throw new StateStoreError('forbidden', `Compute lease "${params.leaseId}" belongs to another principal`);
+          const inst = pools.getInstance(lease.instanceId);
+          const machineId = computeProviderMachine(inst);
+          if (machineId) assertMachineAuthorized(machineId, actor, admin);
+          assertComputeWritable();
+          const driver = inst?.profileId ? getComputeDriver?.(inst.profileId, {
+            actor, providerMachineId: machineId, driverRole: inst.metadata?.driverRole || null, engine: inst.engine,
+          }) : null;
+          if (typeof driver?.stopAttributablePids !== 'function') {
+            throw new StateStoreError('process-tracking-unavailable', 'The creating compute driver cannot clean up reported PIDs');
+          }
+          pools.registerLeaseProcess(params.leaseId, params.pid, {
+            ownerId: actor.principal,
+            fenceToken: params.fenceToken,
+            assertWritable: assertComputeWritable,
+          });
+          result = { registered: true };
+          break;
+        }
+        case 'compute.lease.release': {
+          const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
+          if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
+          const targetLease = pools.getLease(params.leaseId);
+          if (!targetLease) throw new StateStoreError('not-found', `Compute lease not found: ${params.leaseId}`);
+          if (!admin && targetLease.ownerId !== actor.principal) {
+            throw new StateStoreError('forbidden', `Compute lease "${params.leaseId}" belongs to "${targetLease.ownerId}", not "${actor.principal}"`);
+          }
+          const inst = pools.getInstance(targetLease.instanceId);
+          const instMachineId = computeProviderMachine(inst);
+          if (instMachineId) assertMachineAuthorized(instMachineId, actor, admin);
+          const terminalLease = targetLease.status === 'released' || targetLease.status === 'materialization-failed';
+          const driver = !terminalLease && inst?.profileId && typeof getComputeDriver === 'function'
+            ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null, engine: inst.engine })
+            : null;
+          const releaseSubVenue = driver?.releaseSubVenue ?? driver?.deleteSubVenue;
+          if (!terminalLease && Array.isArray(params.pids) && params.pids.length && typeof driver?.stopAttributablePids !== 'function') {
+            throw new StateStoreError('process-tracking-unavailable', 'The creating compute driver cannot clean up reported PIDs');
+          }
+          const release = () => pools.releaseLease({
+            leaseId: params.leaseId,
+            dirtyState: params.dirtyState,
+            ownerId: actor.principal,
+            fenceToken: params.fenceToken,
+            reportedPids: params.pids,
+            assertWritable: assertComputeWritable,
+            stopAttributablePids: typeof driver?.stopAttributablePids === 'function' ? req => driver.stopAttributablePids(req) : null,
+            releaseSubVenue: typeof releaseSubVenue === 'function' ? req => releaseSubVenue.call(driver, req) : null,
+            verifiesSubVenueCleanliness: driver?.verifiesSubVenueCleanliness === true,
+            verifyExclusiveWorkspace: typeof driver?.verifyCustody === 'function' ? req => driver.verifyCustody(req) : null,
+          });
+          const venueId = computeWorktreeVenue(inst);
+          result = venueId ? await withVenueLock(venueId, release) : await release();
+          assertComputeWritable();
+          emitChange('compute.lease.released', { leaseId: params.leaseId, disposable: result.disposable });
+          break;
+        }
+        case 'compute.custody.settle': {
+          const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
+          if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
+          const custody = pools.getCustody(params.custodyId);
+          if (!custody) throw new StateStoreError('not-found', `Sub-venue custody not found: ${params.custodyId}`);
+          const owningLease = custody.leaseId ? pools.getLease(custody.leaseId) : null;
+          if (!admin && (!owningLease || owningLease.ownerId !== actor.principal)) {
+            throw new StateStoreError('forbidden', `Sub-venue custody "${params.custodyId}" belongs to another principal; admin or lease owner required`);
+          }
+          const inst = pools.getInstance(custody.instanceId);
+          const machineId = computeProviderMachine(inst);
+          if (machineId) assertMachineAuthorized(machineId, actor, admin);
+          const driver = inst?.profileId ? getComputeDriver?.(inst.profileId, {
+            actor, providerMachineId: machineId, driverRole: inst.metadata?.driverRole || null, engine: inst.engine,
+          }) : null;
+          assertComputeWritable();
+          const settle = () => pools.settleSubVenueCustody(params.custodyId, {
+            reason: params.reason,
+            assertWritable: assertComputeWritable,
+            verifyCustody: typeof driver?.verifyCustody === 'function' ? req => driver.verifyCustody(req) : null,
+          });
+          const venueId = computeWorktreeVenue(inst);
+          result = venueId ? await withVenueLock(venueId, settle) : await settle();
+          assertComputeWritable();
+          emitChange('compute.custody.settled', { custodyId: params.custodyId });
+          break;
+        }
         case 'recovery.resume': {
           if (!admin) {
             throw new StateStoreError('forbidden', 'Resuming restored autonomy requires admin role');
@@ -6627,7 +7009,10 @@ export function createGatewayControlClient({
   async function call(op, params = {}, callOpts = {}) {
     const t = await ensureTransport();
     const id = randomUUID();
-    const defaultOpTimeout = op === 'venues.provision' || op === 'venue.commission' || op === 'rollout.pause' || op === 'rollout.resume'
+    // Provision retries and shared release can each make two serial provider calls.
+    const defaultOpTimeout = ['compute.provision', 'compute.lease.release', 'compute.custody.settle'].includes(op)
+      ? Math.max(timeoutMs, 125_000)
+      : ['venues.provision', 'venue.commission', 'compute.lease.exclusive', 'compute.lease.subvenue', 'rollout.pause', 'rollout.resume'].includes(op)
       ? Math.max(timeoutMs, 65_000)
       : (op === 'prs.wait' || op === 'prs.waitReconcile')
         ? Math.max(timeoutMs, Math.min(60_000, Math.max(50, Number(params.timeoutMs || 5000))) + 10_000)

@@ -493,6 +493,10 @@ export async function main(argv, { drivers = null, platform = process.platform }
         throw new Error('--forum-store expects a Forum SQLite path');
       }
       const routinesStorePath = flags['routines-store-path'] ?? null;
+      const computePoolStorePath = flags['compute-pool-db'] ?? null;
+      if (computePoolStorePath !== null && (typeof computePoolStorePath !== 'string' || !computePoolStorePath.trim())) {
+        throw new Error('--compute-pool-db must be a non-empty file path');
+      }
       if (routinesStorePath !== null && (typeof routinesStorePath !== 'string' || !routinesStorePath.trim())) {
         throw new Error('--routines-store-path expects a Routines SQLite path');
       }
@@ -508,8 +512,8 @@ export async function main(argv, { drivers = null, platform = process.platform }
       if (flags['session-log-retention-days'] === true || !Number.isFinite(retentionDays) || retentionDays <= 0) {
         throw new Error('--session-log-retention-days expects a positive number of days');
       }
-      if (!tier1 && !artifactStoreDir && !wikiRepoDir && !sessionLogDbPath && !agendaStorePath && !forumStorePath && !routinesStorePath && !forgeStorePath) {
-        throw new Error('gantry gateway backup requires at least one backup source (--state, --agenda-store-path, --forum-store, --routines-store-path, --forge-store-path, --artifacts-dir, --wiki-dir, or --session-log-db)');
+      if (!tier1 && !artifactStoreDir && !wikiRepoDir && !sessionLogDbPath && !agendaStorePath && !forumStorePath && !routinesStorePath && !forgeStorePath && !computePoolStorePath) {
+        throw new Error('gantry gateway backup requires at least one backup source (--state, --agenda-store-path, --forum-store, --routines-store-path, --forge-store-path, --compute-pool-db, --artifacts-dir, --wiki-dir, or --session-log-db)');
       }
       const res = await createWholeSystemBackup({
         tier1,
@@ -517,6 +521,7 @@ export async function main(argv, { drivers = null, platform = process.platform }
         agendaStorePath: agendaStorePath ? resolve(agendaStorePath.trim()) : null,
         routinesStorePath: routinesStorePath ? resolve(routinesStorePath.trim()) : null,
         forgeStorePath: forgeStorePath ? resolve(forgeStorePath.trim()) : null,
+        computePoolStorePath: computePoolStorePath ? resolve(computePoolStorePath.trim()) : null,
         artifactStoreDir,
         wikiRepoDir,
         sessionLogDbPath,
