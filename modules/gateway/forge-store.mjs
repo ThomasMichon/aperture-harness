@@ -11,7 +11,7 @@ import {
   assertValidBranchName,
   checkCrossRepoLinkVisibility,
   containsForgeCredential,
-  decodeForgeHtmlReferences,
+  decodeForgeMarkdown,
   normalizeForgeRepo,
   normalizePrId,
   normalizePrProfile,
@@ -55,6 +55,12 @@ export function resolvePrOwningThread(threadId, { state, forum, ownerType } = {}
 
 function isPlainObject(v) {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function assertPrSnapshotIdentity(remote, expected) {
+  if (!remote || !expected || remote.prId !== expected.prId || remote.repoKey !== expected.repoKey || remote.number !== expected.number) {
+    throw makeError('forge-invalid-response', 'The forge response does not match the requested pull request identity');
+  }
 }
 
 function deepMergePreservingUnknown(base, patch) {
@@ -1163,10 +1169,14 @@ export function openForgeStore(dbPath = ':memory:', {
       },
     );
     const content = fields.filter(value => value != null).flatMap(value => {
-      const html = decodeForgeHtmlReferences(String(value));
-      const decoded = decodeForgeHtmlReferences(decodeReference(html));
+      const markdown = decodeForgeMarkdown(String(value));
+      const decoded = decodeForgeMarkdown(decodeReference(markdown));
       // Parse both the rendered link and the decoded form used to match repository aliases.
-      return [decodeReference(canonicalizeUrls(html)), canonicalizeUrls(decoded)];
+      return [
+        decodeReference(canonicalizeUrls(markdown)),
+        canonicalizeUrls(decoded),
+        canonicalizeUrls(decodeForgeMarkdown(decoded)),
+      ];
     });
     const escapePattern = value => decodeReference(value).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
     const foldPattern = value => escapePattern(value).replace(/[a-z]/giu, letter => `[${letter.toLowerCase()}${letter.toUpperCase()}]`);
@@ -1311,6 +1321,7 @@ export function openForgeStore(dbPath = ':memory:', {
       explicitBinding: explicitBinding || desc.accountBinding || null,
       prProfile: effectiveProfile,
     });
+    assertPrSnapshotIdentity(remote, parsed);
     const { value: saved, events } = commitPrChange(record => {
       const pr = savePrDoc({ ...remote, prProfile: effectiveProfile, prProfileOverride }, { threadId: localDoc?.threadId || null });
       recordSnapshotDiffEvents(localDoc, pr, record);
@@ -1398,6 +1409,8 @@ export function openForgeStore(dbPath = ':memory:', {
           explicitBinding: explicitBinding || desc.accountBinding || null,
           prProfile: effectiveProfile,
         })));
+        const expected = Number.isSafeInteger(prDoc?.number) && prDoc.number > 0 ? normalizePrId(desc, prDoc.number) : null;
+        assertPrSnapshotIdentity(prDoc, expected);
       } else {
         // Explicit test-only offline simulation mode.
         const nextNum = Number.isInteger(number) && number >= 1
@@ -1537,9 +1550,7 @@ export function openForgeStore(dbPath = ':memory:', {
           explicitBinding: explicitBinding || desc.accountBinding || null,
           prProfile: current.prProfile,
         }));
-        if (remote?.prId !== parsed.prId || remote.repoKey !== parsed.repoKey || remote.number !== parsed.number) {
-          throw makeError('forge-invalid-response', 'The forge update response does not match the requested pull request');
-        }
+        assertPrSnapshotIdentity(remote, parsed);
         // Metadata-only update responses do not include reviews; preserve the recorded reviews and decision.
         const retainedReviews = current.reviews || [];
         const { reviewDecision } = computeReviewDecision(retainedReviews, remote.author || current.author);

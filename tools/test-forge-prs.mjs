@@ -343,7 +343,7 @@ test('signed object-storage URLs never reach forge writes', async () => {
   } finally { store.close(); }
 });
 
-test('Markdown character references cannot hide credentials or private repository links from PR guards', async () => {
+test('Markdown entities and punctuation escapes cannot hide credentials or private links from PR guards', async () => {
   let writes = 0;
   const adapterRegistry = registry(github, async () => {
     writes++;
@@ -354,10 +354,18 @@ test('Markdown character references cannot hide credentials or private repositor
     store.upsertRepo({ ...github, visibility: 'public' });
     store.upsertRepo({ cloneUrl: 'https://code.example.org/private/service', forgeKind: 'gitea', visibility: 'private' });
     const args = { repo: github.repoKey, title: 'Feature', headRef: 'feature' };
-    const { pr: { prId } } = await store.openPr({ ...args, body: 'Build &amp; run the tests.' });
+    const { pr: { prId } } = await store.openPr({ ...args, body: String.raw`Build &amp; run \(the tests\).` });
     const signed = '[report](https&colon;&sol;&sol;objects.example.org/report?alt=media&amp;X-Amz-&#83;ignature&equals;fixture)';
     const privateLink = '[private](https&#x3a;&sol;&sol;code&period;example.org/private/s&#x65;rvice)';
-    for (const [body, code] of [[signed, 'credential-in-content'], [privateLink, 'visibility-violation']]) {
+    const escapedParameter = String.raw`[report](https://objects.example.org/report?token\=fixture)`;
+    const escapedPrefix = String.raw`ghp\_${'x'.repeat(24)}`;
+    const escapedPrivateLink = String.raw`[private](https://code.example.org/private\/service)`;
+    const combinedParameter = '[report](https://objects.example.org/report?token&amp;#92;&equals;fixture)';
+    const combinedPrivateLink = String.raw`[private](https://code.example.org/unused/..\/private&amp;#92;&sol;s&#x65;rvice)`;
+    for (const [body, code] of [
+      ...[signed, escapedParameter, escapedPrefix, combinedParameter].map(body => [body, 'credential-in-content']),
+      ...[privateLink, escapedPrivateLink, combinedPrivateLink].map(body => [body, 'visibility-violation']),
+    ]) {
       await assert.rejects(store.openPr({ ...args, body }), { code });
       await assert.rejects(store.updatePr({ prId, body }), { code });
       await assert.rejects(store.replyToPrThread({ prId, body }), { code });
@@ -1121,6 +1129,56 @@ test('a PR update rejects a different identity without touching either snapshot 
     await assert.rejects(store.updatePr({ prId: first.pr.prId, title: 'New title' }), { code: 'forge-invalid-response' });
     assert.deepEqual(await Promise.all(opened.map(snapshot)), before);
     assert.equal(state.getClaim(second.claim.claimId).status, 'requires-settlement');
+  } finally {
+    store.close();
+    state.close();
+  }
+});
+
+test('PR refresh and reconciliation reject mismatched adapter identities before writing snapshots or settling claims', async () => {
+  const state = createGatewayStateStore({ statePath: null });
+  let nextNumber = 0;
+  let remote;
+  const adapter = {
+    async openPr(repo) {
+      return remote || { ...normalizePrId(repo, ++nextNumber), state: 'open', title: `PR ${nextNumber}` };
+    },
+    async getPr() { return remote; },
+  };
+  const store = openForgeStore(':memory:', { adapterRegistry: { getAdapter: () => adapter } });
+  store.bindGatewayState(state);
+  try {
+    store.upsertRepo(github);
+    const opened = [];
+    for (const threadId of ['thread-1', 'thread-2']) {
+      state.upsertSession({ sessionId: threadId, machineId: 'example-machine', owner: threadId });
+      opened.push(await store.openPr({ repo: github.repoKey, threadId, title: 'Feature', headRef: threadId }));
+    }
+    const [first, second] = opened;
+    const { prId } = first.pr;
+    const snapshots = () => Promise.all(opened.map(entry => store.getPr(entry.pr.prId)));
+    const before = await snapshots();
+    const priorEvents = await Promise.all(opened.map(entry => store.waitForPrEvents({ prId: entry.pr.prId })));
+    const invalid = { code: 'forge-invalid-response' };
+    const terminal = { ...normalizePrId(github, 1), state: 'closed', title: 'Unexpected result' };
+    for (const wrongIdentity of [
+      normalizePrId(github, 2),
+      { prId: second.pr.prId },
+      { repoKey: gitea.repoKey },
+      { number: 2 },
+    ]) {
+      remote = { ...terminal, ...wrongIdentity };
+      await assert.rejects(store.getPr(prId, { refresh: true }), invalid);
+      await assert.rejects(store.syncPrBackground(prId, {
+        authorizeClaim: claim => assert.equal(claim.ownerId, 'thread-1'),
+      }), invalid);
+    }
+    remote = { ...terminal, ...normalizePrId(gitea, 3) };
+    await assert.rejects(store.openPr({ repo: github.repoKey, title: 'New feature', headRef: 'new-feature' }), invalid);
+    assert.equal(await store.getPr(remote.prId), null);
+    assert.deepEqual(await snapshots(), before);
+    assert.deepEqual(await Promise.all(opened.map(entry => store.waitForPrEvents({ prId: entry.pr.prId }))), priorEvents);
+    for (const { claim } of opened) assert.equal(state.getClaim(claim.claimId).status, 'requires-settlement');
   } finally {
     store.close();
     state.close();

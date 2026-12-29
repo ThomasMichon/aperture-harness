@@ -326,7 +326,7 @@ const HTML_REFERENCE_TEXT = new Map(Object.entries({
   MediumSpace: '\u205f', ThickSpace: '\u205f\u200a',
 }));
 
-export function decodeForgeHtmlReferences(value) {
+function decodeForgeHtmlReferences(value) {
   return value.replace(/&(?:#([0-9]{1,7})|#[xX]([0-9a-fA-F]{1,6})|([A-Za-z][A-Za-z0-9]{1,31}));/gu,
     (reference, decimal, hex, name) => {
       if (name) return HTML_REFERENCE_TEXT.get(name) ?? reference;
@@ -334,6 +334,10 @@ export function decodeForgeHtmlReferences(value) {
       return point > 0 && point <= 0x10ffff && !(point >= 0xd800 && point <= 0xdfff)
         ? String.fromCodePoint(point) : '\ufffd';
     });
+}
+
+export function decodeForgeMarkdown(value) {
+  return decodeForgeHtmlReferences(value.replace(/\\([!-/:-@[-`{-~])/gu, '$1'));
 }
 
 export function containsForgeCredential(text) {
@@ -355,7 +359,7 @@ export function containsForgeCredential(text) {
     || /\b(?:pat|personal access token)\s*[:=]\s*[a-z0-9_-]{20,}\b/iu.test(value)
     || /(?:^|[^a-z0-9])(?:glpat-|gitea_|ado_)[a-z0-9_-]{20,}\b/iu.test(value)
     || /\b[a-z0-9]{75}AZDO[a-z0-9]{5}\b/iu.test(value);
-  const decode = value => decodeForgeHtmlReferences(value)
+  const decode = value => decodeForgeMarkdown(value)
     .replace(/(?:%[0-9a-f]{2})+/giu, encoded => {
       try { return decodeURIComponent(encoded); } catch {
         return encoded.replace(/%([0-7][0-9a-f])/giu, (_, octet) => String.fromCharCode(parseInt(octet, 16)));
@@ -366,7 +370,7 @@ export function containsForgeCredential(text) {
       return code <= 0x10ffff ? String.fromCodePoint(code) : match;
     });
   const decoded = decode(raw);
-  return scan(raw) || scan(decoded) || scan(decode(decoded));
+  return scan(raw) || scan(decoded) || scan(decodeForgeMarkdown(decode(decoded)));
 }
 
 /**

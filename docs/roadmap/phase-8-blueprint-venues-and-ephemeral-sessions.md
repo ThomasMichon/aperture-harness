@@ -27,7 +27,7 @@ The Hub defaults to `<state-file>.forges.sqlite`. Set `forges.storePath` to reus
 
 Both wait operations return up to 100 events that match `until`. Use `limit` for a smaller page and pass the returned `cursor` as `sinceCursor` to continue. `hasMore` means another matching page is ready. An empty wait leaves the cursor unchanged.
 Gateway commits each PR snapshot and its cursor events in the same transaction. If ownership changes while a forge operation is in flight, subscribers can still observe the committed event, and the current owner can reconcile the claim.
-Gateway rejects refresh responses with a mismatched PR ID or an open PR without a head commit and base branch. PR content cannot include signed object-storage URLs.
+Gateway rejects refresh responses that identify a different PR or report an open PR without a head commit and base branch. Rejected responses do not change snapshots or claims. PR content cannot include credentials or signed object-storage URLs. Public PR content also cannot link to registered non-public repositories. These checks apply to Markdown-escaped text and links.
 
 For GitHub, Gateway combines the checks in the repository's PR profile with required check names from readable base-branch protection and active rulesets. Keep required checks in the local profile if Vault or GitHub does not allow those policy reads.
 For Azure DevOps, Gateway uses checks from the iteration that matches the current PR head, plus checks that apply to the whole PR.
