@@ -1,0 +1,183 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, describe, test } from 'node:test';
+import {
+  createKnowledgeDistiller,
+  createModeratorCoordinator,
+  createStatelessRouter,
+} from '../modules/gateway/router-moderator-distiller.mjs';
+import { openWorkingWiki } from '../modules/gateway/working-wiki.mjs';
+
+const tempDirs = [];
+function makeTmp(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+describe('Phase 9.3 Stateless decision.ask Router, Sharded Moderators & Knowledge Distiller', () => {
+  after(() => {
+    for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
+  });
+
+  test('stateless decision.ask router short-circuits deterministic events with zero LLM calls and enforces stateless empty transcript on ambiguous routing', async () => {
+    const hostCalls = [];
+    const router = createStatelessRouter({
+      askHostFn: async (req) => {
+        hostCalls.push(req);
+        if (req.task === 'domain-routing') return { domainShard: 'platform', confidence: 0.92, rationale: 'Gateway storage question' };
+        if (req.task === 'triage-overlap') return { classification: 'actionable', priorityBand: 'high', duplicateOf: null };
+        if (req.task === 'session-affinity') return { routing: 'fresh-session', reason: 'topic shifted' };
+        if (req.task === 'knowledge-gate') return { valuable: true, topicKey: 'storage-tiers', summary: 'Use PostgreSQL for Tier 1', suggestExternalPromotion: false };
+        return {};
+      },
+    });
+
+    // Deterministic events MUST NEVER touch the LLM!
+    for (const det of ['steering-card-submit', 'routine-tick', 'evaluator-transition', 'mode-toggle', 'budget-check']) {
+      const r = await router.routeEvent({ eventType: det });
+      assert.equal(r.routedViaLlm, false);
+      assert.equal(r.deterministic, true);
+    }
+    assert.equal(hostCalls.length, 0);
+
+    // Ambiguous NL routing invokes host strictly statelessly (empty transcript!)
+    const dom = await router.routeEvent({ eventType: 'domain-routing', payload: { text: 'How should Tier 1 migrations drain?' } });
+    assert.equal(dom.routedViaLlm, true);
+    assert.equal(dom.decision.domainShard, 'platform');
+    assert.equal(hostCalls[0].stateless, true);
+    assert.deepEqual(hostCalls[0].transcript, []);
+
+    const tri = await router.routeEvent({ eventType: 'triage-overlap', payload: { text: 'Fix CI flake' } });
+    assert.equal(tri.decision.classification, 'actionable');
+    assert.equal(tri.decision.priorityBand, 'high');
+
+    const stats = router.stats();
+    assert.equal(stats.deterministicShortCircuitCount, 5);
+    assert.equal(stats.llmCallCount, 2);
+  });
+
+  test('sharded Moderators enforce Moderator-only Agenda proposals (Gateway sole commit) and anti-graveyard sweeps (Discuss auto-archive, batched Plan Sweep Card, Autopilot never decays)', async () => {
+    const committed = [];
+    const archived = [];
+    const distilled = [];
+
+    const router = createStatelessRouter({
+      askHostFn: async ({ task, payload }) => {
+        if (task === 'knowledge-gate') {
+          return {
+            valuable: payload.threadId === 'thr-disc-val',
+            topicKey: 'island-terminology',
+            summary: 'Island refers to modular web architecture sub-app',
+            suggestExternalPromotion: false,
+          };
+        }
+        return {};
+      },
+    });
+
+    const coord = createModeratorCoordinator({
+      router,
+      registeredModerators: ['mod-platform', 'mod-frontend'],
+      commitProposalFn: async (prop) => { committed.push(prop); return { ok: true, id: prop.proposalId }; },
+      nowMs: () => Date.parse('2026-12-29T12:00:00.000Z'),
+    });
+
+    // Worker principal cannot propose Agenda mutations directly in v1!
+    await assert.rejects(() => coord.submitAgendaProposal({
+      proposerId: 'worker-sess-1',
+      proposerRole: 'worker',
+      kind: 'admit',
+      threadId: 'thr-1',
+    }), /not an authorized Moderator/iu);
+
+    // Registered domain Moderator proposal is validated and committed by Gateway!
+    const okProp = await coord.submitAgendaProposal({
+      proposerId: 'mod-platform',
+      proposerRole: 'moderator',
+      domainShard: 'platform',
+      kind: 'set-priority',
+      threadId: 'thr-1',
+      payload: { priority: 85 },
+    });
+    assert.equal(okProp.committed, true);
+    assert.equal(committed.length, 1);
+
+    // Anti-graveyard sweep:
+    // - Discuss quiet > 7d -> knowledge check -> distill if valuable -> auto-archive
+    // - Plan quiet > 14d -> bundled into ONE Sweep Steering Card
+    // - Autopilot stalled > 24h -> NEVER silently archived; surfaced prominently!
+    const sweep = await coord.runAntiGraveyardSweep({
+      threads: [
+        { threadId: 'thr-disc-val', title: 'Island architecture terms', mode: 'Discuss', conversationStatus: 'open', updatedAt: '2026-12-10T00:00:00.000Z' },
+        { threadId: 'thr-disc-old', title: 'Random banter', mode: 'Discuss', conversationStatus: 'open', updatedAt: '2026-12-10T00:00:00.000Z' },
+        { threadId: 'thr-plan-1', title: 'Design caching', mode: 'Plan', conversationStatus: 'open', executionRevision: 2, updatedAt: '2026-12-01T00:00:00.000Z' },
+        { threadId: 'thr-plan-2', title: 'Design backups', mode: 'Plan', conversationStatus: 'open', executionRevision: 4, updatedAt: '2026-12-02T00:00:00.000Z' },
+        { threadId: 'thr-auto-stall', title: 'Ship Phase 9', mode: 'Autopilot', conversationStatus: 'triaged', executionStatus: 'running', updatedAt: '2026-12-27T00:00:00.000Z' },
+      ],
+      archiveThreadFn: async (a) => { archived.push(a); },
+      enqueueDistillationFn: async (d) => { distilled.push(d); return d; },
+    });
+
+    assert.equal(sweep.archivedDiscuss.length, 2);
+    assert.equal(archived.length, 2);
+    assert.equal(distilled.length, 1);
+    assert.equal(distilled[0].sourceThreadId, 'thr-disc-val');
+
+    // Plan threads bundled into ONE batched Sweep Steering Card bound to targetRevisions!
+    assert.equal(sweep.quietPlanCount, 2);
+    assert.ok(sweep.planSweepCard);
+    assert.equal(sweep.planSweepCard.kind, 'standalone');
+    assert.equal(sweep.planSweepCard.questions.length, 2);
+    assert.deepEqual(sweep.planSweepCard.targetRevisions, { 'thr-plan-1': 2, 'thr-plan-2': 4 });
+
+    // Autopilot NEVER silently decays — surfaced in stalledAutopilot!
+    assert.equal(sweep.stalledAutopilot.length, 1);
+    assert.equal(sweep.stalledAutopilot[0].threadId, 'thr-auto-stall');
+    assert.equal(sweep.stalledAutopilot[0].surfaceInOperatorInbox, true);
+  });
+
+  test('[os-boundary] idle-capacity Knowledge Distiller updates local Tier 3 Working Wiki (diffable & revertible), rejects silent auto-memory, sheds under quota pressure, and nominates via Steering Card', async () => {
+    const dir = makeTmp('p93-wiki-');
+    const wiki = openWorkingWiki(join(dir, 'working-wiki'));
+    const emittedCards = [];
+    const distiller = createKnowledgeDistiller({
+      workingWiki: wiki,
+      maturityMinSightings: 2,
+      emitPromotionCardFn: async (c) => { emittedCards.push(c); return c; },
+    });
+
+    // Strict Anti-Auto-Memory guard rejects direct external Knowledge Repo writes!
+    assert.throws(() => distiller.enqueueDistillation({
+      sourceThreadId: 'thr-1',
+      topicKey: 'my-rule',
+      summary: 'Always use X',
+      directExternalWrite: true,
+    }), /anti-auto-memory|prohibited/iu);
+
+    distiller.enqueueDistillation({ sourceThreadId: 'thr-1', topicKey: 'gateway-drain', summary: 'Drain writer before upgrade.' });
+    distiller.enqueueDistillation({ sourceThreadId: 'thr-2', topicKey: 'gateway-drain', summary: 'Verify zero open leases before cutover.' });
+
+    // Under quota pressure, low-priority distillation sheds immediately!
+    const shed = await distiller.processIdleBatch({ quotaPressureLevel: 'elevated' });
+    assert.equal(shed.shed, true);
+    assert.equal(distiller.queueLength(), 2);
+
+    // At normal quota, processes into local Tier 3 Working Wiki & emits Promotion Steering Card upon maturity (>= 2 sightings)!
+    const run = await distiller.processIdleBatch({ quotaPressureLevel: 'normal' });
+    assert.equal(run.shed, false);
+    assert.equal(run.processed.length, 2);
+    assert.equal(emittedCards.length, 1);
+    assert.equal(emittedCards[0].kind, 'standalone');
+    assert.equal(emittedCards[0].proposalAction, 'knowledge.promote');
+
+    // Verify Working Wiki page is indexable by Aperture Search and trivially git-revertible!
+    const docs = wiki.readIndexableDocuments({ prefix: 'topics/' });
+    assert.equal(docs.length, 1);
+    assert.ok(docs[0].content.includes('Verify zero open leases'));
+    const rev = wiki.revertCommit(run.processed[1].wikiRes.commitOid);
+    assert.ok(rev.commitOid);
+  });
+});

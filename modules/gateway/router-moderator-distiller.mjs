@@ -1,0 +1,466 @@
+import { randomUUID } from 'node:crypto';
+
+// Phase 9.3: Stateless `decision.ask` Router, Sharded/Rolling Moderators & Idle-Capacity Knowledge Distiller.
+// Architectural invariants from `visions/forum-and-agenda.md` (§§3, 7, 8):
+//   1. Zero LLM inside Gateway Hub: `decision.ask` runs strictly on an AHP Host container via pluggable
+//      `askHostFn` with ZERO rolling transcript (stateless single-shot classification).
+//   2. Deterministic-First Routing: mechanical events (steering card submits, routine ticks, evaluator
+//      transitions, mode toggles, budget checks) are handled deterministically and NEVER routed to LLM.
+//   3. Moderator-Only Agenda Proposals, Gateway-Sole Transactional Commit: sharded Moderators propose
+//      Agenda mutations; Gateway alone validates & commits them transactionally.
+//   4. Scheduled Anti-Graveyard Sweeps: Discuss -> knowledge check -> auto-archive; Plan -> batched
+//      Sweep Steering Card; Autopilot -> NEVER silently decays (surfaces stalled items prominently).
+//   5. Strict Anti-Auto-Memory: Knowledge Distiller updates ONLY Gateway's local Tier 3 Working Wiki
+//      for recency-weighted contextual ramp-in and nominates mature rules for external Knowledge Repo
+//      promotion ONLY via an explicit standalone Steering Card (never silent writes to GitHub repos).
+
+export const DETERMINISTIC_EVENT_TYPES = Object.freeze(new Set([
+  'steering-card-submit',
+  'routine-tick',
+  'evaluator-transition',
+  'mode-toggle',
+  'budget-check',
+  'venue-lock-release',
+]));
+
+export const AMBIGUOUS_ROUTER_TASKS = Object.freeze(new Set([
+  'domain-routing',
+  'triage-overlap',
+  'session-affinity',
+  'knowledge-gate',
+  'sweep-classify',
+]));
+
+export const PROPOSAL_KINDS = Object.freeze(new Set([
+  'admit', 'reorder', 'add-dependency', 'set-priority', 'park', 'archive',
+]));
+
+const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:/-]{0,127}$/iu;
+
+function makeError(code, message, detail = null) {
+  const err = new Error(message);
+  err.code = code;
+  if (detail) err.detail = detail;
+  return err;
+}
+
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function assertSafeId(val, label) {
+  if (typeof val !== 'string' || !val.trim() || !SAFE_ID_RE.test(val.trim())) {
+    throw makeError('invalid-input', `Invalid ${label}: "${String(val)}"`);
+  }
+  return val.trim();
+}
+
+/**
+ * Stateless `decision.ask` Router adapter targeting an AHP Host container:
+ * - Rejects deterministic events so zero mechanical state or budget checks ever touch an LLM.
+ * - Guarantees zero rolling transcript (`transcript: []`, `stateless: true`) on every host call.
+ * - Strictly validates structured JSON outputs before returning to Gateway/Moderators.
+ */
+export function createStatelessRouter({
+  askHostFn,
+  allowedDomains = ['general', 'platform', 'frontend', 'backend', 'infra', 'security'],
+  maxPromptChars = 12_000,
+} = {}) {
+  if (typeof askHostFn !== 'function') {
+    throw makeError('invalid-input', 'createStatelessRouter requires askHostFn({ task, payload, stateless, transcript })');
+  }
+  const domainSet = new Set(allowedDomains.map(d => String(d).trim().toLowerCase()).filter(Boolean));
+  let llmCallCount = 0;
+  let deterministicShortCircuitCount = 0;
+
+  async function routeEvent({ eventType, task = null, payload = {} } = {}) {
+    // 1. Deterministic-First Guard: NEVER route mechanical events or budget checks through decision.ask!
+    if (DETERMINISTIC_EVENT_TYPES.has(eventType)) {
+      deterministicShortCircuitCount += 1;
+      return {
+        routedViaLlm: false,
+        deterministic: true,
+        eventType,
+        decision: { action: 'handle-deterministically', eventType },
+      };
+    }
+
+    const effectiveTask = task || eventType;
+    if (!AMBIGUOUS_ROUTER_TASKS.has(effectiveTask)) {
+      throw makeError('invalid-input', `Unsupported router task "${String(effectiveTask)}"`);
+    }
+
+    const serialized = JSON.stringify(payload || {});
+    if (serialized.length > maxPromptChars) {
+      throw makeError('payload-too-large', `Router payload (${serialized.length} chars) exceeds maxPromptChars (${maxPromptChars})`);
+    }
+
+    llmCallCount += 1;
+    // Strictly stateless: ALWAYS pass empty transcript and stateless=true to the AHP Host container!
+    const raw = await askHostFn({
+      task: effectiveTask,
+      payload,
+      stateless: true,
+      transcript: [],
+    });
+    if (!isPlainObject(raw)) {
+      throw makeError('invalid-router-output', `decision.ask (${effectiveTask}) must return a structured JSON object`);
+    }
+
+    const validated = validateRouterDecision(effectiveTask, raw, domainSet);
+    return {
+      routedViaLlm: true,
+      deterministic: false,
+      task: effectiveTask,
+      decision: validated,
+    };
+  }
+
+  function validateRouterDecision(task, raw, domains) {
+    if (task === 'domain-routing') {
+      const shard = String(raw.domainShard || 'general').trim().toLowerCase();
+      return {
+        domainShard: domains.has(shard) ? shard : 'general',
+        confidence: Math.max(0, Math.min(1, Number(raw.confidence ?? 0.5))),
+        rationale: typeof raw.rationale === 'string' ? raw.rationale.trim().slice(0, 500) : '',
+      };
+    }
+    if (task === 'triage-overlap') {
+      const classification = ['conversational', 'actionable', 'duplicate'].includes(raw.classification)
+        ? raw.classification
+        : 'conversational';
+      const priorityBand = ['low', 'normal', 'high', 'urgent'].includes(raw.priorityBand) ? raw.priorityBand : 'normal';
+      const duplicateOf = typeof raw.duplicateOf === 'string' && raw.duplicateOf.trim() ? raw.duplicateOf.trim() : null;
+      return { classification, priorityBand, duplicateOf };
+    }
+    if (task === 'session-affinity') {
+      const routing = raw.routing === 'resume-prior' ? 'resume-prior' : 'fresh-session';
+      return { routing, reason: typeof raw.reason === 'string' ? raw.reason.trim().slice(0, 500) : '' };
+    }
+    if (task === 'knowledge-gate') {
+      return {
+        valuable: Boolean(raw.valuable),
+        topicKey: typeof raw.topicKey === 'string' && raw.topicKey.trim() ? raw.topicKey.trim().toLowerCase().slice(0, 80) : null,
+        summary: typeof raw.summary === 'string' ? raw.summary.trim().slice(0, 1000) : '',
+        suggestExternalPromotion: Boolean(raw.suggestExternalPromotion),
+      };
+    }
+    if (task === 'sweep-classify') {
+      const recommendation = ['archive', 'park', 'promote', 'keep'].includes(raw.recommendation) ? raw.recommendation : 'park';
+      return {
+        recommendation,
+        knowledgeWorthy: Boolean(raw.knowledgeWorthy),
+        topicKey: typeof raw.topicKey === 'string' && raw.topicKey.trim() ? raw.topicKey.trim().toLowerCase().slice(0, 80) : null,
+        summary: typeof raw.summary === 'string' ? raw.summary.trim().slice(0, 1000) : '',
+      };
+    }
+    throw makeError('invalid-input', `Unknown router task "${task}"`);
+  }
+
+  function stats() {
+    return { llmCallCount, deterministicShortCircuitCount };
+  }
+
+  return { routeEvent, stats };
+}
+
+/**
+ * Sharded / Rolling Moderator Coordinator & Anti-Graveyard Sweep Engine:
+ * - Moderators are strictly Agenda PROPOSERS; Gateway remains sole transactional commit & dispatch authority.
+ * - Enforces initial default: ONLY registered Moderators or the stateless Router may submit Agenda proposals.
+ * - Anti-Graveyard Sweeps:
+ *   - Quiet `Discuss` (> discussQuietDays) -> knowledge check -> auto-archive cleanly (searchable & re-openable).
+ *   - Quiet `Plan` (> planQuietDays) -> bundled into ONE periodic Sweep Steering Card (never silently deleted).
+ *   - Stalled `Autopilot` (> autopilotStallHours) -> NEVER silently decays; surfaced prominently on Dashboard/Inbox!
+ */
+export function createModeratorCoordinator({
+  router,
+  registeredModerators = ['mod-general', 'mod-platform', 'mod-frontend', 'mod-backend', 'mod-infra'],
+  commitProposalFn,
+  nowMs = () => Date.now(),
+} = {}) {
+  if (typeof commitProposalFn !== 'function') {
+    throw makeError('invalid-input', 'createModeratorCoordinator requires commitProposalFn(proposal)');
+  }
+  const allowedProposers = new Set(['router', ...registeredModerators]);
+  const proposals = [];
+
+  async function submitAgendaProposal({
+    proposerId,
+    proposerRole = 'moderator',
+    domainShard = 'general',
+    kind,
+    threadId,
+    payload = {},
+    expectedRevision = undefined,
+  } = {}) {
+    if (!PROPOSAL_KINDS.has(kind)) {
+      throw makeError('invalid-input', `Invalid proposal kind "${kind}"`);
+    }
+    const safeProposer = assertSafeId(proposerId, 'proposerId');
+    const safeThread = assertSafeId(threadId, 'threadId');
+    // Enforce Moderator-only Agenda proposals (workers cannot mutate Global Agenda directly in v1!).
+    if ((proposerRole !== 'moderator' && proposerRole !== 'router') || !allowedProposers.has(safeProposer)) {
+      throw makeError(
+        'forbidden',
+        `Principal "${safeProposer}" (role=${proposerRole}) is not an authorized Moderator/Router; only Moderators and Router may propose Agenda mutations`,
+      );
+    }
+
+    const proposal = {
+      proposalId: `prop-${randomUUID().slice(0, 12)}`,
+      proposerId: safeProposer,
+      proposerRole,
+      domainShard: String(domainShard || 'general').trim().toLowerCase(),
+      kind,
+      threadId: safeThread,
+      payload: isPlainObject(payload) ? payload : {},
+      ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+      createdAt: new Date(nowMs()).toISOString(),
+    };
+
+    // Gateway alone validates & commits transactionally!
+    const committed = await commitProposalFn(proposal);
+    const record = { ...proposal, committed: true, commitResult: committed };
+    proposals.push(record);
+    return record;
+  }
+
+  async function runAntiGraveyardSweep({
+    threads = [],
+    discussQuietDays = 7,
+    planQuietDays = 14,
+    autopilotStallHours = 24,
+    archiveThreadFn = null,
+    enqueueDistillationFn = null,
+    emitPlanSweepCardFn = null,
+    proposalRevision = 1,
+  } = {}) {
+    const now = nowMs();
+    const discussCutoff = now - discussQuietDays * 86_400_000;
+    const planCutoff = now - planQuietDays * 86_400_000;
+    const stallCutoff = now - autopilotStallHours * 3_600_000;
+
+    const archivedDiscuss = [];
+    const quietPlans = [];
+    const stalledAutopilot = [];
+    const distillationJobs = [];
+
+    for (const thr of (Array.isArray(threads) ? threads : [])) {
+      if (!thr || !thr.threadId) continue;
+      if (thr.conversationStatus === 'archived' || thr.conversationStatus === 'resolved') continue;
+      const updatedMs = Date.parse(thr.updatedAt || thr.createdAt || 0);
+      if (!Number.isFinite(updatedMs)) continue;
+
+      if (thr.mode === 'Discuss' && updatedMs <= discussCutoff) {
+        let knowledgeCheck = { valuable: false, topicKey: null, summary: '' };
+        if (router && typeof router.routeEvent === 'function') {
+          const routed = await router.routeEvent({
+            eventType: 'sweep-classify',
+            task: 'knowledge-gate',
+            payload: { threadId: thr.threadId, title: thr.title, summary: thr.summary || '' },
+          });
+          knowledgeCheck = routed.decision;
+        }
+        if (knowledgeCheck.valuable && typeof enqueueDistillationFn === 'function') {
+          const job = await enqueueDistillationFn({
+            sourceThreadId: thr.threadId,
+            topicKey: knowledgeCheck.topicKey || thr.threadId,
+            summary: knowledgeCheck.summary || thr.title,
+            suggestExternalPromotion: Boolean(knowledgeCheck.suggestExternalPromotion),
+          });
+          distillationJobs.push(job);
+        }
+        if (typeof archiveThreadFn === 'function') {
+          await archiveThreadFn({ threadId: thr.threadId, reason: 'discuss-quiet-auto-archive', knowledgeChecked: true });
+        }
+        archivedDiscuss.push({ threadId: thr.threadId, knowledgeValuable: knowledgeCheck.valuable });
+      } else if (thr.mode === 'Plan' && updatedMs <= planCutoff) {
+        quietPlans.push(thr);
+      } else if (thr.mode === 'Autopilot' && updatedMs <= stallCutoff && thr.executionStatus !== 'verified' && thr.executionStatus !== 'parked' && thr.executionStatus !== 'canceled') {
+        // Autopilot NEVER silently decays — surface prominently as stalled Dashboard/Inbox exception!
+        stalledAutopilot.push({
+          threadId: thr.threadId,
+          title: thr.title,
+          executionStatus: thr.executionStatus,
+          stalledHours: Math.round((now - updatedMs) / 3_600_000),
+          surfaceInOperatorInbox: true,
+        });
+      }
+    }
+
+    // Batch ALL quiet Plan threads into ONE periodic Sweep Steering Card!
+    let planSweepCard = null;
+    if (quietPlans.length > 0) {
+      const targetRevisions = {};
+      for (const p of quietPlans) {
+        targetRevisions[p.threadId] = Number(p.executionRevision || 1);
+      }
+      const cardSpec = {
+        kind: 'standalone',
+        title: `Plan Sweep: ${quietPlans.length} quiet Plan thread(s) ready for triage`,
+        contextBrief: `The following Plan threads have been quiet for over ${planQuietDays} days. Choose whether to promote to Autopilot, park, or distill & archive each thread.`,
+        proposalRevision,
+        targetRevisions,
+        proposalAction: 'plan-sweep.apply',
+        questions: quietPlans.map(p => ({
+          id: p.threadId,
+          type: 'single-select',
+          prompt: `${p.title || p.threadId}`,
+          options: [
+            { value: 'promote-autopilot', label: 'Promote to Autopilot' },
+            { value: 'park', label: 'Park' },
+            { value: 'distill-and-archive', label: 'Distill & Archive' },
+          ],
+          recommendedDefault: 'park',
+        })),
+      };
+      if (typeof emitPlanSweepCardFn === 'function') {
+        planSweepCard = await emitPlanSweepCardFn(cardSpec);
+      } else {
+        planSweepCard = cardSpec;
+      }
+    }
+
+    return {
+      archivedDiscuss,
+      quietPlanCount: quietPlans.length,
+      planSweepCard,
+      stalledAutopilot,
+      distillationJobs,
+    };
+  }
+
+  return {
+    submitAgendaProposal,
+    runAntiGraveyardSweep,
+    listProposals: () => [...proposals],
+  };
+}
+
+/**
+ * Low-Priority Idle-Capacity Knowledge Distiller:
+ * - Writes concise topic briefs ONLY to Gateway's local Tier 3 Working Wiki (`workingWiki`).
+ * - Strictly enforces the Anti-Auto-Memory rule: NEVER silently promotes conversational remarks into
+ *   permanent standing rules or mutates the external GitHub Knowledge Repo directly!
+ * - Nominates mature patterns for external Knowledge Repo promotion ONLY via an explicit standalone
+ *   Promotion Steering Card requiring operator approval!
+ */
+export function createKnowledgeDistiller({
+  workingWiki,
+  emitPromotionCardFn = null,
+  maturityMinSightings = 3,
+} = {}) {
+  if (!workingWiki || (typeof workingWiki.putPage !== 'function' && typeof workingWiki.writeEntry !== 'function')) {
+    throw makeError('invalid-input', 'createKnowledgeDistiller requires a Tier 3 workingWiki instance with putPage()');
+  }
+  const pendingJobs = [];
+  const topicSightings = new Map(); // topicKey -> Set<sourceThreadId>
+  const promotedNominations = new Set();
+
+  function enqueueDistillation({
+    sourceThreadId,
+    topicKey,
+    summary,
+    title = null,
+    tags = [],
+    suggestExternalPromotion = false,
+    directExternalWrite = false,
+  } = {}) {
+    // Strict Anti-Auto-Memory guard: silent direct writes to external GitHub Knowledge Repo are NEVER permitted!
+    if (directExternalWrite) {
+      throw makeError(
+        'anti-auto-memory-violation',
+        'Silent auto-memory or direct external Knowledge Repo writes are strictly prohibited; distill to local Working Wiki and nominate via Steering Card instead',
+      );
+    }
+    const safeThread = assertSafeId(sourceThreadId, 'sourceThreadId');
+    const cleanTopic = String(topicKey || '').trim().toLowerCase().replace(/[^a-z0-9._-]+/gu, '-').replace(/^-+|-+$/gu, '');
+    if (!cleanTopic) throw makeError('invalid-input', 'topicKey must be non-empty');
+    const cleanSummary = typeof summary === 'string' ? summary.trim().slice(0, 4000) : '';
+    if (!cleanSummary) throw makeError('invalid-input', 'summary must be non-empty');
+
+    const job = {
+      jobId: `dist-${randomUUID().slice(0, 12)}`,
+      workClass: 'distillation',
+      sourceThreadId: safeThread,
+      topicKey: cleanTopic,
+      title: title ? String(title).trim().slice(0, 200) : cleanTopic,
+      summary: cleanSummary,
+      tags: Array.isArray(tags) ? tags.slice(0, 10).map(t => String(t).trim()).filter(Boolean) : [],
+      suggestExternalPromotion: Boolean(suggestExternalPromotion),
+      status: 'queued',
+    };
+    pendingJobs.push(job);
+    return job;
+  }
+
+  async function processIdleBatch({ quotaPressureLevel = 'normal', maxJobs = 5 } = {}) {
+    // Shed low-priority Knowledge Distillation automatically under quota pressure!
+    if (quotaPressureLevel === 'elevated' || quotaPressureLevel === 'critical') {
+      return { processed: [], shed: true, reason: `quota-pressure:${quotaPressureLevel}`, remainingQueue: pendingJobs.length };
+    }
+    const processed = [];
+    const nominations = [];
+    while (pendingJobs.length > 0 && processed.length < maxJobs) {
+      const job = pendingJobs.shift();
+      const relPath = `topics/${job.topicKey}.md`;
+      const content = [
+        `# ${job.title}`,
+        '',
+        '> Recency-weighted contextual ramp-in brief (local Working Wiki; never silent standing authority).',
+        '',
+        `- **Source Thread:** \`${job.sourceThreadId}\``,
+        ...(job.tags.length > 0 ? [`- **Tags:** ${job.tags.join(', ')}`] : []),
+        '',
+        job.summary,
+        '',
+      ].join('\n');
+
+      const writePage = typeof workingWiki.putPage === 'function' ? workingWiki.putPage : workingWiki.writeEntry;
+      const wikiRes = await writePage(relPath, content, {
+        message: `distill(${job.topicKey}): update brief from ${job.sourceThreadId}`,
+      });
+
+      let set = topicSightings.get(job.topicKey);
+      if (!set) { set = new Set(); topicSightings.set(job.topicKey, set); }
+      set.add(job.sourceThreadId);
+
+      let nominationCard = null;
+      const isMature = set.size >= maturityMinSightings || job.suggestExternalPromotion;
+      if (isMature && !promotedNominations.has(job.topicKey)) {
+        promotedNominations.add(job.topicKey);
+        const cardSpec = {
+          kind: 'standalone',
+          title: `Promote distilled rule "${job.topicKey}" to external Knowledge Repo?`,
+          contextBrief: `Topic "${job.topicKey}" has ${set.size} independent sighting(s) in the local Working Wiki. Explicit operator approval is required before opening a Knowledge Repo promotion PR.`,
+          proposalRevision: set.size,
+          targetRevisions: { [`wiki:${relPath}`]: wikiRes?.commitOid || wikiRes?.commitSha || String(set.size) },
+          proposalAction: 'knowledge.promote',
+          questions: [{
+            id: 'promote',
+            type: 'single-select',
+            prompt: `Promote "${job.topicKey}" into external Knowledge Repo?`,
+            options: [
+              { value: 'open-pr', label: 'Queue Knowledge Repo PR' },
+              { value: 'keep-local', label: 'Keep in local Working Wiki only' },
+              { value: 'discard', label: 'Revert & discard brief' },
+            ],
+            recommendedDefault: 'keep-local',
+          }],
+        };
+        nominationCard = typeof emitPromotionCardFn === 'function' ? await emitPromotionCardFn(cardSpec) : cardSpec;
+        nominations.push({ topicKey: job.topicKey, card: nominationCard });
+      }
+
+      processed.push({ jobId: job.jobId, topicKey: job.topicKey, relPath, wikiRes, nominated: Boolean(nominationCard) });
+    }
+    return { processed, nominations, shed: false, remainingQueue: pendingJobs.length };
+  }
+
+  return {
+    enqueueDistillation,
+    processIdleBatch,
+    queueLength: () => pendingJobs.length,
+  };
+}
