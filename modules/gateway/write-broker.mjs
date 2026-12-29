@@ -54,6 +54,7 @@ function tightenPrivateFile(filePath) {
 export function buildWorkerCredentialEnv(baseEnv = {}, {
   readOnlyToken = null,
   readOnlyCredentialHelper = null,
+  isolatedHomeDir = null,
   extraAllowedKeys = [],
   platform = process.platform,
 } = {}) {
@@ -75,16 +76,38 @@ export function buildWorkerCredentialEnv(baseEnv = {}, {
     out[k] = String(v);
   }
 
-  // Force isolated, non-interactive Git configuration so ambient user/system credential helpers cannot fire.
+  // Isolate user profile/home directories when an isolated sandbox home is supplied so ambient
+  // ~/.git-credentials, ~/.ssh, and ~/.config/gh stores cannot be read by worker shells.
+  if (typeof isolatedHomeDir === 'string' && isolatedHomeDir.trim().length > 0) {
+    const iso = isolatedHomeDir.trim();
+    out.HOME = iso;
+    out.USERPROFILE = iso;
+    out.XDG_CONFIG_HOME = iso;
+    delete out.APPDATA;
+    delete out.LOCALAPPDATA;
+  }
+
+  // Force isolated, non-interactive Git configuration AND override repository-local `.git/config`
+  // credential.helper / http.extraHeader via highest-precedence GIT_CONFIG_* env overrides.
   out.GIT_TERMINAL_PROMPT = '0';
   out.GIT_CONFIG_NOSYSTEM = '1';
   out.GIT_CONFIG_GLOBAL = platform === 'win32' ? 'NUL' : '/dev/null';
   out.APERTURE_EXTERNAL_CREDENTIAL_SCOPE = 'read-only';
 
   if (typeof readOnlyCredentialHelper === 'string' && readOnlyCredentialHelper.trim().length > 0) {
-    out.GIT_CONFIG_COUNT = '1';
+    out.GIT_CONFIG_COUNT = '3';
     out.GIT_CONFIG_KEY_0 = 'credential.helper';
-    out.GIT_CONFIG_VALUE_0 = readOnlyCredentialHelper.trim();
+    out.GIT_CONFIG_VALUE_0 = '';
+    out.GIT_CONFIG_KEY_1 = 'credential.helper';
+    out.GIT_CONFIG_VALUE_1 = readOnlyCredentialHelper.trim();
+    out.GIT_CONFIG_KEY_2 = 'http.extraHeader';
+    out.GIT_CONFIG_VALUE_2 = '';
+  } else {
+    out.GIT_CONFIG_COUNT = '2';
+    out.GIT_CONFIG_KEY_0 = 'credential.helper';
+    out.GIT_CONFIG_VALUE_0 = '';
+    out.GIT_CONFIG_KEY_1 = 'http.extraHeader';
+    out.GIT_CONFIG_VALUE_1 = '';
   }
   if (typeof readOnlyToken === 'string' && readOnlyToken.length > 0) {
     out.APERTURE_FORGE_READONLY_TOKEN = readOnlyToken;
@@ -515,6 +538,9 @@ export function openWriteBroker(dbPath = ':memory:', {
     }
 
     // Perform the external provider mutation AFTER intent is durably persisted.
+    // Guard every completion/error update against stale executor ownership and incarnation so a late
+    // response can NEVER overwrite a recovery, reconciliation, or prior-incarnation hold.
+    const admittedIncarnation = handleIncarnation;
     try {
       const outcome = await executeFn({
         intentId,
@@ -527,30 +553,38 @@ export function openWriteBroker(dbPath = ':memory:', {
       const doneIso = currentIso();
       if (outcome && outcome.ok === true) {
         db.prepare(`
-          UPDATE write_intents SET status = 'committed', provider_receipt_json = ?, updated_at = ? WHERE intent_id = ?
-        `).run(JSON.stringify(outcome.receipt ?? {}), doneIso, intentId);
+          UPDATE write_intents
+          SET status = 'committed', provider_receipt_json = ?, updated_at = ?
+          WHERE intent_id = ? AND status = 'pending' AND executor_id = ? AND authority_incarnation = ?
+        `).run(JSON.stringify(outcome.receipt ?? {}), doneIso, intentId, safeExecutorId, admittedIncarnation);
         return { deduplicated: false, intent: formatIntent(db.prepare('SELECT * FROM write_intents WHERE intent_id = ?').get(intentId)) };
       }
 
       if (outcome && outcome.confirmedNotApplied === true) {
         db.prepare(`
-          UPDATE write_intents SET status = 'rejected', error_detail = ?, updated_at = ? WHERE intent_id = ?
-        `).run(String(outcome.reason || 'provider-rejected').slice(0, 256), doneIso, intentId);
+          UPDATE write_intents
+          SET status = 'rejected', error_detail = ?, updated_at = ?
+          WHERE intent_id = ? AND status = 'pending' AND executor_id = ? AND authority_incarnation = ?
+        `).run(String(outcome.reason || 'provider-rejected').slice(0, 256), doneIso, intentId, safeExecutorId, admittedIncarnation);
         return { deduplicated: false, intent: formatIntent(db.prepare('SELECT * FROM write_intents WHERE intent_id = ?').get(intentId)) };
       }
 
       // Ambiguous response: hold as `outcome-unknown` (NEVER blind retry).
       db.prepare(`
-        UPDATE write_intents SET status = 'outcome-unknown', error_detail = ?, updated_at = ? WHERE intent_id = ?
-      `).run(String(outcome?.reason || 'ambiguous-provider-response').slice(0, 256), doneIso, intentId);
+        UPDATE write_intents
+        SET status = 'outcome-unknown', error_detail = ?, updated_at = ?
+        WHERE intent_id = ? AND status = 'pending' AND executor_id = ? AND authority_incarnation = ?
+      `).run(String(outcome?.reason || 'ambiguous-provider-response').slice(0, 256), doneIso, intentId, safeExecutorId, admittedIncarnation);
       return { deduplicated: false, intent: formatIntent(db.prepare('SELECT * FROM write_intents WHERE intent_id = ?').get(intentId)) };
     } catch (err) {
       const failIso = currentIso();
       const confirmedNotSent = err?.confirmedNotApplied === true;
       const nextStatus = confirmedNotSent ? 'rejected' : 'outcome-unknown';
       db.prepare(`
-        UPDATE write_intents SET status = ?, error_detail = ?, updated_at = ? WHERE intent_id = ?
-      `).run(nextStatus, String(err?.message || 'transport-error').slice(0, 256), failIso, intentId);
+        UPDATE write_intents
+        SET status = ?, error_detail = ?, updated_at = ?
+        WHERE intent_id = ? AND status = 'pending' AND executor_id = ? AND authority_incarnation = ?
+      `).run(nextStatus, String(err?.message || 'transport-error').slice(0, 256), failIso, intentId, safeExecutorId, admittedIncarnation);
       return { deduplicated: false, intent: formatIntent(db.prepare('SELECT * FROM write_intents WHERE intent_id = ?').get(intentId)) };
     }
   }

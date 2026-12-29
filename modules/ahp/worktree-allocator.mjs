@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -180,31 +181,48 @@ export function createWorktreeAllocator({
 
   function acquireWorkspaceCustody(venueId, workspacePath) {
     const resolvedWs = existsSync(workspacePath) ? realpathSync(workspacePath) : resolve(workspacePath);
-    const pgid = `pid-${process.pid}`;
+    // Distinct per-Venue containment boundary ID (never sharing the allocator's PID across Venues).
+    const containmentBoundaryId = `venue-${venueId}-${randomUUID().slice(0, 8)}`;
     const res = activeFence.acquireWriteCustody({
       resource: { kind: 'worktree', machineId, path: resolvedWs, resolvedPath: resolvedWs },
       ownerId: venueId,
       ownerKind: 'worker',
-      processGroupId: pgid,
+      processGroupId: containmentBoundaryId,
     });
     return res.custody;
   }
 
+  function makeCustodyValidator(custody) {
+    return () => {
+      if (!custody) return false;
+      try {
+        const cur = activeFence.getCustody(custody.resourceKey);
+        return Boolean(
+          cur
+          && cur.state === 'active'
+          && cur.ownerId === custody.ownerId
+          && cur.containmentToken === custody.containmentToken
+          && cur.authorityIncarnation === activeFence.authorityIncarnation,
+        );
+      } catch {
+        return false;
+      }
+    };
+  }
+
   function releaseWorkspaceCustody(custody, method = 'process-tree-exit') {
     if (!custody) return;
-    try {
-      activeFence.releaseCustody({
-        resource: custody.resourceKey,
-        ownerId: custody.ownerId,
-        proofOfStop: {
-          stopped: true,
-          method,
-          containmentToken: custody.containmentToken,
-          authorityIncarnation: custody.authorityIncarnation,
-          processGroupId: custody.processGroupId,
-        },
-      });
-    } catch { /* Custody may already have been settled via operator takeover. */ }
+    activeFence.releaseCustody({
+      resource: custody.resourceKey,
+      ownerId: custody.ownerId,
+      proofOfStop: {
+        stopped: true,
+        method,
+        containmentToken: custody.containmentToken,
+        authorityIncarnation: custody.authorityIncarnation,
+        processGroupId: custody.processGroupId,
+      },
+    });
   }
 
   let activeVenueService = venueService;
@@ -283,6 +301,7 @@ export function createWorktreeAllocator({
           branch,
           platform,
           source: declared || null,
+          isCustodyValid: makeCustodyValidator(custody),
         });
         status = typeof runtime.status === 'function' ? await runtime.status() : {};
         const venueModelRequests = status.venueModelRequests ?? 0;
@@ -290,8 +309,14 @@ export function createWorktreeAllocator({
           throw new StateStoreError('zero-inference-violation', `Rehydrated venue "${venueId}" reported venueModelRequests=${venueModelRequests}`);
         }
       } catch (err) {
-        if (runtime && typeof runtime.dispose === 'function') { try { await runtime.dispose(); } catch {} }
-        releaseWorkspaceCustody(custody, 'process-tree-exit');
+        let verifiedStopped = !runtime;
+        if (runtime && typeof runtime.dispose === 'function') {
+          try { await runtime.dispose(); verifiedStopped = true; } catch { verifiedStopped = false; }
+        }
+        // Only release custody when runtime shutdown is verified; retain custody if uncertain!
+        if (verifiedStopped) {
+          try { releaseWorkspaceCustody(custody, 'process-tree-exit'); } catch {}
+        }
         throw err;
       }
       const record = {
@@ -443,6 +468,7 @@ export function createWorktreeAllocator({
           branch: createdWorktree ? branch : null,
           platform,
           source: declared,
+          isCustodyValid: makeCustodyValidator(custody),
         });
         status = typeof runtime.status === 'function' ? await runtime.status() : {};
         const venueModelRequests = status.venueModelRequests ?? 0;
@@ -450,12 +476,16 @@ export function createWorktreeAllocator({
           throw new StateStoreError('zero-inference-violation', `Venue "${venueId}" reported venueModelRequests=${venueModelRequests}`);
         }
       } catch (err) {
+        let verifiedStopped = !runtime;
         if (runtime && typeof runtime.dispose === 'function') {
-          try { await runtime.dispose(); } catch {}
+          try { await runtime.dispose(); verifiedStopped = true; } catch { verifiedStopped = false; }
         }
-        releaseWorkspaceCustody(custody, 'process-tree-exit');
-        if (createdWorktree) {
-          await cleanupCreatedWorktree(repoPath, workspace, branch);
+        // Only release custody and remove worktree files when runtime shutdown is verified!
+        if (verifiedStopped) {
+          try { releaseWorkspaceCustody(custody, 'process-tree-exit'); } catch {}
+          if (createdWorktree) {
+            await cleanupCreatedWorktree(repoPath, workspace, branch);
+          }
         }
         throw err;
       }
@@ -571,8 +601,11 @@ export function createWorktreeAllocator({
       if (req.op === 'venue.destroy') {
         const entry = managedVenues.get(req.venueId);
         if (!entry) return { ok: false, code: 'not-found', message: `Managed venue not found: ${req.venueId}` };
-        if (typeof entry.runtime?.dispose === 'function') await entry.runtime.dispose();
-        releaseWorkspaceCustody(entry.custody, 'process-tree-exit');
+        // Require verified disposal before releasing custody; retain custody if shutdown fails!
+        if (typeof entry.runtime?.dispose === 'function') {
+          await entry.runtime.dispose();
+        }
+        try { releaseWorkspaceCustody(entry.custody, 'process-tree-exit'); } catch {}
         managedVenues.delete(req.venueId);
         return { ok: true, venueId: req.venueId, disposed: true };
       }
@@ -769,10 +802,18 @@ export function createWorktreeAllocator({
 
   async function disposeAll() {
     for (const entry of [...managedVenues.values()]) {
-      try { if (typeof entry.runtime?.dispose === 'function') await entry.runtime.dispose(); } catch {}
-      releaseWorkspaceCustody(entry.custody, 'process-tree-exit');
+      let stopped = false;
+      try {
+        if (typeof entry.runtime?.dispose === 'function') await entry.runtime.dispose();
+        stopped = true;
+      } catch {
+        stopped = false;
+      }
+      if (stopped) {
+        try { releaseWorkspaceCustody(entry.custody, 'process-tree-exit'); } catch {}
+        managedVenues.delete(entry.venueId);
+      }
     }
-    managedVenues.clear();
     if (ownsResourceFence) {
       try { activeFence.close(); } catch {}
     }

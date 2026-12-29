@@ -184,13 +184,17 @@ export async function main(argv) {
     const allocator = createWorktreeAllocator({
       machineId: connOpts.machineId,
       worktreesRoot: resolve(flags['worktrees-root']),
+      resourceFencePath: typeof flags['resource-fence-db'] === 'string'
+        ? resolve(flags['resource-fence-db'])
+        : join(resolve(flags['worktrees-root']), '.aperture-custody.sqlite'),
       sources,
-      launchVenue: ({ venueId, prefix, workspace, repo, branch }) => startVenueRuntime({
+      launchVenue: ({ venueId, prefix, workspace, repo, branch, isCustodyValid }) => startVenueRuntime({
         venueId,
         prefix,
         workspace,
         repo,
         branch,
+        isCustodyValid,
         sdkDir,
         connector,
         controlClient,

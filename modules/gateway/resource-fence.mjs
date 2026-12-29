@@ -313,9 +313,31 @@ export function openResourceFence(dbPath = ':memory:', {
     }
   }
 
-  function resolveKeyAndMachine(resource) {
+  function resolveKeyAndMachine(resource, { forAcquire = false } = {}) {
     if (typeof resource === 'string') {
       const parsed = assertCanonicalResourceKey(resource);
+      if (parsed.kind !== 'container') {
+        const prefix = `${parsed.kind}:${parsed.machineId}:`;
+        const pathPart = parsed.resourceKey.slice(prefix.length);
+        if (typeof resolvePath === 'function') {
+          const resolved = resolvePath({ kind: parsed.kind, machineId: parsed.machineId, path: pathPart });
+          const canon = `${prefix}${canonicalizePathString(resolved, 'resourceKey.resolvedPath')}`;
+          if (canon !== parsed.resourceKey) {
+            throw new Error(`String resource key "${parsed.resourceKey}" is an alias of "${canon}"`);
+          }
+        } else if (existsSync(pathPart)) {
+          const real = canonicalizePathString(realpathSync(pathPart), 'resourceKey.realpath');
+          const canon = `${prefix}${real}`;
+          if (canon !== parsed.resourceKey) {
+            throw new Error(`String resource key "${parsed.resourceKey}" is a symlink alias of "${canon}"`);
+          }
+        } else if (forAcquire) {
+          const existing = db.prepare('SELECT 1 FROM resource_custody WHERE resource_key = ?').get(parsed.resourceKey);
+          if (!existing) {
+            throw new Error(`Cannot acquire custody on unverified string resource key "${parsed.resourceKey}"; supply a host-resolved descriptor`);
+          }
+        }
+      }
       return { resourceKey: parsed.resourceKey, machineId: parsed.machineId };
     }
     const resourceKey = normalizeResourceKey(resource, { resolvePath });
@@ -413,7 +435,7 @@ export function openResourceFence(dbPath = ':memory:', {
     processGroupId = null,
     ttlMs = 300_000,
   } = {}) {
-    const { resourceKey, machineId: safeMachine } = resolveKeyAndMachine(resource);
+    const { resourceKey, machineId: safeMachine } = resolveKeyAndMachine(resource, { forAcquire: true });
     const safeOwner = assertSafeId(ownerId, 'ownerId');
     if (ownerKind !== 'worker' && ownerKind !== 'operator') {
       throw new Error(`Invalid ownerKind: ${String(ownerKind)}`);
@@ -436,7 +458,14 @@ export function openResourceFence(dbPath = ':memory:', {
           throw new Error(`Resource "${resourceKey}" is held in awaiting-machine custody; cannot schedule dual writer`);
         }
         if (existing.state === 'active' || existing.state === 'disconnect-grace') {
-          if (existing.owner_id === safeOwner && existing.authority_incarnation === persisted && existing.state === 'active') {
+          const sameProcessBoundary = (existing.process_group_id ?? null) === (processGroupId ?? null);
+          if (
+            existing.owner_id === safeOwner
+            && existing.owner_kind === ownerKind
+            && sameProcessBoundary
+            && existing.authority_incarnation === persisted
+            && existing.state === 'active'
+          ) {
             db.prepare('UPDATE resource_custody SET lease_expires_at = ?, updated_at = ? WHERE resource_key = ?')
               .run(expIso, nowIso, resourceKey);
             const updated = db.prepare('SELECT * FROM resource_custody WHERE resource_key = ?').get(resourceKey);

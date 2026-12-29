@@ -198,20 +198,25 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     assert.equal(workerEnv.GH_TOKEN, undefined);
     assert.equal(workerEnv.SSH_AUTH_SOCK, undefined);
     assert.equal(workerEnv.GIT_ASKPASS, undefined);
-    assert.equal(workerEnv.GIT_CONFIG_COUNT, undefined);
-    assert.equal(workerEnv.GIT_CONFIG_VALUE_0, undefined);
+    assert.equal(workerEnv.GIT_CONFIG_COUNT, '2');
+    assert.equal(workerEnv.GIT_CONFIG_KEY_0, 'credential.helper');
+    assert.equal(workerEnv.GIT_CONFIG_VALUE_0, '');
+    assert.equal(workerEnv.GIT_CONFIG_KEY_1, 'http.extraHeader');
+    assert.equal(workerEnv.GIT_CONFIG_VALUE_1, '');
     assert.equal(workerEnv.ARBITRARY_SECRET, undefined);
     assert.equal(workerEnv.LANG, 'en_US.UTF-8');
     assert.equal(workerEnv.GIT_TERMINAL_PROMPT, '0');
     assert.equal(workerEnv.GIT_CONFIG_NOSYSTEM, '1');
     assert.equal(workerEnv.APERTURE_EXTERNAL_CREDENTIAL_SCOPE, 'read-only');
 
-    // Venue worker env helper combines allowlist isolation with enriched PATH.
+    // Venue worker env helper combines allowlist isolation, isolatedHomeDir, and enriched PATH.
     const venueEnv = buildVenueWorkerEnv({
       env: { PATH: '/usr/bin', GITHUB_TOKEN: 'never', SSH_AUTH_SOCK: '/tmp/sock' },
+      isolatedHomeDir: '/tmp/isolated-worker-home',
     });
     assert.equal(venueEnv.GITHUB_TOKEN, undefined);
     assert.equal(venueEnv.SSH_AUTH_SOCK, undefined);
+    assert.equal(venueEnv.HOME, '/tmp/isolated-worker-home');
     assert.equal(venueEnv.APERTURE_EXTERNAL_CREDENTIAL_SCOPE, 'read-only');
     assert.ok(venueEnv.PATH.length > 0);
 
@@ -335,6 +340,16 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       disconnectGraceMs: 10_000,
       nowMs: () => clock,
     });
+    let resolveDisconnectSignal;
+    const disconnectSignaled = new Promise(r => { resolveDisconnectSignal = r; });
+    const origReportDisconnect = fence.reportMachineDisconnect;
+    const wrappedFence = Object.assign(Object.create(Object.getPrototypeOf(fence)), fence, {
+      reportMachineDisconnect(mId, opts) {
+        const res = origReportDisconnect(mId, opts);
+        if (mId === 'worker-box' && res.affectedResources > 0) resolveDisconnectSignal(res);
+        return res;
+      },
+    });
 
     const disposedVenues = [];
     const allocator = createWorktreeAllocator({
@@ -351,7 +366,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
 
     const hub = createGatewayHub({
       verifyAuth: async () => ({ ok: true, principal: 'worker-box', roles: ['provider'] }),
-      resourceFence: fence,
+      resourceFence: wrappedFence,
     });
     const addr = await hub.listen(0, '127.0.0.1');
     const connector = createGatewayConnector({
@@ -372,9 +387,12 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.equal(p2.ok, false);
       assert.match(p2.message, /already held/iu);
 
-      // Closing the machine connector triggers Gateway Hub disconnect fencing -> disconnect-grace -> awaiting-machine!
+      // Closing the machine connector triggers Gateway Hub disconnect fencing -> await deterministic signal!
       await connector.close();
-      await new Promise(r => setTimeout(r, 80));
+      await Promise.race([
+        disconnectSignaled,
+        new Promise((_, rej) => setTimeout(() => rej(new Error('Timed out waiting for Hub reportMachineDisconnect')), 5000)),
+      ]);
       const realStatic = realpathSync(staticRepo);
       const afterDisc = fence.getCustody({ kind: 'worktree', machineId: 'worker-box', path: realStatic });
       assert.equal(afterDisc.state, 'disconnect-grace');

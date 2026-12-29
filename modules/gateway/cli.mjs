@@ -821,6 +821,9 @@ export async function main(argv) {
         },
       });
       const addr = await hub.listen(cfg.port ?? 0, cfg.host || '127.0.0.1');
+      if (!stateStore?.standby && (hub.resourceFence || hub.writeBroker)) {
+        hub.advanceAuthorityIncarnation();
+      }
       let promoteTimer = null;
       if (stateStore?.standby) {
         promoteTimer = setInterval(() => {
@@ -831,6 +834,9 @@ export async function main(argv) {
           }
           try {
             stateStore.promoteToWriter();
+            if (hub.resourceFence || hub.writeBroker) {
+              hub.advanceAuthorityIncarnation();
+            }
             hub.reconcileLivePresence();
             clearInterval(promoteTimer);
             promoteTimer = null;

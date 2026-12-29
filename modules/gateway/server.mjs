@@ -299,7 +299,9 @@ export function createGatewayHub({
     for (const c of connections.values()) {
       if (c.authenticated && c.machineId === targetMachineId) liveConns.push(c);
     }
-    if (liveConns.length === 0 && activeResourceFence) {
+    // Only the selected active authority reports global machine disconnects; a standby Hub must never
+    // place a healthy machine's resources into disconnect-grace during peer-restart overlap.
+    if (liveConns.length === 0 && activeResourceFence && !activeStateStore?.standby) {
       try { activeResourceFence.reportMachineDisconnect(targetMachineId); } catch {}
     }
     if (!activeStateStore || activeStateStore.closed || activeStateStore.readOnly) return;
@@ -1244,11 +1246,21 @@ export function createGatewayHub({
   }, Math.min(30_000, Math.max(5_000, Math.floor(heartbeatTimeoutMs / 3))));
   sweepTimer.unref();
 
+  function advanceAuthorityIncarnation() {
+    const curFence = activeResourceFence ? activeResourceFence.authorityIncarnation : 0;
+    const curBroker = activeWriteBroker ? activeWriteBroker.authorityIncarnation : 0;
+    const nextInc = Math.max(curFence, curBroker) + 1;
+    if (activeResourceFence) activeResourceFence.advanceIncarnation(nextInc);
+    if (activeWriteBroker) activeWriteBroker.advanceIncarnation(nextInc);
+    return nextInc;
+  }
+
   return {
     server,
     stateStore: activeStateStore,
     resourceFence: activeResourceFence,
     writeBroker: activeWriteBroker,
+    advanceAuthorityIncarnation,
     reconcileLivePresence,
     listProviders,
     attachStdio(readable, writable) {

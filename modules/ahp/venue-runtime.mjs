@@ -76,10 +76,12 @@ export function buildVenueWorkerEnv({
   fileExists = existsSync,
   readOnlyToken = null,
   readOnlyCredentialHelper = null,
+  isolatedHomeDir = null,
 } = {}) {
   const sanitized = buildWorkerCredentialEnv(env, {
     readOnlyToken,
     readOnlyCredentialHelper,
+    isolatedHomeDir,
     platform,
   });
   const enrichedPath = buildEnrichedVenuePath({ env: sanitized, platform, homeDir, execPath, fileExists });
@@ -168,6 +170,7 @@ export async function startVenueRuntime({
   pipePath = null,
   readOnlyToken = null,
   readOnlyCredentialHelper = null,
+  isCustodyValid = null,
   onLog = null,
 } = {}) {
   if (!venueId || !prefix || !workspace) {
@@ -175,15 +178,18 @@ export async function startVenueRuntime({
   }
   const log = ev => { if (typeof onLog === 'function') onLog(ev); };
   const stateDir = resolve(baseDir || join(tmpdir(), `aperture-venue-state-${venueId}-${process.pid}`));
+  const workerHomeDir = join(stateDir, 'worker-home');
   mkdirSync(workspace, { recursive: true });
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  mkdirSync(workerHomeDir, { recursive: true, mode: 0o700 });
 
-  // Build an allowlisted, Git-isolated read-only worker environment so Venue shells never inherit
-  // write tokens, SSH agents, `GIT_ASKPASS`, or `GIT_CONFIG_*` Authorization overrides.
+  // Build an allowlisted, Git-isolated read-only worker environment with an isolated HOME so Venue shells
+  // never read ambient ~/.git-credentials, ~/.ssh, or repository-local credential helpers.
   const workerEnv = buildVenueWorkerEnv({
     env: process.env,
     readOnlyToken,
     readOnlyCredentialHelper,
+    isolatedHomeDir: workerHomeDir,
   });
   if (workerEnv.PATH) {
     process.env.PATH = workerEnv.PATH;
@@ -663,8 +669,22 @@ export async function startVenueRuntime({
           return;
         }
 
-        // Refuse new tool admissions if detaching/superseded or lease expired.
+        // Refuse new tool admissions if detaching/superseded, custody/incarnation was revoked, or lease expired.
         if (!attRecord.admitting || !isCurrent()) return;
+        if (typeof isCustodyValid === 'function' && !isCustodyValid()) {
+          ahp.dispatch(execReq.chat, {
+            type: 'chat/toolCallComplete',
+            turnId: execReq.turnId,
+            toolCallId: callId,
+            result: {
+              success: false,
+              pastTenseMessage: `Venue ${effectivePrefix} custody revoked`,
+              error: { message: `Venue "${venueId}" write custody or authority incarnation has been revoked` },
+            },
+          });
+          detach({ sessionId, leaseId }).catch(() => {});
+          return;
+        }
         const currentExpMs = attRecord.expiresAtMs;
         if (currentExpMs !== null && Date.now() >= currentExpMs) {
           ahp.dispatch(execReq.chat, {
