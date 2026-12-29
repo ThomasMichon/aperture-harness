@@ -89,8 +89,8 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
     const store = openArtifactStore(join(dir, 'cas'));
     const handler = createArtifactApiHandler(store, {
       authenticate: (req) => {
-        if (req.headers['x-test-role'] === 'admin') return { scopeKey: 'fleet-http', admin: true };
-        if (req.headers['x-test-role'] === 'user') return { scopeKey: 'fleet-http', admin: false };
+        if (req.headers['x-test-role'] === 'admin') return { scopeKey: 'fleet-http', admin: true, canWrite: true };
+        if (req.headers['x-test-role'] === 'user') return { scopeKey: 'fleet-http', admin: false, canWrite: true };
         return null;
       },
     });
@@ -150,8 +150,10 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
     const collidingDigest = createHash('sha256').update('a+b', 'utf8').digest('hex').slice(0, 32);
     const hub = createGatewayHub({
       artifactStoreDir: join(hubDir, 'cas'),
+      statePolicy: { writeRoles: ['user', 'admin'] },
       verifyAuth: async ({ auth }) => {
         if (auth?.token === 'tok-scope-a') return { ok: true, principal: 'op-1', scopeKey: 'tenant-a', roles: ['user'] };
+        if (auth?.token === 'tok-readonly-a') return { ok: true, principal: 'op-1', scopeKey: 'tenant-a', roles: ['readonly'] };
         if (auth?.token === 'tok-scope-b') return { ok: true, principal: 'op-1', scopeKey: 'tenant-b', roles: ['user'] };
         if (auth?.token === 'tok-plus') return { ok: true, principal: 'a+b', roles: ['user'] };
         if (auth?.token === 'tok-literal') return { ok: true, principal: `principal:${collidingDigest}`, roles: ['user'] };
@@ -173,6 +175,23 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
       assert.equal(hubGet.status, 200);
       assert.equal(await hubGet.text(), 'via-gateway-hub');
 
+      // Read-only token in the same scope can GET, but MUST receive 403 on POST and DELETE!
+      const roGet = await fetch(`http://127.0.0.1:${addr.port}/api/v1/artifacts/${hubMeta.sha256}`, {
+        headers: { authorization: 'Bearer tok-readonly-a' },
+      });
+      assert.equal(roGet.status, 200);
+      const roPost = await fetch(`http://127.0.0.1:${addr.port}/api/v1/artifacts`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer tok-readonly-a', 'content-type': 'text/plain' },
+        body: 'blocked-readonly',
+      });
+      assert.equal(roPost.status, 403);
+      const roDel = await fetch(`http://127.0.0.1:${addr.port}/api/v1/artifacts/${hubMeta.sha256}`, {
+        method: 'DELETE',
+        headers: { authorization: 'Bearer tok-readonly-a' },
+      });
+      assert.equal(roDel.status, 403);
+
       // Same principal under a different verified scopeKey MUST NOT access tenant-a's artifact.
       const crossScope = await fetch(`http://127.0.0.1:${addr.port}/api/v1/artifacts/${hubMeta.sha256}`, {
         headers: { authorization: 'Bearer tok-scope-b' },
@@ -192,9 +211,11 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
       });
       assert.equal(literalGet.status, 404);
 
-      // Gateway deployment config wires artifactStoreDir inside the persistent volume by default.
+      // Gateway deployment config wires artifactStoreDir by default, honors explicit disabling, and mounts volume when enabled.
       const deployCfg = buildDefaultGatewayHubConfig({ state: true });
       assert.equal(deployCfg.artifactStoreDir, '/var/lib/aperture-gateway/artifacts');
+      const disabledCfg = buildDefaultGatewayHubConfig({ state: true, artifactStoreDir: false });
+      assert.equal(disabledCfg.artifactStoreDir, undefined);
     } finally {
       await hub.close();
     }

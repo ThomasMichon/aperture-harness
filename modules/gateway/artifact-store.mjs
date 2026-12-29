@@ -3,8 +3,21 @@ import {
   chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync,
   renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+
+let cachedDatabaseSync = null;
+function loadDatabaseSync() {
+  if (cachedDatabaseSync) return cachedDatabaseSync;
+  try {
+    const req = createRequire(import.meta.url);
+    const mod = req('node:sqlite');
+    cachedDatabaseSync = mod.DatabaseSync;
+    return cachedDatabaseSync;
+  } catch (err) {
+    throw new Error(`Artifact store requires built-in node:sqlite (Node.js >= 22.13, or 22.5+ with --experimental-sqlite): ${err.message}`);
+  }
+}
 
 // Tier 2 Content-Addressed Object Store (CAS) for Aperture Gateway:
 // - Immutable SHA-256 keyed object storage with instant cross-upload deduplication.
@@ -111,6 +124,7 @@ function atomicWriteBlob(blobPath, dataBuf) {
 
 function precheckArtifactSchemaVersion(dbPath, supportedVersion = ARTIFACT_STORE_SCHEMA_VERSION) {
   if (!existsSync(dbPath)) return { incompatible: false, foundVersion: null };
+  const DatabaseSync = loadDatabaseSync();
   const ro = new DatabaseSync(dbPath, { readOnly: true });
   try {
     const hasMeta = ro.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();
@@ -153,6 +167,7 @@ export function openArtifactStore(rootDir, {
     } catch { /* Proceed if created concurrently. */ }
   }
 
+  const DatabaseSync = loadDatabaseSync();
   const db = new DatabaseSync(dbPath, safeStartReadOnly ? { readOnly: true } : {});
   if (!safeStartReadOnly) {
     db.exec(`
@@ -680,7 +695,12 @@ export function createArtifactApiHandler(store, {
         sendJson(res, 401, { ok: false, error: 'Unauthorized' });
         return true;
       }
+      const canWrite = auth.canWrite !== undefined ? Boolean(auth.canWrite) : Boolean(auth.admin);
       if (req.method === 'POST' && url.pathname === '/api/v1/artifacts') {
+        if (!canWrite) {
+          sendJson(res, 403, { ok: false, error: 'Write role required to upload artifacts' });
+          return true;
+        }
         const body = await readBoundedBody(req, maxObjectBytes);
         const mediaType = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim();
         const retentionClass = url.searchParams.get('retention') || 'non-regenerable';
@@ -733,6 +753,10 @@ export function createArtifactApiHandler(store, {
           return true;
         }
         if (req.method === 'DELETE') {
+          if (!canWrite) {
+            sendJson(res, 403, { ok: false, error: 'Write role required to delete artifacts' });
+            return true;
+          }
           const del = store.remove(sha, { scopeKey: auth.scopeKey });
           sendJson(res, del.deleted ? 200 : 404, { ok: del.deleted, ...del });
           return true;

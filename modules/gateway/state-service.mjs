@@ -56,6 +56,24 @@ export function isAdminActor(actor, policy = {}) {
   return roles.some(r => adminRoles.includes(r));
 }
 
+export function canActorWriteState(actor, policy = {}) {
+  if (!actor || typeof actor.principal !== 'string' || !actor.principal) return false;
+  if (Array.isArray(policy.allowedPrincipals) && policy.allowedPrincipals.length > 0) {
+    if (!policy.allowedPrincipals.includes(actor.principal)) return false;
+  }
+  const admin = isAdminActor(actor, policy);
+  if (admin) return true;
+  const roles = Array.isArray(actor.roles) ? actor.roles : [];
+  const readOnlyRoles = Array.isArray(policy.readOnlyRoles) && policy.readOnlyRoles.length
+    ? policy.readOnlyRoles
+    : ['state-reader', 'readonly'];
+  if (roles.some(r => readOnlyRoles.includes(r))) return false;
+  if (Array.isArray(policy.writeRoles) && policy.writeRoles.length > 0) {
+    if (!roles.some(r => policy.writeRoles.includes(r))) return false;
+  }
+  return true;
+}
+
 export function authorizeStateRequest({ op, params = {}, actor, policy = {} }) {
   if (typeof op !== 'string' || (!READ_OPS.has(op) && !WRITE_OPS.has(op))) {
     throw new StateStoreError('unknown-op', `Unknown gateway-state operation: ${String(op)}`);

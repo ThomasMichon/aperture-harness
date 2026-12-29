@@ -11,7 +11,7 @@ import {
   GATEWAY_CONTROL_PROTOCOL, GATEWAY_CONTROL_SERVICE, createControlPlane,
 } from './control-api.mjs';
 import {
-  GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, createGatewayStateStreamSession, isAdminActor,
+  GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
 import { createGatewayStateStore } from './state-store.mjs';
 import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
@@ -73,6 +73,7 @@ export function createGatewayHub({
         return {
           scopeKey: resolveArtifactScope(authRes.actor),
           admin: isAdminActor(authRes.actor, statePolicy),
+          canWrite: canActorWriteState(authRes.actor, statePolicy),
         };
       },
     })

@@ -758,10 +758,12 @@ export function buildDefaultGatewayHubConfig({
       backupDir: `${GATEWAY_STATE_MOUNT_DIR}/backups`,
       autoMigrate: true,
     };
-    cfg.artifactStoreDir = assertGatewayStateContainerPath(
-      artifactStoreDir || `${GATEWAY_STATE_MOUNT_DIR}/artifacts`,
-      'artifactStoreDir',
-    );
+    if (artifactStoreDir !== false) {
+      cfg.artifactStoreDir = assertGatewayStateContainerPath(
+        artifactStoreDir || `${GATEWAY_STATE_MOUNT_DIR}/artifacts`,
+        'artifactStoreDir',
+      );
+    }
   } else if (state && typeof state === 'object') {
     const statePath = assertGatewayStateContainerPath(state.path || `${GATEWAY_STATE_MOUNT_DIR}/state.json`, 'state.path');
     const backupDir = assertGatewayStateContainerPath(state.backupDir || `${GATEWAY_STATE_MOUNT_DIR}/backups`, 'state.backupDir');
@@ -818,7 +820,6 @@ export function deployGatewayRole({
 
   const files = collectGatewayBuildFiles(gatewaySourceDir);
   const stateOpt = roleSpec.state === undefined ? true : roleSpec.state;
-  const stateMount = Boolean(stateOpt);
   const hubConfig = buildDefaultGatewayHubConfig({
     port,
     path: gwPath,
@@ -828,6 +829,7 @@ export function deployGatewayRole({
     artifactStoreDir: roleSpec.artifactStoreDir ?? null,
     providerPolicy: roleSpec.providerPolicy || null,
   });
+  const stateMount = Boolean(stateOpt) || Boolean(hubConfig.artifactStoreDir);
   const hubConfigJson = `${JSON.stringify(hubConfig, null, 2)}\n`;
   const configHash = computeGatewayRoleConfigHash({
     containerName,
