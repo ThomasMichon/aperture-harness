@@ -2121,16 +2121,32 @@ export function createControlPlane({
           }
 
           assertMachineAuthorized(source.machineId, actor, admin);
-          assertOwnedOrAdmin(source, actor, admin, `venueSource "${source.sourceId}"`);
+          // Blueprint-declared sources are authorized fleet-wide for machine-authorized agents (never locked
+          // to the admin principal who ran reconciliation); non-Blueprint sources retain per-owner enforcement.
+          if (source.metadata?.blueprintManaged !== true) {
+            assertOwnedOrAdmin(source, actor, admin, `venueSource "${source.sourceId}"`);
+          }
           if (source.metadata?.decommissioned === true) {
             throw new StateStoreError('forbidden', `Venue source "${source.sourceId}" was removed from the Blueprint (decommissioned); refusing new allocation`);
+          }
+          const bpRole = source.metadata?.role || 'writable';
+          if (bpRole !== 'writable') {
+            throw new StateStoreError('forbidden', `Venue source "${source.sourceId}" has Blueprint role "${bpRole}"; refusing writable allocation`);
+          }
+          const bpDelegateVia = source.metadata?.delegate?.via || 'none';
+          if (bpDelegateVia !== 'none') {
+            throw new StateStoreError('forbidden', `Venue source "${source.sourceId}" is agent-guarded (delegate.via="${bpDelegateVia}"); refusing direct allocation`);
           }
 
           const targetSessionId = typeof params.sessionId === 'string' && params.sessionId.trim() ? params.sessionId.trim() : null;
           const explicitPrefix = typeof params.prefix === 'string' && params.prefix.trim() ? params.prefix.trim() : null;
           if (explicitPrefix) assertValidVenuePrefix(explicitPrefix, StateStoreError);
           const reqBranch = typeof params.branch === 'string' && params.branch.trim() ? params.branch.trim() : null;
-          const reqBaseRef = typeof params.baseRef === 'string' && params.baseRef.trim() ? params.baseRef.trim() : null;
+          const reqBaseRef = typeof params.baseRef === 'string' && params.baseRef.trim()
+            ? params.baseRef.trim()
+            : (typeof source.metadata?.defaultBranch === 'string' && source.metadata.defaultBranch.trim()
+              ? source.metadata.defaultBranch.trim()
+              : null);
           const provIdemKey = typeof params.idempotencyKey === 'string' && params.idempotencyKey.trim()
             ? params.idempotencyKey.trim()
             : null;
@@ -2291,6 +2307,18 @@ export function createControlPlane({
               },
               timeoutMs: 45_000,
             });
+            if (allocReply.ok && (allocReply.status === 'pending' || allocReply.status === 'converging')) {
+              return {
+                status: 'converging',
+                resumable: true,
+                operationId: allocReply.operationId || `prov-${randomUUID()}`,
+                resumeToken: allocReply.resumeToken || `res-${randomUUID()}`,
+                pollAfterMs: Number.isInteger(allocReply.pollAfterMs) && allocReply.pollAfterMs >= 500 ? allocReply.pollAfterMs : 3000,
+                sourceId: source.sourceId,
+                machineId: source.machineId,
+                detail: allocReply.detail || 'Compute is converging',
+              };
+            }
             if (!allocReply.ok || typeof allocReply.venueId !== 'string' || !allocReply.venueId.trim()) {
               throw new StateStoreError(
                 'provision-failed',
@@ -3155,7 +3183,7 @@ export function createGatewayControlClient({
   async function call(op, params = {}, callOpts = {}) {
     const t = await ensureTransport();
     const id = randomUUID();
-    const defaultOpTimeout = op === 'venues.provision' || op === 'rollout.pause' || op === 'rollout.resume'
+    const defaultOpTimeout = op === 'venues.provision' || op === 'venue.commission' || op === 'rollout.pause' || op === 'rollout.resume'
       ? Math.max(timeoutMs, 65_000)
       : (op === 'sessions.send' && params.wait === true)
         ? Math.max(timeoutMs, (Number.isInteger(params.timeoutMs) ? params.timeoutMs : 60_000) + 10_000)

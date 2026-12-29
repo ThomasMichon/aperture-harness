@@ -3,7 +3,7 @@ import { assertValidName } from './protocol.mjs';
 
 export const HOST_STATUSES = new Set(['online', 'starting', 'draining', 'offline']);
 export const HARNESS_MODES = new Set(['ro-slot', 'resident-sidecar', 'checkout-free']);
-export const VENUE_SOURCE_KINDS = new Set(['static-dir', 'singleton-repo', 'worktree-root', 'container-template']);
+export const VENUE_SOURCE_KINDS = new Set(['static-dir', 'singleton-repo', 'worktree-root', 'container-template', 'codespace']);
 export const VENUE_KINDS = new Set(['static', 'dynamic']);
 export const VENUE_STATES = new Set(['available', 'assigned', 'claimed', 'proved-usable', 'draining']);
 export const ATTACHMENT_STATUSES = new Set(['pending', 'attached', 'detached', 'failed']);

@@ -45,6 +45,25 @@ function assertNoRawSecret(val, label) {
   }
 }
 
+function assertTreeContainsNoSecrets(val, path = 'blueprint', depth = 0) {
+  if (depth > 32 || val === null || val === undefined) return;
+  if (typeof val === 'string') {
+    assertNoRawSecret(val, path);
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (let i = 0; i < val.length; i++) {
+      assertTreeContainsNoSecrets(val[i], `${path}[${i}]`, depth + 1);
+    }
+    return;
+  }
+  if (typeof val === 'object') {
+    for (const [k, v] of Object.entries(val)) {
+      assertTreeContainsNoSecrets(v, `${path}.${k}`, depth + 1);
+    }
+  }
+}
+
 function assertSafeSegment(val, label) {
   if (typeof val !== 'string' || !SAFE_SEGMENT_RE.test(val) || val === '.' || val === '..') {
     throw new Error(`Invalid ${label} path segment: "${String(val)}"`);
@@ -89,8 +108,9 @@ export function normalizeRepoKey(input, { defaultForgeKind = 'github', defaultHo
     if (portNum !== null && (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535)) {
       throw new Error(`Invalid forge port: "${String(input.port)}"`);
     }
-    const defaultPort = portNum === 443 || portNum === 80 ? null : portNum;
-    const instance = defaultPort ? `${rawHost}:${defaultPort}` : rawHost;
+    // Preserve explicitly supplied ports verbatim so `https://host:80/...` never collides with `https://host/...`
+    // (URL parsing already strips only the default port for the actual URL scheme).
+    const instance = portNum !== null ? `${rawHost}:${portNum}` : rawHost;
 
     if (forgeKind === 'ado') {
       const org = assertSafeSegment(String(input.org || input.owner || '').trim(), 'ado org').toLowerCase();
@@ -100,7 +120,7 @@ export function normalizeRepoKey(input, { defaultForgeKind = 'github', defaultHo
         repoKey: `ado:${instance}/${org}/${project}/${repo}`,
         forgeKind: 'ado',
         host: rawHost,
-        port: defaultPort,
+        port: portNum,
         basePath: null,
         org,
         project,
@@ -120,7 +140,7 @@ export function normalizeRepoKey(input, { defaultForgeKind = 'github', defaultHo
       repoKey: `${forgeKind}:${instance}${basePart}/${owner}/${repo}`,
       forgeKind,
       host: rawHost,
-      port: defaultPort,
+      port: portNum,
       basePath: baseSegs.length > 0 ? `/${baseSegs.join('/')}` : null,
       org: null,
       project: null,
@@ -187,6 +207,9 @@ export function normalizeRepoKey(input, { defaultForgeKind = 'github', defaultHo
     const host = parsed.hostname.toLowerCase();
     const port = parsed.port ? Number(parsed.port) : null;
     const segs = parsed.pathname.replace(/\.git$/iu, '').replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean);
+    if (host === 'ssh.dev.azure.com' && segs[0] === 'v3' && segs.length === 4) {
+      return normalizeRepoKey({ forgeKind: 'ado', host: 'dev.azure.com', port: port === 22 ? null : port, org: segs[1], project: segs[2], repo: segs[3] });
+    }
     if (host === 'dev.azure.com' || host.endsWith('.visualstudio.com')) {
       // Handle `https://dev.azure.com/<org>/<project>/_git/<repo>` and `https://<org>.visualstudio.com/<project>/_git/<repo>`
       const gitIdx = segs.indexOf('_git');
@@ -369,15 +392,30 @@ export function validateKnowledgeBlueprint(rawDoc) {
     throw new Error(`Unsupported Knowledge Blueprint schemaVersion ${String(ver)} (supported <= ${BLUEPRINT_SCHEMA_VERSION})`);
   }
 
-  // Reject dynamic runtime allocation blocks if someone tries to write live Gateway state into Git Blueprint!
-  for (const forbidden of ['liveAllocations', 'activeLeases', 'activeAttachments', 'ephemeralSessions']) {
+  // Reject dynamic Gateway runtime collections/fields if someone tries to commit live state into Git Blueprint!
+  const forbiddenRuntimeFields = [
+    'venues', 'attachments', 'sessions', 'assets', 'claims', 'tasks', 'handoffs',
+    'liveAllocations', 'activeLeases', 'activeAttachments', 'ephemeralSessions',
+  ];
+  for (const forbidden of forbiddenRuntimeFields) {
     if (rawDoc[forbidden] !== undefined) {
       throw new Error(`Knowledge Blueprint must not contain dynamic Gateway runtime field "${forbidden}"`);
     }
   }
 
+  // Recursively verify NO inline secrets or credentials exist anywhere in the Blueprint (including N+1 fields)!
+  assertTreeContainsNoSecrets(rawDoc, 'blueprint');
+
+  const assertArrayOrUndefined = (val, field) => {
+    if (val === undefined) return [];
+    if (!Array.isArray(val)) {
+      throw new Error(`Knowledge Blueprint field "${field}" must be an array (got ${typeof val})`);
+    }
+    return val;
+  };
+
   const seenMachines = new Set();
-  const machines = (Array.isArray(rawDoc.machines) ? rawDoc.machines : []).map((m, i) => {
+  const machines = assertArrayOrUndefined(rawDoc.machines, 'machines').map((m, i) => {
     const clean = validateMachineEntry(m, i);
     if (seenMachines.has(clean.machineId)) throw new Error(`Duplicate machineId in Blueprint: "${clean.machineId}"`);
     seenMachines.add(clean.machineId);
@@ -385,7 +423,7 @@ export function validateKnowledgeBlueprint(rawDoc) {
   });
 
   const seenSources = new Set();
-  const venueSources = (Array.isArray(rawDoc.venueSources) ? rawDoc.venueSources : []).map((s, i) => {
+  const venueSources = assertArrayOrUndefined(rawDoc.venueSources, 'venueSources').map((s, i) => {
     const clean = validateVenueSourceEntry(s, i);
     if (seenSources.has(clean.sourceId)) throw new Error(`Duplicate sourceId in Blueprint: "${clean.sourceId}"`);
     seenSources.add(clean.sourceId);
@@ -393,7 +431,7 @@ export function validateKnowledgeBlueprint(rawDoc) {
   });
 
   const seenTemplates = new Set();
-  const ociTemplates = (Array.isArray(rawDoc.ociTemplates) ? rawDoc.ociTemplates : []).map((t, i) => {
+  const ociTemplates = assertArrayOrUndefined(rawDoc.ociTemplates, 'ociTemplates').map((t, i) => {
     const clean = validateOciTemplateEntry(t, i);
     if (seenTemplates.has(clean.templateId)) throw new Error(`Duplicate templateId in Blueprint: "${clean.templateId}"`);
     seenTemplates.add(clean.templateId);
@@ -401,7 +439,7 @@ export function validateKnowledgeBlueprint(rawDoc) {
   });
 
   const seenProfiles = new Set();
-  const computeProfiles = (Array.isArray(rawDoc.computeProfiles) ? rawDoc.computeProfiles : []).map((p, i) => {
+  const computeProfiles = assertArrayOrUndefined(rawDoc.computeProfiles, 'computeProfiles').map((p, i) => {
     const clean = validateComputeProfileEntry(p, i);
     if (seenProfiles.has(clean.profileId)) throw new Error(`Duplicate profileId in Blueprint: "${clean.profileId}"`);
     seenProfiles.add(clean.profileId);
@@ -409,7 +447,7 @@ export function validateKnowledgeBlueprint(rawDoc) {
   });
 
   const seenCharters = new Set();
-  const charters = (Array.isArray(rawDoc.charters) ? rawDoc.charters : []).map((c, i) => {
+  const charters = assertArrayOrUndefined(rawDoc.charters, 'charters').map((c, i) => {
     const clean = validateCharterEntry(c, i);
     if (seenCharters.has(clean.charterId)) throw new Error(`Duplicate charterId in Blueprint: "${clean.charterId}"`);
     seenCharters.add(clean.charterId);
@@ -417,7 +455,7 @@ export function validateKnowledgeBlueprint(rawDoc) {
   });
 
   const seenRoutines = new Set();
-  const routines = (Array.isArray(rawDoc.routines) ? rawDoc.routines : []).map((r, i) => {
+  const routines = assertArrayOrUndefined(rawDoc.routines, 'routines').map((r, i) => {
     const clean = validateRoutineEntry(r, i);
     if (seenRoutines.has(clean.routineId)) throw new Error(`Duplicate routineId in Blueprint: "${clean.routineId}"`);
     seenRoutines.add(clean.routineId);
@@ -453,6 +491,26 @@ export function loadKnowledgeBlueprint(blueprintPath) {
   return validateKnowledgeBlueprint(raw);
 }
 
+function mergeEntriesById(existingArr, nextArr, idKey) {
+  const prevById = new Map();
+  if (Array.isArray(existingArr)) {
+    for (const item of existingArr) {
+      if (item && typeof item === 'object' && typeof item[idKey] === 'string') {
+        prevById.set(item[idKey], item);
+      }
+    }
+  }
+  return nextArr.map(nextItem => {
+    const prev = prevById.get(nextItem[idKey]);
+    if (!prev) return nextItem;
+    // Preserve N+1 unknown fields on retained entries while applying updated declared fields cleanly!
+    return mergeVersionedState(prev, nextItem, {
+      supportedVersion: BLUEPRINT_SCHEMA_VERSION,
+      label: 'knowledge-blueprint-entry',
+    });
+  });
+}
+
 export function saveKnowledgeBlueprint(blueprintPath, blueprintDoc) {
   const abs = resolve(blueprintPath);
   const validated = validateKnowledgeBlueprint(blueprintDoc);
@@ -462,13 +520,13 @@ export function saveKnowledgeBlueprint(blueprintPath, blueprintDoc) {
   const merged = existing
     ? mergeVersionedState(existing, validated, { supportedVersion: BLUEPRINT_SCHEMA_VERSION, label: 'knowledge-blueprint' })
     : validated;
-  // Replace validated arrays wholesale so removals/amendments take effect cleanly while root N+1 fields survive!
-  merged.machines = validated.machines;
-  merged.venueSources = validated.venueSources;
-  merged.ociTemplates = validated.ociTemplates;
-  merged.computeProfiles = validated.computeProfiles;
-  merged.charters = validated.charters;
-  merged.routines = validated.routines;
+  // Merge retained entries by stable ID so N+1 fields on entries survive while removed entries are cleanly dropped!
+  merged.machines = mergeEntriesById(existing?.machines, validated.machines, 'machineId');
+  merged.venueSources = mergeEntriesById(existing?.venueSources, validated.venueSources, 'sourceId');
+  merged.ociTemplates = mergeEntriesById(existing?.ociTemplates, validated.ociTemplates, 'templateId');
+  merged.computeProfiles = mergeEntriesById(existing?.computeProfiles, validated.computeProfiles, 'profileId');
+  merged.charters = mergeEntriesById(existing?.charters, validated.charters, 'charterId');
+  merged.routines = mergeEntriesById(existing?.routines, validated.routines, 'routineId');
   writeVersionedStateAtomic(abs, merged, {
     supportedVersion: BLUEPRINT_SCHEMA_VERSION,
     label: 'knowledge-blueprint',
@@ -507,7 +565,10 @@ export function reconcileBlueprintToGateway({
       stateStore.upsertMachine({
         machineId: m.machineId,
         status: existing?.status || 'offline',
-        platform: m.os,
+        platform: {
+          ...(existing?.platform && typeof existing.platform === 'object' ? existing.platform : {}),
+          os: m.os,
+        },
         providers: existing?.providers || [],
         metadata: {
           ...(existing?.metadata || {}),
@@ -647,7 +708,11 @@ export function resolveDeclaredVenueSource(sources, {
     const sRepoKey = String(s.repoKey || s.metadata?.repoKey || '').toLowerCase();
     const sRepo = String(s.repo || '').toLowerCase();
     const sId = String(s.sourceId || '').toLowerCase();
-    if (normalized && sRepoKey && sRepoKey === normalized.repoKey) return true;
+    // When both the request and the declared source have canonical repoKeys, key equality is authoritative
+    // (never fall through to slug matching across different forges or instances!).
+    if (normalized && sRepoKey) {
+      return sRepoKey === normalized.repoKey;
+    }
     if (sRepoKey === needle || sId === needle || sRepo === needle) return true;
     if (normalized && sRepo && sRepo === normalized.slug) return true;
     if (sRepo && sRepo.endsWith(`/${needle}`)) return true;
@@ -757,13 +822,18 @@ export async function commissionDeclaredVenue({
   }
 
   const effectiveRole = matched.role || matched.metadata?.role || 'writable';
-  if (!readOnly && effectiveRole !== 'writable') {
+  if (readOnly) {
     throw new Error(
-      `Venue source "${matched.sourceId}" has Blueprint role "${effectiveRole}": refusing writable commissioning (pass readOnly: true or amend Blueprint role)`,
+      `Read-only Venue commissioning is not yet supported end-to-end for "${matched.sourceId}"; refusing to provision a writable Venue for a readOnly request`,
+    );
+  }
+  if (effectiveRole !== 'writable') {
+    throw new Error(
+      `Venue source "${matched.sourceId}" has Blueprint role "${effectiveRole}": refusing writable commissioning (amend Blueprint role to writable when authorized)`,
     );
   }
   const delegateVia = matched.delegate?.via || matched.metadata?.delegate?.via || 'none';
-  if (!readOnly && delegateVia !== 'none') {
+  if (delegateVia !== 'none') {
     throw new Error(
       `Venue source "${matched.sourceId}" is agent-guarded (delegate.via="${delegateVia}"); refusing direct writable commissioning`,
     );
@@ -852,15 +922,16 @@ export function approveScopeExpansion({
   const sourceId = assertSafeId(src.sourceId || `${norm.forgeKind}-${norm.owner}-${norm.repo}`, 'sourceId');
 
   const bp = loadKnowledgeBlueprint(blueprintPath);
-  if (bp.venueSources.some(s => s.sourceId === sourceId)) {
-    throw new Error(`Blueprint already declares sourceId "${sourceId}"`);
+  const targetMachineId = assertSafeId(src.machineId, 'machineId');
+  if (!bp.machines.some(m => m.machineId === targetMachineId)) {
+    throw new Error(`Scope expansion target machineId "${targetMachineId}" is not declared in Blueprint machines[] inventory`);
   }
   const addedSource = {
     sourceId,
     repoKey: norm.repoKey,
     forgeKind: norm.forgeKind,
     repo: norm.slug,
-    machineId: assertSafeId(src.machineId, 'machineId'),
+    machineId: targetMachineId,
     locus,
     role,
     accountBinding,
@@ -870,6 +941,32 @@ export function approveScopeExpansion({
     approvedBy: operatorApproval.approvedBy.trim(),
     approvedAt: typeof operatorApproval.approvedAt === 'string' ? operatorApproval.approvedAt : new Date(nowMs).toISOString(),
   };
+
+  const existingSrc = bp.venueSources.find(s => s.sourceId === sourceId);
+  if (existingSrc) {
+    const sameDecl = existingSrc.repoKey === addedSource.repoKey
+      && existingSrc.machineId === addedSource.machineId
+      && existingSrc.locus === addedSource.locus
+      && existingSrc.role === addedSource.role
+      && existingSrc.accountBinding === addedSource.accountBinding
+      && existingSrc.defaultBranch === addedSource.defaultBranch
+      && (existingSrc.path || null) === (addedSource.path || null)
+      && (existingSrc.defaultPrefix || null) === (addedSource.defaultPrefix || null);
+    if (!sameDecl) {
+      throw new Error(`Blueprint already declares sourceId "${sourceId}" with different parameters`);
+    }
+    const reconciled = stateStore
+      ? reconcileBlueprintToGateway({ blueprint: bp, stateStore, actor: operatorApproval.approvedBy.trim(), nowMs })
+      : null;
+    return {
+      expanded: true,
+      unchanged: true,
+      blueprintPath: resolve(blueprintPath),
+      addedSource: existingSrc,
+      blueprintDigest: computeBlueprintDigest(bp),
+      reconciled,
+    };
+  }
 
   const nextBp = {
     ...bp,
@@ -882,6 +979,7 @@ export function approveScopeExpansion({
 
   return {
     expanded: true,
+    unchanged: false,
     blueprintPath: resolve(blueprintPath),
     addedSource: saved.venueSources.find(s => s.sourceId === sourceId),
     blueprintDigest: computeBlueprintDigest(saved),
