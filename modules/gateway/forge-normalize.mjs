@@ -15,7 +15,8 @@ export const ALLOWED_MERGE_POLICIES = Object.freeze(new Set(['self-merge', 'cons
 export const ALLOWED_MERGE_METHODS = Object.freeze(new Set(['squash', 'merge', 'rebase']));
 
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
-const SAFE_ADO_SEGMENT_RE = /^[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,126}[A-Za-z0-9._-])?$/u;
+const SAFE_REPO_NAME_RE = /^[A-Za-z0-9._-]{1,128}$/u;
+const SAFE_ADO_SEGMENT_RE = /^[A-Za-z0-9._-](?:[A-Za-z0-9 ._-]{0,126}[A-Za-z0-9._-])?$/u;
 const SAFE_HOST_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/iu;
 const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/u;
 const SAFE_VAULT_BINDING_RE = /^[a-z0-9][a-z0-9._:/@-]{1,127}$/iu;
@@ -34,6 +35,13 @@ function safeDecodeSegment(val, label) {
 
 function assertSafeSegment(val, label) {
   if (typeof val !== 'string' || !SAFE_SEGMENT_RE.test(val) || val === '.' || val === '..') {
+    throw new Error(`Invalid ${label} path segment: "${String(val)}"`);
+  }
+  return val;
+}
+
+function assertSafeRepoSegment(val, label) {
+  if (typeof val !== 'string' || !SAFE_REPO_NAME_RE.test(val) || val === '.' || val === '..' || val.includes('..')) {
     throw new Error(`Invalid ${label} path segment: "${String(val)}"`);
   }
   return val;
@@ -109,6 +117,7 @@ export function normalizeForgeRepo(input, {
   defaultHost = 'github.com',
   cloneScheme = 'https',
   transportScheme = null,
+  preservePort = false,
 } = {}) {
   if (!input) {
     throw new Error('normalizeForgeRepo requires a canonical repoKey, repository URL, owner/repo slug, or structured object');
@@ -128,7 +137,7 @@ export function normalizeForgeRepo(input, {
       throw new Error(`Invalid forge port: "${String(input.port)}"`);
     }
     const defPort = defaultPortForScheme(`${effectiveTransport}:`);
-    const portNum = rawPort !== null && rawPort !== defPort ? rawPort : null;
+    const portNum = rawPort !== null && (preservePort || rawPort !== defPort) ? rawPort : null;
     const hostPort = portNum !== null ? `${rawHost}:${portNum}` : rawHost;
 
     if (forgeKind === 'ado') {
@@ -160,7 +169,7 @@ export function normalizeForgeRepo(input, {
       ? input.basePath.trim().replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean).map(s => assertSafeSegment(safeDecodeSegment(s, 'basePath'), 'basePath'))
       : [];
     const owner = assertSafeSegment(safeDecodeSegment(String(input.owner || input.org || '').trim(), 'owner'), 'owner').toLowerCase();
-    const repo = assertSafeSegment(safeDecodeSegment(String(input.repo || '').trim().replace(/\.git$/iu, ''), 'repo'), 'repo').toLowerCase();
+    const repo = assertSafeRepoSegment(safeDecodeSegment(String(input.repo || '').trim().replace(/\.git$/iu, ''), 'repo'), 'repo').toLowerCase();
     const basePath = baseSegs.length > 0 ? `/${baseSegs.join('/')}` : null;
     const instance = basePath ? `${hostPort}${basePath}` : hostPort;
     const slug = `${owner}/${repo}`;
@@ -191,7 +200,7 @@ export function normalizeForgeRepo(input, {
     throw new Error('Repository specifier must not contain an inline secret or token');
   }
 
-  // 1. Canonical `<forge>:<instance>/<path...>`
+  // 1. Canonical `<forge>:<instance>/<path...>` — preserve explicit ports already encoded in canonical keys!
   const prefixedMatch = /^(github|ado|gitea):([^/\s]+)\/(.+)$/iu.exec(raw);
   if (prefixedMatch) {
     const forgeKind = prefixedMatch[1].toLowerCase();
@@ -203,7 +212,7 @@ export function normalizeForgeRepo(input, {
       if (parts.length !== 3) {
         throw new Error(`Invalid ADO repoKey "${raw}": expected ado:<host>/<org>/<project>/<repo>`);
       }
-      return normalizeForgeRepo({ forgeKind: 'ado', host: hostPart, port, org: parts[0], project: parts[1], repo: parts[2] }, { cloneScheme, transportScheme: transportScheme || cloneScheme });
+      return normalizeForgeRepo({ forgeKind: 'ado', host: hostPart, port, org: parts[0], project: parts[1], repo: parts[2] }, { cloneScheme, transportScheme: transportScheme || cloneScheme, preservePort: true });
     }
     if (parts.length < 2) {
       throw new Error(`Invalid ${forgeKind} repoKey "${raw}": expected ${forgeKind}:<host>[/<basePath>]/<owner>/<repo>`);
@@ -211,7 +220,7 @@ export function normalizeForgeRepo(input, {
     const repo = parts[parts.length - 1];
     const owner = parts[parts.length - 2];
     const basePath = parts.length > 2 ? parts.slice(0, -2).join('/') : null;
-    return normalizeForgeRepo({ forgeKind, host: hostPart, port, basePath, owner, repo }, { cloneScheme, transportScheme: transportScheme || cloneScheme });
+    return normalizeForgeRepo({ forgeKind, host: hostPart, port, basePath, owner, repo }, { cloneScheme, transportScheme: transportScheme || cloneScheme, preservePort: true });
   }
 
   // 2. SCP-style SSH remote (`<user>@<host>:org/repo.git`, `<user>@<ado-host>:v3/org/proj/repo`)

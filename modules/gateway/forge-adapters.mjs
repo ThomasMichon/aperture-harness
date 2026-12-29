@@ -93,6 +93,7 @@ async function resolveScopedCredential(repo, { accountBindings = {}, explicitBin
     repoKey: repo.repoKey,
     forgeKind: repo.forgeKind,
     instance: repo.instance,
+    targetUrl: buildApiBaseUrl(repo),
   });
   if (!cred || typeof cred.token !== 'string' || !cred.token.trim()) {
     const err = new Error(`Aperture Vault binding "${binding.bindingId}" returned no active credential for "${repo.repoKey}"`);
@@ -135,11 +136,24 @@ async function requestJsonWithMeta(fetchFn, url, { method = 'GET', headers = {},
     try { data = JSON.parse(text); } catch { data = { raw: text }; }
   }
   if (!res.ok) {
-    const err = new Error(`Forge API ${method} ${url} failed (${res.status}): ${data?.message || text || res.statusText || 'unknown error'}`);
-    err.code = res.status === 401 || res.status === 403 ? 'forge-auth-failed' : (res.status === 429 ? 'forge-rate-limited' : 'forge-api-error');
-    err.status = res.status;
+    const errText = String(data?.message || text || res.statusText || 'unknown error');
+    const rateRemaining = getHeaderValue(res.headers, 'x-ratelimit-remaining');
     const retryAfterMs = parseRetryAfterMs(res.headers);
-    if (retryAfterMs !== null) err.retryAfterMs = retryAfterMs;
+    const isRateLimited = res.status === 429
+      || (res.status === 403 && (rateRemaining === '0' || retryAfterMs !== null || /rate\s*limit|secondary\s*rate|abuse\s*detection/iu.test(errText)));
+    const err = new Error(`Forge API ${method} ${url} failed (${res.status}): ${errText}`);
+    err.code = isRateLimited
+      ? 'forge-rate-limited'
+      : (res.status === 401 || res.status === 403 ? 'forge-auth-failed' : 'forge-api-error');
+    err.status = res.status;
+    if (retryAfterMs !== null) {
+      err.retryAfterMs = retryAfterMs;
+    } else if (isRateLimited) {
+      const resetHeader = Number(getHeaderValue(res.headers, 'x-ratelimit-reset'));
+      if (Number.isFinite(resetHeader) && resetHeader > 0) {
+        err.retryAfterMs = Math.max(1000, resetHeader * 1000 - Date.now());
+      }
+    }
     throw err;
   }
   return { data, headers: res.headers || null, status: res.status };
@@ -173,6 +187,11 @@ async function requestPaginatedItems(fetchFn, initialUrl, { headers = {}, extrac
     } else {
       nextUrl = parseNextLinkUrl(getHeaderValue(resHeaders, 'link'));
     }
+  }
+  if (nextUrl) {
+    const err = new Error(`Forge pagination for ${initialUrl} exceeded ${MAX_PAGINATION_PAGES} pages; refusing to return an incomplete snapshot`);
+    err.code = 'forge-incomplete-snapshot';
+    throw err;
   }
   return items;
 }
@@ -396,6 +415,7 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
               line
               originalLine
               comments(first: 100) {
+                pageInfo { hasNextPage endCursor }
                 nodes {
                   databaseId
                   body
@@ -408,10 +428,26 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
         }
       }
     }`;
+    const threadCommentsQuery = `query($threadId: ID!, $cursor: String) {
+      node(id: $threadId) {
+        ... on PullRequestReviewThread {
+          comments(first: 100, after: $cursor) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              databaseId
+              body
+              createdAt
+              author { login __typename }
+            }
+          }
+        }
+      }
+    }`;
     const threads = [];
     let cursor = null;
+    let hasMoreThreads = true;
     let pages = 0;
-    while (pages < MAX_PAGINATION_PAGES) {
+    while (hasMoreThreads && pages < MAX_PAGINATION_PAGES) {
       pages += 1;
       const gqlRes = await requestJson(fetchFn, gqlUrl, {
         method: 'POST',
@@ -430,7 +466,37 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
         throw err;
       }
       for (const node of conn.nodes) {
-        const commentNodes = Array.isArray(node.comments?.nodes) ? node.comments.nodes : [];
+        const commentNodes = Array.isArray(node.comments?.nodes) ? [...node.comments.nodes] : [];
+        let cHasNext = Boolean(node.comments?.pageInfo?.hasNextPage && node.comments?.pageInfo?.endCursor);
+        let cCursor = node.comments?.pageInfo?.endCursor || null;
+        let cPages = 0;
+        while (cHasNext && cPages < MAX_PAGINATION_PAGES) {
+          cPages += 1;
+          const cRes = await requestJson(fetchFn, gqlUrl, {
+            method: 'POST',
+            headers,
+            body: { query: threadCommentsQuery, variables: { threadId: String(node.id), cursor: cCursor } },
+          });
+          if (Array.isArray(cRes?.errors) && cRes.errors.length > 0) {
+            const err = new Error(`GitHub GraphQL thread comments query failed: ${cRes.errors.map(e => e?.message || 'error').join('; ')}`);
+            err.code = 'forge-graphql-error';
+            throw err;
+          }
+          const cConn = cRes?.data?.node?.comments;
+          if (!cConn || !Array.isArray(cConn.nodes)) {
+            const err = new Error(`GitHub GraphQL thread comments response missing data for thread "${node.id}"`);
+            err.code = 'forge-graphql-error';
+            throw err;
+          }
+          commentNodes.push(...cConn.nodes);
+          cHasNext = Boolean(cConn.pageInfo?.hasNextPage && cConn.pageInfo?.endCursor);
+          cCursor = cConn.pageInfo?.endCursor || null;
+        }
+        if (cHasNext) {
+          const err = new Error(`GitHub GraphQL comments pagination for thread "${node.id}" exceeded ${MAX_PAGINATION_PAGES} pages; refusing incomplete snapshot`);
+          err.code = 'forge-incomplete-snapshot';
+          throw err;
+        }
         const rootDbId = commentNodes[0]?.databaseId !== undefined && commentNodes[0]?.databaseId !== null
           ? String(commentNodes[0].databaseId)
           : null;
@@ -450,8 +516,13 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
           })),
         });
       }
-      if (!conn.pageInfo?.hasNextPage || !conn.pageInfo?.endCursor) break;
-      cursor = conn.pageInfo.endCursor;
+      hasMoreThreads = Boolean(conn.pageInfo?.hasNextPage && conn.pageInfo?.endCursor);
+      cursor = conn.pageInfo?.endCursor || null;
+    }
+    if (hasMoreThreads) {
+      const err = new Error(`GitHub GraphQL reviewThreads pagination for ${repo.owner}/${repo.repo}#${number} exceeded ${MAX_PAGINATION_PAGES} pages; refusing incomplete snapshot`);
+      err.code = 'forge-incomplete-snapshot';
+      throw err;
     }
     return threads;
   }
@@ -564,10 +635,17 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
           headers,
           body: { body, commit_id: commitId, path, line, side: 'RIGHT' },
         });
+        const createdCommentId = data?.id !== undefined && data?.id !== null ? String(data.id) : null;
+        let nativeThreadId = null;
+        if (createdCommentId) {
+          const allThreads = await fetchGitHubReviewThreadsGraphql(repo, number, headers, data?.created_at || new Date().toISOString());
+          const matched = allThreads.find(t => t.replyTargetId === createdCommentId || (t.comments || []).some(c => c.commentId === createdCommentId));
+          if (matched) nativeThreadId = matched.threadId;
+        }
         return {
-          commentId: String(data?.id || `c-${Date.now()}`),
-          threadId: `gh-thr-${data?.id || Date.now()}`,
-          replyTargetId: data?.id !== undefined ? String(data.id) : null,
+          commentId: createdCommentId || `c-${Date.now()}`,
+          threadId: nativeThreadId || `gh-thr-${createdCommentId || Date.now()}`,
+          replyTargetId: createdCommentId,
           kind: 'inline',
           path,
           line,
@@ -638,7 +716,7 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
       }
       return { threadId: String(returnedThread.id || threadId), resolved: Boolean(returnedThread.isResolved) };
     },
-    async submitReview(repo, number, { verdict, body = '', comments = [], explicitBinding = null }) {
+    async submitReview(repo, number, { verdict, body = '', comments = [], commitId = null, explicitBinding = null }) {
       const { cred, headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
       const event = verdict === 'approve' ? 'APPROVE' : (verdict === 'request-changes' ? 'REQUEST_CHANGES' : 'COMMENT');
@@ -653,7 +731,12 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
       const data = await requestJson(fetchFn, `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/pulls/${number}/reviews`, {
         method: 'POST',
         headers,
-        body: { event, body, ...(formattedComments.length > 0 ? { comments: formattedComments } : {}) },
+        body: {
+          event,
+          body,
+          ...(commitId ? { commit_id: commitId } : {}),
+          ...(formattedComments.length > 0 ? { comments: formattedComments } : {}),
+        },
       });
       return {
         reviewId: String(data?.id || `rev-${Date.now()}`),
@@ -1129,16 +1212,26 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
             comments: [{ path, new_position: line, body }],
           },
         });
+        let postedComment = null;
+        if (data?.id !== undefined && data?.id !== null) {
+          const revComments = await requestPaginatedItems(fetchFn, `${root}/pulls/${number}/reviews/${encodeURIComponent(data.id)}/comments`, { headers });
+          postedComment = revComments.find(c => c.path === path && (c.line === line || c.position === line || c.body === body)) || revComments[0] || null;
+        }
+        if (!postedComment || postedComment.id === undefined || postedComment.id === null) {
+          const err = new Error('Gitea did not return the created inline review comment ID');
+          err.code = 'forge-api-error';
+          throw err;
+        }
         return {
-          commentId: String(data?.id || `c-${Date.now()}`),
-          threadId: `gt-rev-thr-${data?.id || Date.now()}`,
+          commentId: String(postedComment.id),
+          threadId: `gt-rev-thr-${postedComment.id}`,
           kind: 'inline',
-          path,
-          line,
-          author: data?.user?.login || cred.username || null,
-          authorIsBot: Boolean(data?.user?.is_bot),
-          body,
-          createdAt: data?.submitted_at || new Date().toISOString(),
+          path: postedComment.path || path,
+          line: Number.isInteger(postedComment.line) ? postedComment.line : line,
+          author: postedComment.user?.login || data?.user?.login || cred.username || null,
+          authorIsBot: Boolean(postedComment.user?.is_bot ?? data?.user?.is_bot),
+          body: postedComment.body || body,
+          createdAt: postedComment.created_at || data?.submitted_at || new Date().toISOString(),
         };
       }
 

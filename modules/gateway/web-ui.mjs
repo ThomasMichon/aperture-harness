@@ -1389,13 +1389,45 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     }
 
     // --- PRs-as-Conversations Drawer (Phase 8.2: GitHub / ADO / Gitea) ---
-    async function renderPrConversationsDrawer() {
+    const activePrWatchers = new Map();
+    function ensurePrDrawerWatcher(prId) {
+      if (activePrWatchers.has(prId)) return;
+      let cursor = 0;
+      const state = { active: true };
+      activePrWatchers.set(prId, state);
+      (async () => {
+        while (state.active) {
+          try {
+            const w = await rpc('prs.wait', { prId, sinceCursor: cursor, until: 'any', timeoutMs: 25000 });
+            if (!state.active) break;
+            if (typeof w?.cursor === 'number' && w.cursor > cursor) cursor = w.cursor;
+            if (Array.isArray(w?.events) && w.events.length > 0) {
+              renderPrConversationsDrawer({ refresh: false });
+            }
+          } catch {
+            await new Promise(r => setTimeout(r, 5000));
+          }
+        }
+      })();
+    }
+
+    async function renderPrConversationsDrawer({ refresh = false } = {}) {
       const listEl = document.getElementById('pr-conversations-list');
       const sumEl = document.getElementById('pr-drawer-summary');
       if (!listEl || !sumEl) return;
       try {
         const res = await rpc('prs.list', { state: 'open', limit: 25 });
-        const prs = Array.isArray(res?.prs) ? res.prs : [];
+        let prs = Array.isArray(res?.prs) ? res.prs : [];
+        if (refresh && prs.length > 0) {
+          await Promise.allSettled(prs.slice(0, 10).map(p => rpc('prs.get', { prId: p.prId, refresh: true })));
+          const refreshed = await rpc('prs.list', { state: 'open', limit: 25 });
+          prs = Array.isArray(refreshed?.prs) ? refreshed.prs : prs;
+        }
+        const openIds = new Set(prs.map(p => p.prId));
+        for (const [id, st] of activePrWatchers.entries()) {
+          if (!openIds.has(id)) { st.active = false; activePrWatchers.delete(id); }
+        }
+        for (const pr of prs) ensurePrDrawerWatcher(pr.prId);
         sumEl.textContent = prs.length + ' open';
         if (prs.length === 0) {
           listEl.replaceChildren(el('div', 'No open pull requests tracked in Gateway.', 'pill'));

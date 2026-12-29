@@ -75,7 +75,7 @@ export function createGatewayHub({
   const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
   const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
   const ownsForgeStore = !forgeStore && Boolean(forgeStorePath);
-  const resolveHubVaultCredential = async ({ bindingId, repoKey, forgeKind, instance }) => {
+  const resolveHubVaultCredential = async ({ bindingId, repoKey, forgeKind, instance, targetUrl }) => {
     const candidates = listProviders({
       service: forgeVaultService || 'vault',
       ...(forgeVaultRole ? { role: forgeVaultRole } : {}),
@@ -94,6 +94,11 @@ export function createGatewayHub({
       actor: { principal: hubMachineId, roles: ['admin', 'gateway-hub'], machineId: hubMachineId },
       timeoutMs: 5000,
     });
+    if (!opened?.ok || !opened.stream) {
+      const err = new Error(opened?.message || `Vault provider "${target.machineId}" rejected stream open for "${bindingId}"`);
+      err.code = opened?.code || 'vault-credential-unavailable';
+      throw err;
+    }
     const { stream } = opened;
     return await new Promise((resolveCred, rejectCred) => {
       let buf = '';
@@ -102,7 +107,7 @@ export function createGatewayHub({
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        try { stream.close?.(); } catch {}
+        try { stream.end?.(0, 'vault-done'); } catch {}
         fn(val);
       };
       const timer = setTimeout(() => {
@@ -112,6 +117,7 @@ export function createGatewayHub({
       }, 5000);
       timer.unref();
       stream.onData((chunk) => {
+        if (settled) return;
         buf += Buffer.from(chunk).toString('utf8');
         const nl = buf.indexOf('\n');
         if (nl === -1) return;
@@ -127,7 +133,7 @@ export function createGatewayHub({
           done(resolveCred, {
             token: reply.token.trim(),
             scheme: reply.scheme || null,
-            username: reply.username || null,
+            username: reply.account || reply.username || null,
           });
         } catch (parseErr) {
           done(rejectCred, parseErr);
@@ -138,7 +144,14 @@ export function createGatewayHub({
         err.code = 'vault-credential-unavailable';
         done(rejectCred, err);
       });
-      stream.write(Buffer.from(`${JSON.stringify({ op: 'get-credential', bindingId, repoKey, forgeKind, instance })}\n`, 'utf8'));
+      stream.write(Buffer.from(`${JSON.stringify({
+        op: 'token',
+        bindingId,
+        targetUrl: targetUrl || null,
+        repoKey,
+        forgeKind,
+        instance,
+      })}\n`, 'utf8'));
     });
   };
   const effectiveForgeAdapterRegistry = forgeAdapterRegistry || (forgeStorePath && !forgeAllowOfflineSimulation

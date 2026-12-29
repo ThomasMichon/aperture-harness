@@ -419,7 +419,7 @@ export function openForgeStore(dbPath = ':memory:', {
     const norm = normalizeForgeRepo(repoInput);
     const row = db.prepare('SELECT * FROM repos WHERE repo_key = ?').get(norm.repoKey);
     if (!row) {
-      return upsertRepo({ repoKey: norm.repoKey, pinned: true }, { now: atMs });
+      throw makeError('repo-not-registered', `Repository "${norm.repoKey}" must be explicitly registered via repos.upsert before pinning to Working Set`);
     }
     const doc = JSON.parse(String(row.doc_json));
     doc.pinned = true;
@@ -822,7 +822,11 @@ export function openForgeStore(dbPath = ':memory:', {
       if (!localDoc) return null;
       return { pr: localDoc, claim: getPrClaim(parsed.prId) };
     }
-    const desc = resolveRepo(parsed.repoKey).descriptor;
+    const resolved = resolveRepo(parsed.repoKey);
+    if (!resolved.declared) {
+      throw makeError('repo-not-registered', `Repository "${resolved.repoKey}" must be explicitly registered via repos.upsert before refreshing pull requests`);
+    }
+    const desc = resolved.descriptor;
     const adapter = adapterRegistry.getAdapter(desc);
     const effectiveProfile = strengthenPrProfile(desc.prProfile || {}, localDoc?.prProfile || null);
     const remote = await adapter.getPr(desc, parsed.number, {
@@ -955,7 +959,11 @@ export function openForgeStore(dbPath = ':memory:', {
         const row = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(parsed.prId);
         if (!row) throw makeError('not-found', `PR not found: ${parsed.prId}`);
         const current = JSON.parse(String(row.doc_json));
-        const desc = resolveRepo(current.repoKey).descriptor;
+        const resolvedRepo = resolveRepo(current.repoKey);
+        if (!resolvedRepo.declared) {
+          throw makeError('repo-not-registered', `Repository "${resolvedRepo.repoKey}" must be explicitly registered via repos.upsert before modifying pull requests`);
+        }
+        const desc = resolvedRepo.descriptor;
 
         let updated;
         if (adapterRegistry && (title !== undefined || body !== undefined || state !== undefined || baseRef !== undefined)) {
@@ -1061,7 +1069,11 @@ export function openForgeStore(dbPath = ':memory:', {
         const row = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(parsed.prId);
         if (!row) throw makeError('not-found', `PR not found: ${parsed.prId}`);
         const pr = JSON.parse(String(row.doc_json));
-        const desc = resolveRepo(pr.repoKey).descriptor;
+        const resolvedRepo = resolveRepo(pr.repoKey);
+        if (!resolvedRepo.declared) {
+          throw makeError('repo-not-registered', `Repository "${resolvedRepo.repoKey}" must be explicitly registered via repos.upsert before replying to pull requests`);
+        }
+        const desc = resolvedRepo.descriptor;
         const existingTarget = threadId ? (pr.threads || []).find(t => t.threadId === threadId) : null;
 
         let remoteReply = null;
@@ -1128,7 +1140,11 @@ export function openForgeStore(dbPath = ':memory:', {
         const row = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(parsed.prId);
         if (!row) throw makeError('not-found', `PR not found: ${parsed.prId}`);
         const pr = JSON.parse(String(row.doc_json));
-        const desc = resolveRepo(pr.repoKey).descriptor;
+        const resolvedRepo = resolveRepo(pr.repoKey);
+        if (!resolvedRepo.declared) {
+          throw makeError('repo-not-registered', `Repository "${resolvedRepo.repoKey}" must be explicitly registered via repos.upsert before resolving pull request threads`);
+        }
+        const desc = resolvedRepo.descriptor;
 
         const threads = (pr.threads || []).map(t => ({ ...t }));
         const target = threads.find(t => t.threadId === threadId);
@@ -1184,7 +1200,11 @@ export function openForgeStore(dbPath = ':memory:', {
           throw makeError('self-approval-forbidden', `Reviewer "${cleanReviewer}" cannot self-approve their own PR ${parsed.prId}`);
         }
 
-        const desc = resolveRepo(pr.repoKey).descriptor;
+        const resolvedRepo = resolveRepo(pr.repoKey);
+        if (!resolvedRepo.declared) {
+          throw makeError('repo-not-registered', `Repository "${resolvedRepo.repoKey}" must be explicitly registered via repos.upsert before reviewing pull requests`);
+        }
+        const desc = resolvedRepo.descriptor;
         let remoteRev = null;
         if (adapterRegistry) {
           const adapter = adapterRegistry.getAdapter(desc);
@@ -1289,7 +1309,13 @@ export function openForgeStore(dbPath = ':memory:', {
         }
       }).finally(() => {
         sched.running = false;
-        if (!closed && sched.subscribers > 0) {
+        if (closed || sched.subscribers === 0) {
+          if (sched.timer) {
+            clearTimeout(sched.timer);
+            sched.timer = null;
+          }
+          if (pollSchedules.get(prId) === sched) pollSchedules.delete(prId);
+        } else {
           scheduleNext(sched.backoffMs > 0 ? sched.backoffMs : sched.intervalMs);
         }
       });
@@ -1308,7 +1334,11 @@ export function openForgeStore(dbPath = ':memory:', {
           clearTimeout(sched.timer);
           sched.timer = null;
         }
-        pollSchedules.delete(prId);
+        // Retain the running schedule until its in-flight refresh finishes so a newly arriving waiter
+        // reuses the running request instead of launching a redundant upstream poll!
+        if (!sched.running && pollSchedules.get(prId) === sched) {
+          pollSchedules.delete(prId);
+        }
       }
     };
   }

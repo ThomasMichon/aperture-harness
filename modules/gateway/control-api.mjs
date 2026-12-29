@@ -3136,16 +3136,20 @@ export function createControlPlane({
           break;
         }
         case 'prs.open': {
+          if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
-          result = await forge.openPr({ ...params, actor: actor.principal, idempotencyKey: params.idempotencyKey });
+          const { explicitBinding: _eb, ...safeParams } = params;
+          result = await forge.openPr({ ...safeParams, actor: actor.principal, idempotencyKey: params.idempotencyKey });
           emitChange('pr.opened', { prId: result.pr.prId, repoKey: result.pr.repoKey, threadId: result.pr.threadId });
           break;
         }
         case 'prs.update': {
+          if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
-          result = await forge.updatePr({ ...params, actor: actor.principal, idempotencyKey: params.idempotencyKey });
+          const { explicitBinding: _eb, ...safeParams } = params;
+          result = await forge.updatePr({ ...safeParams, actor: actor.principal, idempotencyKey: params.idempotencyKey });
           emitChange('pr.updated', { prId: result.pr.prId, state: result.pr.state });
           break;
         }
@@ -3156,6 +3160,7 @@ export function createControlPlane({
           break;
         }
         case 'prs.get': {
+          if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
           const got = await forge.getPr(params.prId, { refresh: Boolean(params.refresh) });
@@ -3170,13 +3175,16 @@ export function createControlPlane({
           break;
         }
         case 'prs.reply': {
+          if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
-          result = await forge.replyToPrThread({ ...params, author: actor.principal, idempotencyKey: params.idempotencyKey });
+          const { explicitBinding: _eb, ...safeParams } = params;
+          result = await forge.replyToPrThread({ ...safeParams, author: actor.principal, idempotencyKey: params.idempotencyKey });
           emitChange('pr.replied', { prId: result.pr.prId, threadId: result.thread.threadId });
           break;
         }
         case 'prs.resolve': {
+          if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
           result = await forge.resolvePrThread({
@@ -3190,9 +3198,11 @@ export function createControlPlane({
           break;
         }
         case 'prs.review': {
+          if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
-          result = await forge.submitPrReview({ ...params, reviewer: actor.principal, idempotencyKey: params.idempotencyKey });
+          const { explicitBinding: _eb, ...safeParams } = params;
+          result = await forge.submitPrReview({ ...safeParams, reviewer: actor.principal, idempotencyKey: params.idempotencyKey });
           emitChange('pr.reviewed', { prId: result.pr.prId, verdict: result.review.verdict });
           break;
         }
@@ -3208,11 +3218,13 @@ export function createControlPlane({
           break;
         }
         case 'prs.merge': {
+          if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
           const actorKind = Array.isArray(actor.roles) && actor.roles.includes('human') ? 'human' : 'agent';
+          const { explicitBinding: _eb, ...safeParams } = params;
           result = await forge.mergePr({
-            ...params,
+            ...safeParams,
             actor: actor.principal,
             actorKind,
             operatorConsent: Boolean(params.operatorConsent && admin),
