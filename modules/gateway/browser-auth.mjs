@@ -203,15 +203,18 @@ function formatSetCookie(name, value, { maxAge, secure, sameSite = 'Lax', path =
   return attrs.join('; ');
 }
 
-function loadSecretString({ inlineValue = null, filePath = null, label = 'secret' }) {
+function loadSecretString({ inlineValue = null, filePath = null, label = 'secret', minLength = 1 }) {
   if (typeof filePath === 'string' && filePath.trim()) {
     const abs = resolve(filePath.trim());
     if (!existsSync(abs)) throw new Error(`${label} file not found: ${abs}`);
     const val = readFileSync(abs, 'utf8').replace(/^\uFEFF/u, '').trim();
-    if (!val) throw new Error(`${label} file is empty: ${abs}`);
+    if (val.length < minLength) throw new Error(`${label} must be at least ${minLength} characters`);
     return val;
   }
-  if (typeof inlineValue === 'string' && inlineValue.trim()) {
+  if (inlineValue !== undefined && inlineValue !== null) {
+    if (typeof inlineValue !== 'string' || inlineValue.trim().length < minLength) {
+      throw new Error(`${label} must be a string of at least ${minLength} characters`);
+    }
     return inlineValue.trim();
   }
   return null;
@@ -232,7 +235,7 @@ function hasValidJwtTimestamps(claims) {
   return true;
 }
 
-function createReloadableSecret({ inlineValue = null, filePath = null, label = 'secret', fallbackBytes = null }) {
+function createReloadableSecret({ inlineValue = null, filePath = null, label = 'secret', fallbackBytes = null, minLength = 1 }) {
   if (filePath !== undefined && filePath !== null) {
     if (typeof filePath !== 'string' || !filePath.trim()) {
       throw new Error(`${label} file path must be a non-empty string`);
@@ -248,7 +251,7 @@ function createReloadableSecret({ inlineValue = null, filePath = null, label = '
       const sig = `${st.dev}:${st.ino}:${st.ctimeMs}:${st.mtimeMs}:${st.size}`;
       if (sig === lastSig && lastRaw !== null) return;
       const cur = (await readFile(abs, 'utf8')).replace(/^\uFEFF/u, '').trim();
-      if (!cur) throw new Error(`${label} file is empty`);
+      if (cur.length < minLength) throw new Error(`${label} file must contain at least ${minLength} characters`);
       lastSig = sig;
       if (cur !== lastRaw) {
         lastRaw = cur;
@@ -266,7 +269,7 @@ function createReloadableSecret({ inlineValue = null, filePath = null, label = '
       },
     };
   }
-  const fixed = loadSecretString({ inlineValue, label });
+  const fixed = loadSecretString({ inlineValue, label, minLength });
   const keyBuf = fixed ? createHash('sha256').update(fixed, 'utf8').digest() : fallbackBytes;
   return {
     getString: async () => fixed,
@@ -476,6 +479,7 @@ export function createBrowserAuthHandler(config = null) {
       filePath: o.sessionSecretFile,
       label: 'browserAuth.oidc.sessionSecret',
       fallbackBytes: randomBytes(32),
+      minLength: 32,
     });
     const sessionTtlSec = Number.isSafeInteger(o.sessionTtlSec) && o.sessionTtlSec >= 60 && o.sessionTtlSec <= 7 * 86400
       ? o.sessionTtlSec

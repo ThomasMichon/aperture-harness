@@ -1089,6 +1089,13 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       }),
       /userinfo/u,
     );
+    assert.throws(
+      () => createGatewayHub({
+        verifyAuth: verify,
+        browserAuth: { oidc: { issuer: 'https://idp.example.org', clientId: 'c1', redirectUri: 'https://gw.example.org/auth/callback', requiredGroup: 'admins', sessionSecret: 'too-short' } },
+      }),
+      /at least 32 characters/u,
+    );
 
     const idpKeys = generateKeyPairSync('ed25519');
     const idpJwk = { ...idpKeys.publicKey.export({ format: 'jwk' }), kid: 'idp-k1', use: 'sig', alg: 'EdDSA' };
@@ -1262,7 +1269,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
             issuer: oidcIssuer,
             clientId: 'gw:client+1',
             clientSecret: 'sec:ret+val',
-            sessionSecret: 'fixed-test-session-secret',
+            sessionSecret: 'fixed-test-session-secret-with-32-plus-bytes',
             redirectUri: 'http://127.0.0.1/auth/callback',
             requiredGroup: 'admins',
             allowInsecureHttp: true,
@@ -1353,7 +1360,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
           oidc: {
             issuer: oidcIssuer,
             clientId: 'gw:client+1',
-            sessionSecret: 'fixed-test-session-secret',
+            sessionSecret: 'fixed-test-session-secret-with-32-plus-bytes',
             redirectUri: 'http://127.0.0.1/auth/callback',
             requiredGroup: 'super-admins',
             allowInsecureHttp: true,
