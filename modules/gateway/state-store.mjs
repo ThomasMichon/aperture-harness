@@ -18,7 +18,7 @@ import { createWorkRoutingOps } from './state-work.mjs';
 export const GATEWAY_STATE_SCHEMA_VERSION = SUPPORTED_STATE_SCHEMA_VERSION;
 export const COLLECTIONS = Object.freeze([
   'machines', 'sessions', 'tasks', 'handoffs', 'assets',
-  'hosts', 'venueSources', 'venues', 'attachments', 'knowledgePromotionNominations',
+  'hosts', 'venueSources', 'venues', 'attachments', 'knowledgePromotionNominations', 'distillationJobs',
 ]);
 
 const MACHINE_STATUSES = new Set(['online', 'offline', 'draining', 'unknown']);
@@ -489,6 +489,7 @@ function makeEmptyStore(nowIso, version = GATEWAY_STATE_SCHEMA_VERSION) {
     venues: Object.create(null),
     attachments: Object.create(null),
     knowledgePromotionNominations: Object.create(null),
+    distillationJobs: Object.create(null),
   };
 }
 
@@ -800,7 +801,7 @@ export function createGatewayStateStore({
     }
   }
 
-  function commitMutation(rollback = null) {
+  function commitMutation(rollback = null, { flushNow = false } = {}) {
     try {
       assertWritable();
     } catch (err) {
@@ -811,17 +812,18 @@ export function createGatewayStateStore({
     }
     const prevRevision = doc.revision;
     const prevUpdatedAt = doc.updatedAt;
+    const prevDirty = dirty;
     doc.revision += 1;
     doc.updatedAt = currentIso();
     dirty = true;
-    if (resolvedPath && flushMode === 'sync') {
+    if (resolvedPath && (flushMode === 'sync' || flushNow)) {
       try {
         writePersistedStateFenced();
         dirty = false;
       } catch (err) {
         doc.revision = prevRevision;
         doc.updatedAt = prevUpdatedAt;
-        dirty = false;
+        dirty = prevDirty;
         if (typeof rollback === 'function') {
           try { rollback(); } catch {}
         }
@@ -830,7 +832,47 @@ export function createGatewayStateStore({
     }
   }
 
-  // --- Summary & Lifecycle ---
+  // --- Knowledge Distillation ---
+
+  const distillationJobKey = ({ topicKey, sourceThreadId }) => `${topicKey}/${sourceThreadId}`;
+
+  function queueDistillationJob(job, limit) {
+    assertWritable();
+    const record = assertBoundedJson(job, 'distillation job');
+    const jobs = doc.distillationJobs;
+    const key = distillationJobKey(record);
+    const previous = jobs[key];
+    if (!previous && Object.keys(jobs).length >= limit) {
+      throw new StateStoreError('queue-full', `Knowledge Distillation queue is full (${limit}); deferring new distillation job`);
+    }
+    jobs[key] = record;
+    commitMutation(() => {
+      if (previous) jobs[key] = previous;
+      else delete jobs[key];
+    }, { flushNow: true });
+    return { durable: Boolean(resolvedPath) };
+  }
+
+  function peekDistillationJob() {
+    assertOpen();
+    const key = Object.keys(doc.distillationJobs)[0];
+    return key === undefined ? null : structuredClone(doc.distillationJobs[key]);
+  }
+
+  function completeDistillationJob(job) {
+    assertWritable();
+    const jobs = doc.distillationJobs;
+    const key = distillationJobKey(job);
+    const existing = jobs[key];
+    if (existing?.jobId !== job.jobId) return;
+    delete jobs[key];
+    commitMutation(() => { jobs[key] = existing; }, { flushNow: true });
+  }
+
+  function countDistillationJobs() {
+    assertOpen();
+    return Object.keys(doc.distillationJobs).length;
+  }
 
   function publishPromotionNomination(spec) {
     assertWritable();
@@ -857,6 +899,8 @@ export function createGatewayStateStore({
     const newestFirst = Object.values(doc.knowledgePromotionNominations).reverse();
     return structuredClone(newestFirst.slice(offset, offset + limit));
   }
+
+  // --- Summary & Lifecycle ---
 
   function summary() {
     assertOpen();
@@ -1226,6 +1270,10 @@ export function createGatewayStateStore({
 
     publishPromotionNomination,
     listPromotionNominations,
+    queueDistillationJob,
+    peekDistillationJob,
+    completeDistillationJob,
+    countDistillationJobs,
 
     ...workOps,
     ...assetOps,

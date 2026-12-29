@@ -118,7 +118,7 @@ describe('Phase 9.3 Stateless decision.ask Router, Sharded Moderators & Knowledg
         { threadId: 'thr-auto-stall', title: 'Ship Phase 9', mode: 'Autopilot', conversationStatus: 'triaged', executionStatus: 'running', updatedAt: '2026-12-27T00:00:00.000Z' },
       ],
       archiveThreadFn: async (a) => { archived.push(a); },
-      enqueueDistillationFn: async (d) => { distilled.push(d); return d; },
+      enqueueDistillationFn: async (d) => { distilled.push(d); return { ...d, durable: true }; },
     });
 
     assert.equal(sweep.archivedDiscuss.length, 2);
@@ -137,6 +137,28 @@ describe('Phase 9.3 Stateless decision.ask Router, Sharded Moderators & Knowledg
     assert.equal(sweep.stalledAutopilot.length, 1);
     assert.equal(sweep.stalledAutopilot[0].threadId, 'thr-auto-stall');
     assert.equal(sweep.stalledAutopilot[0].surfaceInOperatorInbox, true);
+  });
+
+  test('valuable Discuss threads stay open if distillation is queued only in memory', async () => {
+    const distiller = createKnowledgeDistiller({ workingWiki: { putPage() {} } });
+    const coordinator = createModeratorCoordinator({
+      router: createStatelessRouter({ askHostFn: async () => ({ valuable: true }) }),
+      commitProposalFn: () => assert.fail('Sweep must not commit an Agenda proposal'),
+      nowMs: () => Date.parse('2026-12-29T12:00:00.000Z'),
+    });
+    const thread = { mode: 'Discuss', conversationStatus: 'open', updatedAt: '2026-12-01T00:00:00.000Z' };
+    const result = await coordinator.runAntiGraveyardSweep({
+      threads: [
+        { ...thread, threadId: 'thr-with-summary', title: 'Storage', summary: '  Capture checkout revision before restart.  ' },
+        { ...thread, threadId: 'thr-no-summary', title: 'Use the title', summary: '  ' },
+      ],
+      enqueueDistillationFn: distiller.enqueueDistillation,
+      archiveThreadFn: () => assert.fail('A volatile job must not allow archival'),
+    });
+    assert.equal(distiller.queueLength(), 2);
+    assert.deepEqual(result.archivedDiscuss, []);
+    assert.deepEqual(result.deferredDiscuss.map(item => item.reason), ['distillation-not-durable', 'distillation-not-durable']);
+    assert.deepEqual(result.distillationJobs.map(job => job.summary), ['Capture checkout revision before restart.', 'Use the title']);
   });
 
   test('[os-boundary] idle-capacity Knowledge Distiller updates local Tier 3 Working Wiki (diffable & revertible), rejects silent auto-memory, sheds under quota pressure, and nominates via Steering Card', async () => {

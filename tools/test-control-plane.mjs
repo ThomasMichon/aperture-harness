@@ -178,6 +178,70 @@ test('[os-boundary] default promotion publisher retains nominations across a Gat
   }
 });
 
+test('[os-boundary] Discuss archival persists the job before acknowledgement and a successor distills it', async () => {
+  const tmp = makeTempDir('ap-sweep-');
+  const statePath = join(tmp, 'gateway-state.json');
+  const store = createGatewayStateStore({ statePath, flushMode: 'manual' });
+  const successor = createGatewayStateStore({ statePath, standby: true });
+  const pages = new Map();
+  const summary = 'Preserve the checkout revision before restarting the writer.';
+  const wiki = { putPage: (path, content) => { pages.set(path, content); return { commitOid: 'a'.repeat(40) }; } };
+  const hub = createGatewayHub({
+    verifyAuth: async () => null,
+    stateStore: store,
+    workingWiki: wiki,
+    askDecisionHostFn: async () => ({ valuable: true }),
+  });
+  const thread = {
+    threadId: 'thr-knowledge', mode: 'Discuss', conversationStatus: 'open',
+    title: 'Writer restart', summary, updatedAt: '2020-01-01T00:00:00.000Z',
+  };
+  const runSweep = (archiveThreadFn) => createControlPlane({
+    stateStore: store,
+    getModeratorCoordinator: () => hub.moderatorCoordinator,
+    getKnowledgeDistiller: () => hub.knowledgeDistiller,
+    archiveSweepThreadFn: archiveThreadFn,
+  }).dispatch({ op: 'moderator.sweep', params: { threads: [thread] } }, { principal: 'operator@example.com', roles: ['admin'] });
+  try {
+    let archived = false;
+    const swept = await runSweep(() => {
+      const snapshot = createGatewayStateStore({ statePath, readOnly: true });
+      try {
+        assert.equal(snapshot.peekDistillationJob().summary, summary);
+        assert.equal(pages.size, 0);
+        archived = true;
+      } finally {
+        snapshot.close();
+      }
+    });
+    assert.equal(swept.ok, true, swept.message);
+    assert.equal(archived, true);
+    assert.deepEqual(swept.result.archivedDiscuss.map(item => item.threadId), [thread.threadId]);
+    assert.equal((await hub.knowledgeDistiller.processIdleBatch({ quotaPressureLevel: 'critical' })).remainingQueue, 1);
+    store.close();
+    successor.promoteToWriter();
+    const newHub = createGatewayHub({ verifyAuth: async () => null, stateStore: successor, workingWiki: wiki });
+    try {
+      const processed = await newHub.knowledgeDistiller.processIdleBatch();
+      assert.equal(processed.remainingQueue, 0);
+      assert.match(pages.get('topics/thr-knowledge.md'), /Preserve the checkout revision/u);
+      const snapshot = createGatewayStateStore({ statePath, readOnly: true });
+      try {
+        assert.equal(snapshot.countDistillationJobs(), 0);
+      } finally {
+        snapshot.close();
+      }
+    } finally {
+      await newHub.close();
+    }
+  } finally {
+    await hub.close();
+    store.close();
+    successor.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('[os-boundary] bundled AHP Host routes decisions through its Vault-authenticated SDK, not a session', async () => {
   const tmp = makeTempDir('ap-ctrl-host-decisions-');
   const stateStore = createGatewayStateStore();

@@ -32,6 +32,8 @@ On builds without a Forum/Agenda transaction backend, `moderator.propose` return
 
 The bundled Host uses its Vault-authenticated Copilot SDK's stateless decision API. It does not create a chat session. If the installed SDK lacks that API, routing returns `decision-unavailable`. Gateway persists promotion nominations by default; operators can list them with `distiller.listNominations`. A nomination does not write to the external Knowledge Repo.
 
+The sweep archives a valuable `Discuss` thread only after Gateway saves its distillation job. A successor Gateway reads saved jobs and processes them when there is spare capacity.
+
 ### 9.4 — Automated Routines, 4-State Evaluators & Prioritized Slow-Chat Inbox UI
 - Implement Gateway-owned **Automated Routines** (typed state machines, stable logical occurrence IDs, idempotency, fresh AHP session per occurrence, graceful Forum-to-Routine graduation) and deterministic **four-state programmatic evaluators** (`pass`, `fail`, `not-yet`, `cannot-verify`) executing strictly on new evidence.
 - Add **Forum Lenses** (`Operator Inbox`, `Automated / Routines`, `Global Agenda`, `Fleet Topology`) to the Web Workbench with a cheap paginated Inbox projection (measured local p95 latency target at stated fleet load, consistent snapshot reload on cursor gap, zero runtime dependency on Grafana/telemetry) and sequential Steering Card triage.

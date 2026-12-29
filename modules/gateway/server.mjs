@@ -177,8 +177,12 @@ export function createGatewayHub({
     }
     if (typeof activeStateStore.assertWritable === 'function') activeStateStore.assertWritable();
   };
+  const distillationJobStore = activeStateStore?.statePath && typeof activeStateStore.queueDistillationJob === 'function'
+    ? activeStateStore
+    : null;
   const makeDistiller = (wiki) => createKnowledgeDistiller({
     workingWiki: wiki,
+    jobStore: distillationJobStore,
     assertWritableFn: assertDistillerWritable,
     emitPromotionCardFn: emitPromotionCardFn ?? (activeStateStore?.publishPromotionNomination
       ? (card) => activeStateStore.publishPromotionNomination(card)
@@ -1531,12 +1535,11 @@ export function createGatewayHub({
       browserAuthHandler.checkSecretRotation();
     }
     if (
-      lazyKnowledgeDistiller
-      && lazyKnowledgeDistiller.queueLength() > 0
-      && activeStateStore
+      activeStateStore
       && !activeStateStore.closed
       && !activeStateStore.standby
       && !activeStateStore.readOnly
+      && (lazyKnowledgeDistiller?.queueLength() ?? distillationJobStore?.countDistillationJobs() ?? 0) > 0
     ) {
       const pressure = typeof getQuotaPressureLevel === 'function' ? String(getQuotaPressureLevel() || 'normal') : 'normal';
       let canWrite = true;
@@ -1544,7 +1547,7 @@ export function createGatewayHub({
         try { activeStateStore.assertWritable(); } catch { canWrite = false; }
       }
       if (canWrite) {
-        lazyKnowledgeDistiller.processIdleBatch({ quotaPressureLevel: pressure, maxJobs: 2 }).catch(() => {});
+        getEffectiveKnowledgeDistiller()?.processIdleBatch({ quotaPressureLevel: pressure, maxJobs: 2 }).catch(() => {});
       }
     }
   }, Math.min(30_000, Math.max(5_000, Math.floor(heartbeatTimeoutMs / 3))));

@@ -343,10 +343,14 @@ export function createModeratorCoordinator({
             const job = await enqueueDistillationFn({
               sourceThreadId: thr.threadId,
               topicKey: knowledgeCheck.topicKey || thr.threadId,
-              summary: knowledgeCheck.summary || thr.title,
+              summary: knowledgeCheck.summary || (typeof thr.summary === 'string' && thr.summary.trim()) || thr.title,
               suggestExternalPromotion: Boolean(knowledgeCheck.suggestExternalPromotion),
             });
             distillationJobs.push(job);
+            if (job?.durable !== true) {
+              deferredDiscuss.push({ threadId: thr.threadId, reason: 'distillation-not-durable' });
+              continue;
+            }
           } catch (distErr) {
             deferredDiscuss.push({ threadId: thr.threadId, reason: `distiller-error:${distErr?.message || String(distErr)}` });
             continue;
@@ -435,6 +439,7 @@ export function createModeratorCoordinator({
  */
 export function createKnowledgeDistiller({
   workingWiki,
+  jobStore = null,
   emitPromotionCardFn = null,
   assertWritableFn = null,
   maturityMinSightings = 3,
@@ -445,6 +450,8 @@ export function createKnowledgeDistiller({
   }
   const boundedQueueCap = Math.max(1, Number(maxQueueSize || 256));
   const pendingJobs = [];
+  let activeJob = null;
+  const queueLength = () => jobStore ? jobStore.countDistillationJobs() : pendingJobs.length;
   const topicSightings = new Map(); // topicKey -> Set<sourceThreadId>
   const promotedNominations = new Map(); // topicKey -> { commitRev, proposalRevision }
   const pendingNominations = new Map(); // topicKey -> { topicKey, commitRev, proposalRevision, card }
@@ -494,6 +501,11 @@ export function createKnowledgeDistiller({
       status: 'queued',
     };
 
+    if (jobStore) {
+      const { durable } = jobStore.queueDistillationJob(job, boundedQueueCap);
+      return { ...job, durable };
+    }
+
     // Coalesce duplicate queued jobs for the same (topicKey, sourceThreadId) and reject new jobs when full
     // so previously accepted knowledge jobs are NEVER silently evicted after a Discuss thread is archived!
     const existingIdx = pendingJobs.findIndex(j => j.topicKey === cleanTopic && j.sourceThreadId === safeThread);
@@ -511,12 +523,16 @@ export function createKnowledgeDistiller({
   async function processIdleBatchInternal({ quotaPressureLevel = 'normal', maxJobs = 5 } = {}) {
     // Shed low-priority Knowledge Distillation automatically under quota pressure!
     if (quotaPressureLevel === 'elevated' || quotaPressureLevel === 'critical') {
-      return { processed: [], shed: true, reason: `quota-pressure:${quotaPressureLevel}`, remainingQueue: pendingJobs.length };
+      return { processed: [], shed: true, reason: `quota-pressure:${quotaPressureLevel}`, remainingQueue: queueLength() };
     }
     const processed = [];
     const nominations = [];
-    while (pendingJobs.length > 0 && processed.length < maxJobs) {
-      const job = pendingJobs[0]; // Peek until BOTH wiki write and nomination complete so failures remain retryable!
+    while (processed.length < maxJobs) {
+      const next = jobStore ? jobStore.peekDistillationJob() : pendingJobs[0];
+      if (!next) break;
+      // Keep progress in memory for retries. After a restart, replay from the durable queue and compare Wiki content.
+      const job = activeJob?.jobId === next.jobId ? activeJob : next;
+      activeJob = job;
       const relPath = `topics/${job.topicKey}.md`;
       let wikiRes = null;
 
@@ -639,11 +655,16 @@ export function createKnowledgeDistiller({
       }
 
       // Remove the exact processed job by identity so concurrent queue coalescing/replacement is never discarded!
-      const doneIdx = pendingJobs.indexOf(job);
-      if (doneIdx !== -1) pendingJobs.splice(doneIdx, 1);
+      if (jobStore) {
+        jobStore.completeDistillationJob(job);
+      } else {
+        const doneIdx = pendingJobs.indexOf(job);
+        if (doneIdx !== -1) pendingJobs.splice(doneIdx, 1);
+      }
+      activeJob = null;
       processed.push({ jobId: job.jobId, topicKey: job.topicKey, relPath, wikiRes, contentChanged: job.contentChanged, nominated: Boolean(nominationCard) });
     }
-    return { processed, nominations, shed: false, remainingQueue: pendingJobs.length };
+    return { processed, nominations, shed: false, remainingQueue: queueLength() };
   }
 
   // Serialize overlapping processIdleBatch() calls so concurrent runs never read/overwrite the same wiki topic!
@@ -670,6 +691,6 @@ export function createKnowledgeDistiller({
     processIdleBatch,
     flushPendingNominations,
     listPendingNominations: () => [...pendingNominations.values()],
-    queueLength: () => pendingJobs.length,
+    queueLength,
   };
 }
