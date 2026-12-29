@@ -15,6 +15,7 @@ import {
 } from './state-service.mjs';
 import { createGatewayStateStore } from './state-store.mjs';
 import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
+import { createBrowserAuthHandler } from './browser-auth.mjs';
 import { createWs101SubprotocolInjector, renderObservatoryHtml } from './web-ui.mjs';
 
 // Aperture Gateway Tunnel Hub (container-ready, zero external dependencies).
@@ -27,6 +28,7 @@ const VALID_HEALTHZ_MODES = new Set(['full', 'minimal']);
 
 export function createGatewayHub({
   verifyAuth,
+  browserAuth = null,
   tls = null,
   heartbeatTimeoutMs = 90_000,
   path = '/gw',
@@ -49,12 +51,16 @@ export function createGatewayHub({
   if (!VALID_HEALTHZ_MODES.has(healthzMode)) {
     throw new Error(`Invalid healthzMode "${healthzMode}": expected "full" or "minimal"`);
   }
+  const browserAuthHandler = createBrowserAuthHandler(browserAuth);
 
   const ownsStateStore = !stateStore && Boolean(statePath);
   const activeStateStore = stateStore || (statePath
     ? createGatewayStateStore({ statePath, backupDir: stateBackupDir })
     : null);
   const shouldCloseStore = closeStateStore ?? ownsStateStore;
+  if (browserAuthHandler && !activeStateStore) {
+    throw new Error('browserAuth requires a Gateway stateStore (statePath or stateStore) to serve /ui and /api/v1/*');
+  }
 
   const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
   const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
@@ -118,8 +124,45 @@ export function createGatewayHub({
   const connections = new Map(); // connId -> conn
   const registrations = new Map(); // regId -> { registrationId, connId, service, role, machineId, generation, capabilities, metadata, registeredAt }
   const pendingPresenceResync = new Set();
-  const activeSseClients = new Set(); // { res, unsub }
-  const activeAhpProxies = new Set(); // { close() }
+  const activeSseClients = new Set(); // { res, unsub, sessionId, close() }
+  const activeAhpProxies = new Set(); // { sessionId, close() }
+
+  function scheduleExpiryClose(expiresAtMs, onExpire) {
+    if (!Number.isFinite(expiresAtMs)) return () => {};
+    let timer = null;
+    let cancelled = false;
+    const arm = () => {
+      if (cancelled) return;
+      const remaining = expiresAtMs - Date.now();
+      if (remaining <= 0) {
+        onExpire();
+        return;
+      }
+      const delay = Math.min(remaining, 2_147_483_647);
+      timer = setTimeout(() => {
+        timer = null;
+        if (Date.now() >= expiresAtMs) onExpire();
+        else arm();
+      }, delay);
+      timer.unref();
+    };
+    arm();
+    return () => {
+      cancelled = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+    };
+  }
+
+  if (browserAuthHandler) {
+    browserAuthHandler.onSessionRevoked(sid => {
+      for (const proxy of [...activeAhpProxies]) {
+        if (sid === '*' ? Boolean(proxy.sessionId) : proxy.sessionId === sid) proxy.close();
+      }
+      for (const sse of [...activeSseClients]) {
+        if (sid === '*' ? Boolean(sse.sessionId) : sse.sessionId === sid) sse.close();
+      }
+    });
+  }
 
   // Opens a Hub-initiated multiplexed stream to a live registered provider (used for
   // active connection probing, Host acknowledgement, and direct Hub AHP WebSocket proxying).
@@ -912,11 +955,17 @@ export function createGatewayHub({
   }
 
   const observatoryHtml = renderObservatoryHtml();
+  const observatoryHtmlSso = renderObservatoryHtml({ authMode: 'sso' });
 
-  async function authenticateHttpActor(req) {
+  async function authenticateHttpActor(req, { requireCsrf = false, requireSameOrigin = false } = {}) {
     const authHeader = String(req.headers.authorization || '');
     const m = authHeader.match(/^Bearer\s+(.+)$/iu);
-    if (!m) return { ok: false, status: 401, message: 'Missing Authorization: Bearer token' };
+    if (!m) {
+      if (browserAuthHandler) {
+        return browserAuthHandler.authenticateRequest(req, { requireCsrf, requireSameOrigin });
+      }
+      return { ok: false, status: 401, message: 'Missing Authorization: Bearer token' };
+    }
     const token = m[1].trim();
     // Try both JWT (`scheme: 'jwt'` for JWT/Authelia verifiers) and static bearer (`scheme: 'bearer'`)
     // so HTTP/SSE/WS endpoints support every verifier configuration identically to Gateway streams!
@@ -993,21 +1042,65 @@ export function createGatewayHub({
         const handled = await handleArtifactsHttp(req, res);
         if (handled) return;
       }
+      if (browserAuthHandler?.hasOidc && reqPath === '/auth/login' && req.method === 'GET') {
+        try {
+          await browserAuthHandler.handleOidcLogin(req, res);
+        } catch {
+          if (!res.headersSent) {
+            res.writeHead(502, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ ok: false, code: 'oidc-provider-error', message: 'OIDC login failed' }));
+          }
+        }
+        return;
+      }
+      if (browserAuthHandler?.hasOidc && reqPath === '/auth/callback' && req.method === 'GET') {
+        try {
+          await browserAuthHandler.handleOidcCallback(req, res);
+        } catch {
+          if (!res.headersSent) {
+            res.writeHead(502, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ ok: false, code: 'oidc-provider-error', message: 'OIDC callback failed' }));
+          }
+        }
+        return;
+      }
+      if (browserAuthHandler?.hasOidc && reqPath === '/auth/logout' && req.method === 'POST') {
+        await browserAuthHandler.handleOidcLogout(req, res);
+        return;
+      }
       if (controlPlane && req.method === 'GET' && (reqPath === '/ui' || reqPath === '/ui/')) {
+        if (browserAuthHandler) {
+          // Always require browser SSO credentials on `/ui` when browserAuth is enabled (never admit Bearer alone to SSO UI).
+          const authRes = await browserAuthHandler.authenticateRequest(req, { requireCsrf: false, requireSameOrigin: false });
+          if (!authRes.ok) {
+            if (authRes.status === 401 && browserAuthHandler.hasOidc) {
+              // Append `#` to clear any browser URL fragment before redirecting through `/auth/login` to the IdP.
+              res.writeHead(302, {
+                Location: `/auth/login?next=${encodeURIComponent(reqPath)}#`,
+                'Cache-Control': 'no-store',
+              });
+              res.end();
+              return;
+            }
+            res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ ok: false, code: authRes.status === 400 ? 'https-required' : 'unauthorized', message: authRes.message }));
+            return;
+          }
+        }
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
           'X-Frame-Options': 'DENY',
           'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws: wss:;",
         });
-        res.end(observatoryHtml);
+        res.end(browserAuthHandler ? observatoryHtmlSso : observatoryHtml);
         return;
       }
       if (controlPlane && reqPath === '/api/v1/observatory' && req.method === 'GET') {
         const authRes = await authenticateHttpActor(req);
         if (!authRes.ok) {
-          res.writeHead(authRes.status, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: authRes.message }));
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: authRes.status === 403 ? 'forbidden' : 'unauthorized', message: authRes.message }));
           return;
         }
         const reply = await controlPlane.dispatch({ op: 'observatory.snapshot', params: {} }, authRes.actor);
@@ -1016,10 +1109,10 @@ export function createGatewayHub({
         return;
       }
       if (controlPlane && reqPath === '/api/v1/rpc' && req.method === 'POST') {
-        const authRes = await authenticateHttpActor(req);
+        const authRes = await authenticateHttpActor(req, { requireCsrf: true, requireSameOrigin: true });
         if (!authRes.ok) {
-          res.writeHead(authRes.status, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: authRes.message }));
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: authRes.status === 403 ? 'forbidden' : 'unauthorized', message: authRes.message }));
           return;
         }
         let body;
@@ -1057,12 +1150,24 @@ export function createGatewayHub({
         const unsub = controlPlane.subscribeEvents(ev => {
           if (!res.writableEnded) res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
         });
-        const sseEntry = { res, unsub };
-        activeSseClients.add(sseEntry);
+        let cancelSseExpiry = () => {};
+        const sseEntry = {
+          res,
+          unsub,
+          sessionId: authRes.sessionId || null,
+          close() {
+            cleanupSse();
+            if (!res.writableEnded) { try { res.end(); } catch {} }
+          },
+        };
         const cleanupSse = () => {
+          if (!activeSseClients.has(sseEntry)) return;
           activeSseClients.delete(sseEntry);
+          cancelSseExpiry();
           unsub();
         };
+        activeSseClients.add(sseEntry);
+        cancelSseExpiry = scheduleExpiryClose(authRes.expiresAtMs, () => sseEntry.close());
         req.on('close', cleanupSse);
         res.on('close', cleanupSse);
         return;
@@ -1093,10 +1198,13 @@ export function createGatewayHub({
     if (ahpMatch && upgrade === 'websocket' && typeof wsKey === 'string') {
       let cleaned = false;
       let streamCleanup = null;
+      let cancelExpiry = () => {};
       const entry = {
+        sessionId: null,
         close() {
           if (cleaned) return;
           cleaned = true;
+          cancelExpiry();
           activeAhpProxies.delete(entry);
           if (streamCleanup) { try { streamCleanup(); } catch {} }
           if (!socket.destroyed) { try { socket.destroy(); } catch {} }
@@ -1110,15 +1218,17 @@ export function createGatewayHub({
         const wsProto = String(req.headers['sec-websocket-protocol'] || '');
         const bearerProto = wsProto.split(',').map(s => s.trim()).find(s => s.startsWith('aperture-bearer.'));
         const synthReq = bearerProto && !req.headers.authorization
-          ? { headers: { authorization: `Bearer ${bearerProto.slice('aperture-bearer.'.length)}` } }
+          ? { headers: { ...req.headers, authorization: `Bearer ${bearerProto.slice('aperture-bearer.'.length)}` }, socket: req.socket }
           : req;
-        const authRes = await authenticateHttpActor(synthReq);
+        const authRes = await authenticateHttpActor(synthReq, { requireCsrf: false, requireSameOrigin: true });
         if (cleaned || socket.destroyed) return;
         if (!authRes.ok) {
-          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          socket.write(authRes.status === 403 ? 'HTTP/1.1 403 Forbidden\r\n\r\n' : 'HTTP/1.1 401 Unauthorized\r\n\r\n');
           entry.close();
           return;
         }
+        entry.sessionId = authRes.sessionId || null;
+        cancelExpiry = scheduleExpiryClose(authRes.expiresAtMs, () => entry.close());
         let hostId;
         try {
           hostId = decodeURIComponent(ahpMatch[1]);
@@ -1257,6 +1367,9 @@ export function createGatewayHub({
         syncMachinePresence(machineId);
       }
     }
+    if (browserAuthHandler && (activeAhpProxies.size > 0 || activeSseClients.size > 0)) {
+      browserAuthHandler.checkSecretRotation();
+    }
   }, Math.min(30_000, Math.max(5_000, Math.floor(heartbeatTimeoutMs / 3))));
   sweepTimer.unref();
 
@@ -1291,10 +1404,11 @@ export function createGatewayHub({
     },
     close() {
       clearInterval(sweepTimer);
+      if (browserAuthHandler) {
+        try { browserAuthHandler.close(); } catch {}
+      }
       for (const sse of [...activeSseClients]) {
-        activeSseClients.delete(sse);
-        try { sse.unsub(); } catch {}
-        try { if (!sse.res.writableEnded) sse.res.end(); } catch {}
+        try { sse.close(); } catch {}
       }
       for (const proxy of [...activeAhpProxies]) {
         try { proxy.close(); } catch {}
