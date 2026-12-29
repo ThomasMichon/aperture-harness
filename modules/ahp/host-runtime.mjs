@@ -1376,17 +1376,28 @@ export async function startProductionAhpHost({
       if (req.op === 'session.state.import') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: 'session.state.import requires sessionId' };
+        if (!Array.isArray(req.files) || req.files.length === 0) {
+          return { ok: false, code: 'invalid-input', message: 'session.state.import requires non-empty files array' };
+        }
+        const normalizedForHash = req.files
+          .filter(f => f && typeof f.relPath === 'string' && typeof f.contentBase64 === 'string')
+          .map(f => ({ relPath: f.relPath.replaceAll('\\', '/').trim(), contentBase64: f.contentBase64 }))
+          .filter(f => f.relPath && !f.relPath.endsWith('.lock') && !f.relPath.endsWith('.hold'));
+        const actualSha = computeStateBundleSha256(normalizedForHash);
         const reqSha = typeof req.bundleSha256 === 'string' && req.bundleSha256.trim() ? req.bundleSha256.trim() : null;
+        if (reqSha && reqSha !== actualSha) {
+          return { ok: false, code: 'digest-mismatch', message: `Bundle digest mismatch for session "${sid}"` };
+        }
         return await withSessionOpLock(sid, async () => {
           if (sessionCache.has(sid)) {
-            if (reqSha && importedBundles.get(sid) === reqSha) {
-              log({ event: 'host-session-state-import-deduplicated', hostId, sessionId: sid, bundleSha256: reqSha });
-              return { ok: true, sessionId: sid, bundleSha256: reqSha, deduplicated: true, alreadyActive: true, written: 0, totalBytes: 0 };
+            if (importedBundles.get(sid) === actualSha) {
+              log({ event: 'host-session-state-import-deduplicated', hostId, sessionId: sid, bundleSha256: actualSha });
+              return { ok: true, sessionId: sid, bundleSha256: actualSha, deduplicated: true, alreadyActive: true, written: 0, totalBytes: 0 };
             }
             return { ok: false, code: 'session-active', message: `Session "${sid}" is already active on "${hostId}"` };
           }
           const imported = importSessionStateFiles(absBaseDir, sid, req.files);
-          importedBundles.set(sid, reqSha || imported.bundleSha256);
+          importedBundles.set(sid, imported.bundleSha256);
           log({ event: 'host-session-state-imported', hostId, sessionId: sid, written: imported.written, totalBytes: imported.totalBytes });
           return { ok: true, ...imported };
         });

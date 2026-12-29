@@ -1435,6 +1435,7 @@ export function createControlPlane({
             const hostId = typeof latestBeforeHost.metadata?.hostId === 'string' ? latestBeforeHost.metadata.hostId.trim() : null;
             const hostIdsToSuspend = [...new Set([hostId, pendingMigHostId].filter(Boolean))];
             let hostSuspended = false;
+            let sourceHostSuspended = false;
             let pendingMigSuspended = !pendingMigHostId;
             for (const targetId of hostIdsToSuspend) {
               const hostRec = store.getHost(targetId);
@@ -1461,6 +1462,7 @@ export function createControlPlane({
                   );
                 }
                 hostSuspended = true;
+                if (targetId === hostId) sourceHostSuspended = true;
                 if (targetId === pendingMigHostId) pendingMigSuspended = true;
               } else if (targetId === pendingMigHostId && latestBeforeHost.metadata?.migrationStateTransferred === true) {
                 throw new StateStoreError(
@@ -1477,6 +1479,9 @@ export function createControlPlane({
             const transferCompleted = latestBeforeWrite.metadata?.migrationStateTransferred === true;
             const canReconcilePending = Boolean(pendingMigHostId && pendingMigSuspended && transferCompleted);
             const promotedTargetRec = canReconcilePending ? store.getHost(pendingMigHostId) : null;
+            const effectiveHostSuspended = promotedTargetRec
+              ? pendingMigSuspended
+              : (sourceHostSuspended || latestBeforeWrite.metadata?.hostSuspended === true);
             const suspendedMeta = {
               ...(latestBeforeWrite.metadata || {}),
               ...(promotedTargetRec ? {
@@ -1488,7 +1493,7 @@ export function createControlPlane({
               } : {}),
               pendingMigrationTargetHostId: (!pendingMigHostId || canReconcilePending) ? null : pendingMigHostId,
               ...(canReconcilePending ? { migrationStateTransferred: false } : {}),
-              hostSuspended,
+              hostSuspended: effectiveHostSuspended,
               suspendedAt: new Date().toISOString(),
               suspendReason: typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : 'operator-stop',
               suspendedVenues: savedVenues,
