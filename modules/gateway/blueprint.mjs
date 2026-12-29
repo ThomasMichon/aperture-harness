@@ -306,11 +306,11 @@ export function normalizeRepoKey(input, { defaultForgeKind = 'github', defaultHo
       // Handle `https://dev.azure.com/<org>/<project>/_git/<repo>` and `https://<org>.visualstudio.com/<project>/_git/<repo>`
       const gitIdx = segs.indexOf('_git');
       if (host === 'dev.azure.com' && gitIdx >= 2 && segs[gitIdx + 1]) {
-        return normalizeRepoKey({ forgeKind: 'ado', host: 'dev.azure.com', port, org: segs[0], project: segs[1], repo: segs[gitIdx + 1] });
+        return normalizeRepoKey({ forgeKind: 'ado', host: 'dev.azure.com', port, org: segs[0], project: segs[gitIdx - 1], repo: segs[gitIdx + 1] });
       }
       if (host.endsWith('.visualstudio.com') && gitIdx >= 1 && segs[gitIdx + 1]) {
         const org = host.slice(0, -'.visualstudio.com'.length);
-        return normalizeRepoKey({ forgeKind: 'ado', host: 'dev.azure.com', port, org, project: segs[0], repo: segs[gitIdx + 1] });
+        return normalizeRepoKey({ forgeKind: 'ado', host: 'dev.azure.com', port, org, project: segs[gitIdx - 1], repo: segs[gitIdx + 1] });
       }
       throw new Error(`Unsupported Azure DevOps repository URL shape: "${safeUrlDesc}"`);
     }

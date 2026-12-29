@@ -376,6 +376,8 @@ export function createWorktreeAllocator({
     const scopedIdemKey = rawIdemKey ? `${ownerScope}\0${rawIdemKey}` : null;
     const fingerprint = JSON.stringify({
       sourceId: declared.sourceId,
+      repoKey: declared.repoKey || null,
+      repoPath,
       branch: req.branch || null,
       baseRef: req.baseRef || declared.baseRef || 'HEAD',
       prefix: req.prefix || null,
