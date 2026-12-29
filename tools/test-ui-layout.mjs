@@ -239,6 +239,8 @@ async function installInboxFixture(page) {
   let loseFirstAdvance = true;
   let prioritizeThreads = false;
   let triageSnapshotDrifts = 0;
+  let transientMixedFailure = false;
+  let transientCardFailure = false;
   const oldRequest = Promise.withResolvers();
   const oldResponse = Promise.withResolvers();
   const oldDelivered = Promise.withResolvers();
@@ -260,7 +262,10 @@ async function installInboxFixture(page) {
       } else if (params.lens === 'automated-routines') {
         result = { items: [item('current-lens', 'Current routine')], snapshotRev: 3, nextCursor: null };
       } else if (params.onlySteeringCards) {
-        if (triageSnapshotDrifts) {
+        if (transientCardFailure) {
+          transientCardFailure = false;
+          error = 'Card query unavailable';
+        } else if (triageSnapshotDrifts) {
           triageSnapshotDrifts--;
           snapshotRev++;
         }
@@ -270,6 +275,10 @@ async function installInboxFixture(page) {
         await finishPage.promise;
         result = { items: [item('next-page', 'Next Inbox page')], snapshotRev, nextCursor: null };
       } else {
+        if (transientMixedFailure) {
+          transientMixedFailure = false;
+          error = 'Snapshot query unavailable';
+        }
         const items = triageSnapshotDrifts
           ? [{ itemId: 'stale-card', cardId: 'stale-card',
             kind: 'steering-card', title: 'Stale card must not render', statusChip: 'Needs answer', priority: 90 }]
@@ -295,6 +304,10 @@ async function installInboxFixture(page) {
         prioritizeThreads = true;
         snapshotRev++; // A different Inbox change hides the next card beyond the mixed first page.
         triageSnapshotDrifts = cards.length ? 2 : 1;
+        if (cards.length) {
+          transientMixedFailure = true;
+          transientCardFailure = true;
+        }
       }
     }
     await route.fulfill({ json: error ? { ok: false, message: error } : { ok: true, result } });
@@ -479,6 +492,10 @@ async function main() {
             await page.getByText('Response saved.').waitFor();
             assert.equal(await page.locator('#view-inbox textarea').count(), 1);
             await page.getByRole('button', { name: 'Continue Triage' }).click();
+            await page.getByText('Inbox unavailable: Snapshot query unavailable').waitFor();
+            await page.click('#btn-inbox-reload');
+            await page.getByText('Could not load the next Steering Card: Card query unavailable').waitFor();
+            await page.click('#btn-inbox-reload');
             await page.getByText('The Inbox changed during triage. Reload Snapshot to continue.').waitFor();
             assert.equal(await page.getByText('Stale card must not render').count(), 0);
             assert.equal(await page.getByText('Confirm timing').count(), 0);

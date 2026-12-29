@@ -2,6 +2,54 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { assertDirectSessionResumable, createHostSessionCloseGate, sendAhpChatTurn } from '../modules/ahp/host-runtime.mjs';
 
+test('evicted Host tombstones still block publication using the durable Gateway state', async () => {
+  const state = new Map();
+  const gate = createHostSessionCloseGate(new Map(), null, { maxClosedIds: 2, lookupSession: async id => state.get(id) });
+  for (const id of ['first', 'second', 'third']) {
+    await gate.close(id);
+    state.set(id, { status: 'closed' });
+  }
+  assert.throws(() => gate.assertCanPublish('third'), { code: 'session-closed' });
+  assert.doesNotThrow(() => gate.assertCanPublish('first'));
+  await assert.rejects(gate.publish('first', () => assert.fail('Do not recreate a closed session')), { code: 'session-closed' });
+  assert.equal(await gate.publish('fresh', () => 'created'), 'created');
+});
+
+test('waited AHP send replays completed snapshot results and waits for a running replay without dispatch', async () => {
+  const turnId = 'host-send-replay-key';
+  for (const state of ['complete', 'running']) {
+    const reply = await sendAhpChatTurn({
+      hostUrl: 'ws://127.0.0.1:9999', sessionId: 'worker', text: 'Verify checks', wait: true, idempotencyKey: 'replay-key',
+      WebSocketTransport: { async connect() { return {}; } },
+      AhpClient: class {
+        connect() {}
+        async initialize() {}
+        async subscribe(uri) {
+          if (uri.startsWith('ahp-session:')) return {};
+          return {
+            result: { snapshot: { state: { turns: [{ id: turnId, state, responseParts: [
+              { kind: 'markdown', id: 'reply', content: 'Checks passed' },
+              { kind: 'toolCall', toolCallId: 'tool-one', toolName: 'read', status: 'completed', pastTenseMessage: 'Read report' },
+            ] }] } } },
+            subscription: {
+              async *[Symbol.asyncIterator]() {
+                if (state === 'running') {
+                  yield { params: { action: { type: 'chat/delta', turnId, partId: 'reply', content: ' after retry' } } };
+                  yield { params: { action: { type: 'chat/turnComplete', turnId } } };
+                }
+              },
+            },
+          };
+        }
+        dispatch() { assert.fail('Do not dispatch a replayed turn'); }
+      },
+    });
+    assert.equal(reply.status, 'completed');
+    assert.equal(reply.reply, state === 'running' ? 'Checks passed after retry' : 'Checks passed');
+    assert.deepEqual(reply.toolCalls, [{ toolCallId: 'tool-one', toolName: 'read', status: 'completed', message: 'Read report' }]);
+  }
+});
+
 test('a restarted Host refuses direct reconnect after acknowledged close while custody remains unsettled', () => {
   const persisted = { status: 'draining', metadata: { hostCloseAcknowledged: true } };
   assert.throws(() => assertDirectSessionResumable(persisted, 'worker', 'host-one'), /stopped pending custody settlement/u);

@@ -758,7 +758,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       const request = ++inboxRequest;
       const isCurrent = () => request === inboxRequest && lens === activeLens && activeTab === 'inbox';
       if (reset) {
-        reloadSteeringSnapshot = false;
+        reloadSteeringSnapshot = restoreSteeringFocus;
         inboxCursor = null;
         listEl.replaceChildren();
         renderedInboxItems.clear();
@@ -801,6 +801,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           }
           nextCard = steering?.items[0] || null;
           focusCardId = steering ? nextCard?.itemId ?? null : undefined;
+          if (steering) reloadSteeringSnapshot = false;
         }
         revEl.textContent = 'rev ' + res.snapshotRev;
         if (reset && !res.items.length && !nextCard) listEl.append(el('div', 'No items in this lens.', 'ep-sub'));

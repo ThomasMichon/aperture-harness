@@ -28,6 +28,59 @@ function start(store, routine, scheduleSlotKey) {
 }
 
 describe('Routine and Inbox regression cases', () => {
+  test('registration replays treat machine permissions as a set', async () => {
+    const stateStore = createGatewayStateStore();
+    const routinesStore = openRoutinesAndInboxStore(':memory:');
+    try {
+      const control = createControlPlane({ stateStore, getRoutinesStore: () => routinesStore, listLiveProviders: () => [] });
+      const request = { op: 'routines.register', params: { idempotencyKey: 'same-scope', title: 'Scoped check' } };
+      const actor = { principal: 'operator@example.invalid', roles: ['admin'] };
+      const registered = await control.dispatch(request, { ...actor, allowedMachines: ['machine-b', 'machine-a', 'machine-a'] });
+      assert.deepEqual(registered.result.machineScope, ['machine-a', 'machine-b']);
+      assert.equal((await control.dispatch(request, { ...actor, allowedMachines: ['machine-a', 'machine-b'] })).result.routineId, registered.result.routineId);
+      assert.equal((await control.dispatch(request, { ...actor, allowedMachines: ['machine-b'] })).code, 'conflict');
+      const legacy = routinesStore.registerRoutine({
+        idempotencyKey: 'legacy-scope', title: 'Scoped check', owner: actor.principal, machineScope: ['machine-b', 'machine-a', 'machine-a'],
+      });
+      const legacyReplay = await control.dispatch({ ...request, params: { ...request.params, idempotencyKey: 'legacy-scope' } },
+        { ...actor, allowedMachines: ['machine-a', 'machine-b'] });
+      assert.equal(legacyReplay.result.routineId, legacy.routineId);
+    } finally {
+      routinesStore.close();
+      stateStore.close();
+    }
+  });
+
+  test('capacity-blocked failed starts cannot starve reserved or unrelated retries', async () => {
+    let now = Date.UTC(2026, 0, 1);
+    const store = openRoutinesAndInboxStore(':memory:', { nowMs: () => now });
+    try {
+      const spawnFailed = () => { throw Object.assign(new Error('Host unavailable'), { beforeSessionCreate: true }); };
+      const blocked = store.registerRoutine({ routineId: 'blocked', title: 'At capacity' });
+      const other = store.registerRoutine({ routineId: 'other', title: 'Available capacity' });
+      for (let i = 0; i < 4; i++) {
+        await assert.rejects(store.startOccurrence({ routineId: blocked.routineId, scheduleSlotKey: `failed-${i}`, spawnFreshSessionFn: spawnFailed }));
+      }
+      now++;
+      await assert.rejects(store.startOccurrence({
+        routineId: blocked.routineId, scheduleSlotKey: 'reserved', spawnFreshSessionFn: () => { throw new Error('Lost Host reply'); },
+      }));
+      await assert.rejects(store.startOccurrence({ routineId: other.routineId, scheduleSlotKey: 'retry', spawnFreshSessionFn: spawnFailed }));
+      now += 5_000;
+      const attempted = [];
+      const retry = await store.retryPendingWork({
+        spawnFreshSessionFn: ({ scheduleSlotKey, occurrenceId }) => {
+          attempted.push(scheduleSlotKey);
+          return { sessionId: `worker-${occurrenceId}` };
+        },
+      });
+      assert.deepEqual(attempted.sort(), ['reserved', 'retry']);
+      assert.equal(retry.started.length, 2);
+    } finally {
+      store.close();
+    }
+  });
+
   test('partial Inbox upserts retain the stored projection and extension document', async () => {
     const stateStore = createGatewayStateStore();
     const routinesStore = openRoutinesAndInboxStore(':memory:');

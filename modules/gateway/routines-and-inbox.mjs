@@ -582,10 +582,15 @@ export function openRoutinesAndInboxStore(dbPath, {
       if (key) {
         const prior = db.prepare('SELECT routine_id, request_digest FROM routine_registrations WHERE idempotency_key = ?').get(key);
         if (prior) {
-          if (prior.request_digest !== requestDigest) {
+          const routine = getRoutine(prior.routine_id);
+          const storedScope = routine?.machineScope;
+          const sameLegacyScope = Array.isArray(storedScope) && Array.isArray(machineScope)
+            && canonicalJson([...new Set(storedScope)].sort()) === canonicalJson([...new Set(machineScope)].sort());
+          const legacyMatch = sameLegacyScope && prior.request_digest === digest({ ...registration, machineScope: storedScope });
+          if (prior.request_digest !== requestDigest && !legacyMatch) {
             throw makeError('conflict', 'Routine registration idempotency key was already used with different inputs');
           }
-          return { doc: getRoutine(prior.routine_id), replay: true };
+          return { doc: routine, replay: true };
         }
       }
       const doc = writeRoutine(registration);
@@ -1030,6 +1035,10 @@ export function openRoutinesAndInboxStore(dbPath, {
       WHERE o.state IN ('starting', 'start-failed') AND r.state <> 'paused'
         AND coalesce(json_extract(o.doc_json, '$.startQueued'), 0) = ?
         AND coalesce(json_extract(o.doc_json, '$.startRetryAt'), 0) <= ?
+        AND (o.state = 'starting' OR (
+          SELECT count(*) FROM routine_occurrences AS active
+          WHERE active.routine_id = o.routine_id AND (${ACTIVE_OCCURRENCE})
+        ) < coalesce(json_extract(r.doc_json, '$.maxConcurrentOccurrences'), 1))
       ORDER BY coalesce(json_extract(o.doc_json, '$.startRetryAt'), 0), o.created_at LIMIT ?`)
       .all(Number(queued), nowMs(), ROUTINE_WORK_BATCH);
     await finishJobs(rows.map(async row => {
