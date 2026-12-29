@@ -92,3 +92,23 @@ test('Late close cannot disconnect a session recovered after retirement', async 
   assert.equal(cache.get('worker'), handle);
   assert.equal(disconnected, 1);
 });
+
+test('N-1 lifecycle requests work only until Gateway establishes a generation', async t => {
+  let record = { status: 'active' };
+  let disconnects = 0;
+  const handle = { sessionUri: 'worker', session: { disconnect: async () => { disconnects += 1; } } };
+  const cache = new Map([['worker', handle]]);
+  const lifecycle = createHostSessionLifecycle({ sessionCache: cache, getSessionRecord: () => record, resumeSession: async () => handle });
+  t.after(() => lifecycle.dispose());
+  assert.equal((await lifecycle.suspend('worker')).suspended, true);
+  record = { status: 'suspended' };
+  assert.equal((await lifecycle.resume('worker')).resumed, true);
+  assert.equal((await lifecycle.close('worker', { preserveState: true })).closed, true);
+  record = { status: 'suspended', lifecycleGeneration: 1 };
+  assert.equal((await lifecycle.resume('worker', { generation: 1, recoverPendingClose: true })).resumed, true);
+  assert.equal((await lifecycle.suspend('worker')).code, 'stale-lifecycle-generation');
+  assert.equal((await lifecycle.resume('worker')).code, 'stale-lifecycle-generation');
+  assert.equal((await lifecycle.close('worker', { preserveState: true })).code, 'stale-lifecycle-generation');
+  assert.equal(cache.get('worker'), handle);
+  assert.equal(disconnects, 2);
+});

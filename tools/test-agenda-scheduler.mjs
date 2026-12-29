@@ -522,6 +522,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     admit(sched, 'work', contract);
     const entry = (await next()).result.dispatched;
     assert.equal((await action('sessions.stop')).result.session.status, 'suspended');
+    assert.equal((await action('sessions.stop')).result.deduplicated, true);
     assert.equal((await next()).result.skipped[0].reason, 'operator-paused');
     assert.equal(sched.getItem('work').activeReservationId, entry.reservationId);
     for (const op of ['sessions.upsert', 'sessions.updateStatus']) {
@@ -529,7 +530,15 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
         sessionId: 'worker', ...(op === 'sessions.upsert' && { machineId: 'host' }), status: 'active',
       } }, actor);
       assert.equal(denied.code, 'agenda-lifecycle-required');
+      const redirected = dispatchStateRpc(store, { op, params: {
+        sessionId: 'worker', ...(op === 'sessions.upsert' && { machineId: 'host' }),
+        status: 'suspended', metadata: { hostId: 'other-host' },
+      } }, actor);
+      assert.equal(redirected.code, 'agenda-lifecycle-required');
     }
+    assert.equal(dispatchStateRpc(store, { op: 'sessions.upsert', params: {
+      sessionId: 'worker', machineId: 'other-machine', status: 'suspended',
+    } }, actor).code, 'agenda-lifecycle-required');
     const title = dispatchStateRpc(store, { op: 'sessions.upsert', params: {
       sessionId: 'worker', machineId: 'host', title: 'Paused worker',
     } }, actor);
@@ -540,6 +549,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(generations.length, 1);
     sched.completeItem(resultFor(sched, 'competing'));
     assert.equal((await action('sessions.resume')).result.session.status, 'active');
+    assert.equal((await action('sessions.resume')).result.alreadyActive, true);
     assert.equal(sched.getItem('work').activeReservationId, entry.reservationId);
     assert.equal((await action('sessions.close')).result.agendaItem.status, 'canceled');
     assert.deepEqual(generations, [['session.suspend', 1], ['session.resume', 2], ['session.suspend', 3], ['session.close', 4]]);
@@ -1385,6 +1395,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
         return { ok: true, suspended: true };
       }),
     });
+
     const call = (op, params) => api.dispatch({ op, params }, actor);
     const next = idempotencyKey => call('agenda.dispatchNext', { availableWorkerIds: ['reviewer'], idempotencyKey });
     const contract = { requiredVenueLocks: ['shared'] };
@@ -1407,6 +1418,30 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     authorRevision(authorFact);
     duringResume = () => {};
     assert.equal((await next('confirmed')).result.dispatched.item.resumePending, false);
+  });
+
+  test('A continuation is suspended if provider health or quota pressure changes while the Host resumes', async t => {
+    const sched = openAgendaScheduler(':memory:');
+    t.after(() => sched.close());
+    const contract = { requiredVenueLocks: ['shared'] };
+    admit(sched, 'work', contract);
+    const original = sched.dispatchNext(asWorker('first')).dispatched;
+    admit(sched, 'preempting', contract);
+    await sched.requestPreempt({ itemId: 'preempting', ...asWorker('spare'), suspendWorkerFn: async () => true });
+    sched.completeItem(resultFor(sched, 'preempting'));
+    let suspends = 0;
+    const options = { ...asWorker('first'), suspendWorkerFn: async () => { suspends += 1; return true; } };
+    await assert.rejects(sched.dispatchNext({
+      ...options, resumeWorkerFn: async () => { sched.reportProviderHealth({ healthy: false }); return true; },
+    }), { code: 'provider-circuit-open' });
+    assert.equal(sched.getItem('work').status, 'suspended');
+    sched.reportProviderHealth({ healthy: true });
+    await assert.rejects(sched.dispatchNext({
+      ...options, resumeWorkerFn: async () => { sched.setQuotaPressure('critical'); return true; },
+    }), { code: 'quota-pressure' });
+    assert.equal(sched.getItem('work').status, 'suspended');
+    assert.equal(sched.getItem('work').activeReservationId, original.reservationId);
+    assert.equal(suspends, 2);
   });
 
   test('[os-boundary] Successor Hub suspends an orphaned continuation before allowing a new attempt', { timeout: 12_000 }, async t => {

@@ -302,7 +302,10 @@ export function openAgendaScheduler(dbPath, {
     `).get(workerId);
     if (!row) return null;
     const item = JSON.parse(row.doc_json);
-    return { itemId: item.itemId, status: item.status, resumePending: item.resumePending, transitioning: transitions.has(item.itemId) };
+    return {
+      itemId: item.itemId, status: item.status, resumePending: item.resumePending,
+      operatorPaused: item.operatorPaused, transitioning: transitions.has(item.itemId),
+    };
   }
 
   function listItems({ status = null, lineageId = null, routineId = null } = {}) {
@@ -778,14 +781,22 @@ export function openAgendaScheduler(dbPath, {
   const executionItems = () => [...listItems({ status: 'running' }), ...listItems({ status: 'suspended' })];
   const completedWorker = db.prepare("SELECT 1 FROM agenda_items WHERE json_extract(doc_json, '$.completedWorkerId') = ? LIMIT 1");
 
+  function dispatchGate(item) {
+    const quotaPressureLevel = db.prepare("SELECT value FROM agenda_meta WHERE key = 'quotaPressureLevel'").get()?.value ?? 'normal';
+    if (isShedUnderQuotaPressure(item.workClass, quotaPressureLevel)) {
+      return { code: 'quota-pressure', reason: `shed-under-quota-pressure:${quotaPressureLevel}` };
+    }
+    if (!isNonLlm(item) && isProviderCircuitOpen(item.providerId)) {
+      return { code: 'provider-circuit-open', reason: `provider-circuit-open:${item.providerId}`, blocker: 'circuit-breaker' };
+    }
+    return null;
+  }
+
   function eligibility(item, options, executions, victims = new Set(), hold = null) {
     const { availableWorkers = [], resolveWorker = worker => worker, resolveAuthor = savedAuthor, resumeWorkerFn } = options;
     const running = executions.filter(e => e.status === 'running' && !victims.has(e.itemId));
-    const quotaPressureLevel = db.prepare("SELECT value FROM agenda_meta WHERE key = 'quotaPressureLevel'").get()?.value ?? 'normal';
-    if (isShedUnderQuotaPressure(item.workClass, quotaPressureLevel)) return { reason: `shed-under-quota-pressure:${quotaPressureLevel}` };
-    if (!isNonLlm(item) && isProviderCircuitOpen(item.providerId)) {
-      return { reason: `provider-circuit-open:${item.providerId}`, blocker: 'circuit-breaker' };
-    }
+    const gate = dispatchGate(item);
+    if (gate) return gate;
     if (isNonLlm(item)) {
       if ((item.nonLlmAttempts ?? 0) >= maxAttempts) return { reason: 'non-llm-attempt-cap-reached' };
       if (elapsedMs(item, nowMs()) >= maxWallClockMs) return { reason: 'non-llm-wall-clock-cap-reached' };
@@ -851,6 +862,38 @@ export function openAgendaScheduler(dbPath, {
       VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)
     `).run(reservationId, item.itemId, item.lineageId, item.routineId, item.estimatedCostUsd, status, nowIso, nowIso);
     return reservationId;
+  }
+
+  async function runRoutingInference(invoke) {
+    const fence = captureWriterFence();
+    const call = {
+      itemId: `route-${randomUUID()}`, lineageId: 'gateway-router', providerId: 'default',
+      workClass: 'interactive', estimatedCostUsd: 1,
+    };
+    const reservationId = transaction(() => {
+      const gate = dispatchGate(call);
+      if (gate) throw makeError(gate.code, gate.reason);
+      const budget = checkBudgetAvailability(call);
+      if (!budget.allowed) throw makeError('blocked-on-budget', budget.reason, budget);
+      return reserveBudget(call, 'reserved', currentIso());
+    }, fence);
+    let result;
+    try {
+      fence.assert();
+      result = await invoke();
+    } catch (error) {
+      try {
+        transaction(() => settleReservation({
+          reservationId,
+          ...(error?.routingNotStarted ? { outcome: 'confirmed', actualCostUsd: 0 } : { outcome: 'unknown' }),
+        }), fence);
+      } catch {
+        // The persisted reservation still accounts for the call if the writer loses its lease.
+      }
+      throw error;
+    }
+    transaction(() => settleReservation({ reservationId, outcome: 'confirmed' }), fence);
+    return result;
   }
 
   // Promote an existing hold and acquire the locks in the transaction that starts the execution.
@@ -955,6 +998,8 @@ export function openAgendaScheduler(dbPath, {
           throw makeError('execution-changed', 'Agenda execution changed while resuming');
         }
         checkResumedReview(current, options);
+        const gate = dispatchGate(current);
+        if (gate) throw makeError(gate.code, gate.reason);
         if (!hasReservation(current.itemId, current.activeReservationId)) {
           throw makeError('reservation-lost', 'Agenda continuation no longer owns its budget reservation');
         }
@@ -1422,6 +1467,7 @@ export function openAgendaScheduler(dbPath, {
     setBudgetCap: input => transaction(() => setBudgetCap(input)),
     getAccountedSpendUsd,
     checkBudgetAvailability,
+    runRoutingInference,
     settleReservation: input => transaction(() => settleReservation(input)),
     reportProviderHealth: input => transaction(() => reportProviderHealth(input)),
     claimProviderProbe: input => transaction(() => claimProviderProbe(input)),

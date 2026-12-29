@@ -1258,6 +1258,9 @@ export function createControlPlane({
     if (!admin) throw new StateStoreError('forbidden', 'Agenda lifecycle controls require operator/admin authority');
     const sched = requireAgendaScheduler(store, true);
     if (op === 'sessions.stop') {
+      if (assignment.status === 'suspended' && assignment.operatorPaused && !assignment.transitioning && session.status === 'suspended') {
+        return { session, resumable: true, deduplicated: true };
+      }
       await sched.pauseWorker(sid, worker => stopAgendaWorker(store, actor, worker));
       return { session: store.getSession(sid), resumable: true };
     }
@@ -1271,6 +1274,9 @@ export function createControlPlane({
         } }, actor);
         if (!reply.ok) throw new StateStoreError(reply.code, reply.message, reply.detail);
         return reply.result;
+      }
+      if (assignment.status === 'running' && !assignment.resumePending && !assignment.transitioning && session.status === 'active') {
+        return { session, reattachErrors: [], deduplicated: true, alreadyActive: true };
       }
       await sched.resumeWorker(sid, agendaDispatchOptions(store, actor, admin, {
         availableWorkerIds: [sid], ttlSec: params.ttlSec,

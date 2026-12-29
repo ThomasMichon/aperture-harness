@@ -78,6 +78,9 @@ outages with `agenda.provider.reportHealth` and quota pressure with
 `agenda.provider.claimProbe` to reserve a single recovery probe. Run the probe
 outside the Hub and report the result with its `probeId` before it expires.
 The circuit stays open until an observer confirms recovery.
+Model-bound `router.route` calls reserve the default model estimate of $1
+through Agenda when that store is configured. Without exact provider usage,
+Agenda keeps the estimate. Deterministic routing does not reserve spend.
 
 ### 9.3 — Stateless `decision.ask` Router, Sharded Moderators & Knowledge Distillation
 - Deploy the stateless Copilot SDK **`decision.ask` Router** on an AHP Host container (invoked strictly for natural-language ambiguity; zero deterministic state or budget decisions routed through LLM).

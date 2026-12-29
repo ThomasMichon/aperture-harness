@@ -11,6 +11,7 @@ import { createSendDeduplicator, dispatchAhpContinuationTurn, projectAhpTurns, s
 import { buildEnrichedVenuePath } from '../modules/ahp/venue-runtime.mjs';
 import { buildCleanGitEnv, createWorktreeAllocator, registerWorktreeAllocatorOnGateway, resolveGitExecutable } from '../modules/ahp/worktree-allocator.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
+import { openAgendaScheduler } from '../modules/gateway/agenda-scheduler.mjs';
 import { resolveClientPipe, resolveCopilotExecutable } from '../modules/gateway/cli.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { CONTROL_OPERATIONS, createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
@@ -90,6 +91,55 @@ test('default Agenda proposals reject without creating any work; validation erro
     await conn.close();
     await hub.close();
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[os-boundary] Model-bound router RPC reserves Agenda spend and honors the provider circuit', async () => {
+  const stateStore = createGatewayStateStore();
+  const agendaScheduler = openAgendaScheduler(':memory:');
+  const { hub, wsUrl } = await startFixtureHub(null, { stateStore, agendaScheduler, closeStateStore: true });
+  const connector = createGatewayConnector({
+    machineId: 'operator-box', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' },
+  });
+  const ctrl = createGatewayControlClient({ connector });
+  let calls = 0;
+  let accountedDuringCall;
+  try {
+    await connector.start();
+    await connector.registerProvider({
+      service: 'ahp-host-control', role: 'provider', capabilities: ['ahp-host-control/1', 'ahp-host-decision/1'],
+      onStream: makeJsonRpcProviderHandler(req => {
+        assert.equal(req.op, 'decision.ask');
+        accountedDuringCall = hub.agendaScheduler.getAccountedSpendUsd('fleet', 'global');
+        calls += 1;
+        if (calls === 2) return { ok: false, code: 'host-error', message: 'Provider response unknown' };
+        return { ok: true, result: { domainShard: 'platform', confidence: 1 } };
+      }),
+    });
+    const cap = hardLimitUsd => ctrl.call('agenda.budget.setCap', { scopeKind: 'fleet', hardLimitUsd });
+    const health = healthy => ctrl.call('agenda.provider.reportHealth', { healthy });
+    const route = eventType => ctrl.call('router.route', { eventType });
+    await cap(0);
+    assert.equal((await route('budget-check')).deterministic, true);
+    await assert.rejects(route('domain-routing'), { code: 'blocked-on-budget' });
+    await cap(2);
+    await health(false);
+    await assert.rejects(route('domain-routing'), { code: 'provider-circuit-open' });
+    assert.equal(calls, 0);
+    assert.equal(hub.agendaScheduler.getAccountedSpendUsd('fleet', 'global'), 0);
+    await health(true);
+    assert.equal((await route('domain-routing')).decision.domainShard, 'platform');
+    assert.equal(accountedDuringCall, 1);
+    await assert.rejects(route('domain-routing'), { code: 'host-error' });
+    assert.equal(accountedDuringCall, 2);
+    assert.equal(hub.agendaScheduler.getAccountedSpendUsd('fleet', 'global'), 2);
+    await assert.rejects(route('domain-routing'), { code: 'blocked-on-budget' });
+    assert.equal(calls, 2);
+  } finally {
+    ctrl.close();
+    await connector.close();
+    await hub.close();
+    agendaScheduler.close();
   }
 });
 

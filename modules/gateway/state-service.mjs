@@ -155,6 +155,17 @@ function resolvePrincipalField(requestedPrincipal, actor, admin) {
   return actor.principal;
 }
 
+function assertPublicSessionLifecycle(existing, params, machineId = existing?.machineId) {
+  if (!existing?.agendaAssignmentId) return;
+  if (params.status !== undefined && params.status !== existing.status) {
+    throw new StateStoreError('agenda-lifecycle-required', 'Use Agenda to change the status of an assigned session');
+  }
+  if (machineId !== existing.machineId || (params.metadata && Object.hasOwn(params.metadata, 'hostId')
+    && params.metadata.hostId !== existing.metadata?.hostId)) {
+    throw new StateStoreError('agenda-lifecycle-required', 'Use the coordinated lifecycle to change the Host of an assigned session');
+  }
+}
+
 export function dispatchStateRpc(stateStore, request, actor, policy = {}, createBackup = reason => stateStore.createBackup(reason)) {
   try {
     if (!isPlainObject(request)) {
@@ -211,9 +222,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, create
         if (existing && !admin && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
           throw new StateStoreError('forbidden', `Refusing overwrite of session "${params.sessionId}" owned by another machine/principal`);
         }
-        if (existing?.agendaAssignmentId && params.status !== undefined && params.status !== existing.status) {
-          throw new StateStoreError('agenda-lifecycle-required', 'Use Agenda to change the status of an assigned session');
-        }
+        assertPublicSessionLifecycle(existing, params, machineId);
         result = stateStore.upsertSession({
           ...params,
           ...(existing?.agendaAssignmentId && { status: existing.status }),
@@ -239,9 +248,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, create
             `sessions.updateStatus cannot reassign session "${params.sessionId}" machineId; use sessions.resume with targetHostId`,
           );
         }
-        if (existing?.agendaAssignmentId && params.status !== undefined && params.status !== existing.status) {
-          throw new StateStoreError('agenda-lifecycle-required', 'Use Agenda to change the status of an assigned session');
-        }
+        assertPublicSessionLifecycle(existing, params);
         result = stateStore.updateSessionStatus(params.sessionId, {
           ...params, hostCloseConfirmed: false, retirementNeedsSettlement: undefined,
           lifecycleGeneration: undefined, agendaAssignmentId: undefined, settlementRecoveryActive: undefined,

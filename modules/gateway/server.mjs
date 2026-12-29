@@ -138,7 +138,9 @@ export function createGatewayHub({
       }).ok);
     const prov = controlCandidates.find(supportsDecision) || controlCandidates[0];
     if (!prov) {
-      throw new StateStoreError('not-found', 'No authorized live AHP Host control service registered for stateless decision.ask routing');
+      const error = new StateStoreError('not-found', 'No authorized live AHP Host control service registered for stateless decision.ask routing');
+      error.routingNotStarted = true;
+      throw error;
     }
     const opened = await openHubStream({
       service: prov.service,
@@ -148,7 +150,9 @@ export function createGatewayHub({
       timeoutMs: 10_000,
     });
     if (!opened?.ok) {
-      throw new StateStoreError(opened?.code || 'decision-unavailable', opened?.message || 'AHP Host rejected decision.ask stream');
+      const error = new StateStoreError(opened?.code || 'decision-unavailable', opened?.message || 'AHP Host rejected decision.ask stream');
+      error.routingNotStarted = true;
+      throw error;
     }
     const MAX_DECISION_REPLY_BYTES = 64 * 1024;
     return new Promise((resolveCall, rejectCall) => {
@@ -196,8 +200,15 @@ export function createGatewayHub({
       }
     });
   };
+  const askHost = typeof askDecisionHostFn === 'function' ? askDecisionHostFn : defaultAskDecisionHostFn;
   const activeStatelessRouter = statelessRouter || createStatelessRouter({
-    askHostFn: typeof askDecisionHostFn === 'function' ? askDecisionHostFn : defaultAskDecisionHostFn,
+    askHostFn: args => {
+      openAgendaIfWritable();
+      if (agendaUnavailable) throw agendaUnavailable;
+      if (activeAgendaScheduler) return activeAgendaScheduler.runRoutingInference(() => askHost(args));
+      if (resolvedAgendaPath) throw new StateStoreError('agenda-unavailable', 'Agenda cannot reserve spend for model routing');
+      return askHost(args);
+    },
   });
   const activeModeratorCoordinator = moderatorCoordinator || (activeStateStore
     ? createModeratorCoordinator({

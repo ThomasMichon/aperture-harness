@@ -917,7 +917,8 @@ export function createHostSessionLifecycle({ sessionCache, resumeSession, getSes
       if (discardUnregistered && generation === undefined && lastGeneration === 0) return null;
       return { ok: false, code: 'not-found', message: 'Gateway has no record for this session' };
     }
-    if (!Number.isSafeInteger(generation) || generation < lastGeneration || generation !== session.lifecycleGeneration) {
+    if (generation === undefined && lastGeneration === 0 && session.lifecycleGeneration == null) return session;
+    if (!Number.isSafeInteger(generation) || generation < 1 || generation < lastGeneration || generation !== session.lifecycleGeneration) {
       return { ok: false, code: 'stale-lifecycle-generation', message: 'Gateway has superseded this session lifecycle request' };
     }
     lifecycleGenerations.set(sessionId, generation);
