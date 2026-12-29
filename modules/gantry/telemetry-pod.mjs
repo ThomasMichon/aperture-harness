@@ -14,8 +14,9 @@ export const DEFAULT_VICTORIA_LOGS_IMAGE = 'docker.io/victoriametrics/victoria-l
 export const DEFAULT_GRAFANA_IMAGE = 'docker.io/grafana/grafana-oss:11.4.0';
 export const DEFAULT_VICTORIA_LOGS_PLUGIN = 'victoriametrics-logs-datasource 0.13.0';
 
-const SAFE_NETWORK_RE = /^[a-zA-Z0-9._:-]{1,64}$/u;
-const SAFE_IMAGE_RE = /^[a-zA-Z0-9._:/@-]{1,256}$/u;
+const SAFE_NETWORK_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/u;
+const FORBIDDEN_NETWORK_MODES = new Set(['host', 'none', 'slirp4netns', 'pasta', 'bridge', 'default']);
+const SAFE_IMAGE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,255}$/u;
 const SAFE_NAMESPACE_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/iu;
 
 function assertAbsPath(val, label) {
@@ -50,8 +51,17 @@ export function buildTelemetryPodSpec({
   const effectivePasswordFile = grafanaPasswordFile ?? `/run/aperture-telemetry/${namespace}/grafana-admin.password`;
   const effectiveDatasourcesFile = grafanaDatasourcesFile ?? `${effectiveDataRoot}/grafana-provisioning/datasources/aperture.yaml`;
 
-  if (!podName && (!effectiveNetwork || !SAFE_NETWORK_RE.test(effectiveNetwork))) {
-    throw new Error(`Invalid private telemetry network: ${String(effectiveNetwork)}`);
+  if (!podName) {
+    const netLower = String(effectiveNetwork || '').toLowerCase();
+    if (
+      !effectiveNetwork
+      || !SAFE_NETWORK_RE.test(effectiveNetwork)
+      || FORBIDDEN_NETWORK_MODES.has(netLower)
+      || netLower.startsWith('container:')
+      || netLower.startsWith('ns:')
+    ) {
+      throw new Error(`Invalid private telemetry network (host/shared network modes are forbidden): ${String(effectiveNetwork)}`);
+    }
   }
   assertAbsPath(effectiveDataRoot, 'dataRoot');
   assertAbsPath(effectivePasswordFile, 'grafanaPasswordFile');

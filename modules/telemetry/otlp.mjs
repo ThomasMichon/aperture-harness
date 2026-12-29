@@ -1,5 +1,7 @@
-import { closeSync, existsSync, openSync, readSync } from 'node:fs';
-import { join } from 'node:path';
+import {
+  chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync,
+} from 'node:fs';
+import { join, resolve } from 'node:path';
 import { readVersionedState, writeVersionedStateAtomic } from '../state-contract.mjs';
 import {
   defaultTelemetryStateDir, ensureWriterIdentity, listLocalSegments, loadJournalState,
@@ -16,8 +18,73 @@ import {
 
 export const DEFAULT_SHIP_MAX_RECORDS = 500;
 export const DEFAULT_SHIP_MAX_BYTES = 256 * 1024;
+const MAX_ACK_RESPONSE_BYTES = 256 * 1024;
 const MAX_SHIP_GAPS = 100;
 const SHIPPER_STATE_FILE = 'otlp-shipper-state.json';
+const SHIP_PROCESS_QUEUES = new Map();
+
+// Serialize read/scan/push/commit telemetry shipping per `stateDir` across BOTH overlapping
+// async calls in one process and concurrent CLI processes via an exclusive lockfile.
+async function withTelemetryShipLock(stateDir, fn, { timeoutMs = 30_000 } = {}) {
+  const absDir = resolve(stateDir);
+  const prev = SHIP_PROCESS_QUEUES.get(absDir) || Promise.resolve();
+  const run = prev.then(async () => {
+    const existed = existsSync(absDir);
+    mkdirSync(absDir, { recursive: true, mode: 0o700 });
+    if (!existed && process.platform !== 'win32') {
+      try { chmodSync(absDir, 0o700); } catch { /* Best-effort POSIX tightening. */ }
+    }
+    const lockPath = join(absDir, '.shipper.lock');
+    const deadline = Date.now() + timeoutMs;
+    let acquired = false;
+    while (!acquired) {
+      try {
+        const fd = openSync(lockPath, 'wx', 0o600);
+        try {
+          writeFileSync(fd, JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString() }), 'utf8');
+        } finally {
+          closeSync(fd);
+        }
+        acquired = true;
+      } catch (err) {
+        if (err?.code !== 'EEXIST') throw err;
+        try {
+          const info = JSON.parse(readFileSync(lockPath, 'utf8'));
+          let alive = false;
+          if (Number.isInteger(info?.pid) && info.pid > 0) {
+            try { process.kill(info.pid, 0); alive = true; } catch (e) { alive = e?.code === 'EPERM'; }
+          }
+          if (!alive) {
+            rmSync(lockPath, { force: true });
+            continue;
+          }
+        } catch {
+          try {
+            const st = statSync(lockPath);
+            if (Date.now() - st.mtimeMs > 10_000) rmSync(lockPath, { force: true });
+          } catch { /* Vanished. */ }
+        }
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out acquiring telemetry shipper lock "${lockPath}"`);
+        }
+        await new Promise(r => setTimeout(r, 15));
+      }
+    }
+    try {
+      return await fn();
+    } finally {
+      try { rmSync(lockPath, { force: true }); } catch {}
+    }
+  });
+  const nextTail = run.catch(() => {});
+  SHIP_PROCESS_QUEUES.set(absDir, nextTail);
+  nextTail.then(() => {
+    if (SHIP_PROCESS_QUEUES.get(absDir) === nextTail) {
+      SHIP_PROCESS_QUEUES.delete(absDir);
+    }
+  });
+  return run;
+}
 const AFFIRMATIVE_READINESS_EVENTS = new Set([
   'update.verified', 'service.ready', 'health.ok', 'maintain.complete', 'pilot.ready',
 ]);
@@ -325,9 +392,47 @@ function assertSafeTelemetryEndpointUrl(rawUrl, label) {
   return `${parsed.origin}${parsed.pathname}${canonicalQuery}`;
 }
 
-async function inspectOtlpPartialSuccess(res, kind) {
-  // Propagate response-body read errors so truncated/disconnected 2xx responses remain retryable.
+async function readBoundedResponseText(res, kind, maxBytes = MAX_ACK_RESPONSE_BYTES) {
+  const clHeader = typeof res.headers?.get === 'function' ? res.headers.get('content-length') : null;
+  if (clHeader !== null && clHeader !== undefined && clHeader !== '') {
+    const declared = Number(clHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      try { await res.body?.cancel?.(); } catch {}
+      throw new Error(`Telemetry ${kind} acknowledgement body exceeded ${maxBytes} bytes (Content-Length: ${declared})`);
+    }
+  }
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const buf = Buffer.isBuffer(value) ? value : Buffer.from(value);
+        total += buf.length;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch {}
+          throw new Error(`Telemetry ${kind} acknowledgement body exceeded ${maxBytes} bytes`);
+        }
+        chunks.push(buf);
+      }
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  }
   const text = typeof res.text === 'function' ? await res.text() : '';
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    throw new Error(`Telemetry ${kind} acknowledgement body exceeded ${maxBytes} bytes`);
+  }
+  return text;
+}
+
+async function inspectOtlpPartialSuccess(res, kind) {
+  // Stream acknowledgement with an explicit byte cap so oversized 2xx responses can never breach
+  // the host memory budget and remain retryable on overflow/disconnect.
+  const text = await readBoundedResponseText(res, kind, MAX_ACK_RESPONSE_BYTES);
   const trimmed = text.trim();
   if (!trimmed) return null;
   const contentType = typeof res.headers?.get === 'function' ? String(res.headers.get('content-type') || '').toLowerCase() : '';
@@ -409,7 +514,12 @@ async function postWithDeadline({ fetchImpl, url, headers, body, kind, timeoutMs
  *   segments, abandoned unterminated tails, invalid records) and persists gaps + N+1 loss fields atomically.
  * - Applies an abortable deadline across both HTTP requests and response-body reads.
  */
-export async function shipJournalBackfill({
+export async function shipJournalBackfill(opts = {}) {
+  const stateDir = opts.stateDir || defaultTelemetryStateDir();
+  return withTelemetryShipLock(stateDir, () => shipJournalBackfillLocked({ ...opts, stateDir }));
+}
+
+async function shipJournalBackfillLocked({
   stateDir = defaultTelemetryStateDir(),
   machineId = 'unknown',
   metricsEndpoint,
@@ -838,9 +948,9 @@ export function evaluateCandidateTelemetryHealth(records, {
   // while keeping the full declared observation window (`sinceMs`) for failure detection.
   const readinessCutoffMs = Math.max(nowMs - maxAgeMs, Number.isFinite(sinceMs) ? sinceMs : -Infinity);
 
-  const trustedSet = trustedPilots instanceof Set
-    ? trustedPilots
-    : (Array.isArray(trustedPilots) ? new Set(trustedPilots) : null);
+  const trustedSet = trustedPilots instanceof Set || Array.isArray(trustedPilots)
+    ? new Set([...trustedPilots].filter(v => typeof v === 'string' && v.trim().length > 0).map(v => v.trim()))
+    : null;
 
   const matching = [];
   const readyPilots = new Set();
@@ -910,14 +1020,21 @@ export function evaluateCandidateTelemetryHealth(records, {
       continue;
     }
 
-    // Resolve pilot identity ONLY from authenticated transport binding, never producer-supplied payload IDs.
+    // Resolve pilot identity ONLY from authenticated transport binding, never producer-supplied payload IDs,
+    // and ALWAYS enforce the declared `trustedPilots` cohort when supplied (even alongside `resolvePilotId`)!
     let pilotIdentity = null;
     if (typeof resolvePilotId === 'function') {
       const resolved = resolvePilotId(rec);
-      if (typeof resolved === 'string' && resolved.trim().length > 0) pilotIdentity = resolved.trim();
+      if (typeof resolved === 'string' && resolved.trim().length > 0) {
+        const trimmed = resolved.trim();
+        if (!trustedSet || trustedSet.has(trimmed)) {
+          pilotIdentity = trimmed;
+        }
+      }
     } else if (trustedSet) {
-      const authSender = rec._authenticatedSender || rec.authenticatedSender || null;
-      if (typeof authSender === 'string' && trustedSet.has(authSender)) {
+      const rawSender = rec._authenticatedSender || rec.authenticatedSender || null;
+      const authSender = typeof rawSender === 'string' ? rawSender.trim() : null;
+      if (authSender && trustedSet.has(authSender)) {
         pilotIdentity = authSender;
       }
     }

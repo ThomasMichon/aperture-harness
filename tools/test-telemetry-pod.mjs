@@ -307,11 +307,25 @@ describe('Phase 6.2 Gateway OTLP Telemetry Pod & stable-squawk health integratio
     assert.equal(gateBlock.ok, false);
     assert.equal(gateBlock.telemetryHealth.verdict, 'squawking');
     assert.equal(gateBlock.blocking[0].code, 'service-unhealthy');
+
+    // When BOTH resolvePilotId and trustedPilots are provided, pilots outside trustedPilots MUST NOT count!
+    const untrustedCohort = evaluateCandidateTelemetryHealth([liveOkRecord], {
+      candidateRevision: 'sha-cand',
+      track: 'current',
+      minPilots: 1,
+      trustedPilots: ['inst-pilot-1'],
+      resolvePilotId: () => 'inst-outside-cohort',
+      nowMs,
+    });
+    assert.equal(untrustedCohort.eligibleForStable, false);
+    assert.equal(untrustedCohort.pilotCount, 0);
   });
 
-  test('Gantry Telemetry Pod spec pins plugin 0.13.0, brackets IPv6, materializes datasources YAML, and runs via CLI', () => {
+  test('Gantry Telemetry Pod spec pins plugin 0.13.0, brackets IPv6, rejects host networking, materializes datasources YAML, and runs via CLI', () => {
     const tmp = makeTmp('pod-prov-');
     const dsPath = join(tmp, 'datasources', 'aperture.yaml');
+    assert.throws(() => buildTelemetryPodSpec({ network: 'host' }), /forbidden/iu);
+    assert.throws(() => buildTelemetryPodSpec({ network: 'container:other' }), /forbidden/iu);
     const spec = buildTelemetryPodSpec({
       namespace: 'home',
       grafanaDatasourcesFile: '/tmp/aperture-ds.yaml',
