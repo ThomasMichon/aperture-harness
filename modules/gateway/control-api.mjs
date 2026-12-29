@@ -912,8 +912,16 @@ export function createControlPlane({
           }
           const s = store.getSession(params.sessionId.trim());
           if (!s) throw new StateStoreError('not-found', `Session not found: ${params.sessionId.trim()}`);
-          assertMachineAuthorized(s.machineId, actor, admin);
-          assertOwnedOrAdmin(s, actor, admin, `session "${s.sessionId}"`);
+          const pendingTargetHost = typeof s.metadata?.pendingMigrationTargetHostId === 'string' && s.metadata.pendingMigrationTargetHostId.trim()
+            ? store.getHost(s.metadata.pendingMigrationTargetHostId.trim())
+            : null;
+          const isHostingMachine = Boolean(
+            actor?.machineId && (actor.machineId === s.machineId || actor.machineId === pendingTargetHost?.machineId),
+          );
+          if (!isHostingMachine) {
+            assertMachineAuthorized(s.machineId, actor, admin);
+            assertOwnedOrAdmin(s, actor, admin, `session "${s.sessionId}"`);
+          }
           result = s;
           break;
         }
