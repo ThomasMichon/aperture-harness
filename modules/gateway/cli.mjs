@@ -766,6 +766,11 @@ export async function main(argv) {
               throw new Error('gateway-hub state.path must be a non-empty string');
             }
           }
+          if (c.relationalState !== undefined && c.relationalState !== null) {
+            if (typeof c.relationalState !== 'object' || Array.isArray(c.relationalState)) {
+              throw new Error('gateway-hub relationalState must be an object { pg?, sqlitePath?, leaseTtlMs?, drainTimeoutMs? }');
+            }
+          }
           buildVerifierFromConfig(c.auth);
         },
       });
@@ -796,6 +801,32 @@ export async function main(argv) {
         }
       }
 
+      const relCfg = cfg.relationalState && typeof cfg.relationalState === 'object' ? cfg.relationalState : null;
+      const relSqlitePath = flags['relational-state-sqlite'] || relCfg?.sqlitePath || null;
+      const relPg = flags['relational-state-pg-url'] || relCfg?.pg || null;
+      let relationalStore = null;
+      let relationalStandby = false;
+      if (relSqlitePath || relPg) {
+        const { openRelationalGatewayStore } = await import('./pg-state-store.mjs');
+        const relOpts = {
+          ...(relPg ? { pg: relPg } : { sqlitePath: resolve(relSqlitePath) }),
+          generation,
+          writerId: `gw-gen${generation}-${process.pid}`,
+          ...(relCfg?.leaseTtlMs ? { leaseTtlMs: relCfg.leaseTtlMs } : {}),
+          ...(relCfg?.drainTimeoutMs ? { drainTimeoutMs: relCfg.drainTimeoutMs } : {}),
+        };
+        try {
+          relationalStore = await openRelationalGatewayStore(relOpts);
+        } catch (err) {
+          if (err?.code === 'concurrent-writer' && selectionFile) {
+            relationalStore = await openRelationalGatewayStore({ ...relOpts, standby: true });
+            relationalStandby = true;
+          } else {
+            throw err;
+          }
+        }
+      }
+
       const healthzMode = flags['healthz-mode'] !== undefined ? String(flags['healthz-mode']) : (cfg.healthzMode || 'full');
       if (healthzMode !== 'full' && healthzMode !== 'minimal') {
         throw new Error(`Invalid --healthz-mode value: "${healthzMode}" (expected "full" or "minimal")`);
@@ -818,23 +849,40 @@ export async function main(argv) {
       });
       const addr = await hub.listen(cfg.port ?? 0, cfg.host || '127.0.0.1');
       let promoteTimer = null;
-      if (stateStore?.standby) {
-        promoteTimer = setInterval(() => {
-          if (terminating || !stateStore || stateStore.closed || !stateStore.standby) {
+      if (stateStore?.standby || relationalStandby) {
+        promoteTimer = setInterval(async () => {
+          if (terminating) {
             clearInterval(promoteTimer);
             promoteTimer = null;
             return;
           }
-          try {
-            stateStore.promoteToWriter();
-            hub.reconcileLivePresence();
+          if (stateStore && !stateStore.closed && stateStore.standby) {
+            try {
+              stateStore.promoteToWriter();
+              hub.reconcileLivePresence();
+              console.log(JSON.stringify({ event: 'gateway-state-writer-promoted', generation, revision: stateStore.revision }));
+            } catch (err) {
+              if (err?.code !== 'concurrent-writer') {
+                console.error(JSON.stringify({ event: 'gateway-state-promote-error', code: err?.code || 'error', message: err?.message || String(err) }));
+              }
+            }
+          }
+          if (relationalStore && relationalStandby) {
+            try {
+              const promoted = await relationalStore.promoteToWriter();
+              relationalStandby = false;
+              console.log(JSON.stringify({ event: 'gateway-relational-writer-promoted', generation, incarnation: promoted.incarnation }));
+            } catch (err) {
+              if (err?.code !== 'concurrent-writer') {
+                console.error(JSON.stringify({ event: 'gateway-relational-promote-error', code: err?.code || 'error', message: err?.message || String(err) }));
+              }
+            }
+          }
+          const jsonDone = !stateStore || stateStore.closed || !stateStore.standby;
+          const relDone = !relationalStore || !relationalStandby;
+          if (jsonDone && relDone) {
             clearInterval(promoteTimer);
             promoteTimer = null;
-            console.log(JSON.stringify({ event: 'gateway-state-writer-promoted', generation, revision: stateStore.revision }));
-          } catch (err) {
-            if (err?.code !== 'concurrent-writer') {
-              console.error(JSON.stringify({ event: 'gateway-state-promote-error', code: err?.code || 'error', message: err?.message || String(err) }));
-            }
           }
         }, 500);
         promoteTimer.unref();
@@ -843,6 +891,7 @@ export async function main(argv) {
         host: addr.address,
         port: addr.port,
         ...(stateStore ? { statePath: stateStore.statePath, stateSchemaVersion: stateStore.schemaVersion, stateStandby: stateStore.standby } : {}),
+        ...(relationalStore ? { relationalDialect: relationalStore.dialect, relationalIncarnation: relationalStore.authorityIncarnation, relationalStandby } : {}),
       });
       console.log(JSON.stringify({
         event: 'gateway-hub-listening',
@@ -851,6 +900,7 @@ export async function main(argv) {
         path: cfg.path || '/gw',
         healthzMode,
         ...(stateStore ? { statePath: stateStore.statePath, stateRevision: stateStore.revision, stateStandby: stateStore.standby } : {}),
+        ...(relationalStore ? { relationalDialect: relationalStore.dialect, relationalIncarnation: relationalStore.authorityIncarnation, relationalStandby } : {}),
       }));
 
       await new Promise(resolveReload => {
@@ -860,6 +910,10 @@ export async function main(argv) {
           done = true;
           if (promoteTimer) { clearInterval(promoteTimer); promoteTimer = null; }
           stopConfigWatch();
+          if (relationalStore) {
+            try { await relationalStore.beginDrain(); } catch {}
+            try { await relationalStore.close(); } catch {}
+          }
           await hub.close();
           resolveReload();
         };

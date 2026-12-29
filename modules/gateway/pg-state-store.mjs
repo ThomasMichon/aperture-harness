@@ -205,20 +205,18 @@ export async function openRelationalGatewayStore({
     return execClient.queryOne(b.sql, b.params);
   };
 
-  // Apply idempotent expand-phase migrations before inspecting schema contract or acquiring writer lease.
-  const migrationResult = await applyRelationalMigrations(execClient, { nowIso: currentIso() });
-
-  // Ensure storeId meta exists.
-  let storeIdRow = await q1('SELECT value FROM gateway_meta WHERE key = $1', ['storeId']);
-  if (!storeIdRow && !readOnly) {
-    const newStoreId = randomUUID();
-    await q(
-      'INSERT INTO gateway_meta (key, value, updated_at) VALUES ($1, $2, $3) ON CONFLICT (key) DO NOTHING',
-      ['storeId', newStoreId, currentIso()],
-    );
-    storeIdRow = await q1('SELECT value FROM gateway_meta WHERE key = $1', ['storeId']);
-  }
-  const storeId = storeIdRow?.value || 'uninitialized';
+  let storeId = 'uninitialized';
+  let schemaWarnings = [];
+  let safeStartMode = false;
+  let activeWriter = false;
+  let advisoryLockHeld = false;
+  let promoteInFlight = null;
+  let draining = false;
+  let drained = false;
+  let authorityIncarnation = 0;
+  let inFlightMutations = 0;
+  let drainResolvers = [];
+  let closed = false;
 
   // Inspect for incompatible breaking schemaVersion records (safe-start: NEVER brick startup!).
   async function scanSchemaWarnings() {
@@ -236,24 +234,12 @@ export async function openRelationalGatewayStore({
     }));
   }
 
-  let schemaWarnings = await scanSchemaWarnings();
-  let safeStartMode = schemaWarnings.length > 0;
-  let activeWriter = false;
-  let advisoryLockHeld = false;
-  let promoteInFlight = null;
-  let draining = false;
-  let drained = false;
-  let authorityIncarnation = 0;
-  let inFlightMutations = 0;
-  let drainResolvers = [];
-  let closed = false;
-
   async function acquireWriterLeaseInner() {
     if (closed) throw new StateStoreError('closed', 'Gateway relational store is closed');
     if (readOnly) {
       throw new StateStoreError('read-only', 'Cannot acquire writer lease on a read-only Gateway store');
     }
-    // Idempotent promotion: if this writer is already active, renew lease without re-acquiring a reentrant advisory lock.
+    // Idempotent promotion: ONLY an already-active local handle renews without acquiring a fresh incarnation.
     if (activeWriter && !draining && !drained) {
       await renewLease();
       return { incarnation: authorityIncarnation, transition: 'renew' };
@@ -278,7 +264,10 @@ export async function openRelationalGatewayStore({
         if (dialect === 'postgres') {
           await txQ('SELECT pg_advisory_xact_lock($1)', [advisoryLockKey + 1n]);
         }
-        const existing = await txQ1('SELECT * FROM gateway_writer_lease WHERE slot_id = 1');
+        const leaseSelectSql = dialect === 'postgres'
+          ? 'SELECT * FROM gateway_writer_lease WHERE slot_id = 1 FOR UPDATE'
+          : 'SELECT * FROM gateway_writer_lease WHERE slot_id = 1';
+        const existing = await txQ1(leaseSelectSql);
 
         if (!existing) {
           if (!gotAdv && !advisoryLockHeld) {
@@ -298,14 +287,6 @@ export async function openRelationalGatewayStore({
             VALUES (1, $1, $2, NULL, 'bootstrap', $3)
           `, [writerId, generation, nowIso]);
           return { incarnation: 1, transition: 'bootstrap' };
-        }
-
-        if (existing.writer_id === writerId && existing.state === 'active') {
-          await txQ(
-            'UPDATE gateway_writer_lease SET heartbeat_at = $1, lease_expires_at = $2 WHERE slot_id = 1',
-            [nowIso, expiresIso],
-          );
-          return { incarnation: Number(existing.authority_incarnation), transition: 'renew' };
         }
 
         const expMs = Date.parse(existing.lease_expires_at);
@@ -362,13 +343,33 @@ export async function openRelationalGatewayStore({
     return p;
   }
 
-  if (!readOnly && !standby) {
-    try {
-      await acquireWriterLease();
-    } catch (err) {
-      if (ownsExecutor) await execClient.close();
-      throw err;
+  // Close internally created executors on ANY initialization failure (migrations, metadata, schema scan, or lease).
+  let migrationResult;
+  try {
+    migrationResult = await applyRelationalMigrations(execClient, { nowIso: currentIso() });
+
+    let storeIdRow = await q1('SELECT value FROM gateway_meta WHERE key = $1', ['storeId']);
+    if (!storeIdRow && !readOnly) {
+      const newStoreId = randomUUID();
+      await q(
+        'INSERT INTO gateway_meta (key, value, updated_at) VALUES ($1, $2, $3) ON CONFLICT (key) DO NOTHING',
+        ['storeId', newStoreId, currentIso()],
+      );
+      storeIdRow = await q1('SELECT value FROM gateway_meta WHERE key = $1', ['storeId']);
     }
+    storeId = storeIdRow?.value || 'uninitialized';
+
+    schemaWarnings = await scanSchemaWarnings();
+    safeStartMode = schemaWarnings.length > 0;
+
+    if (!readOnly && !standby) {
+      await acquireWriterLease();
+    }
+  } catch (initErr) {
+    if (ownsExecutor) {
+      try { await execClient.close(); } catch { /* Best-effort close on failed init. */ }
+    }
+    throw initErr;
   }
 
   function assertCanWrite() {
@@ -383,7 +384,12 @@ export async function openRelationalGatewayStore({
   }
 
   async function verifyLeaseOwnershipInTx(tx) {
-    const b = bindQuery(dialect, 'SELECT writer_id, authority_incarnation, state FROM gateway_writer_lease WHERE slot_id = 1');
+    // Lock the single-writer lease row FOR UPDATE through commit on PostgreSQL so no expired-lease
+    // takeover can interleave between ownership verification and the mutation commit.
+    const sql = dialect === 'postgres'
+      ? 'SELECT writer_id, authority_incarnation, state FROM gateway_writer_lease WHERE slot_id = 1 FOR UPDATE'
+      : 'SELECT writer_id, authority_incarnation, state FROM gateway_writer_lease WHERE slot_id = 1';
+    const b = bindQuery(dialect, sql);
     const row = await tx.queryOne(b.sql, b.params);
     // Allow already-admitted in-flight mutations to finish while the same writer/incarnation is in 'draining' state.
     const stateOk = row && (row.state === 'active' || (draining && row.state === 'draining'));
@@ -470,7 +476,11 @@ export async function openRelationalGatewayStore({
       `Writer "${writerId}" final drained commit`,
     );
     if (advisoryLockHeld) {
-      await execClient.unlockAdvisoryLock(advisoryLockKey);
+      await raceDeadline(
+        execClient.unlockAdvisoryLock(advisoryLockKey),
+        deadlineMs,
+        `Writer "${writerId}" advisory-lock release`,
+      );
       advisoryLockHeld = false;
     }
     activeWriter = false;
@@ -652,6 +662,13 @@ export async function openRelationalGatewayStore({
         const payloadText = JSON.stringify(merged);
 
         if (existing) {
+          // Automatic pre-migration snapshot backup before bumping an existing record's schema version.
+          if (Number(existing.schema_version) !== recordSchemaVersion) {
+            await createSnapshotBackupInTx(
+              tx,
+              `pre-schema-bump:${collection}/${recordId}:v${existing.schema_version}->v${recordSchemaVersion}`,
+            );
+          }
           await txQ(`
             UPDATE gateway_records
             SET schema_version = $1, revision = $2, status = $3, machine_id = $4, owner = $5,
@@ -810,6 +827,7 @@ export async function openRelationalGatewayStore({
     sourceStoreId = 'unknown',
     sourceSchemaVersion = supportedVersion,
     sourceDigest,
+    extraTopLevel = null,
   } = {}) {
     return withMutationTracking(async () => {
       return execClient.transaction(async (tx) => {
@@ -827,8 +845,8 @@ export async function openRelationalGatewayStore({
             backupId: prev.backupId,
             totalImported: prev.totalImported,
             importedCounts: prev.importedCounts,
-            digestSha256: sourceDigest,
-            verifiedDigestSha256: sourceDigest,
+            digestSha256: prev.verifiedDigestSha256,
+            verifiedDigestSha256: prev.verifiedDigestSha256,
           };
         }
 
@@ -910,6 +928,13 @@ export async function openRelationalGatewayStore({
           );
         }
 
+        if (extraTopLevel && isPlainObject(extraTopLevel) && Object.keys(extraTopLevel).length > 0) {
+          await txQ(
+            'INSERT INTO gateway_meta (key, value, updated_at) VALUES ($1, $2, $3) ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+            ['embedded_top_level_extra', JSON.stringify(extraTopLevel), nowIso],
+          );
+        }
+
         const markerVal = JSON.stringify({
           backupId: backup.backupId,
           totalImported: entries.length,
@@ -972,9 +997,30 @@ export async function migrateEmbeddedJsonToRelationalStore({
   if (!isPlainObject(raw)) {
     throw new StateStoreError('corrupt-state', `Invalid embedded JSON state file: ${srcPath}`);
   }
-  const srcSchemaVersion = Number.isInteger(raw.schemaVersion) ? raw.schemaVersion : 1;
+  let srcSchemaVersion;
+  if (raw.schemaVersion === undefined || raw.schemaVersion === null) {
+    srcSchemaVersion = 1;
+  } else if (Number.isInteger(raw.schemaVersion) && raw.schemaVersion >= 1) {
+    srcSchemaVersion = raw.schemaVersion;
+  } else {
+    throw new StateStoreError(
+      'corrupt-state',
+      `Invalid embedded JSON schemaVersion: ${JSON.stringify(raw.schemaVersion)} (expected positive integer)`,
+    );
+  }
+  const collectionSet = new Set(COLLECTIONS);
+  const extraTopLevel = {};
+  for (const key of Object.keys(raw).sort()) {
+    if (key === 'schemaVersion' || key === 'storeId' || collectionSet.has(key)) continue;
+    extraTopLevel[key] = raw[key];
+  }
+
   const entries = [];
   const srcDigestHash = createHash('sha256');
+  srcDigestHash.update(`schemaVersion:${srcSchemaVersion}\n`);
+  if (Object.keys(extraTopLevel).length > 0) {
+    srcDigestHash.update(`extraTopLevel:${canonicalizeForDigest(extraTopLevel)}\n`);
+  }
   for (const col of COLLECTIONS) {
     const bucket = raw[col];
     if (!isPlainObject(bucket)) continue;
@@ -991,6 +1037,7 @@ export async function migrateEmbeddedJsonToRelationalStore({
     sourceStoreId: raw.storeId || 'unknown',
     sourceSchemaVersion: srcSchemaVersion,
     sourceDigest,
+    extraTopLevel: Object.keys(extraTopLevel).length > 0 ? extraTopLevel : null,
   });
 
   return {

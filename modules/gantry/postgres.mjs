@@ -9,6 +9,7 @@ import { assertContainerName } from '../containers/manager.mjs';
 
 export const DEFAULT_POSTGRES_IMAGE = 'docker.io/library/postgres:16-alpine';
 const SAFE_IDENT_RE = /^[a-z][a-z0-9_]{0,62}$/u;
+const SAFE_NAMESPACE_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/iu;
 const SAFE_NETWORK_RE = /^[a-zA-Z0-9._:-]{1,64}$/u;
 const SAFE_IMAGE_RE = /^[a-zA-Z0-9._:/@-]{1,256}$/u;
 
@@ -20,45 +21,53 @@ function assertSafePgIdentifier(val, label) {
 }
 
 export function buildPostgresSiblingSpec({
-  containerName = 'aperture-gateway-pg',
+  containerName = null,
   namespace = 'default',
   image = DEFAULT_POSTGRES_IMAGE,
   database = 'aperture_gateway',
   user = 'aperture',
-  dataDir = '/var/lib/aperture-gateway/pgdata',
-  passwordFile = '/run/aperture-gateway-pg/pg.password',
-  network = 'aperture-gateway-internal',
+  dataDir = null,
+  passwordFile = null,
+  network = null,
   podName = null,
   restart = 'unless-stopped',
   memoryLimit = '512m',
   sharedBuffers = '128MB',
 } = {}) {
-  assertContainerName(containerName);
+  if (typeof namespace !== 'string' || !SAFE_NAMESPACE_RE.test(namespace)) {
+    throw new Error(`Invalid PostgreSQL namespace: "${String(namespace)}"`);
+  }
+  const effectiveContainerName = containerName ?? (namespace === 'default' ? 'aperture-gateway-pg' : `aperture-gateway-pg-${namespace}`);
+  const effectiveDataDir = dataDir ?? `/var/lib/aperture-gateway/pgdata/${namespace}`;
+  const effectivePasswordFile = passwordFile ?? `/run/aperture-gateway-pg/${namespace}/pg.password`;
+  const effectiveNetwork = network ?? `aperture-gateway-internal-${namespace}`;
+
+  assertContainerName(effectiveContainerName);
   assertSafePgIdentifier(database, 'database');
   assertSafePgIdentifier(user, 'user');
   if (!SAFE_IMAGE_RE.test(image)) throw new Error(`Invalid PostgreSQL image reference: ${image}`);
-  if (!podName && (!network || !SAFE_NETWORK_RE.test(network))) {
-    throw new Error(`Invalid private network name for PostgreSQL sibling: ${String(network)}`);
+  if (!podName && (!effectiveNetwork || !SAFE_NETWORK_RE.test(effectiveNetwork))) {
+    throw new Error(`Invalid private network name for PostgreSQL sibling: ${String(effectiveNetwork)}`);
   }
-  if (typeof dataDir !== 'string' || !dataDir.startsWith('/')) {
-    throw new Error(`PostgreSQL dataDir must be an absolute path: ${String(dataDir)}`);
+  if (typeof effectiveDataDir !== 'string' || !effectiveDataDir.startsWith('/')) {
+    throw new Error(`PostgreSQL dataDir must be an absolute path: ${String(effectiveDataDir)}`);
   }
-  if (typeof passwordFile !== 'string' || !passwordFile.startsWith('/')) {
-    throw new Error(`PostgreSQL passwordFile must be an absolute path: ${String(passwordFile)}`);
+  if (typeof effectivePasswordFile !== 'string' || !effectivePasswordFile.startsWith('/')) {
+    throw new Error(`PostgreSQL passwordFile must be an absolute path: ${String(effectivePasswordFile)}`);
   }
 
   return Object.freeze({
     kind: 'gateway-postgres',
-    containerName,
+    containerName: effectiveContainerName,
     namespace,
     image,
     database,
     user,
-    dataDir,
-    passwordFile,
+    dataDir: effectiveDataDir,
+    passwordFile: effectivePasswordFile,
     // Strictly private: either joins the Gateway Podman pod (loopback-only) or a private internal bridge network.
     podName: podName || null,
-    network: podName ? null : network,
+    network: podName ? null : effectiveNetwork,
     publishPort: false,
     restart,
     memoryLimit,
@@ -71,8 +80,8 @@ export function buildPostgresSiblingSpec({
       PGDATA: '/var/lib/postgresql/data/pgdata',
     }),
     mounts: Object.freeze([
-      { source: dataDir, target: '/var/lib/postgresql/data', readOnly: false },
-      { source: passwordFile, target: '/run/secrets/pg_password', readOnly: true },
+      { source: effectiveDataDir, target: '/var/lib/postgresql/data', readOnly: false },
+      { source: effectivePasswordFile, target: '/run/secrets/pg_password', readOnly: true },
     ]),
     healthcheck: Object.freeze({
       command: ['pg_isready', '-U', user, '-d', database, '-h', '127.0.0.1'],
@@ -82,7 +91,7 @@ export function buildPostgresSiblingSpec({
     }),
     internalDsnTemplate: podName
       ? `postgresql://${user}@127.0.0.1:5432/${database}`
-      : `postgresql://${user}@${containerName}:5432/${database}`,
+      : `postgresql://${user}@${effectiveContainerName}:5432/${database}`,
   });
 }
 
@@ -146,7 +155,7 @@ export function buildPostgresRunArgs(spec, { configHash = computePostgresConfigH
 }
 
 export const REMOTE_POSTGRES_RECONCILER_PY = String.raw`
-import json, os, shutil, subprocess, sys, time
+import json, os, shutil, stat, subprocess, sys, time
 
 payload = json.loads(sys.stdin.read())
 spec = payload["spec"]
@@ -193,7 +202,30 @@ def inspect_container(cname):
         "managed": labels.get("aperture.managed") == "true",
         "role": labels.get("aperture.role"),
         "namespace": labels.get("aperture.namespace"),
+        "mounts": item.get("Mounts") or [],
     }
+
+def check_cross_namespace_storage_conflicts():
+    target_data = os.path.realpath(spec["dataDir"])
+    target_pw = os.path.realpath(spec["passwordFile"])
+    rc, out, _ = run_oci(["ps", "-a", "--filter", f"label=aperture.role={spec['kind']}", "--format", "{{.Names}}"], timeout=20)
+    if rc != 0 or not out:
+        return
+    for other in [ln.strip() for ln in out.splitlines() if ln.strip()]:
+        if other == name:
+            continue
+        info = inspect_container(other)
+        if not info or info["namespace"] == spec["namespace"]:
+            continue
+        for m in info["mounts"]:
+            src = m.get("Source") or m.get("source") or ""
+            if not src:
+                continue
+            real_src = os.path.realpath(src)
+            if real_src == target_data or real_src == target_pw:
+                raise RuntimeError(
+                    f"Cross-namespace storage conflict: '{other}' (namespace={info['namespace']}) already mounts {real_src}"
+                )
 
 def ensure_internal_network(net_name):
     rc, out, err = run_oci(["network", "inspect", "--format", "json", net_name], timeout=20)
@@ -208,9 +240,36 @@ def ensure_internal_network(net_name):
     if rc != 0:
         raise RuntimeError(f"Failed creating internal PostgreSQL network {net_name}: {err or out}")
 
-def check_pg_ready(cname):
+def verify_pod_isolation(pod_name):
+    rc, out, err = run_oci(["pod", "inspect", "--format", "json", pod_name], timeout=20)
+    if rc != 0:
+        raise RuntimeError(f"Failed inspecting target pod '{pod_name}': {err or out}")
+    data = json.loads(out)
+    item = data[0] if isinstance(data, list) else data
+    infra = item.get("InfraConfig") or {}
+    net_mode = str(infra.get("NetworkMode") or infra.get("HostNetwork") or "").lower()
+    if infra.get("HostNetwork") is True or net_mode == "host":
+        raise RuntimeError(f"Refusing to attach PostgreSQL to host-network pod: {pod_name}")
+    for pm in (infra.get("PortBindings") or {}).keys():
+        if str(pm).startswith("5432/"):
+            raise RuntimeError(f"Refusing to attach PostgreSQL to pod '{pod_name}' publishing port 5432")
+    for pm in (infra.get("PortMappings") or []):
+        if int(pm.get("container_port") or 0) == 5432 or int(pm.get("host_port") or 0) == 5432:
+            raise RuntimeError(f"Refusing to attach PostgreSQL to pod '{pod_name}' mapping port 5432")
+
+def check_pg_ready_and_auth(cname):
     rc, out, err = run_oci(["exec", cname, "pg_isready", "-U", spec["user"], "-d", spec["database"], "-h", "127.0.0.1"], timeout=10)
-    return rc == 0, out or err
+    if rc != 0:
+        return False, out or err
+    auth_cmd = [
+        "exec", cname, "sh", "-c",
+        'PGPASSWORD="$(cat /run/secrets/pg_password)" psql -h 127.0.0.1 -U "$1" -d "$2" -tAc "SELECT 1"',
+        "sh", spec["user"], spec["database"],
+    ]
+    rc2, out2, err2 = run_oci(auth_cmd, timeout=15)
+    if rc2 != 0 or out2.strip() != "1":
+        return False, f"authenticated query failed: {err2 or out2}"
+    return True, "ready"
 
 def restore_backup(bname):
     # Remove any failed replacement container occupying name before restoring backup_name.
@@ -236,7 +295,7 @@ if existing:
             f"(managed={existing['managed']}, role={existing['role']}, namespace={existing['namespace']})"
         )
     if existing["running"] and existing["configHash"] == config_hash:
-        ready, msg = check_pg_ready(name)
+        ready, msg = check_pg_ready_and_auth(name)
         if ready:
             print(json.dumps({"ok": True, "action": "noop", "engine": engine_name, "containerName": name, "configHash": config_hash}))
             sys.exit(0)
@@ -244,8 +303,15 @@ if existing:
 os.makedirs(spec["dataDir"], mode=0o700, exist_ok=True)
 if not os.path.isfile(spec["passwordFile"]):
     raise RuntimeError(f"Missing PostgreSQL secret file: {spec['passwordFile']}")
+pw_mode = stat.S_IMODE(os.stat(spec["passwordFile"]).st_mode)
+if (pw_mode & 0o077) != 0:
+    raise RuntimeError(f"Refusing group/other-readable PostgreSQL secret file (mode {oct(pw_mode)}): {spec['passwordFile']}")
 
-if not spec.get("podName") and spec.get("network"):
+check_cross_namespace_storage_conflicts()
+
+if spec.get("podName"):
+    verify_pod_isolation(spec["podName"])
+elif spec.get("network"):
     ensure_internal_network(spec["network"])
 
 backup_name = f"{name}-prev-{int(time.time())}"
@@ -260,26 +326,30 @@ if existing:
         raise RuntimeError(f"Failed renaming previous PostgreSQL container: {err}")
     renamed = True
 
-rc, out, err = run_oci(run_args, timeout=180)
-if rc != 0:
-    if renamed:
-        restore_backup(backup_name)
-    raise RuntimeError(f"Failed starting PostgreSQL container: {err or out}")
+try:
+    rc, out, err = run_oci(run_args, timeout=180)
+    if rc != 0:
+        raise RuntimeError(f"Failed starting PostgreSQL container: {err or out}")
 
-ready = False
-last_msg = ""
-for _ in range(30):
-    ready, last_msg = check_pg_ready(name)
-    if ready:
-        break
-    time.sleep(1)
+    ready = False
+    last_msg = ""
+    for _ in range(30):
+        ready, last_msg = check_pg_ready_and_auth(name)
+        if ready:
+            break
+        time.sleep(1)
 
-if not ready:
+    if not ready:
+        raise RuntimeError(f"PostgreSQL container failed readiness/auth health check: {last_msg}")
+except Exception:
     if renamed:
         restore_backup(backup_name)
     else:
-        run_oci(["rm", "-f", name], timeout=20)
-    raise RuntimeError(f"PostgreSQL container failed pg_isready health check: {last_msg}")
+        try:
+            run_oci(["rm", "-f", name], timeout=20)
+        except Exception:
+            pass
+    raise
 
 if renamed:
     rc_rm, out_rm, err_rm = run_oci(["rm", "-f", backup_name], timeout=20)

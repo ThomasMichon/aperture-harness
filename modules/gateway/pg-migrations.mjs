@@ -5,9 +5,60 @@
 export const GATEWAY_RELATIONAL_SCHEMA_VERSION = 1;
 const GATEWAY_MIGRATION_XACT_LOCK_KEY = 4_910_722_831_102n;
 
+// Strip SQL line (`-- ...`) and nested block (`/* ... */`) comments while preserving quoted strings,
+// then collapse whitespace so comment-obfuscated destructive DDL can never bypass expand-phase checks.
+function stripSqlComments(sql) {
+  let out = '';
+  let i = 0;
+  let blockDepth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  while (i < sql.length) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+    if (blockDepth > 0) {
+      if (ch === '/' && next === '*') { blockDepth++; i += 2; continue; }
+      if (ch === '*' && next === '/') { blockDepth--; i += 2; out += ' '; continue; }
+      i++;
+      continue;
+    }
+    if (inSingle) {
+      out += ch;
+      if (ch === "'" && next === "'") { out += next; i += 2; continue; }
+      if (ch === "'") inSingle = false;
+      i++;
+      continue;
+    }
+    if (inDouble) {
+      out += ch;
+      if (ch === '"' && next === '"') { out += next; i += 2; continue; }
+      if (ch === '"') inDouble = false;
+      i++;
+      continue;
+    }
+    if (ch === '-' && next === '-') {
+      i += 2;
+      while (i < sql.length && sql[i] !== '\n') i++;
+      out += ' ';
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      blockDepth = 1;
+      i += 2;
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    out += ch;
+    i++;
+  }
+  return out.replace(/\s+/gu, ' ').trim();
+}
+
 // Forbidden destructive DDL inside any expand-phase migration (including PostgreSQL optional-keyword forms
-// such as `TRUNCATE tbl`, `ALTER TABLE tbl DROP col`, `ALTER TABLE tbl RENAME TO ...`, `ALTER col TYPE ...`).
-const FORBIDDEN_EXPAND_DDL_RE = /\b(?:DROP\s+(?:TABLE|VIEW|INDEX|CONSTRAINT|COLUMN)\b|TRUNCATE\s+(?:TABLE\s+)?\S+|ALTER\s+TABLE\s+[\s\S]*?\b(?:DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?\S+|RENAME\s+(?:TO|COLUMN)\b|ALTER\s+(?:COLUMN\s+)?\S+\s+(?:(?:SET\s+DATA\s+)?TYPE|SET\s+NOT\s+NULL)\b))/iu;
+// such as `DROP MATERIALIZED VIEW`, `TRUNCATE tbl`, `ALTER TABLE tbl DROP col`, `ALTER TABLE tbl RENAME col TO ...`,
+// `ALTER TABLE tbl RENAME TO ...`, and `ALTER col TYPE ...`).
+const FORBIDDEN_EXPAND_DDL_RE = /\b(?:DROP\s+(?:MATERIALIZED\s+VIEW|TABLE|VIEW|INDEX|CONSTRAINT|COLUMN)\b|TRUNCATE\s+(?:TABLE\s+)?\S+|ALTER\s+TABLE\s+[\s\S]*?\b(?:DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?\S+|RENAME\s+(?:TO\b|COLUMN\b|\S+\s+TO\b)|ALTER\s+(?:COLUMN\s+)?\S+\s+(?:(?:SET\s+DATA\s+)?TYPE|SET\s+NOT\s+NULL)\b))/iu;
 
 export const GATEWAY_RELATIONAL_MIGRATIONS = Object.freeze([
   {
@@ -173,7 +224,7 @@ export function validateMigrationPlan(migrations = GATEWAY_RELATIONAL_MIGRATIONS
     if (typeof ddl !== 'string' || !ddl.trim()) {
       throw new Error(`Migration ${m.id} missing SQL for dialect "${dialect}"`);
     }
-    if (m.phase === 'expand' && FORBIDDEN_EXPAND_DDL_RE.test(ddl)) {
+    if (m.phase === 'expand' && FORBIDDEN_EXPAND_DDL_RE.test(stripSqlComments(ddl))) {
       throw new Error(`Expand-phase migration ${m.id} contains forbidden destructive DDL that breaks N-1/N+1 rollback safety`);
     }
     if (m.phase === 'contract' && (!allowContract || !rollbackWindowClosed)) {

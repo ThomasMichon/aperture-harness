@@ -193,12 +193,15 @@ export async function createPgWireClient({
     displayUrl: socketPath ? `postgresql://${user}@unix/${database}` : `postgresql://${user}@${host}:${port}/${database}`,
   };
 
+  const connectDeadline = Date.now() + connectTimeoutMs;
+  const remainingConnectMs = () => Math.max(1, connectDeadline - Date.now());
+
   let sock = await new Promise((resolveConn, rejectConn) => {
     const s = socketPath ? net.createConnection({ path: socketPath }) : net.createConnection({ host: cfg.host, port: cfg.port });
     const timer = setTimeout(() => {
       s.destroy();
       rejectConn(new Error(`PostgreSQL connect timeout (${connectTimeoutMs} ms) to ${cfg.displayUrl}`));
-    }, connectTimeoutMs);
+    }, remainingConnectMs());
     timer.unref();
     s.once('connect', () => { clearTimeout(timer); resolveConn(s); });
     s.once('error', (err) => { clearTimeout(timer); rejectConn(err); });
@@ -209,10 +212,32 @@ export async function createPgWireClient({
     sslReq.writeInt32BE(8, 0);
     sslReq.writeInt32BE(SSL_REQUEST_CODE, 4);
     const replyByte = await new Promise((resolveByte, rejectByte) => {
-      const onData = (chunk) => { sock.off('error', onErr); resolveByte(chunk[0]); };
-      const onErr = (err) => { sock.off('data', onData); rejectByte(err); };
+      const rem = connectDeadline - Date.now();
+      if (rem <= 0) {
+        sock.destroy();
+        rejectByte(new Error(`PostgreSQL SSL negotiation timeout (${connectTimeoutMs} ms) to ${cfg.displayUrl}`));
+        return;
+      }
+      const cleanup = () => {
+        clearTimeout(timer);
+        sock.off('data', onData);
+        sock.off('error', onErr);
+        sock.off('close', onClose);
+        sock.off('end', onClose);
+      };
+      const onData = (chunk) => { cleanup(); resolveByte(chunk[0]); };
+      const onErr = (err) => { cleanup(); sock.destroy(); rejectByte(err); };
+      const onClose = () => { cleanup(); sock.destroy(); rejectByte(new Error(`PostgreSQL closed socket during SSL negotiation (${cfg.displayUrl})`)); };
+      const timer = setTimeout(() => {
+        cleanup();
+        sock.destroy();
+        rejectByte(new Error(`PostgreSQL SSL negotiation timeout (${connectTimeoutMs} ms) to ${cfg.displayUrl}`));
+      }, rem);
+      timer.unref();
       sock.once('data', onData);
       sock.once('error', onErr);
+      sock.once('close', onClose);
+      sock.once('end', onClose);
       sock.write(sslReq);
     });
     if (replyByte !== 0x53 /* 'S' */) {
@@ -220,9 +245,31 @@ export async function createPgWireClient({
       throw new Error(`PostgreSQL server at ${cfg.displayUrl} refused TLS upgrade`);
     }
     sock = await new Promise((resolveTls, rejectTls) => {
+      const rem = connectDeadline - Date.now();
+      if (rem <= 0) {
+        sock.destroy();
+        rejectTls(new Error(`PostgreSQL TLS handshake timeout (${connectTimeoutMs} ms) to ${cfg.displayUrl}`));
+        return;
+      }
       const t = tls.connect({ socket: sock, servername: cfg.host, rejectUnauthorized: cfg.rejectUnauthorized });
-      t.once('secureConnect', () => resolveTls(t));
-      t.once('error', rejectTls);
+      const cleanup = () => {
+        clearTimeout(timer);
+        t.off('secureConnect', onSecure);
+        t.off('error', onErr);
+        t.off('close', onClose);
+      };
+      const onSecure = () => { cleanup(); resolveTls(t); };
+      const onErr = (err) => { cleanup(); t.destroy(); rejectTls(err); };
+      const onClose = () => { cleanup(); t.destroy(); rejectTls(new Error(`PostgreSQL closed socket during TLS handshake (${cfg.displayUrl})`)); };
+      const timer = setTimeout(() => {
+        cleanup();
+        t.destroy();
+        rejectTls(new Error(`PostgreSQL TLS handshake timeout (${connectTimeoutMs} ms) to ${cfg.displayUrl}`));
+      }, rem);
+      timer.unref();
+      t.once('secureConnect', onSecure);
+      t.once('error', onErr);
+      t.once('close', onClose);
     });
   }
 
@@ -461,20 +508,35 @@ export async function createPgWireClient({
     return res.rows[0] || null;
   }
 
-  // Entire transaction executes atomically inside one queue slot with transaction-local query methods
-  // so concurrent callers can never interleave BEGIN/WRITE/ROLLBACK/COMMIT frames on this connection.
+  // Entire transaction executes atomically inside one queue slot with a dedicated FIFO txQueue
+  // so even `Promise.all([tx.query(...), tx.query(...)])` serializes cleanly and settles before COMMIT/ROLLBACK.
   function transaction(fn) {
     return enqueue(async () => {
       await execSimpleUnlocked('BEGIN');
+      let txChain = Promise.resolve();
+      let txFinished = false;
+      const runTxOp = (op) => {
+        if (txFinished) {
+          return Promise.reject(new Error('Transaction handle used after transaction ended'));
+        }
+        const run = txChain.then(op, op);
+        txChain = run.catch(() => {});
+        return run;
+      };
+      const tx = {
+        exec: (sql) => runTxOp(() => execSimpleUnlocked(sql)),
+        query: (sql, params = []) => runTxOp(() => queryUnlocked(sql, params)),
+        queryOne: (sql, params = []) => runTxOp(() => queryOneUnlocked(sql, params)),
+      };
       try {
-        const result = await fn({
-          exec: execSimpleUnlocked,
-          query: queryUnlocked,
-          queryOne: queryOneUnlocked,
-        });
+        const result = await fn(tx);
+        await txChain;
+        txFinished = true;
         await execSimpleUnlocked('COMMIT');
         return result;
       } catch (err) {
+        await txChain.catch(() => {});
+        txFinished = true;
         try { await execSimpleUnlocked('ROLLBACK'); } catch { /* Best-effort rollback. */ }
         throw err;
       }

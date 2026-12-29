@@ -69,13 +69,23 @@ function buildDataRow(vals) {
  * SASL handshake, Simple Query, Extended Query (Parse/Bind/Describe/Execute/Sync), and advisory locks.
  */
 function startMockPgServer({ expectedPassword = 'pg-test-secret-value' } = {}) {
-  const heldLocks = new Set();
+  // Model real PostgreSQL session-level reentrant advisory locks:
+  // lockOwners: key -> { sessionId, count }, automatically released on socket disconnect.
+  const lockOwners = new Map();
+  let nextSessionId = 1;
   const server = net.createServer((sock) => {
+    const sessionId = nextSessionId++;
     let buf = Buffer.alloc(0);
     let startupDone = false;
     let scram = null;
     let pendingSql = '';
     let pendingParams = [];
+
+    sock.on('close', () => {
+      for (const [k, owner] of lockOwners.entries()) {
+        if (owner.sessionId === sessionId) lockOwners.delete(k);
+      }
+    });
 
     const salt = randomBytes(16);
     const iter = 4096;
@@ -101,8 +111,15 @@ function startMockPgServer({ expectedPassword = 'pg-test-secret-value' } = {}) {
     function handleQuery(sql, params) {
       if (sql.includes('pg_try_advisory_lock')) {
         const key = String(params[0] ?? '0');
-        const ok = !heldLocks.has(key);
-        if (ok) heldLocks.add(key);
+        const existing = lockOwners.get(key);
+        let ok = false;
+        if (!existing) {
+          lockOwners.set(key, { sessionId, count: 1 });
+          ok = true;
+        } else if (existing.sessionId === sessionId) {
+          existing.count += 1;
+          ok = true;
+        }
         sock.write(Buffer.concat([
           buildRowDesc([{ name: 'locked', typeOid: 16 }]),
           buildDataRow([ok ? 't' : 'f']),
@@ -112,7 +129,13 @@ function startMockPgServer({ expectedPassword = 'pg-test-secret-value' } = {}) {
       }
       if (sql.includes('pg_advisory_unlock')) {
         const key = String(params[0] ?? '0');
-        const ok = heldLocks.delete(key);
+        const existing = lockOwners.get(key);
+        let ok = false;
+        if (existing && existing.sessionId === sessionId) {
+          existing.count -= 1;
+          if (existing.count <= 0) lockOwners.delete(key);
+          ok = true;
+        }
         sock.write(Buffer.concat([
           buildRowDesc([{ name: 'unlocked', typeOid: 16 }]),
           buildDataRow([ok ? 't' : 'f']),
@@ -258,18 +281,39 @@ describe('Phase 7.1 Tier 1 PostgreSQL control store, expand-and-contract migrati
         user: 'aperture',
         password: 'scram-demo-password',
       });
+      const client2 = await createPgWireClient({
+        host: '127.0.0.1',
+        port: mock.port,
+        database: 'aperture_gw',
+        user: 'aperture',
+        password: 'scram-demo-password',
+      });
       try {
         const res = await client.queryOne('SELECT $1::text AS echo, $2::int AS n', ['hello-pg', 42]);
         assert.equal(res.echo, 'hello-pg');
         assert.equal(res.n, 42);
 
+        // Concurrent transaction-local queries serialize cleanly in FIFO order without interleaving responses.
+        const txPair = await client.transaction(async (tx) => Promise.all([
+          tx.queryOne('SELECT $1::text AS echo, $2::int AS n', ['first', 1]),
+          tx.queryOne('SELECT $1::text AS echo, $2::int AS n', ['second', 2]),
+        ]));
+        assert.equal(txPair[0].echo, 'first');
+        assert.equal(txPair[1].echo, 'second');
+
+        // Session advisory locks are reentrant on the owning session and block competing sessions until fully unlocked!
         assert.equal(await client.tryAdvisoryLock(9991n), true);
-        assert.equal(await client.tryAdvisoryLock(9991n), false, 'Duplicate advisory lock must fail closed');
+        assert.equal(await client.tryAdvisoryLock(9991n), true, 'Same session reentrant lock must succeed');
+        assert.equal(await client2.tryAdvisoryLock(9991n), false, 'Second session must fail closed while held');
         assert.equal(await client.unlockAdvisoryLock(9991n), true);
-        assert.equal(await client.tryAdvisoryLock(9991n), true);
+        assert.equal(await client2.tryAdvisoryLock(9991n), false, 'Must remain held until matching second unlock');
+        assert.equal(await client.unlockAdvisoryLock(9991n), true);
+        assert.equal(await client2.tryAdvisoryLock(9991n), true, 'Second session acquires cleanly after full release');
+        assert.equal(await client2.unlockAdvisoryLock(9991n), true);
 
         await assert.rejects(() => client.query('TRIGGER_ERR'), /forced test error/u);
       } finally {
+        await client2.close();
         await client.close();
       }
     } finally {
@@ -293,6 +337,15 @@ describe('Phase 7.1 Tier 1 PostgreSQL control store, expand-and-contract migrati
     }], { dialect: 'postgres' }), /forbidden destructive DDL/iu);
     assert.throws(() => validateMigrationPlan([{
       id: '900_rename', schemaVersion: 1, phase: 'expand', sql: { postgres: 'ALTER TABLE gateway_records RENAME TO archived;' },
+    }], { dialect: 'postgres' }), /forbidden destructive DDL/iu);
+    assert.throws(() => validateMigrationPlan([{
+      id: '900_rename_col', schemaVersion: 1, phase: 'expand', sql: { postgres: 'ALTER TABLE gateway_records RENAME status TO old_status;' },
+    }], { dialect: 'postgres' }), /forbidden destructive DDL/iu);
+    assert.throws(() => validateMigrationPlan([{
+      id: '900_comment_drop', schemaVersion: 1, phase: 'expand', sql: { postgres: 'DROP /* migration */ TABLE gateway_records;' },
+    }], { dialect: 'postgres' }), /forbidden destructive DDL/iu);
+    assert.throws(() => validateMigrationPlan([{
+      id: '900_matview', schemaVersion: 1, phase: 'expand', sql: { postgres: 'DROP MATERIALIZED VIEW gateway_active_tasks;' },
     }], { dialect: 'postgres' }), /forbidden destructive DDL/iu);
 
     const contractStep = [{
