@@ -731,6 +731,53 @@ test('distiller.processIdle RPC cannot override Gateway quota pressure', async (
   }
 });
 
+test('[os-boundary] recovery pauses automatic distillation and sweeps but permits operator-directed work', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.parse('2026-01-20T00:00:00Z') });
+  const tmp = makeTempDir('ap-recovery-maintenance-');
+  const statePath = join(tmp, 'state.json');
+  const recoveryStatePath = join(tmp, 'recovery-state.json');
+  const marker = join(tmp, '.resume-transition.json');
+  const recovery = paused => writeFileSync(recoveryStatePath, JSON.stringify({ unattendedAutonomyPaused: paused }));
+  recovery(true);
+  let writes = 0;
+  let sweeps = 0;
+  const { hub, wsUrl } = await startFixtureHub(null, {
+    statePath, recoveryStatePath, heartbeatTimeoutMs: 15_000,
+    listSweepThreadsFn: async () => { sweeps++; return []; },
+    askDecisionHostFn: async () => assert.fail('No inference expected'),
+    workingWiki: { putPage() { writes++; return { commitOid: 'oid-1' }; } },
+  });
+  const conn = createGatewayConnector({
+    machineId: 'operator-box', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' },
+  });
+  const ctrl = createGatewayControlClient({ connector: conn });
+  const tick = async () => {
+    t.mock.timers.tick(5_000);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  try {
+    await conn.start();
+    await ctrl.call('distiller.enqueue', { sourceThreadId: 'first', topicKey: 'first', summary: 'Repair this topic.' });
+    await tick();
+    assert.deepEqual([writes, sweeps], [0, 0]);
+    await ctrl.call('distiller.processIdle', { maxJobs: 1 });
+    assert.equal(writes, 1);
+    await ctrl.call('distiller.enqueue', { sourceThreadId: 'second', topicKey: 'second', summary: 'A queued brief.' });
+    recovery(false);
+    writeFileSync(marker, '{}');
+    await tick();
+    assert.deepEqual([writes, sweeps], [1, 0]);
+    rmSync(marker);
+    await tick();
+    assert.deepEqual([writes, sweeps], [2, 1]);
+  } finally {
+    ctrl.close();
+    await conn.close();
+    await hub.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('[os-boundary] coalescing a persisted distillation job preserves newer fields', () => {
   const tmp = makeTempDir('ap-dist-job-');
   const statePath = join(tmp, 'state.json');

@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { applyRelationalMigrations, GATEWAY_RELATIONAL_SCHEMA_VERSION } from './pg-migrations.mjs';
 import { createPgWireClient } from './pg-wire.mjs';
-import { COLLECTIONS, StateStoreError } from './state-store.mjs';
+import { acquireGatewayFileLock, assertNoInterruptedRestore, COLLECTIONS, StateStoreError } from './state-store.mjs';
 
 const VALID_COLLECTIONS = new Set(COLLECTIONS);
 const ID_RE = /^[a-z0-9][a-z0-9._:-]{0,127}$/iu;
@@ -50,6 +50,11 @@ function parseJsonColumn(val) {
   return JSON.parse(String(val));
 }
 
+function incompatibleRecordSchema(row, supportedVersion) {
+  const versions = [Number(row.schema_version), Number(parseJsonColumn(row.payload)?.schemaVersion ?? 1)];
+  return versions.some(version => !Number.isInteger(version) || version < 1 || version > supportedVersion);
+}
+
 function bindQuery(dialect, sql, params = []) {
   if (dialect === 'postgres' || !/\$\d+/u.test(sql)) return { sql, params };
   // Translate PostgreSQL numbered $1..$N placeholders (including repeated indices like $3, $3) into SQLite positional ?.
@@ -86,6 +91,7 @@ const SQLITE_FILE_QUEUES = new Map();
  */
 export function createSqliteExecutor(dbPath = ':memory:') {
   const fileKey = dbPath === ':memory:' ? null : resolve(dbPath);
+  assertNoInterruptedRestore(fileKey);
   if (dbPath !== ':memory:') {
     const dir = dirname(dbPath);
     const existed = existsSync(dir);
@@ -101,6 +107,7 @@ export function createSqliteExecutor(dbPath = ':memory:') {
     }
   }
   const db = new DatabaseSync(dbPath);
+  const openedFile = fileKey ? statSync(fileKey, { bigint: true }) : null;
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
   if (dbPath !== ':memory:') {
     tightenPrivateFile(dbPath);
@@ -143,10 +150,19 @@ export function createSqliteExecutor(dbPath = ':memory:') {
     return res.rows[0] || null;
   };
 
-  const exec = (sql) => enqueue(() => execUnlocked(sql));
-  const query = (sql, params = []) => enqueue(() => queryUnlocked(sql, params));
-  const queryOne = (sql, params = []) => enqueue(() => queryOneUnlocked(sql, params));
+  function assertCurrentFile() {
+    if (!fileKey) return;
+    assertNoInterruptedRestore(fileKey);
+    const current = statSync(fileKey, { bigint: true, throwIfNoEntry: false });
+    if (!current || current.dev !== openedFile.dev || current.ino !== openedFile.ino) {
+      throw new StateStoreError('writer-fenced', 'SQLite database was replaced; reopen the Gateway store');
+    }
+  }
+  const exec = (sql) => enqueue(() => { assertCurrentFile(); return execUnlocked(sql); });
+  const query = (sql, params = []) => enqueue(() => { assertCurrentFile(); return queryUnlocked(sql, params); });
+  const queryOne = (sql, params = []) => enqueue(() => { assertCurrentFile(); return queryOneUnlocked(sql, params); });
   const transaction = (fn) => enqueue(async () => {
+    assertCurrentFile();
     db.exec('BEGIN IMMEDIATE');
     let txActive = true;
     const assertTxActive = () => {
@@ -212,12 +228,23 @@ export async function openRelationalGatewayStore({
 } = {}) {
   let ownsExecutor = false;
   let execClient = executor;
+  const gatePath = !executor && !pg && sqlitePath && sqlitePath !== ':memory:' ? `${resolve(sqlitePath)}.restore` : null;
+  const acquireSqliteGate = () => {
+    assertNoInterruptedRestore(sqlitePath);
+    return acquireGatewayFileLock(gatePath, { purpose: 'sqlite-writer-open' });
+  };
+  let openingGate = gatePath ? acquireSqliteGate() : null;
   if (!execClient) {
     if (pg) {
       execClient = await createPgWireClient(pg);
       ownsExecutor = true;
     } else {
-      execClient = createSqliteExecutor(sqlitePath || ':memory:');
+      try {
+        execClient = createSqliteExecutor(sqlitePath || ':memory:');
+      } catch (err) {
+        openingGate?.release();
+        throw err;
+      }
       ownsExecutor = true;
     }
   }
@@ -368,7 +395,11 @@ export async function openRelationalGatewayStore({
 
   function acquireWriterLease() {
     if (promoteInFlight) return promoteInFlight;
-    const p = acquireWriterLeaseInner().finally(() => { promoteInFlight = null; });
+    const p = (async () => {
+      const promotionGate = gatePath && !openingGate ? acquireSqliteGate() : null;
+      try { return await acquireWriterLeaseInner(); }
+      finally { promotionGate?.release(); }
+    })().finally(() => { promoteInFlight = null; });
     promoteInFlight = p;
     return p;
   }
@@ -412,6 +443,9 @@ export async function openRelationalGatewayStore({
       try { await execClient.close(); } catch { /* Best-effort close on failed init. */ }
     }
     throw initErr;
+  } finally {
+    openingGate?.release();
+    openingGate = null;
   }
 
   function assertCanWrite() {
@@ -675,10 +709,10 @@ export async function openRelationalGatewayStore({
 
         if (existing) {
           const existingVer = Number(existing.schema_version);
-          if (existingVer > supportedVersion) {
+          if (incompatibleRecordSchema(existing, supportedVersion)) {
             throw new StateStoreError(
               'schema-warning-write-blocked',
-              `Refusing ordinary serializer write to ${collection}/${recordId} (record schemaVersion=${existingVer} > supported=${supportedVersion}); use explicit backed-up repairIncompatibleRecord()`,
+              `Refusing ordinary serializer write to ${collection}/${recordId} with an unsupported schema; use explicit backed-up repairIncompatibleRecord()`,
               { collection, recordId, recordSchemaVersion: existingVer, supportedVersion },
             );
           }
@@ -831,14 +865,14 @@ export async function openRelationalGatewayStore({
         const txQ = (sql, params = []) => { const b = bindQuery(dialect, sql, params); return tx.query(b.sql, b.params); };
         const txQ1 = (sql, params = []) => { const b = bindQuery(dialect, sql, params); return tx.queryOne(b.sql, b.params); };
         const existing = await txQ1(
-          'SELECT schema_version FROM gateway_records WHERE collection = $1 AND record_id = $2',
+          'SELECT schema_version, payload FROM gateway_records WHERE collection = $1 AND record_id = $2',
           [collection, recordId],
         );
         if (!existing) return { deleted: false, collection, recordId };
-        if (Number(existing.schema_version) > supportedVersion) {
+        if (incompatibleRecordSchema(existing, supportedVersion)) {
           throw new StateStoreError(
             'schema-warning-write-blocked',
-            `Refusing delete of incompatible record ${collection}/${recordId} (schemaVersion=${existing.schema_version} > supported=${supportedVersion})`,
+            `Refusing delete of incompatible record ${collection}/${recordId}`,
           );
         }
         await txQ('DELETE FROM gateway_records WHERE collection = $1 AND record_id = $2', [collection, recordId]);

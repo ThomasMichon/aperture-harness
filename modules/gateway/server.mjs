@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
+import { dirname, join } from 'node:path';
 import {
   FRAME_CLOSE, FRAME_CONTROL, FRAME_DATA, MAX_DATA_CHUNK_BYTES, PROTOCOL_V1,
   allocateStreamId, assertValidName, assertValidRole, computeWebSocketAccept,
@@ -50,6 +51,7 @@ export function createGatewayHub({
   artifactStoreDir = null,
   agendaScheduler = null,
   agendaStorePath = null,
+  recoveryStatePath = null,
   routinesStore = null,
   routinesStorePath = null,
   forumStore = null,
@@ -90,9 +92,25 @@ export function createGatewayHub({
   }
   const browserAuthHandler = createBrowserAuthHandler(browserAuth);
 
+  // Refuse startup if an interrupted restore publication journal exists in the target state/recovery dir!
+  for (const checkPath of [statePath, stateStore?.statePath, recoveryStatePath, artifactStoreDir, workingWikiDir, forumStorePath, routinesStorePath, agendaStorePath]) {
+    if (!checkPath) continue;
+    const candidateDirs = [dirname(checkPath), checkPath];
+    for (const d of candidateDirs) {
+      const marker = join(d, '.restore-transition.json');
+      if (existsSync(marker)) {
+        throw new Error(`Refusing Gateway Hub startup: incomplete restore transition journal "${marker}" detected; recover or quarantine before starting`);
+      }
+    }
+  }
+
   const ownsStateStore = !stateStore && Boolean(statePath);
   const activeStateStore = stateStore || (statePath
-    ? createGatewayStateStore({ statePath, backupDir: stateBackupDir })
+    ? createGatewayStateStore({
+      statePath,
+      backupDir: stateBackupDir,
+      isAutonomyPaused: () => Boolean(readLiveRecoveryState()?.unattendedAutonomyPaused),
+    })
     : null);
   const shouldCloseStore = closeStateStore ?? ownsStateStore;
   const listSweepThreads = listSweepThreadsFn ?? activeStateStore?.listThreads?.bind(activeStateStore);
@@ -109,7 +127,9 @@ export function createGatewayHub({
   let configureAgendaDeadlines = null;
   let stopAgendaDeadlines = null;
   const captureAgendaWriterFence = activeStateStore?.captureWriterFence;
+  const isAgendaRecoveryPaused = () => Boolean(activeStateStore?.autonomyPaused || readLiveRecoveryState()?.unattendedAutonomyPaused);
   if (captureAgendaWriterFence) activeAgendaScheduler?.configureWriterFence(captureAgendaWriterFence);
+  activeAgendaScheduler?.configureAutonomyPause?.(isAgendaRecoveryPaused);
 
   function reportAgendaUnavailable(error) {
     reportStateError(error, { store: 'agenda' });
@@ -122,7 +142,9 @@ export function createGatewayHub({
   function openAgendaIfWritable() {
     if (activeAgendaScheduler || agendaUnavailable || !resolvedAgendaPath || activeStateStore?.standby || activeStateStore?.readOnly) return;
     try {
-      activeAgendaScheduler = openAgendaScheduler(resolvedAgendaPath, { captureWriterFence: captureAgendaWriterFence });
+      activeAgendaScheduler = openAgendaScheduler(resolvedAgendaPath, {
+        captureWriterFence: captureAgendaWriterFence, isAutonomyPaused: isAgendaRecoveryPaused,
+      });
       configureAgendaDeadlines?.();
     } catch (error) {
       reportAgendaUnavailable(error);
@@ -581,6 +603,21 @@ export function createGatewayHub({
       return false;
     },
     openHubStream,
+    getRecoveryState: () => readLiveRecoveryState(),
+    onRecoveryResume: async ({ operatorOverrides = [] } = {}) => {
+      if (!recoveryStatePath || !existsSync(recoveryStatePath)) {
+        throw new Error('No active recovery state configured');
+      }
+      if (!activeStateStore || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) {
+        throw new Error('Live writable Gateway state store is unavailable');
+      }
+      const { resumeRestoredAutonomy } = await import('./backup-archive.mjs');
+      return resumeRestoredAutonomy({
+        recoveryStatePath,
+        operatorOverrides: Array.isArray(operatorOverrides) ? operatorOverrides : [],
+        applyLiveResume: (ctx) => activeStateStore.applyRecoveryResume(ctx),
+      });
+    },
     statePolicy,
     getAgendaScheduler: () => {
       openAgendaIfWritable();
@@ -1083,6 +1120,7 @@ export function createGatewayHub({
                   }),
                   actor,
                   policy: statePolicy,
+                  isAutonomyPaused: () => Boolean(readLiveRecoveryState()?.unattendedAutonomyPaused),
                   sendData: sendStreamData,
                   closeStream: closeBuiltInStream,
                 });
@@ -1358,6 +1396,53 @@ export function createGatewayHub({
     });
   }
 
+  function readLiveRecoveryState() {
+    if (!recoveryStatePath) return null;
+    let interactiveReady = Boolean(activeStateStore && !activeStateStore.closed && !activeStateStore.readOnly && !activeStateStore.standby);
+    if (interactiveReady) {
+      try { activeStateStore.assertWritable?.(); }
+      catch { interactiveReady = false; }
+    }
+    const transitionMarker = join(dirname(recoveryStatePath), '.resume-transition.json');
+    const interruptedResumeTransition = existsSync(transitionMarker);
+    if (!existsSync(recoveryStatePath)) {
+      if (interruptedResumeTransition) {
+        return {
+          mode: 'safe-start-recovery',
+          gatewayStarted: true,
+          interactiveReady,
+          unattendedAutonomyPaused: true,
+          interruptedResumeTransition: true,
+          recoveryDocumentMissing: true,
+        };
+      }
+      return null;
+    }
+    try {
+      const doc = JSON.parse(readFileSync(recoveryStatePath, 'utf8'));
+      return {
+        ...doc,
+        gatewayStarted: true,
+        interactiveReady,
+        ...(interruptedResumeTransition ? {
+          mode: 'safe-start-recovery',
+          unattendedAutonomyPaused: true,
+          interruptedResumeTransition: true,
+        } : {}),
+      };
+    } catch {
+      // Fail closed on corrupt/unreadable recovery-state.json so claim guards remain paused!
+      return {
+        mode: 'safe-start-recovery',
+        gatewayStarted: true,
+        interactiveReady,
+        unattendedAutonomyPaused: true,
+        interruptedResumeTransition,
+        readError: true,
+      };
+    }
+  }
+
   const requestHandler = (req, res) => {
     Promise.resolve((async () => {
       const reqPath = (req.url || '/').split('?')[0];
@@ -1367,14 +1452,109 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: true }));
           return;
         }
+        const liveRecovery = readLiveRecoveryState();
         res.end(JSON.stringify({
           ok: true,
           protocol: PROTOCOL_V1,
           connections: connections.size,
           providers: registrations.size + (builtinStateProvider ? 1 : 0) + (builtinControlProvider ? 1 : 0),
           state: activeStateStore && !activeStateStore.closed ? activeStateStore.summary() : null,
+          ...(liveRecovery ? {
+            recovery: {
+              mode: liveRecovery.mode,
+              recoveryEpochId: liveRecovery.recoveryEpochId,
+              interactiveReady: liveRecovery.interactiveReady,
+              unattendedAutonomyPaused: Boolean(liveRecovery.unattendedAutonomyPaused),
+              rpoHuman: liveRecovery.rpoHuman,
+              steeringCard: liveRecovery.steeringCard || null,
+            },
+          } : {}),
           ...(forumStoreError ? { forum: { ok: false, ...forumStoreError } } : {}),
         }));
+        return;
+      }
+      if (reqPath === '/api/v1/recovery' && req.method === 'GET') {
+        const authRes = await authenticateHttpActor(req);
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: authRes.message }));
+          return;
+        }
+        if (Array.isArray(statePolicy?.allowedPrincipals) && statePolicy.allowedPrincipals.length > 0) {
+          if (!statePolicy.allowedPrincipals.includes(authRes.actor.principal)) {
+            res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ ok: false, code: 'forbidden', message: `Principal "${authRes.actor.principal}" is not authorized for recovery state` }));
+            return;
+          }
+        }
+        const liveRecovery = readLiveRecoveryState();
+        if (!liveRecovery) {
+          res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'not-found', message: 'No active recovery state configured' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: true, recovery: liveRecovery }));
+        return;
+      }
+      if (reqPath === '/api/v1/recovery/resume' && req.method === 'POST') {
+        const authRes = await authenticateHttpActor(req, { requireCsrf: true, requireSameOrigin: true });
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: authRes.status === 403 ? 'forbidden' : 'unauthorized', message: authRes.message }));
+          return;
+        }
+        if (Array.isArray(statePolicy?.allowedPrincipals) && statePolicy.allowedPrincipals.length > 0) {
+          if (!statePolicy.allowedPrincipals.includes(authRes.actor.principal)) {
+            res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ ok: false, code: 'forbidden', message: `Principal "${authRes.actor.principal}" is not authorized for recovery mutations` }));
+            return;
+          }
+        }
+        if (!isAdminActor(authRes.actor, statePolicy)) {
+          res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Resuming restored autonomy requires admin role' }));
+          return;
+        }
+        if (!recoveryStatePath || !existsSync(recoveryStatePath)) {
+          res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'not-found', message: 'No active recovery state configured' }));
+          return;
+        }
+        if (!activeStateStore || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) {
+          res.writeHead(503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'state-unavailable', message: 'Live writable Gateway state store is unavailable' }));
+          return;
+        }
+        let body = {};
+        try {
+          const chunks = [];
+          let total = 0;
+          for await (const chunk of req) {
+            total += chunk.length;
+            if (total > 64 * 1024) throw new Error('Request body exceeds 64 KiB');
+            chunks.push(chunk);
+          }
+          const raw = Buffer.concat(chunks).toString('utf8').trim();
+          body = raw ? JSON.parse(raw) : {};
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err?.message || 'Invalid JSON body' }));
+          return;
+        }
+        try {
+          const { resumeRestoredAutonomy } = await import('./backup-archive.mjs');
+          const out = await resumeRestoredAutonomy({
+            recoveryStatePath,
+            operatorOverrides: Array.isArray(body?.operatorOverrides) ? body.operatorOverrides : [],
+            applyLiveResume: (ctx) => activeStateStore.applyRecoveryResume(ctx),
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: true, ...out }));
+        } catch (err) {
+          res.writeHead(409, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'recovery-resume-blocked', message: err?.message || String(err) }));
+        }
         return;
       }
       if (handleArtifactsHttp && reqPath.startsWith('/api/v1/artifacts')) {
@@ -1685,14 +1865,18 @@ export function createGatewayHub({
     if (maintenanceClosed || !activeStateStore || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) return false;
     try { activeStateStore.assertWritable?.(); }
     catch { return false; }
-    return true;
+    return !activeStateStore.autonomyPaused && !readLiveRecoveryState()?.unattendedAutonomyPaused;
+  }
+
+  function assertAutomaticMaintenanceAllowed() {
+    if (!canRunMaintenance()) throw new StateStoreError('recovery-paused', 'Automatic maintenance is paused');
   }
 
   async function sweepBackendThreads() {
     const threads = await listSweepThreads();
     if (!canRunMaintenance()) return;
     if (!Array.isArray(threads)) throw new StateStoreError('invalid-input', 'Moderator thread scan must return an array of threads');
-    await controlPlane.runModeratorSweep({ threads }, { principal: hubMachineId, roles: ['admin'] });
+    await controlPlane.runModeratorSweep({ threads }, { principal: hubMachineId, roles: ['admin'] }, assertAutomaticMaintenanceAllowed);
   }
 
   // Evict dead/half-open connections promptly (teardown + destroy socket).
@@ -1729,7 +1913,7 @@ export function createGatewayHub({
     if (browserAuthHandler && (activeAhpProxies.size > 0 || activeSseClients.size > 0)) {
       browserAuthHandler.checkSecretRotation();
     }
-    if (activeStateStore && !activeStateStore.closed && !activeStateStore.readOnly && !activeStateStore.standby) {
+    if (canRunMaintenance()) {
       try {
         const routines = getRoutinesStore(false);
         if (routines && !routines.recoveryPaused?.()) {
@@ -1749,7 +1933,7 @@ export function createGatewayHub({
     }
     if (!distillationInFlight && (lazyKnowledgeDistiller?.queueLength() ?? distillationJobStore?.countDistillationJobs() ?? 0) > 0) {
       distillationInFlight = true;
-      controlPlane.processIdleDistillation({ maxJobs: 2 })
+      controlPlane.processIdleDistillation({ maxJobs: 2 }, assertAutomaticMaintenanceAllowed)
         .catch(err => reportStateError(err, { subsystem: 'working-wiki' }))
         .finally(() => { distillationInFlight = false; });
     }

@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   buildVmResourceId, checkBastionExtension, findAzInvocation,
@@ -48,6 +48,18 @@ export function parseArgs(argv) {
   return { positional, flags };
 }
 
+function parseStrictBoolFlag(val, name) {
+  if (val === undefined) return false;
+  if (val === true) return true;
+  if (val === false) return false;
+  if (typeof val === 'string') {
+    const low = val.trim().toLowerCase();
+    if (low === 'true' || low === '1') return true;
+    if (low === 'false' || low === '0') return false;
+  }
+  throw new Error(`Invalid boolean value for --${name}: "${String(val)}" (expected true or false)`);
+}
+
 function resolveBastionFlags(flags) {
   const bastionName = flags['bastion-name'];
   const bastionResourceGroup = flags['bastion-rg'];
@@ -71,13 +83,13 @@ function resolveBastionFlags(flags) {
   };
 }
 
-export async function main(argv) {
+export async function main(argv, { drivers = null, platform = process.platform } = {}) {
   const { positional, flags } = parseArgs(argv);
   const [command] = positional;
 
   const suiteOverlays = discoverSwitchframeSuiteOverlays();
   const externalDrivers = loadExternalDriverConfig(flags['drivers-config'] ? resolve(flags['drivers-config']) : null);
-  const registry = createDriverRegistry({ externalDrivers });
+  const registry = drivers || createDriverRegistry({ externalDrivers });
 
   if (!command || command === 'status') {
     const az = findAzInvocation();
@@ -421,6 +433,267 @@ export async function main(argv) {
     throw new Error('Usage: gantry bootstrap-scripts <emit|status|receipts> [--sync-root <dir>] [--spec <json>] [--switchframe-config <path>] [--connector-config <path>] [--include-local-suites] [--dry-run]');
   }
 
+  if (command === 'gateway') {
+    const sub = positional[1] || 'help';
+    const {
+      createWholeSystemBackup,
+      inspectBackupFileHeader,
+      reconcileRestoredGateway,
+      restoreWholeSystemBackup,
+      resumeRestoredAutonomy,
+    } = await import('../gateway/backup-archive.mjs');
+    const resolveKeyFromFlags = () => {
+      if (typeof flags['key-file'] === 'string' && flags['key-file'].trim()) {
+        return readFileSync(resolve(flags['key-file'].trim()), 'utf8').trim();
+      }
+      if (typeof process.env.APERTURE_BACKUP_KEY_FILE === 'string' && process.env.APERTURE_BACKUP_KEY_FILE.trim()) {
+        return readFileSync(resolve(process.env.APERTURE_BACKUP_KEY_FILE.trim()), 'utf8').trim();
+      }
+      throw new Error('Vault backup key is required: pass --key-file <path> or set APERTURE_BACKUP_KEY_FILE');
+    };
+
+    if (sub === 'backup') {
+      const backupKey = resolveKeyFromFlags();
+      const keyId = typeof flags['key-id'] === 'string' && flags['key-id'].trim() ? flags['key-id'].trim() : 'vault-backup-primary';
+      const outputPath = typeof flags.out === 'string' && flags.out.trim() ? resolve(flags.out.trim()) : null;
+      const sinks = [];
+      const maxArchivesValue = flags['max-archives'];
+      let maxArchives;
+      if (maxArchivesValue !== undefined) {
+        if (typeof maxArchivesValue !== 'string' || !/^[0-9]+$/u.test(maxArchivesValue)
+          || !Number.isSafeInteger(Number(maxArchivesValue)) || Number(maxArchivesValue) < 1) {
+          throw new Error('--max-archives requires a positive whole number');
+        }
+        maxArchives = Number(maxArchivesValue);
+        if (typeof flags.sink !== 'string' || !flags.sink.trim()) throw new Error('--max-archives requires --sink');
+      }
+      if (typeof flags.sink === 'string' && flags.sink.trim()) {
+        sinks.push({
+          kind: 'sync-root',
+          dir: resolve(flags.sink.trim()),
+          ...(maxArchives === undefined ? {} : { maxArchives }),
+        });
+      }
+      if (!outputPath && sinks.length === 0) {
+        throw new Error('gantry gateway backup requires at least one destination (--out <path> and/or --sink <dir>)');
+      }
+      const backendKind = typeof flags.backend === 'string' ? flags.backend : 'json';
+      if (backendKind !== 'json') {
+        throw new Error(`Unsupported CLI Tier 1 backend "${backendKind}": gantry gateway CLI currently supports only "json" (Gateway startup reads JSON state)`);
+      }
+      let tier1 = null;
+      if (typeof flags.state === 'string' && flags.state.trim()) {
+        tier1 = { backendKind: 'json', statePath: resolve(flags.state.trim()) };
+      }
+      const artifactStoreDir = typeof flags['artifacts-dir'] === 'string' && flags['artifacts-dir'].trim() ? resolve(flags['artifacts-dir'].trim()) : null;
+      const wikiRepoDir = typeof flags['wiki-dir'] === 'string' && flags['wiki-dir'].trim() ? resolve(flags['wiki-dir'].trim()) : null;
+      const sessionLogDbPath = typeof flags['session-log-db'] === 'string' && flags['session-log-db'].trim() ? resolve(flags['session-log-db'].trim()) : null;
+      const forumStorePath = flags['forum-store'] === undefined ? null : flags['forum-store'];
+      if (forumStorePath !== null && (typeof forumStorePath !== 'string' || !forumStorePath.trim())) {
+        throw new Error('--forum-store expects a Forum SQLite path');
+      }
+      const routinesStorePath = flags['routines-store-path'] ?? null;
+      if (routinesStorePath !== null && (typeof routinesStorePath !== 'string' || !routinesStorePath.trim())) {
+        throw new Error('--routines-store-path expects a Routines SQLite path');
+      }
+      const agendaStorePath = flags['agenda-store-path'] ?? process.env.APERTURE_AGENDA_STORE_PATH ?? null;
+      if (agendaStorePath !== null && (typeof agendaStorePath !== 'string' || !agendaStorePath.trim())) {
+        throw new Error('--agenda-store-path expects an Agenda SQLite path');
+      }
+      const retentionDays = flags['session-log-retention-days'] === undefined ? 90 : Number(flags['session-log-retention-days']);
+      if (flags['session-log-retention-days'] === true || !Number.isFinite(retentionDays) || retentionDays <= 0) {
+        throw new Error('--session-log-retention-days expects a positive number of days');
+      }
+      if (!tier1 && !artifactStoreDir && !wikiRepoDir && !sessionLogDbPath && !agendaStorePath && !forumStorePath && !routinesStorePath) {
+        throw new Error('gantry gateway backup requires at least one backup source (--state, --agenda-store-path, --forum-store, --routines-store-path, --artifacts-dir, --wiki-dir, or --session-log-db)');
+      }
+      const res = await createWholeSystemBackup({
+        tier1,
+        forumStorePath: forumStorePath ? resolve(forumStorePath.trim()) : null,
+        agendaStorePath: agendaStorePath ? resolve(agendaStorePath.trim()) : null,
+        routinesStorePath: routinesStorePath ? resolve(routinesStorePath.trim()) : null,
+        artifactStoreDir,
+        wikiRepoDir,
+        sessionLogDbPath,
+        sessionLogRetentionDays: retentionDays,
+        authorityIncarnation: flags.incarnation ? Number(flags.incarnation) : 1,
+        releaseVersion: typeof flags['release-version'] === 'string' ? flags['release-version'] : '0.0.0-dev',
+        keyId,
+        backupKey,
+        outputPath,
+        sinks,
+      });
+      console.log(JSON.stringify({
+        ok: true,
+        archiveId: res.archiveId,
+        createdAt: res.createdAt,
+        keyId: res.keyId,
+        envelopeSha256: res.envelopeSha256,
+        archiveBytes: res.archiveBytes,
+        outputPath: res.outputPath,
+        sinks: res.sinks,
+        manifest: res.manifest,
+      }, null, 2));
+      return;
+    }
+
+    if (sub === 'restore') {
+      const archiveArg = positional[2] || (typeof flags.archive === 'string' ? flags.archive : null);
+      if (!archiveArg) {
+        throw new Error('Usage: gantry gateway restore <archive> --target-dir <dir> --key-file <path> (--gateway-config <path> | --offline) [--allow-overwrite]');
+      }
+      if (typeof flags['target-dir'] !== 'string' || !flags['target-dir'].trim()) {
+        throw new Error('gantry gateway restore requires --target-dir <dir>');
+      }
+      const offline = parseStrictBoolFlag(flags.offline, 'offline');
+      const gatewayConfig = typeof flags['gateway-config'] === 'string' && flags['gateway-config'].trim()
+        ? resolve(flags['gateway-config'].trim()) : null;
+      if (offline === Boolean(gatewayConfig)) {
+        throw new Error('Specify --gateway-config to deploy the restored Hub as a container, or --offline to restore files only');
+      }
+      const config = gatewayConfig ? JSON.parse(readFileSync(gatewayConfig, 'utf8').replace(/^\uFEFF/u, '')) : null;
+      if (gatewayConfig) {
+        if (platform === 'win32') throw new Error('Deploy the restored Gateway from Linux or WSL, or use --offline');
+        if (!config?.auth || typeof config.auth !== 'object') throw new Error('Gateway config must specify authentication');
+      }
+      const readOptionalPath = name => {
+        if (flags[name] === undefined) return null;
+        if (typeof flags[name] !== 'string' || !flags[name].trim()) throw new Error(`--${name} expects a path`);
+        return resolve(flags[name].trim());
+      };
+      const authorityCounterPath = readOptionalPath('authority-counter');
+      const retentionEvidencePath = readOptionalPath('retention-evidence-file');
+      const currentRetentionEvidence = retentionEvidencePath
+        ? JSON.parse(readFileSync(retentionEvidencePath, 'utf8').replace(/^\uFEFF/u, '')) : null;
+      const backupKey = resolveKeyFromFlags();
+      const res = await restoreWholeSystemBackup({
+        archivePath: resolve(archiveArg),
+        targetDir: resolve(flags['target-dir'].trim()),
+        backupKey,
+        authorityCounterPath,
+        currentRetentionEvidence,
+        allowedTier1Backends: ['json'],
+        requireTier1: !offline,
+        allowOverwrite: parseStrictBoolFlag(flags['allow-overwrite'], 'allow-overwrite'),
+        coalesceMissedTicks: parseStrictBoolFlag(flags['coalesce-missed-ticks'], 'coalesce-missed-ticks'),
+      });
+      const report = (gateway = null) => console.log(JSON.stringify({
+        ok: true,
+        restored: res.restored,
+        paths: res.paths,
+        recoveryState: gateway ? { ...res.recoveryState, gatewayStarted: true, interactiveReady: true } : res.recoveryState,
+        ...(gateway ? { gateway } : {}),
+      }, null, 2));
+      if (offline) {
+        report();
+        return;
+      }
+      const gateway = deployGatewayRole({
+        driver: registry.get('local'),
+        machineSpec: { id: 'local', target: 'local', driver: 'local' },
+        namespace: typeof flags.namespace === 'string' ? flags.namespace : 'default',
+        restoredStateDir: res.paths.targetDir,
+        recoveryEpochId: res.recoveryState.recoveryEpochId,
+        roleSpec: {
+          port: config.port,
+          path: config.path,
+          bindHost: config.host,
+          auth: config.auth,
+          browserAuth: config.browserAuth,
+          heartbeatTimeoutMs: config.heartbeatTimeoutMs,
+          providerPolicy: config.providerPolicy,
+          state: { path: `/var/lib/aperture-gateway/${basename(res.paths.tier1Path)}`, policy: config.state?.policy, machineId: config.state?.machineId },
+          artifactStoreDir: res.paths.artifactStoreDir ? '/var/lib/aperture-gateway/artifacts' : false,
+          workingWikiDir: res.paths.wikiRepoDir ? '/var/lib/aperture-gateway/working-wiki.git' : null,
+          engine: typeof flags.engine === 'string' ? flags.engine : (suiteOverlays.containerPolicy?.preferredEngine || 'auto'),
+          allowedEngines: suiteOverlays.containerPolicy?.allowedEngines || undefined,
+          replace: parseStrictBoolFlag(flags.replace, 'replace'),
+        },
+      });
+      if (gateway.healthz?.recovery?.recoveryEpochId !== res.recoveryState.recoveryEpochId
+        || gateway.healthz.recovery.interactiveReady !== true) throw new Error('Gateway health check did not confirm the restored recovery epoch');
+      report(gateway);
+      return;
+    }
+
+    if (sub === 'inspect-backup') {
+      const archiveArg = positional[2] || (typeof flags.archive === 'string' ? flags.archive : null);
+      if (!archiveArg) throw new Error('Usage: gantry gateway inspect-backup <archive>');
+      const { header } = inspectBackupFileHeader(resolve(archiveArg));
+      console.log(JSON.stringify({ ok: true, header }, null, 2));
+      return;
+    }
+
+    if (sub === 'reconcile-recovery') {
+      const stateArg = positional[2] || (typeof flags['recovery-state'] === 'string' ? flags['recovery-state'] : null);
+      if (!stateArg) {
+        throw new Error('Usage: gantry gateway reconcile-recovery <recovery-state.json> [--prior-gateway-stopped] [--grants-revoked] [--forge-probe-file <path>] [--disk-probe-file <path>]');
+      }
+      const verifyPriorGatewayFenced = (flags['prior-gateway-stopped'] !== undefined || flags['grants-revoked'] !== undefined)
+        ? async () => ({
+          stoppedOrFenced: parseStrictBoolFlag(flags['prior-gateway-stopped'], 'prior-gateway-stopped'),
+          grantsRevoked: parseStrictBoolFlag(flags['grants-revoked'], 'grants-revoked'),
+        })
+        : null;
+      let probeForgeState = null;
+      if (typeof flags['forge-probe-file'] === 'string' && flags['forge-probe-file'].trim()) {
+        const forgeEntries = JSON.parse(readFileSync(resolve(flags['forge-probe-file'].trim()), 'utf8').replace(/^\uFEFF/u, ''));
+        const list = Array.isArray(forgeEntries) ? forgeEntries : [];
+        probeForgeState = async ({ repo, prNumber }) => (
+          list.find(e => e && e.repo === repo && Number(e.prNumber) === Number(prNumber)) || null
+        );
+      }
+      let probeHostDisk = null;
+      if (typeof flags['disk-probe-file'] === 'string' && flags['disk-probe-file'].trim()) {
+        const diskEntries = JSON.parse(readFileSync(resolve(flags['disk-probe-file'].trim()), 'utf8').replace(/^\uFEFF/u, ''));
+        probeHostDisk = async () => diskEntries;
+      }
+      const res = await reconcileRestoredGateway({
+        recoveryStatePath: resolve(stateArg),
+        verifyPriorGatewayFenced,
+        probeForgeState,
+        probeHostDisk,
+      });
+      console.log(JSON.stringify({ ok: true, ...res }, null, 2));
+      return;
+    }
+
+    if (sub === 'resume-recovery') {
+      const overrides = typeof flags.override === 'string'
+        ? flags.override.split(',').map(s => s.trim()).filter(Boolean)
+        : [];
+      if (typeof flags['hub-url'] === 'string' && flags['hub-url'].trim()) {
+        const hubBase = flags['hub-url'].trim().replace(/\/+$/u, '');
+        const token = typeof flags['token-file'] === 'string' && flags['token-file'].trim()
+          ? readFileSync(resolve(flags['token-file'].trim()), 'utf8').trim()
+          : (typeof flags.token === 'string' ? flags.token.trim() : '');
+        const headers = { 'Content-Type': 'application/json' };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        const resp = await fetch(`${hubBase}/api/v1/recovery/resume`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ operatorOverrides: overrides }),
+        });
+        const data = await resp.json().catch(() => ({ ok: false, message: `HTTP ${resp.status}` }));
+        if (!resp.ok || !data?.ok) {
+          throw new Error(data?.message || `Hub recovery resume failed (HTTP ${resp.status})`);
+        }
+        console.log(JSON.stringify(data, null, 2));
+        return;
+      }
+      const stateArg = positional[2] || (typeof flags['recovery-state'] === 'string' ? flags['recovery-state'] : null);
+      if (!stateArg) throw new Error('Usage: gantry gateway resume-recovery <recovery-state.json> [--override <id1,id2>] [--hub-url <url> --token-file <path>]');
+      const res = await resumeRestoredAutonomy({
+        recoveryStatePath: resolve(stateArg),
+        operatorOverrides: overrides,
+      });
+      console.log(JSON.stringify({ ok: true, ...res }, null, 2));
+      return;
+    }
+
+    throw new Error('Usage: gantry gateway <backup|restore|inspect-backup|reconcile-recovery|resume-recovery> ...');
+  }
+
   if (command === 'blueprint') {
     const sub = positional[1] || 'help';
     const {
@@ -501,7 +774,7 @@ export async function main(argv) {
     return;
   }
 
-  throw new Error('Commands: status | drivers | machines | reconcile | deploy-gateway | blueprint | maintain | bootstrap-scripts | setup | bastion-check | bastion-ssh-proxy | bastion-gateway-carrier');
+  throw new Error('Commands: status | drivers | machines | reconcile | deploy-gateway | gateway | blueprint | maintain | bootstrap-scripts | setup | bastion-check | bastion-ssh-proxy | bastion-gateway-carrier');
 }
 
 function isInvokedDirectly() {

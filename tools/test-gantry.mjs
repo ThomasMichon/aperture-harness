@@ -104,6 +104,7 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
   assert.ok(files['modules/state-contract.mjs']);
   assert.ok(files['modules/gateway/cli.mjs']);
   assert.ok(files['modules/gateway/server.mjs']);
+  assert.ok(files['modules/session-logging/catalog.mjs']);
   assert.ok(files['modules/gateway/state-store.mjs']);
   const h1 = computeGatewayRoleConfigHash({
     containerName: 'aperture-gateway',
@@ -172,6 +173,7 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
       port: 8797,
       dedupeKey: 'repeat-key',
       auth: { scheme: 'static-tokens', tokens: { 'tok-1': { principal: 'op', roles: ['authority'] } } },
+      state: { policy: { allowedPrincipals: ['op'] } },
     }],
   };
 
@@ -187,6 +189,7 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
   assert.equal(deployedPayload.containerName, 'aperture-gateway-test-fleet');
   assert.equal(deployedPayload.stateMount, true);
   assert.equal(JSON.parse(deployedPayload.hubConfigJson).state.path, '/var/lib/aperture-gateway/state.json');
+  assert.deepEqual(JSON.parse(deployedPayload.hubConfigJson).state.policy.allowedPrincipals, ['op']);
   assert.ok(deployedPayload.files['Containerfile']);
   assert.ok(deployedPayload.files['modules/state-contract.mjs']);
 
@@ -280,6 +283,9 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
 
   test('Gantry declarative Bridge and Chamber OCI satellite deployment', () => {
     const bridgeFiles = collectSatelliteBuildFiles('bridge');
+    for (const kind of ['bridge', 'chamber', 'search', 'chronicle']) {
+      assert.ok(collectSatelliteBuildFiles(kind)['modules/session-logging/catalog.mjs'], `${kind} build context must include Session Logging`);
+    }
     assert.ok(bridgeFiles['Containerfile']);
     assert.ok(bridgeFiles['modules/state-contract.mjs']);
     assert.ok(bridgeFiles['modules/bridge/cli.mjs']);

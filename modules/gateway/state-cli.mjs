@@ -166,6 +166,7 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
           ttlSec: parseOptionalInt(flags.ttl, 'ttl') ?? 300,
           claimKey: flags['claim-key'] || null,
           expectedRevision: parseOptionalInt(flags['expected-revision'], 'expected-revision'),
+          ...(flags['operator-directed-repair'] ? { operatorDirectedRepair: true } : {}),
         });
         break;
 
