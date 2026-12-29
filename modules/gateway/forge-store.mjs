@@ -743,7 +743,7 @@ export function openForgeStore(dbPath = ':memory:', {
         saveReviewAnchors(prId, row.review_id, { ...doc, anchors: remaining, discovered: [...discovered] });
       }
       for (const anchor of remaining) {
-        const id = `pending-review:${row.review_id}:${anchor.index}`;
+        const id = anchor.threadId || `pending-review:${row.review_id}:${anchor.index}`;
         pendingThreads.push({
           threadId: id,
           sourceReviewId: row.review_id,
@@ -754,7 +754,10 @@ export function openForgeStore(dbPath = ':memory:', {
           resolved: false,
           rawStatus: 'active',
           blocking: anchor.blocking ?? true,
-          comments: [{ commentId: id, author: doc.author, authorKind: doc.authorKind, body: anchor.body, createdAt: doc.submittedAt }],
+          comments: [{
+            commentId: id, author: doc.author, authorKind: doc.authorKind, body: anchor.body, createdAt: doc.submittedAt,
+            ...(doc.submittedByPrincipal ? { submittedByPrincipal: doc.submittedByPrincipal } : {}),
+          }],
         });
       }
     }
@@ -1260,7 +1263,10 @@ export function openForgeStore(dbPath = ':memory:', {
     return claim;
   }
 
-  async function updatePr({ prId, title, body, state, baseRef, headSha, checks, threadId = null, explicitBinding = null, actor = 'agent', idempotencyKey = null, authorizeClaim = null } = {}) {
+  async function updatePr({
+    prId, title, body, state, baseRef, headSha, checks, threadId = null, explicitBinding = null,
+    actor = 'agent', idempotencyKey = null, authorizeClaim = null, withOwningThreadLock = null,
+  } = {}) {
     return await withIdempotency({
       principal: actor,
       op: 'prs.update',
@@ -1285,60 +1291,69 @@ export function openForgeStore(dbPath = ':memory:', {
         }
         const desc = resolvedRepo.descriptor;
         assertOutgoingVisibility(desc, [title, body, baseRef]);
-        const priorClaim = getPrClaim(parsed.prId);
-        authorizeClaim?.(priorClaim || (current.threadId ? { ownerId: current.threadId } : null));
-        if (threadId && (!gatewayState || priorClaim?.status === 'active' || (state ?? current.state) !== 'open')) {
-          throw makeError('invalid-state', 'Thread reassignment requires an open or reopening PR without an active claim');
-        }
-        if (gatewayState && (threadId || state === 'open') && (threadId || priorClaim?.ownerId || current.threadId)) {
-          const owner = gatewayState.getSession(threadId || priorClaim?.ownerId || current.threadId);
-          if (!owner || owner.status === 'closed') {
-            throw makeError('thread-reassignment-required', 'The owning Thread is unavailable; supply a new threadId');
-          }
-        }
-
-        let updated;
-        if (adapterRegistry && (title !== undefined || body !== undefined || state !== undefined || baseRef !== undefined)) {
-          const adapter = adapterRegistry.getAdapter(desc);
-          const remote = await adapter.updatePr(desc, parsed.number, {
-            title,
-            body,
-            state,
-            baseRef,
-            explicitBinding: explicitBinding || desc.accountBinding || null,
-            prProfile: current.prProfile,
-          });
-          // Metadata-only update responses do not include reviews; preserve both existing reviews AND their effective decision!
-          const retainedReviews = current.reviews || [];
-          const { reviewDecision } = computeReviewDecision(retainedReviews, remote.author || current.author);
-          updated = savePrDoc({
-            ...current,
-            ...remote,
-            checks: current.checks || [],
-            threads: current.threads || [],
-            reviews: retainedReviews,
-            reviewDecision,
-          }, { threadId: threadId || current.threadId });
-        } else {
-          updated = savePrDoc({
-            ...current,
-            ...(title !== undefined ? { title: String(title) } : {}),
-            ...(body !== undefined ? { body: String(body) } : {}),
-            ...(state !== undefined ? { state: String(state), merged: state === 'merged' } : {}),
-            ...(baseRef !== undefined ? { baseRef: assertValidBranchName(baseRef, 'baseRef') } : {}),
-            ...(headSha !== undefined ? { headSha: String(headSha) } : {}),
-            ...(checks !== undefined ? { checks } : {}),
-            updatedAt: currentIso(),
-          }, { threadId: threadId || current.threadId });
-        }
-
-        authorizeClaim?.(getPrClaim(parsed.prId) || (current.threadId ? { ownerId: current.threadId } : null));
-        const claim = reconcilePrClaim(updated, threadId);
-        const evType = updated.state === 'closed' ? 'pr.closed' : (checks !== undefined ? 'checks_changed' : 'pr.updated');
-        const ev = emitPrEvent(updated.prId, evType, { state: updated.state, headSha: updated.headSha });
-        return { ...withPrClaim(updated), claim, cursor: ev.cursor };
+        const owningThreadId = threadId ?? getPrClaim(parsed.prId)?.ownerId ?? current.threadId;
+        const update = () => applyPrUpdate(current, parsed, desc, owningThreadId);
+        return owningThreadId != null && withOwningThreadLock ? await withOwningThreadLock(owningThreadId, update) : await update();
       });
     });
+
+    async function applyPrUpdate(current, parsed, desc, owningThreadId) {
+      const priorClaim = getPrClaim(parsed.prId);
+      authorizeClaim?.(priorClaim || (current.threadId ? { ownerId: current.threadId } : null));
+      if ((threadId ?? priorClaim?.ownerId ?? current.threadId) !== owningThreadId) {
+        throw makeError('conflict', 'PR ownership changed while waiting for the Thread lifecycle lock; retry the update');
+      }
+      if (threadId != null && (!gatewayState || priorClaim?.status === 'active' || (state ?? current.state) !== 'open')) {
+        throw makeError('invalid-state', 'Thread reassignment requires an open or reopening PR without an active claim');
+      }
+      if (gatewayState && (threadId != null || state === 'open') && owningThreadId != null) {
+        const owner = gatewayState.getSession(owningThreadId);
+        if (!owner || owner.status === 'closed') {
+          throw makeError('thread-reassignment-required', 'The owning Thread is unavailable; supply a new threadId');
+        }
+      }
+
+      let updated;
+      if (adapterRegistry && (title !== undefined || body !== undefined || state !== undefined || baseRef !== undefined)) {
+        const adapter = adapterRegistry.getAdapter(desc);
+        const remote = await adapter.updatePr(desc, parsed.number, {
+          title,
+          body,
+          state,
+          baseRef,
+          explicitBinding: explicitBinding || desc.accountBinding || null,
+          prProfile: current.prProfile,
+        });
+        // Metadata-only update responses do not include reviews; preserve the recorded reviews and decision.
+        const retainedReviews = current.reviews || [];
+        const { reviewDecision } = computeReviewDecision(retainedReviews, remote.author || current.author);
+        updated = savePrDoc({
+          ...current,
+          ...remote,
+          checks: current.checks || [],
+          threads: current.threads || [],
+          reviews: retainedReviews,
+          reviewDecision,
+        }, { threadId: threadId || current.threadId });
+      } else {
+        updated = savePrDoc({
+          ...current,
+          ...(title !== undefined ? { title: String(title) } : {}),
+          ...(body !== undefined ? { body: String(body) } : {}),
+          ...(state !== undefined ? { state: String(state), merged: state === 'merged' } : {}),
+          ...(baseRef !== undefined ? { baseRef: assertValidBranchName(baseRef, 'baseRef') } : {}),
+          ...(headSha !== undefined ? { headSha: String(headSha) } : {}),
+          ...(checks !== undefined ? { checks } : {}),
+          updatedAt: currentIso(),
+        }, { threadId: threadId || current.threadId });
+      }
+
+      authorizeClaim?.(getPrClaim(parsed.prId) || (current.threadId ? { ownerId: current.threadId } : null));
+      const claim = reconcilePrClaim(updated, threadId);
+      const evType = updated.state === 'closed' ? 'pr.closed' : (checks !== undefined ? 'checks_changed' : 'pr.updated');
+      const ev = emitPrEvent(updated.prId, evType, { state: updated.state, headSha: updated.headSha });
+      return { ...withPrClaim(updated), claim, cursor: ev.cursor };
+    }
   }
 
   // Strictly read-only inspection (never triggers forge writes or claim mutations).
@@ -1462,14 +1477,21 @@ export function openForgeStore(dbPath = ':memory:', {
           threads.push(targetThread);
         }
         if (!targetThread.comments.some(existing => existing.commentId === comment.commentId)) targetThread.comments.push(comment);
-        if (typeof blocking === 'boolean') {
+        if (remoteReply?.pendingDiscovery) {
+          targetThread.pendingDiscovery = true;
+          saveReviewAnchors(parsed.prId, targetThread.sourceReviewId, {
+            author: comment.author, authorKind: comment.authorKind, submittedAt: comment.createdAt,
+            submittedByPrincipal: comment.submittedByPrincipal,
+            anchors: [{ threadId: targetThread.threadId, path: targetThread.path, line: targetThread.line, body: comment.body, blocking }],
+          });
+        } else if (typeof blocking === 'boolean') {
           targetThread.blocking = blocking;
           saveThreadBlocking(parsed.prId, targetThread);
         }
 
         const saved = savePrDoc({ ...pr, threads, updatedAt: currentIso() }, { threadId: pr.threadId });
         const ev = emitPrEvent(saved.prId, 'commented', { threadId: targetThread.threadId, commentId: comment.commentId, author: comment.author, authorKind: comment.authorKind });
-        return { pr: saved, thread: targetThread, comment, cursor: ev.cursor };
+        return { pr: saved, thread: saved.threads.find(thread => thread.threadId === targetThread.threadId) || targetThread, comment, cursor: ev.cursor };
       });
     });
   }
@@ -1500,7 +1522,7 @@ export function openForgeStore(dbPath = ':memory:', {
           }
           authorizeClaim(claim);
         };
-        if (desc.forgeKind === 'gitea') assertClaim();
+        if (desc.forgeKind === 'gitea' || (desc.forgeKind === 'github' && /^gh-disc-\d+$/u.test(threadId))) assertClaim();
 
         const threads = (pr.threads || []).map(t => ({ ...t }));
         const target = threads.find(t => t.threadId === threadId);

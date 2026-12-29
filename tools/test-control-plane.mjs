@@ -17,6 +17,7 @@ import { CONTROL_OPERATIONS, createControlPlane, createGatewayControlClient } fr
 import { createControlMcpHandler, listControlMcpTools } from '../modules/gateway/control-mcp.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { openForgeStore } from '../modules/gateway/forge-store.mjs';
+import { normalizePrId } from '../modules/gateway/forge-normalize.mjs';
 import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 import { renderObservatoryHtml, startLocalUiProxy } from '../modules/gateway/web-ui.mjs';
@@ -146,6 +147,57 @@ test('Thread-bound PR creation and Thread closure use the same lifecycle lock', 
     finishForgeWrite();
     forge.close();
     state.close();
+  }
+});
+
+test('PR reopening holds the previous or replacement Thread lifecycle lock through claim restoration', async () => {
+  for (const replaceOwner of [false, true]) {
+    const state = createGatewayStateStore({ statePath: null });
+    let startWrite;
+    let finishWrite;
+    const writing = new Promise(resolveWrite => { startWrite = resolveWrite; });
+    const gate = new Promise(resolveWrite => { finishWrite = resolveWrite; });
+    const adapter = {
+      async openPr(repo) { return { ...normalizePrId(repo, 1), state: 'open' }; },
+      async updatePr(repo, number, { state: prState }) {
+        if (prState === 'open') {
+          startWrite();
+          await gate;
+        }
+        return { ...normalizePrId(repo, number), state: prState };
+      },
+    };
+    const forge = openForgeStore(':memory:', { adapterRegistry: { getAdapter: () => adapter } });
+    forge.bindGatewayState(state);
+    const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], getForgeStore: () => forge });
+    const actor = { principal: 'writer' };
+    const dispatch = (op, params) => control.dispatch({ op, params }, actor);
+    const expectedOwner = replaceOwner ? 'thread-2' : 'thread-1';
+    try {
+      const repo = forge.upsertRepo({ repoKey: 'github:github.com/example/app' });
+      for (const sessionId of ['thread-1', 'thread-2']) {
+        state.upsertSession({ sessionId, machineId: 'work-node', owner: actor.principal });
+      }
+      const opened = await dispatch('prs.open', { repo: repo.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1' });
+      assert.equal(opened.ok, true, opened.message);
+      const { prId } = opened.result.pr;
+      assert.equal((await dispatch('prs.update', { prId, state: 'closed' })).result.claim.status, 'settled');
+      const reopening = dispatch('prs.update', { prId, state: 'open', ...(replaceOwner ? { threadId: expectedOwner } : {}) });
+      await Promise.race([writing, reopening.then(reply => assert.fail(`Reopening did not reach the forge: ${reply.message}`))]);
+      const closing = dispatch('sessions.close', { sessionId: expectedOwner });
+      await new Promise(resolveTurn => setImmediate(resolveTurn));
+      assert.notEqual(state.getSession(expectedOwner).status, 'closed');
+      finishWrite();
+      const reopened = await reopening;
+      assert.equal(reopened.ok, true, reopened.message);
+      assert.equal(reopened.result.claim.ownerId, expectedOwner);
+      assert.equal(reopened.result.claim.status, 'active');
+      assert.equal((await closing).code, 'requires-settlement');
+    } finally {
+      finishWrite();
+      forge.close();
+      state.close();
+    }
   }
 });
 

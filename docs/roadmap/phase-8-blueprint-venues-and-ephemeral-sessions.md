@@ -27,7 +27,7 @@ The Hub defaults to `<state-file>.forges.sqlite`. Set `forges.storePath` to reus
 
 For GitHub, Gateway combines the checks in the repository's PR profile with required check names from readable base-branch protection and active rulesets. Keep required checks in the local profile if Vault or GitHub does not allow those policy reads.
 
-After GitHub or Gitea accepts an inline review, Gateway keeps the submitted comment locations and blocking flags until a refresh finds the native threads. Azure DevOps team rollup votes do not count toward the required number of individual approvals.
+After GitHub or Gitea accepts an inline review, Gateway keeps the submitted comment locations and blocking flags until a refresh finds the native threads. Gateway also retains acknowledged Gitea inline replies while their native IDs are unavailable. Azure DevOps team rollup votes do not count toward the required number of individual approvals.
 
 Opening a PR with a Thread ID requires an existing Thread. Reopening restores its claim; if the previous Thread has closed, supply a new `threadId` to `prs.update`. For an Azure DevOps review that includes multiple writes, supply an `idempotencyKey` and reuse it on retry.
 
@@ -35,7 +35,7 @@ Version 1 Blueprints can still load legacy references such as `vault:github/pers
 
 For repeat-safe PR creation, comments, and reviews, supply an `idempotencyKey`. On a lost response, retry with the same key: Gateway looks for the original write on the forge rather than submitting it again. If Gateway cannot confirm the result, it reports `forge-write-unconfirmed`; do not switch to a new key until you confirm the previous write did not take effect.
 
-When Gitea does not support native thread resolution, Gateway saves the resolution locally. This requires an active PR claim, permission to manage that claim, and Vault access to the pull request.
+Gateway saves resolution locally for GitHub discussions and for Gitea threads without native resolution. This requires an active PR claim, permission to manage that claim, and Vault access to the pull request. GitHub inline review threads still use native resolution.
 
 ### 8.3 — Tiered Compute Provisioning & Managed Container/Codespace Reuse Pools
 - Implement Tier A (1-call worktrees & declared OCI containers), Tier B (quota/permission-gated cloud Linux dev-environment drivers), and Tier C (guided programmatic wrappers for interactive cloud VMs recording creation intent, budget, expiry, and provider correlation in Gateway **before** calling billable providers, with crash reconciliation and billing-exception surfacing).

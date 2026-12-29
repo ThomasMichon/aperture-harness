@@ -909,8 +909,13 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
         createdAt: data?.created_at || new Date().toISOString(),
       };
     },
-    async resolveThread(repo, _number, { threadId, resolved = true, explicitBinding = null }) {
+    async resolveThread(repo, number, { threadId, resolved = true, explicitBinding = null }) {
       const { headers } = await authContextFor(repo, explicitBinding);
+      if (/^gh-disc-\d+$/u.test(threadId)) {
+        const base = buildApiBaseUrl(repo);
+        await requestJson(fetchFn, `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/pulls/${number}`, { headers });
+        return { threadId, resolved: Boolean(resolved), fallbackNormalized: true };
+      }
       const gqlUrl = buildGitHubGraphqlUrl(repo);
       const mutation = resolved
         ? 'mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { id isResolved } } }'
@@ -1509,6 +1514,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
           commentId: String(nativeCommentId ?? fallbackId),
           threadId: nativeCommentId != null ? `gt-rev-thr-${nativeCommentId}` : fallbackId,
           sourceReviewId: data?.id,
+          pendingDiscovery: nativeCommentId == null && data?.id != null,
           kind: 'inline',
           path: postedComment?.path || path,
           line: Number.isInteger(postedComment?.line) ? postedComment.line : line,

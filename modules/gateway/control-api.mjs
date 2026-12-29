@@ -3528,11 +3528,19 @@ export function createControlPlane({
             throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
           }
           if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
-          validateOwningThread(params.threadId);
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
           const { explicitBinding: _eb, ...safeParams } = params;
-          result = await forge.updatePr({ ...safeParams, actor: actor.principal, idempotencyKey: params.idempotencyKey, authorizeClaim: authorizePrClaim });
+          result = await forge.updatePr({
+            ...safeParams,
+            actor: actor.principal,
+            idempotencyKey: params.idempotencyKey,
+            authorizeClaim: authorizePrClaim,
+            withOwningThreadLock: (threadId, update) => withSessionLifecycleLock(threadId, () => {
+              if (params.threadId != null) validateOwningThread(threadId);
+              return update();
+            }),
+          });
           emitChange('pr.updated', { prId: result.pr.prId, state: result.pr.state });
           break;
         }

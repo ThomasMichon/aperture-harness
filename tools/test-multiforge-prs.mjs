@@ -500,6 +500,110 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
     }
   });
 
+  test('GitHub resolves blocking discussions locally with claim and Vault authorization but keeps inline resolution native', async () => {
+    const repo = normalizeForgeRepo('github:github.com/example/app');
+    const raw = { number: 1, title: 'Feature', state: 'open', head: { ref: 'feature' }, base: { ref: 'main' } };
+    let vaultAllowed = true;
+    let nativeMutations = 0;
+    const adapterRegistry = createForgeAdapterRegistry({
+      accountBindings: { [repo.repoKey]: 'example-github' },
+      async resolveVaultCredential({ targetUrl }) {
+        if (!vaultAllowed && targetUrl.endsWith('/pulls/1')) throw Object.assign(new Error('Vault policy denied'), { code: 'policy_denied' });
+        return { token: 'fixture-token' };
+      },
+      async fetchFn(url, { body, method }) {
+        const path = new URL(url).pathname;
+        if (path.endsWith('/graphql')) {
+          if (JSON.parse(body).query.startsWith('mutation')) {
+            nativeMutations++;
+            return makeJsonResponse(200, { data: { resolveReviewThread: { thread: { id: 'native-inline', isResolved: true } } } });
+          }
+          return makeJsonResponse(200, { data: { repository: { pullRequest: { reviewThreads: {
+            pageInfo: {}, nodes: [{ id: 'native-inline', path: 'x.mjs', line: 1, comments: { nodes: [] } }],
+          } } } } });
+        }
+        if (path.endsWith('/issues/1/comments')) {
+          const comment = { id: 17, body: 'Blocking discussion' };
+          return makeJsonResponse(200, method === 'POST' ? comment : [comment]);
+        }
+        if (path.endsWith('/reviews')) return makeJsonResponse(200, []);
+        if (path.includes('/protection/') || path.includes('/rules/branches/')) return makeJsonResponse(404, {});
+        return makeJsonResponse(200, raw);
+      },
+    });
+    const stateStore = createGatewayStateStore({ statePath: null });
+    const store = openForgeStore(':memory:', { adapterRegistry });
+    store.bindGatewayState(stateStore);
+    const control = createControlPlane({ stateStore, listLiveProviders: () => [], getForgeStore: () => store });
+    const owner = { principal: 'writer' };
+    const dispatch = (op, params, actor = owner) => control.dispatch({ op, params }, actor);
+    try {
+      stateStore.upsertSession({ sessionId: 'thread-1', machineId: 'work-node', owner: owner.principal });
+      store.upsertRepo(repo);
+      const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: raw.title, headRef: raw.head.ref, threadId: 'thread-1' });
+      const result = await store.replyToPrThread({ prId, body: 'Blocking discussion', blocking: true });
+      assert.equal(result.thread.threadId, 'gh-disc-17');
+      const params = { prId, threadId: result.thread.threadId };
+      await store.getPr(prId, { refresh: true });
+      assert.equal((await dispatch('prs.resolve', params, { principal: 'other' })).code, 'forbidden');
+      vaultAllowed = false;
+      assert.equal((await dispatch('prs.resolve', params)).code, 'policy_denied');
+      assert.equal(store.listPrThreads(prId).find(thread => thread.threadId === params.threadId).resolved, false);
+      vaultAllowed = true;
+      assert.equal((await dispatch('prs.resolve', params)).result.thread.resolved, true);
+      assert.equal(nativeMutations, 0);
+      const { pr } = await store.getPr(prId, { refresh: true });
+      assert.equal(pr.threads.find(thread => thread.threadId === params.threadId).resolved, true);
+      assert.equal(pr.unresolvedBlockingCount, 1);
+      assert.equal((await dispatch('prs.resolve', { prId, threadId: 'native-inline' })).result.pr.unresolvedBlockingCount, 0);
+      assert.equal(nativeMutations, 1);
+    } finally {
+      store.close();
+      stateStore.close();
+    }
+  });
+
+  test('Gitea keeps acknowledged inline replies through an empty refresh and reconciles their native IDs', async () => {
+    const repo = normalizeForgeRepo('gitea:forge.example.org/team/app');
+    let available = null;
+    let posts = 0;
+    const body = 'Blocking inline reply';
+    const adapterRegistry = createForgeAdapterRegistry({
+      accountBindings: { [repo.repoKey]: 'example-gitea' },
+      resolveVaultCredential: async () => ({ token: 'fixture-token' }),
+      async fetchFn(url, { method }) {
+        const path = new URL(url).pathname;
+        if (path.endsWith('/reviews')) {
+          if (method === 'POST') { posts++; return makeJsonResponse(200, { id: 20, user: { login: 'reviewer' } }); }
+          return makeJsonResponse(200, [{ id: 20, user: { login: 'reviewer' }, state: 'COMMENT' }]);
+        }
+        if (path.endsWith('/reviews/20/comments')) return available ? makeJsonResponse(200, available) : makeJsonResponse(503, {});
+        if (path.endsWith('/comments')) return makeJsonResponse(200, []);
+        return makeJsonResponse(200, { number: 1, title: 'Feature', state: 'open', head: { ref: 'feature' } });
+      },
+    });
+    const store = openForgeStore(':memory:', { adapterRegistry });
+    try {
+      store.upsertRepo(repo);
+      const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: 'Feature', headRef: 'feature' });
+      const args = { prId, body, path: 'x.mjs', line: 1, blocking: true, idempotencyKey: 'inline-reply' };
+      const acknowledged = await store.replyToPrThread(args);
+      assert.equal(acknowledged.thread.threadId, 'gt-rev-pending-20');
+      assert.equal(acknowledged.thread.pendingDiscovery, true);
+      assert.deepEqual(await store.replyToPrThread(args), acknowledged);
+      available = [];
+      const empty = await store.getPr(prId, { refresh: true });
+      assert.equal(empty.pr.threads[0].threadId, acknowledged.thread.threadId);
+      assert.equal(empty.pr.threads[0].comments[0].body, body);
+      assert.equal(empty.pr.unresolvedBlockingCount, 1);
+      available = [{ id: 35, path: 'x.mjs', line: 2, original_position: 1, body }];
+      const refreshed = await store.getPr(prId, { refresh: true });
+      assert.deepEqual(refreshed.pr.threads.map(thread => thread.threadId), ['gt-rev-thr-35']);
+      assert.equal(refreshed.pr.unresolvedBlockingCount, 1);
+      assert.equal(posts, 1);
+    } finally { store.close(); }
+  });
+
   test('Azure DevOps team rollups do not satisfy individual approval gates', async () => {
     const repo = normalizeForgeRepo('ado:dev.azure.com/example/web/app');
     const raw = {
