@@ -519,9 +519,9 @@ export function openForgeStore(dbPath = ':memory:', {
     const norm = normalizeForgeRepo(repoInput, { defaultForgeKind, defaultHost });
     const existing = getRepo(norm.repoKey, { atMs });
     const explicitOverride = existing?.explicitAccountBinding || null;
-    const binding = resolveVaultAccountBinding(norm, accountBindings, {
-      explicitBinding: explicitOverride,
-    });
+    const options = { explicitBinding: explicitOverride };
+    const binding = adapterRegistry?.resolveAccountBinding?.(existing || norm, options)
+      ?? resolveVaultAccountBinding(existing || norm, accountBindings, options);
     return {
       declared: Boolean(existing),
       repoKey: norm.repoKey,
@@ -1104,7 +1104,7 @@ export function openForgeStore(dbPath = ':memory:', {
     ));
     const escapePattern = value => decodeReference(value).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
     const foldPattern = value => escapePattern(value).replace(/[a-z]/giu, letter => `[${letter.toLowerCase()}${letter.toUpperCase()}]`);
-    const end = '(?=$|[^A-Za-z0-9_.-]|\\.[gG][iI][tT]\\b|\\.(?=\\s|$))';
+    const end = '(?:\\.[gG][iI][tT])?(?=$|[^A-Za-z0-9_.-]|\\.(?=\\s|$))';
     const scheme = '(?:(?:[A-Za-z][A-Za-z0-9+.-]*:)?//)?';
     const bareContent = content.map(text => text.replace(
       /(?:(?:[a-z][a-z0-9+.-]*:)?\/\/|(?:github|ado|gitea):|[a-z0-9_.-]+\.[a-z]{2,}[:/])[^\s<>"'`()[\]]+/giu, ' ',
@@ -1143,6 +1143,19 @@ export function openForgeStore(dbPath = ':memory:', {
       const bare = new RegExp(`(?:^|[^A-Za-z0-9_./:@-])${slugPattern}${end}`, 'u');
       if (bareContent.some(text => bare.test(text))) fail();
     }
+  }
+
+  function withPublicationGuard(repoKey, fields, linkedRepos, write) {
+    const context = getForgeRequestContext();
+    return runWithForgeRequestContext({
+      ...context,
+      beforeWrite() {
+        context.beforeWrite?.();
+        const current = getRepo(repoKey);
+        if (!current) throw makeError('repo-not-registered', 'Repository is no longer registered; refusing to publish pull request content');
+        assertOutgoingVisibility(current, fields, linkedRepos);
+      },
+    }, write);
   }
 
   function recordSnapshotDiffEvents(prevDoc, nextDoc, emitPrEvent) {
@@ -1310,7 +1323,7 @@ export function openForgeStore(dbPath = ':memory:', {
       let prDoc;
       if (adapterRegistry) {
         const adapter = adapterRegistry.getAdapter(desc);
-        prDoc = await checkpoint('open', () => adapter.openPr(desc, {
+        prDoc = await checkpoint('open', () => withPublicationGuard(desc.repoKey, [title, body, safeHead, safeBase], linkedRepoKeys, () => adapter.openPr(desc, {
           title: title.trim(),
           body: String(body || ''),
           headRef: safeHead,
@@ -1318,7 +1331,7 @@ export function openForgeStore(dbPath = ':memory:', {
           draft: Boolean(draft),
           explicitBinding: explicitBinding || desc.accountBinding || null,
           prProfile: effectiveProfile,
-        }));
+        })));
       } else {
         // Explicit test-only offline simulation mode.
         const nextNum = Number.isInteger(number) && number >= 1
@@ -1456,14 +1469,14 @@ export function openForgeStore(dbPath = ':memory:', {
       let next;
       if (adapterRegistry && (title !== undefined || body !== undefined || state !== undefined || baseRef !== undefined)) {
         const adapter = adapterRegistry.getAdapter(desc);
-        const remote = await adapter.updatePr(desc, parsed.number, {
+        const remote = await withPublicationGuard(desc.repoKey, [title, body, baseRef], [], () => adapter.updatePr(desc, parsed.number, {
           title,
           body,
           state,
           baseRef,
           explicitBinding: explicitBinding || desc.accountBinding || null,
           prProfile: current.prProfile,
-        });
+        }));
         // Metadata-only update responses do not include reviews; preserve the recorded reviews and decision.
         const retainedReviews = current.reviews || [];
         const { reviewDecision } = computeReviewDecision(retainedReviews, remote.author || current.author);
@@ -1586,7 +1599,7 @@ export function openForgeStore(dbPath = ':memory:', {
         let remoteReply = null;
         if (adapterRegistry) {
           const adapter = adapterRegistry.getAdapter(desc);
-          remoteReply = await adapter.replyToThread(desc, parsed.number, {
+          remoteReply = await withPublicationGuard(desc.repoKey, [body, path], [], () => adapter.replyToThread(desc, parsed.number, {
             threadId,
             replyTargetId: existingTarget?.replyTargetId || null,
             body: body.trim(),
@@ -1595,7 +1608,7 @@ export function openForgeStore(dbPath = ':memory:', {
             commitId: pr.headSha || null,
             explicitBinding: explicitBinding || desc.accountBinding || null,
             checkpoint,
-          });
+          }));
         }
 
         const threads = (pr.threads || []).map(t => ({ ...t, comments: [...(t.comments || [])] }));
@@ -1746,7 +1759,8 @@ export function openForgeStore(dbPath = ':memory:', {
           throw makeError('repo-not-registered', `Repository "${resolvedRepo.repoKey}" must be explicitly registered via repos.upsert before reviewing pull requests`);
         }
         const desc = resolvedRepo.descriptor;
-        assertOutgoingVisibility(desc, [body, ...(Array.isArray(comments) ? comments.flatMap(c => [c?.body, c?.path]) : [])]);
+        const fields = [body, ...(Array.isArray(comments) ? comments.flatMap(c => [c?.body, c?.path]) : [])];
+        assertOutgoingVisibility(desc, fields);
         let remoteRev = null;
         if (adapterRegistry) {
           const adapter = adapterRegistry.getAdapter(desc);
@@ -1754,7 +1768,7 @@ export function openForgeStore(dbPath = ':memory:', {
           if (desc.forgeKind === 'ado' && adoWrites > 1 && !idempotencyKey) {
             throw makeError('invalid-input', 'An idempotencyKey is required for an Azure DevOps review with multiple writes');
           }
-          remoteRev = await adapter.submitReview(desc, parsed.number, {
+          remoteRev = await withPublicationGuard(desc.repoKey, fields, [], () => adapter.submitReview(desc, parsed.number, {
             verdict: normVerdict,
             body: String(body || ''),
             comments: Array.isArray(comments) ? comments : [],
@@ -1763,7 +1777,7 @@ export function openForgeStore(dbPath = ':memory:', {
             prAuthor: pr.author,
             prAuthorId: pr.authorId,
             checkpoint,
-          });
+          }));
         }
 
         const effectiveAuthor = remoteRev?.author || cleanReviewer;
@@ -1959,15 +1973,15 @@ export function openForgeStore(dbPath = ':memory:', {
     withOwningThreadLock = null,
     reconcile = false,
   } = {}) {
+    const minCursor = Number.isInteger(Number(sinceCursor)) && Number(sinceCursor) >= 0 ? Number(sinceCursor) : 0;
     if (closed || shutdown.signal.aborted || signal?.aborted) {
-      return { prId: parsePrId(prId).prId, timedOut: true, cancelled: true, cursor: Number(sinceCursor || 0), events: [] };
+      return { prId: parsePrId(prId).prId, timedOut: true, cancelled: true, cursor: minCursor, events: [] };
     }
     const parsed = parsePrId(prId);
     if (reconcile) {
       assertWritable();
       authorizeClaim?.(getPrClaim(parsed.prId));
     }
-    const minCursor = Number.isInteger(Number(sinceCursor)) && Number(sinceCursor) >= 0 ? Number(sinceCursor) : 0;
     const untilList = (Array.isArray(until) ? until : String(until || 'any').split(','))
       .map(s => String(s).trim().toLowerCase())
       .filter(Boolean);
@@ -2053,7 +2067,7 @@ export function openForgeStore(dbPath = ':memory:', {
             latestCursor = Number(db.prepare('SELECT COALESCE(MAX(cursor), 0) AS c FROM pr_events WHERE pr_id = ?').get(parsed.prId)?.c || minCursor);
           } catch {}
         }
-        resolveWait({ prId: parsed.prId, timedOut, ...(cancelled ? { cancelled: true } : {}), cursor: latestCursor, events });
+        resolveWait({ prId: parsed.prId, timedOut, ...(cancelled ? { cancelled: true } : {}), cursor: Math.max(minCursor, latestCursor), events });
       };
 
       if (!waitListeners.has(parsed.prId)) waitListeners.set(parsed.prId, new Set());

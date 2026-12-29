@@ -146,6 +146,42 @@ test('public PRs reject private canonical PR IDs and bare ADO slugs without conf
   } finally { store.close(); }
 });
 
+test('a full Git clone suffix matches the private repository but not a distinct .git-prefixed name', async () => {
+  const store = openForgeStore(':memory:', { allowOfflineSimulation: true });
+  try {
+    store.upsertRepo({ ...github, visibility: 'public' });
+    store.upsertRepo({ repoKey: 'github:github.com/example/private-app', visibility: 'private' });
+    const open = body => store.openPr({ repo: github.repoKey, title: 'Feature', headRef: 'feature', body });
+    await assert.rejects(open('See https://github.com/example/private-app.git?tab=readme'), { code: 'visibility-violation' });
+    await assert.rejects(open('See example/private-app.git.'), { code: 'visibility-violation' });
+    assert.equal((await open('See https://github.com/example/private-app.git-tools')).pr.state, 'open');
+    assert.equal((await open('See example/private-app.git-tools')).pr.state, 'open');
+  } finally { store.close(); }
+});
+
+test('waiting with an advanced cursor never moves backwards after a timeout or cancellation', async () => {
+  const store = openForgeStore(':memory:', { allowOfflineSimulation: true });
+  const keepAlive = setInterval(() => {}, 100);
+  try {
+    store.upsertRepo(github);
+    const { pr: { prId }, cursor } = await store.openPr({ repo: github.repoKey, title: 'Feature', headRef: 'feature' });
+    const args = { prId, sinceCursor: cursor + 10, timeoutMs: 15 };
+    const timedOut = await store.waitForPrEvents(args);
+    assert.equal(timedOut.cursor, args.sinceCursor);
+    assert.equal(timedOut.timedOut, true);
+    const controller = new AbortController();
+    const pending = store.waitForPrEvents({ ...args, signal: controller.signal });
+    controller.abort();
+    assert.equal((await pending).cursor, args.sinceCursor);
+    const cancelled = await store.waitForPrEvents({ ...args, signal: controller.signal });
+    assert.equal(cancelled.cursor, args.sinceCursor);
+    assert.equal(cancelled.cancelled, true);
+  } finally {
+    clearInterval(keepAlive);
+    store.close();
+  }
+});
+
 test('public write surfaces reject registered private references before publishing', async () => {
   const writes = [];
   const adapterRegistry = registry(github, async (url, { method }) => {

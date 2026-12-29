@@ -226,7 +226,7 @@ function addRequestMarker(body, marker) {
   throw Object.assign(new Error('This forge write has no recovery marker field'), { code: 'unsupported-operation' });
 }
 
-async function recoverForgeCreate(fetchFn, url, headers, marker) {
+async function recoverForgeCreate(fetchFn, url, headers, marker, requestBody) {
   const endpoint = new URL(url);
   const ado = /\/_apis\/git\//iu.test(endpoint.pathname);
   if (endpoint.pathname.endsWith('/replies')) {
@@ -236,7 +236,11 @@ async function recoverForgeCreate(fetchFn, url, headers, marker) {
     endpoint.pathname = endpoint.pathname.replace(/\/comments$/u, '');
   }
   if (endpoint.pathname.endsWith('/pulls')) endpoint.searchParams.set('state', 'all');
-  if (ado && endpoint.pathname.endsWith('/pullrequests')) endpoint.searchParams.set('searchCriteria.status', 'all');
+  const adoPullRequest = ado && endpoint.pathname.endsWith('/pullrequests');
+  if (adoPullRequest) {
+    endpoint.searchParams.set('searchCriteria.status', 'all');
+    if (requestBody?.sourceRefName) endpoint.searchParams.set('searchCriteria.sourceRefName', requestBody.sourceRefName);
+  }
   const findMarked = value => {
     let found = false;
     visitForgeText(value, text => { if (text.endsWith(`\n\n${marker}`)) found = true; return text; });
@@ -246,7 +250,22 @@ async function recoverForgeCreate(fetchFn, url, headers, marker) {
     headers, mode: ado ? 'ado' : 'link', preserveMarkers: true,
     extractItems: data => Array.isArray(data) ? data : data?.value || data?.comments || [],
   });
-  const matching = candidates.filter(findMarked);
+  const matching = [];
+  if (adoPullRequest) {
+    const seen = new Set();
+    for (const candidate of candidates) {
+      const id = candidate?.pullRequestId;
+      if (!hasNativeNumericId(id) || seen.has(String(id))) continue;
+      seen.add(String(id));
+      const detail = new URL(url);
+      detail.pathname += `/${encodeURIComponent(id)}`;
+      const full = await requestJson(fetchFn, detail.href, { headers, preserveMarkers: true });
+      if (String(full?.pullRequestId) === String(id) && findMarked(full)) matching.push(full);
+      if (matching.length > 1) return null;
+    }
+  } else {
+    matching.push(...candidates.filter(findMarked));
+  }
   return matching.length === 1 ? visitForgeText(matching[0], text => text.replace(markerPattern, '')) : null;
 }
 
@@ -265,7 +284,7 @@ async function requestJsonWithMeta(fetchFn, url, { method = 'GET', headers = {},
   const tracked = method === 'POST' && writeTracker;
   if (tracked?.uncertain) {
     let recovered;
-    try { recovered = await recoverForgeCreate(fetchFn, url, headers, requestMarker(tracked.marker)); }
+    try { recovered = await recoverForgeCreate(fetchFn, url, headers, requestMarker(tracked.marker), body); }
     catch (err) {
       if (err?.code && !['forge-api-error', 'forge-incomplete-snapshot'].includes(err.code)) throw err;
     }

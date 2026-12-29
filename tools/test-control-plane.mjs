@@ -108,23 +108,24 @@ test('pending PR waits do not delay replies and resolutions on the same control 
 
 test('Thread-bound PR creation and Thread closure use the same lifecycle lock', async () => {
   const state = createGatewayStateStore({ statePath: null });
-  const forge = openForgeStore(':memory:', { allowOfflineSimulation: true });
-  forge.bindGatewayState(state);
-  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], getForgeStore: () => forge });
-  const actor = { principal: 'writer' };
-  const dispatch = (op, params) => control.dispatch({ op, params }, actor);
   let finishForgeWrite;
   const pendingWrite = new Promise(resolveWrite => { finishForgeWrite = resolveWrite; });
   let markStarted;
   const started = new Promise(resolveStarted => { markStarted = resolveStarted; });
-  const underlyingOpen = forge.openPr;
   let attempts = 0;
-  forge.openPr = async params => {
-    attempts++;
-    markStarted();
-    await pendingWrite;
-    return underlyingOpen(params);
+  const adapter = {
+    async openPr(repo) {
+      attempts++;
+      markStarted();
+      await pendingWrite;
+      return { ...normalizePrId(repo, 1), state: 'open' };
+    },
   };
+  const forge = openForgeStore(':memory:', { adapterRegistry: { getAdapter: () => adapter } });
+  forge.bindGatewayState(state);
+  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], getForgeStore: () => forge });
+  const actor = { principal: 'writer' };
+  const dispatch = (op, params) => control.dispatch({ op, params }, actor);
   try {
     const repo = forge.upsertRepo({ repoKey: 'github:github.com/example/app' });
     state.upsertSession({ sessionId: 'thread-1', machineId: 'work-node', owner: actor.principal });
@@ -190,6 +191,30 @@ test('an unconfirmed PR create blocks Thread closure until it can be reconciled'
       store.close();
       stateStore.close();
     }
+  }
+});
+
+test('an authorized original PR open replays after Thread closure without permitting new work', async () => {
+  const state = createGatewayStateStore({ statePath: null });
+  const forge = openForgeStore(':memory:', { allowOfflineSimulation: true });
+  forge.bindGatewayState(state);
+  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], getForgeStore: () => forge });
+  const dispatch = (op, params, actor = { principal: 'writer' }) => control.dispatch({ op, params }, actor);
+  try {
+    state.upsertSession({ sessionId: 'thread-1', machineId: 'example-machine', owner: 'writer' });
+    const repo = forge.upsertRepo({ repoKey: 'github:github.com/example/app' }).repoKey;
+    const args = { repo, title: 'Feature', headRef: 'feature', threadId: 'thread-1', idempotencyKey: 'original' };
+    const opened = await dispatch('prs.open', args);
+    assert.equal(opened.ok, true, opened.message);
+    assert.equal((await dispatch('prs.update', { prId: opened.result.pr.prId, state: 'closed' })).ok, true);
+    assert.equal((await dispatch('sessions.close', { sessionId: 'thread-1' })).ok, true);
+    assert.deepEqual((await dispatch('prs.open', args)).result, opened.result);
+    assert.equal((await dispatch('prs.open', { ...args, idempotencyKey: 'new' })).code, 'invalid-state');
+    assert.equal((await dispatch('prs.open', args, { principal: 'other' })).code, 'forbidden');
+    assert.equal((await dispatch('prs.open', args, { principal: 'writer', allowedMachines: ['other-machine'] })).code, 'forbidden');
+  } finally {
+    forge.close();
+    state.close();
   }
 });
 

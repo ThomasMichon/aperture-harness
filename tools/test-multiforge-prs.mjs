@@ -32,6 +32,135 @@ function makeJsonResponse(status, body) {
 }
 
 describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-Conversations', () => {
+  test('public PRs recheck publication visibility after Vault authorization for every write', async () => {
+    const repo = normalizeForgeRepo('github:github.com/example/app');
+    const linked = normalizeForgeRepo('github:github.com/example/linked');
+    const raw = { number: 1, title: 'Feature', state: 'open', head: { ref: 'feature' } };
+    let switchVisibility;
+    let forgeWrites = 0;
+    const adapterRegistry = createForgeAdapterRegistry({
+      accountBindings: { default: 'example-github' },
+      async resolveVaultCredential() {
+        switchVisibility?.();
+        return { token: 'fixture-token' };
+      },
+      async fetchFn() {
+        forgeWrites++;
+        return makeJsonResponse(200, raw);
+      },
+    });
+    const store = openForgeStore(':memory:', { adapterRegistry });
+    try {
+      store.upsertRepo({ ...repo, visibility: 'public' });
+      store.upsertRepo({ ...linked, visibility: 'public' });
+      const options = { repo: repo.repoKey, title: raw.title, headRef: 'feature' };
+      const { pr: { prId } } = await store.openPr(options);
+      const body = `See ${linked.cloneUrl}`;
+      const writes = [
+        () => store.openPr({ ...options, linkedRepoKeys: [linked.repoKey] }),
+        () => store.updatePr({ prId, body }),
+        () => store.replyToPrThread({ prId, body }),
+        () => store.submitPrReview({ prId, reviewer: 'reviewer', verdict: 'comment', body }),
+      ];
+      for (const write of writes) {
+        store.upsertRepo({ ...linked, visibility: 'public' });
+        switchVisibility = () => store.upsertRepo({ ...linked, visibility: 'private' });
+        await assert.rejects(write(), { code: 'visibility-violation' });
+      }
+      store.upsertRepo({ ...repo, visibility: 'private' });
+      switchVisibility = () => store.upsertRepo({ ...repo, visibility: 'public' });
+      await assert.rejects(store.replyToPrThread({ prId, body }), { code: 'visibility-violation' });
+      assert.equal(forgeWrites, 1);
+    } finally { store.close(); }
+  });
+
+  test('Azure DevOps rechecks visibility between review sub-writes', async () => {
+    const repo = normalizeForgeRepo('ado:dev.azure.com/example/web/app');
+    const linked = normalizeForgeRepo('github:github.com/example/linked');
+    const threadPosts = [];
+    let restrictSecondThread = false;
+    const adapterRegistry = createForgeAdapterRegistry({
+      accountBindings: { default: 'example-ado' },
+      async resolveVaultCredential({ targetUrl }) {
+        if (restrictSecondThread && targetUrl.includes('/threads?') && threadPosts.length === 1) {
+          store.upsertRepo({ ...linked, visibility: 'private' });
+        }
+        return { token: 'fixture-token' };
+      },
+      async fetchFn(url, { body }) {
+        if (new URL(url).pathname.endsWith('/threads')) {
+          threadPosts.push(JSON.parse(body));
+          return makeJsonResponse(200, { id: threadPosts.length, comments: [{ id: 1 }] });
+        }
+        return makeJsonResponse(200, { pullRequestId: 1, title: 'Feature', status: 'active' });
+      },
+    });
+    const store = openForgeStore(':memory:', { adapterRegistry });
+    try {
+      store.upsertRepo({ ...repo, visibility: 'public' });
+      store.upsertRepo({ ...linked, visibility: 'public' });
+      const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: 'Feature', headRef: 'feature' });
+      restrictSecondThread = true;
+      const review = { prId, reviewer: 'reviewer', verdict: 'comment', body: 'First comment', idempotencyKey: 'same-review',
+        comments: [{ path: 'x.mjs', line: 1, body: linked.cloneUrl }] };
+      await assert.rejects(store.submitPrReview(review), { code: 'visibility-violation' });
+      assert.equal(threadPosts.length, 1);
+      restrictSecondThread = false;
+      store.upsertRepo({ ...linked, visibility: 'public' });
+      assert.equal((await store.submitPrReview(review)).pr.threads.length, 2);
+      assert.equal(threadPosts.length, 2);
+    } finally { store.close(); }
+  });
+
+  test('Azure DevOps creation recovery reads full candidate descriptions without posting twice', async () => {
+    const repo = normalizeForgeRepo('ado:dev.azure.com/example/web/app');
+    const description = 'A'.repeat(450);
+    const reads = [];
+    let markedDescription;
+    let posts = 0;
+    const adapterRegistry = createForgeAdapterRegistry({
+      accountBindings: { default: 'example-ado' },
+      resolveVaultCredential: async () => ({ token: 'fixture-token' }),
+      async fetchFn(url, { body, method }) {
+        const target = new URL(url);
+        if (method === 'POST') {
+          posts++;
+          markedDescription = JSON.parse(body).description;
+          throw new Error('Lost creation response');
+        }
+        if (target.pathname.endsWith('/pullrequests')) {
+          assert.equal(target.searchParams.get('searchCriteria.sourceRefName'), 'refs/heads/feature');
+          return makeJsonResponse(200, { value: [{ pullRequestId: 51 }, { pullRequestId: 52, description: markedDescription.slice(0, 400) }] });
+        }
+        const id = Number(target.pathname.split('/').at(-1));
+        reads.push(id);
+        return makeJsonResponse(200, { pullRequestId: id, status: 'active', description: id === 52 ? markedDescription : 'Other PR' });
+      },
+    });
+
+    test('repository resolution reports the same scoped binding as the injected adapter registry', () => {
+      const repo = normalizeForgeRepo('github:github.com/example/app');
+      const adapterRegistry = createForgeAdapterRegistry({ accountBindings: { [repo.repoKey]: 'adapter-binding' } });
+      const store = openForgeStore(':memory:', { adapterRegistry, accountBindings: { [repo.repoKey]: 'store-binding' } });
+      try {
+        assert.equal(store.resolveRepo(repo).accountBinding.bindingId, 'adapter-binding');
+        store.upsertRepo({ ...repo, accountBinding: 'repo-binding' });
+        assert.equal(store.resolveRepo(repo).accountBinding.bindingId, 'repo-binding');
+      } finally { store.close(); }
+    });
+    const store = openForgeStore(':memory:', { adapterRegistry });
+    try {
+      store.upsertRepo(repo);
+      const args = { repo: repo.repoKey, title: 'Feature', headRef: 'feature', body: description, idempotencyKey: 'open-key' };
+      await assert.rejects(store.openPr(args), /Lost creation response/u);
+      const recovered = await store.openPr(args);
+      assert.equal(recovered.pr.number, 52);
+      assert.equal(recovered.pr.body, description);
+      assert.deepEqual(reads, [51, 52]);
+      assert.equal(posts, 1);
+    } finally { store.close(); }
+  });
+
   test('normalization preserves canonical ports and uses exact forge host identities', () => {
     const gitRemote = (host, path) => ['git', `${host}:${path}`].join('@');
     const port = normalizeForgeRepo(`ssh://${['git', 'forge.example.org:443/team/app.git'].join('@')}`, { defaultForgeKind: 'gitea' });

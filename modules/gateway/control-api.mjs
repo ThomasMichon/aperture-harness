@@ -2156,11 +2156,11 @@ export function createControlPlane({
 
       const { admin } = authorizeControlRequest({ op, actor, refresh: Boolean(params.refresh) });
       const store = requireStore();
-      const validateOwningThread = threadId => {
+      const validateOwningThread = (threadId, { allowClosed = false } = {}) => {
         if (threadId == null) return;
         const session = typeof threadId === 'string' ? store.getSession(threadId) : null;
         if (!session) throw new StateStoreError('not-found', 'Owning Thread does not exist');
-        if (session.status === 'closed') throw new StateStoreError('invalid-state', 'Cannot assign a PR to a closed Thread');
+        if (!allowClosed && session.status === 'closed') throw new StateStoreError('invalid-state', 'Cannot assign a PR to a closed Thread');
         assertMachineAuthorized(session.machineId, actor, admin);
         assertOwnedOrAdmin(session, actor, admin, `Thread "${threadId}"`);
       };
@@ -5296,7 +5296,7 @@ export function createControlPlane({
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
           const { explicitBinding: _eb, ...safeParams } = params;
           const open = () => {
-            validateOwningThread(params.threadId);
+            validateOwningThread(params.threadId, { allowClosed: true });
             return forge.openPr({ ...safeParams, actor: actor.principal, idempotencyKey: params.idempotencyKey });
           };
           result = params.threadId == null ? await open() : await withSessionLifecycleLock(params.threadId, open);
