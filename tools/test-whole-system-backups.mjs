@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -8,12 +8,14 @@ import { after, before, describe, test } from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { openArtifactStore } from '../modules/gateway/artifact-store.mjs';
+import { openComputePoolStore } from '../modules/gateway/compute-pools.mjs';
+import { snapshotComputeDatabase } from '../modules/gateway/compute-snapshot.mjs';
 import { openWorkingWiki } from '../modules/gateway/working-wiki.mjs';
-import { openForumStore } from '../modules/gateway/forum-store.mjs';
+import { makeSnapshotStagingPrivate, openForumStore } from '../modules/gateway/forum-store.mjs';
 import { openRoutinesAndInboxStore } from '../modules/gateway/routines-and-inbox.mjs';
 import { openAgendaScheduler } from '../modules/gateway/agenda-scheduler.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
-import { createGatewayStateStore, resumeGuardPath } from '../modules/gateway/state-store.mjs';
+import { createGatewayStateStore, restoreGatewayStateBackup, resumeGuardPath } from '../modules/gateway/state-store.mjs';
 import { fileSource } from '../modules/gateway/backup-stream.mjs';
 import { findAuthorityRecoveryState, gatewayAuthorityStorePaths, restoredAuthorityAdmission } from '../modules/gateway/authority-store-paths.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
@@ -733,6 +735,112 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.ok(restored.recoveryState.freshAuthorityIncarnation > 12);
     openResourceFence(restoredPaths.resourceFencePath).close();
     openWriteBroker(restoredPaths.writeBrokerPath).close();
+  });
+
+  test('[os-boundary] Gateway and encrypted backups restore Agenda alongside compute leases and custody', async () => {
+    const dir = makeTmp('compute-backup-');
+    makeSnapshotStagingPrivate(dir);
+    const statePath = join(dir, 'state.json');
+    const state = createGatewayStateStore({ statePath });
+    const sourcePath = `${statePath}.compute-pools.sqlite`;
+    const pools = openComputePoolStore(sourcePath);
+    const agenda = openAgendaScheduler(`${statePath}.agenda.sqlite`);
+    try {
+      agenda.admitAgendaItem({ itemId: 'preserved-item', threadId: 'source' });
+    } finally {
+      agenda.close();
+    }
+    const backupKey = randomBytes(32);
+    let backup;
+    let pending;
+    let active;
+    let custody;
+    try {
+      pools.upsertProfile({ profileId: 'cloud', tier: 'C', estimatedCostUsd: 7, quota: { budgetLimitUsd: 7 } });
+      ({ intent: pending } = await pools.provisionCompute({
+        profileId: 'cloud', idempotencyKey: 'cloud-create',
+        driver: { create: async () => ({ status: 'pending-create' }) },
+      }));
+      pools.registerInstance({ instanceId: 'leased', workspacePath: '/workspaces/leased' });
+      ({ lease: active } = await pools.acquireExclusiveLease({ instanceId: 'leased', ownerId: 'owner' }));
+      pools.registerInstance({ instanceId: 'relocated', workspacePath: '/workspaces/relocated' });
+      const { lease } = await pools.acquireExclusiveLease({ instanceId: 'relocated', ownerId: 'owner' });
+      ({ custodyId: custody } = await pools.releaseLease({ leaseId: lease.leaseId, dirtyState: 'dirty' }));
+      await pools.settleSubVenueCustody(custody, {
+        verifyCustody: async () => ({ relocated: true, relocationRef: 'retained-worktree-01' }),
+      });
+      backup = state.createBackup('compute');
+    } finally {
+      state.close();
+    }
+    const archivePath = join(dir, 'compute.apbk');
+    try {
+      assert.ok(existsSync(`${sourcePath}-wal`), 'Both snapshots must include committed WAL data');
+      const archive = await createWholeSystemBackup({ backupKey, tier1: { statePath }, outputPath: archivePath });
+      assert.ok(archive.manifest.compute.sizeBytes > 0);
+      pools.upsertProfile({ profileId: 'cloud', quota: { budgetLimitUsd: 70 } });
+    } finally {
+      pools.close();
+    }
+    assert.equal(backup.computeBackupPath, `${backup.backupPath}.compute-pools.sqlite`);
+    if (process.platform === 'win32') {
+      const sysRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+      const script = `
+        $ErrorActionPreference = 'Stop'
+        $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $acl = [IO.File]::GetAccessControl($env:COMPUTE_SNAPSHOT_TEST_PATH)
+        $permissions = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+        if (!$permissions.Count) { throw 'Expected an owner access rule' }
+        foreach ($entry in $permissions) {
+          if ($entry.IdentityReference -ne $user) {
+            throw 'Snapshot has an access rule for another principal'
+          }
+        }
+      `;
+      const acl = spawnSync(join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+        ['-NoProfile', '-NonInteractive', '-Command', script], {
+          env: { ...process.env, COMPUTE_SNAPSHOT_TEST_PATH: backup.computeBackupPath }, encoding: 'utf8', windowsHide: true,
+        });
+      assert.equal(acl.status, 0, acl.stderr || acl.error?.message);
+    } else {
+      assert.equal(statSync(backup.computeBackupPath).mode & 0o777, 0o600);
+    }
+    const incumbent = join(dir, 'existing.sqlite');
+    writeFileSync(incumbent, 'Keep this file');
+    assert.throws(() => snapshotComputeDatabase(backup.computeBackupPath, incumbent), { code: 'EEXIST' });
+    assert.equal(readFileSync(incumbent, 'utf8'), 'Keep this file');
+    assert.equal(readdirSync(dir).some(name => name.startsWith('.compute-')), false);
+    const incomplete = join(dir, 'incomplete.json');
+    writeFileSync(incomplete, readFileSync(backup.backupPath));
+    assert.throws(() => restoreGatewayStateBackup({ backupPath: incomplete, statePath: join(dir, 'incomplete-restore.json') }),
+      { code: 'incomplete-backup' });
+    const local = restoreGatewayStateBackup({ backupPath: backup.backupPath, statePath: join(dir, 'restored.json') });
+    const whole = await restoreWholeSystemBackup({ backupKey, archivePath, targetDir: join(dir, 'restored') });
+    assert.equal(whole.paths.computePoolStorePath, `${whole.paths.tier1Path}.compute-pools.sqlite`);
+    for (const path of [local.agendaStorePath, whole.paths.agendaStorePath]) {
+      const restored = openAgendaScheduler(path);
+      try {
+        assert.equal(restored.getItem('preserved-item').status, 'queued');
+      } finally {
+        restored.close();
+      }
+    }
+    for (const path of [local.computePoolStorePath, whole.paths.computePoolStorePath]) {
+      const restored = openComputePoolStore(path);
+      try {
+        assert.equal(restored.getProfile('cloud').quota.budgetLimitUsd, 7);
+        assert.deepEqual(restored.listIntents()[0], pending);
+        assert.equal(restored.verifyLeaseHandle(active).valid, true);
+        assert.equal(restored.getCustody(custody).relocationRef, 'retained-worktree-01');
+        const blocked = await restored.provisionCompute({
+          profileId: 'cloud', idempotencyKey: 'new-key',
+          driver: { create: () => assert.fail('Restored budget must prevent a new create') },
+        });
+        assert.equal(blocked.reason, 'budget-exhausted');
+      } finally {
+        restored.close();
+      }
+    }
   });
 
   test('[os-boundary] whole-system restore preserves custom Agenda reservations, locks and dispatch receipts under the recovery pause', async () => {

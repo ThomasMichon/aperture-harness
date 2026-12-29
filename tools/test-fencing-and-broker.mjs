@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
+import { spawn } from 'node:child_process';
+import { EventEmitter, once } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
@@ -477,6 +478,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       }
       for (const payload of [
         { options: { [`${'ghp'}_${'A9'.repeat(18)}`]: 'example-value' } },
+        { body: 'ftp://example-token@example.org/file' },
         { options: { 'https://example.org/check?access_token=example-value': 'example-value' } },
         { message: [`Attached:\n${['-----BEGIN', 'OPENSSH', 'PRIVATE', 'KEY-----'].join(' ')}\nexample`] },
         { options: { title: `Request failed: Bearer ${'a7B_'.repeat(6)}` } },
@@ -490,7 +492,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.equal(executions, 0);
       assert.deepEqual(broker.listIntents(), []);
 
-      const text = 'Bearer authentication is enabled. Prefixes ghp_, github_pat_, and ID ghp_short are examples. See build 81f52e6ab26f.';
+      const text = 'Bearer authentication is enabled. Prefixes ghp_, github_pat_, and ID ghp_short are examples. See ssh://git@example.org/team/repo.';
       const accepted = await submit({ number: 7, body: text });
       assert.equal(accepted.intent.status, 'committed');
       assert.equal(accepted.intent.payload.body, text);
@@ -2655,6 +2657,70 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     assert.deepEqual(restoredAuthorityAdmission(recoveryPath), { ready: true, floor: 20 });
     writeFileSync(recoveryPath, JSON.stringify(doc));
     assert.deepEqual(restoredAuthorityAdmission(recoveryPath), { ready: true, floor: 20 });
+  });
+
+  test('missing configured recovery state blocks authority while an omitted state path does not', () => {
+    const dir = makeTmp('authority-recovery-missing-');
+    const missing = join(dir, 'recovery-state.json');
+    assert.equal(findAuthorityRecoveryState(join(dir, 'gateway-state.json')), null);
+    for (const omitted of [null, undefined, '']) {
+      assert.deepEqual(restoredAuthorityAdmission(omitted), { ready: true, floor: 1 });
+      assert.deepEqual(restoredAuthorityAdmission(omitted, { explicit: true }), { ready: false, floor: 1 });
+    }
+    assert.deepEqual(restoredAuthorityAdmission(missing), { ready: false, floor: 1 });
+    assert.deepEqual(restoredAuthorityAdmission(dir), { ready: false, floor: 1 });
+    writeFileSync(missing, 'null');
+    assert.deepEqual(restoredAuthorityAdmission(missing), { ready: false, floor: 1 });
+  });
+
+  test('[os-boundary] Gateway serve refuses grants when its configured recovery file is missing', async () => {
+    const dir = makeTmp('fence-serve-recovery-');
+    const configPath = join(dir, 'gateway.json');
+    const writeBrokerPath = join(dir, 'write-broker.sqlite');
+    openWriteBroker(writeBrokerPath, { initialIncarnation: 15 }).close();
+    writeFileSync(configPath, JSON.stringify({
+      port: 0, resourceFencePath: false, writeBrokerPath,
+      auth: { scheme: 'static-tokens', tokens: { 'test-admin': { principal: 'operator', roles: ['admin'] } } },
+    }));
+    const child = spawn(process.execPath, ['modules/gateway/cli.mjs', 'serve', '--config', configPath,
+      '--recovery-state', join(dir, 'missing.json')], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const closed = once(child, 'close');
+    const listening = Promise.withResolvers();
+    let stdout = '';
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.stdout.on('data', chunk => {
+      stdout += chunk;
+      const lines = stdout.split('\n');
+      stdout = lines.pop();
+      for (const line of lines) {
+        try {
+          const event = JSON.parse(line);
+          if (event.event === 'gateway-hub-listening') listening.resolve(event.port);
+        } catch {}
+      }
+    });
+    let timer;
+    try {
+      const port = await Promise.race([
+        listening.promise,
+        closed.then(([code]) => { throw new Error(`Gateway exited before listening (${code}): ${stderr}`); }),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Gateway did not start')), 3500); }),
+      ]);
+      const response = await fetch(`http://127.0.0.1:${port}/api/v1/broker/grants`, {
+        method: 'POST', headers: { Authorization: 'Bearer test-admin', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ actor: 'worker', repo: 'example/repo', allowedOperations: ['pr.comment'] }),
+        signal: AbortSignal.timeout(1000),
+      });
+      assert.equal(response.status, 503);
+      assert.equal((await response.json()).code, 'authority-unavailable');
+    } finally {
+      clearTimeout(timer);
+      child.kill();
+      await closed;
+    }
+    const broker = openWriteBroker(writeBrokerPath);
+    try { assert.equal(broker.authorityIncarnation, 15); } finally { broker.close(); }
   });
 
   test('[os-boundary] HTTP requests disconnected before or during body reads do not pin the Gateway writer', async () => {

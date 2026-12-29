@@ -37,9 +37,12 @@ export function findAuthorityRecoveryState(statePath) {
   return canonicalAuthorityPath(join(dirname(candidate), recovery.tier1Path)) === canonicalAuthorityPath(state) ? candidate : null;
 }
 
-export function restoredAuthorityAdmission(path) {
-  const recovery = readRecoveryState(path);
-  if (recovery !== undefined && !hasSupportedRecoverySchema(recovery)) return { ready: false, floor: 1 };
+export function restoredAuthorityAdmission(path, { explicit = Boolean(path) } = {}) {
+  let recovery;
+  try { recovery = readRecoveryState(path); }
+  catch { return { ready: false, floor: 1 }; }
+  if (recovery === undefined) return { ready: !explicit, floor: 1 };
+  if (!hasSupportedRecoverySchema(recovery)) return { ready: false, floor: 1 };
   if (!recovery?.authorityStores) return { ready: true, floor: 1 };
   const floor = recovery.freshAuthorityIncarnation;
   if (!Number.isSafeInteger(floor) || floor < 1) throw new Error('Restored authority incarnation is invalid');

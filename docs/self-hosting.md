@@ -207,7 +207,11 @@ Restore offline to unused state paths. The destination must not contain SQLite s
 aperture gateway state restore <backup.json> --state-file <new-state.json>
 ```
 
-If using a non-default Forum or Routines database path, pass `--forum-store-path <forum.sqlite>` or `--routines-store-path <routines.sqlite>` to restore and to offline backups. To start the Hub on the restored files, set `forumStorePath` and `routinesStorePath` in its config or pass `--forum-store <forum.sqlite>` and `--routines-store-path <routines.sqlite>` to `gateway serve`. Restore copies Gateway state and its SQLite companions, not the separate Tier 2 object store.
+For non-default Forum, Routines, or compute database paths, pass `--forum-store-path <forum.sqlite>`, `--routines-store-path <routines.sqlite>`, or `--compute-pool-db <compute.sqlite>` to state restore and offline state backups. To start the Hub on the restored files, set `forumStorePath`, `routinesStorePath`, and `computePoolStorePath` in its config, or use the corresponding `gateway serve` flags (`--forum-store`, `--routines-store-path`, and `--compute-pool-db`). State restore publishes the SQLite companions before Gateway state; it does not copy the separate Tier 2 object store. Encrypted whole-system backups also include the default compute database when it exists; use `--compute-pool-db` for a custom source. Whole-system restore writes it alongside the restored Gateway state so provisioning can recover its original intents and leases.
+
+Use a real directory for the compute SQLite database. Gateway rejects symbolic links for the database, its containing directory, and its SQLite sidecars during startup and backup.
+
+On Windows, put compute SQLite in a dedicated directory or an existing owner-only state directory. Gateway restricts a dedicated directory, the database, and SQLite sidecars to the current account. It refuses a non-private shared directory rather than changing ACLs on unrelated files. Configure `--compute-pool-db` if the default state directory is shared.
 
 Use real directories and files for the Agenda and Forum databases. Gateway rejects symbolic links at their database, directory, and SQLite sidecar paths.
 Agenda and Forum snapshots are staged in owner-only directories before publication. On Windows this requires a filesystem with access-control lists and Windows PowerShell.
@@ -497,6 +501,8 @@ Authority database defaults are specific to the Gateway's state file. If you use
 `aperture gantry gateway backup` includes consistent snapshots of both authority databases when it finds them beside the Gateway state. Pass `--resource-fence-db` and `--write-broker-db` with the actual database paths if the Gateway uses custom paths or if the backup runs outside the Gateway's container and sees a different state path. The smaller `aperture gateway state backup` does not include these databases.
 
 When starting a whole-system restore manually, keep `recovery-state.json` beside its matching state file, or specify the recovery file with `--recovery-state`. Gantry deployment sets this path automatically. The restored Gateway keeps workspace holds and broker write history. It does not admit new authority writes until reconciliation confirms that the prior Gateway is stopped or fenced and its grants are revoked. Reconcile writes marked `outcome-unknown` with the provider before retrying them.
+
+If you specify a recovery state path, the Gateway does not admit authority writes when that file is missing or cannot be read. Restore the recovery file from the same archive; do not remove the setting to unblock a restored Gateway.
 
 Before overwriting an existing authority database, stop every Gateway that has it open. Restore refuses to proceed while an authority database in the target directory is in use and blocks new opens until publication finishes. Keep `.authority-restore.sqlite` beside the authority databases; do not delete it to force a restore.
 
