@@ -76,10 +76,11 @@ export function createWs101SubprotocolInjector(selectedProtocol, onChunk) {
  *   and connection validation, and includes an AHP Chat UX panel targeting `/api/v1/hosts/:id/ahp`
  *   ready for off-the-shelf `@microsoft/agent-host-protocol` / `@ahpd/web` components.
  */
-export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', namespace = '', embeddedLaunchToken = '' } = {}) {
+export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', namespace = '', embeddedLaunchToken = '', authMode = 'direct' } = {}) {
   const safeTitle = String(title).replaceAll(/[<>&"]/gu, '');
   const safeNs = /^[A-Za-z0-9._-]{1,64}$/u.test(String(namespace || '')) ? String(namespace) : '';
   const safeEmbeddedToken = /^[A-Fa-f0-9]{32,128}$/u.test(String(embeddedLaunchToken || '')) ? String(embeddedLaunchToken) : '';
+  const safeAuthMode = authMode === 'sso' ? 'sso' : 'direct';
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -440,8 +441,9 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
   <script type="module">
     const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
     const embeddedToken = ${JSON.stringify(safeEmbeddedToken)};
-    const launchToken = hashParams.get('token') || embeddedToken || '';
-    let directBearer = hashParams.get('bearer') || '';
+    const uiAuthMode = ${JSON.stringify(safeAuthMode)};
+    const launchToken = uiAuthMode === 'sso' ? '' : (hashParams.get('token') || embeddedToken || '');
+    let directBearer = uiAuthMode === 'sso' ? '' : (hashParams.get('bearer') || '');
     if (hashParams.get('token') || hashParams.get('bearer')) {
       history.replaceState(null, '', window.location.pathname + window.location.search);
     }
@@ -457,8 +459,11 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       const headers = { 'Content-Type': 'application/json', 'X-Aperture-CSRF': '1' };
       if (launchToken) headers['X-Aperture-Launch-Token'] = launchToken;
       else if (directBearer) headers['Authorization'] = 'Bearer ' + directBearer;
-      const res = await fetch('/api/v1/rpc', { method: 'POST', headers, body: JSON.stringify({ op, params }) });
+      const res = await fetch('/api/v1/rpc', { method: 'POST', credentials: 'same-origin', headers, body: JSON.stringify({ op, params }) });
       if (res.status === 401 && !launchToken && !directBearer) {
+        if (uiAuthMode === 'sso') {
+          throw new Error('Browser SSO authentication failed or expired (HTTP 401); reload the page to sign in again.');
+        }
         const entered = window.prompt('Enter Gateway Bearer token (kept in memory only):') || '';
         if (entered.trim()) {
           directBearer = entered.trim();
@@ -514,13 +519,15 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       node.classList.add('show');
     }
 
-    // --- Stateless non-secret UI state & F5 draft cache (NEVER stores auth tokens!) ---
+    // --- Stateless non-secret UI state & F5 draft cache (NEVER stores auth tokens; disabled in SSO mode so shared browser profiles do not leak drafts across operators) ---
     const UI_PREFIX = 'aperture.ui.';
     function uiGet(key, fallback = '') {
+      if (uiAuthMode === 'sso' && (key === 'createDraft' || key.startsWith('draft.'))) return fallback;
       try { const v = window.localStorage.getItem(UI_PREFIX + key); return v === null ? fallback : v; }
       catch { return fallback; }
     }
     function uiSet(key, val) {
+      if (uiAuthMode === 'sso' && (key === 'createDraft' || key.startsWith('draft.'))) return;
       try {
         if (val === null || val === undefined || val === '') window.localStorage.removeItem(UI_PREFIX + key);
         else window.localStorage.setItem(UI_PREFIX + key, String(val));
