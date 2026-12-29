@@ -4,6 +4,7 @@ import { createConnection } from 'node:net';
 import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createGatewayControlClient } from '../gateway/control-api.mjs';
+import { isGatewayStateId } from '../gateway/state-store.mjs';
 import { markSourceTerminal } from '../session-logging/ingest.mjs';
 import { requestVaultOverGatewayStream } from '../vault/client.mjs';
 import { loadAhpSdkPackages } from './venue-runtime.mjs';
@@ -492,7 +493,7 @@ export function captureHostTerminalBoundary(baseDir, sessionId, {
   spoolDir = join(baseDir, 'session-logging', 'spool'),
   scopeKey = 'default',
 } = {}) {
-  if (!/^[a-z0-9][a-z0-9_-]{0,95}$/iu.test(sessionId)) return null;
+  if (!isGatewayStateId(sessionId)) return null;
   const sourcePath = join(realpathSync(sessionStateDir), sessionId, 'events.jsonl');
   if (realpathSync(sourcePath) !== sourcePath) return null;
   const cursor = markSourceTerminal({
@@ -1093,6 +1094,11 @@ export async function startProductionAhpHost({
         sessionCache.set(sid, { sessionId: sid, sessionUri, session: sess });
         log({ event: 'host-session-resumed', hostId, sessionId: sid, sessionUri });
         return { ok: true, sessionId: sid, sessionUri, resumed: true };
+      }
+      if (req.op === 'session.quietBoundary') {
+        const rec = sessionCache.get(req.sessionId);
+        if (!rec || closingSessions.has(req.sessionId)) return { ok: false, code: 'session-not-active' };
+        return { ok: true, ...activities.get(rec.session).quietBoundary() };
       }
       if (req.op === 'session.close') {
         const sid = req.sessionId;

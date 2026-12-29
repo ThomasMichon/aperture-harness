@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { createWorktreeAllocator } from '../modules/ahp/worktree-allocator.mjs';
 import { captureHostTerminalBoundary, trackHostSessionActivity } from '../modules/ahp/host-runtime.mjs';
@@ -304,7 +304,13 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     rmSync(interruptedWrite);
     assert.deepEqual(pool.put({ ...put, inputManifestHash: 'second' }).evicted, [first.key]);
     assert.equal(existsSync(first.path), false);
+    assert.equal(existsSync(dirname(first.path)), false);
     assert.equal(pool.stats().usedBytes, 900);
+    const second = pool.get({ ...put, inputManifestHash: 'second' });
+    const pendingWrite = `${second.path}.00000000-0000-0000-0000-000000000000.tmp`;
+    writeFileSync(pendingWrite, Buffer.alloc(1));
+    assert.deepEqual(pool.put({ ...put, inputManifestHash: 'third' }).evicted, [second.key]);
+    assert.equal(existsSync(pendingWrite), true);
   });
 
   test('[os-boundary] Thread-level custody survives session retirement, Thread archival, and executionRevision bumps; transfers atomically with handback', async () => {
@@ -513,13 +519,16 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
 
   test('[os-boundary] Host captures terminal bytes from the same source used by Session Logging', () => {
     const root = makeTmp('p84-host-log-');
-    const dir = join(root, 'session-state', 'sess-host');
-    mkdirSync(dir, { recursive: true });
     const contents = '{"type":"session.idle"}\n';
-    writeFileSync(join(dir, 'events.jsonl'), contents);
-    assert.deepEqual(captureHostTerminalBoundary(root, 'sess-host'), {
-      sourceId: 'sess-host', scopeKey: 'default', sourceGeneration: 1, terminalPosition: Buffer.byteLength(contents),
-    });
+    for (const sessionId of ['sess.demo', `s${'a'.repeat(127)}`]) {
+      const dir = join(root, 'session-state', sessionId);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'events.jsonl'), contents);
+      assert.deepEqual(captureHostTerminalBoundary(root, sessionId), {
+        sourceId: sessionId, scopeKey: 'default', sourceGeneration: 1, terminalPosition: Buffer.byteLength(contents),
+      });
+    }
+    assert.equal(captureHostTerminalBoundary(root, '../outside'), null);
   });
 
   test('Host requires an observed idle event and counts dispatched and queued continuation work', () => {
@@ -538,6 +547,129 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     listeners.get('assistant.turn_start')();
     assert.equal(activity.quietBoundary().ahpIdle, false);
     activity.dispose();
+  });
+
+  test('retirement serializes claim creation and transfer while closing the Host', async () => {
+    const store = createGatewayStateStore();
+    const admin = { principal: 'operator', roles: ['admin'] };
+    const { promise: closing, resolve: hostEntered } = Promise.withResolvers();
+    const { promise: hostReply, resolve: finishClose } = Promise.withResolvers();
+    const plane = createControlPlane({ stateStore: store, statePolicy: { adminPrincipals: ['operator'] },
+      openHubStream: mockProvider(() => { hostEntered(); return hostReply; }) });
+    try {
+      store.upsertHost({ hostId: 'host', machineId: 'machine' });
+      store.upsertSession({ sessionId: 'worker', machineId: 'machine', provider: 'ahp', status: 'idle', metadata: { hostId: 'host' } });
+      store.upsertSession({ sessionId: 'other', machineId: 'machine' });
+      store.upsertThread({ threadId: 'leased', activeSessionId: 'worker' });
+      const claim = store.upsertClaim({ sessionId: 'other', resourceId: 'worktree', dirtyState: 'dirty' });
+      const run = (op, params) => plane.dispatch({ op, params }, admin);
+      const retiring = run('sessions.retireIdle', { sessionId: 'worker', quietBoundary: { ahpIdle: true, queuedTurns: 0 } });
+      await closing;
+      assert.equal(store.getThread('leased').activeSessionId, 'worker');
+      assert.equal((await run('threads.upsert', { threadId: 'new-lease', activeSessionId: 'worker' })).code, 'conflict');
+      assert.throws(() => store.upsertThread({ threadId: 'new-lease', activeSessionId: 'worker' }), /Draining session/u);
+      let completed = 0;
+      const upsert = run('claims.upsert', { sessionId: 'worker', resourceId: 'new-worktree', dirtyState: 'dirty' }).finally(() => { completed += 1; });
+      const transfer = run('claims.transfer', { claimId: claim.claimId, toSessionId: 'worker' }).finally(() => { completed += 1; });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(completed, 0);
+      finishClose({ ok: true, closed: true, ahpIdle: true, queuedTurns: 0 });
+      assert.equal((await retiring).result.retired, true);
+      assert.equal((await upsert).code, 'conflict');
+      assert.equal((await transfer).code, 'conflict');
+      assert.equal(store.getThread('leased').activeSessionId, null);
+      assert.equal(store.getClaim(claim.claimId).sessionId, 'other');
+    } finally {
+      finishClose({ ok: false });
+      store.close();
+    }
+  });
+
+  test('claim updates authorize persisted claim owner, Thread, and machine for explicit and implicit matches', async () => {
+    const store = createGatewayStateStore();
+    const plane = createControlPlane({ stateStore: store });
+    const actor = { principal: 'operator', allowedMachines: ['local'] };
+    const update = params => plane.dispatch({ op: 'claims.upsert', params }, actor);
+    try {
+      store.upsertThread({ threadId: 'mine', owner: actor.principal });
+      store.upsertThread({ threadId: 'theirs', owner: 'another' });
+      const cases = [
+        { threadId: 'mine', owner: 'another', resourceId: 'owner-guard' },
+        { threadId: 'theirs', owner: actor.principal, resourceId: 'thread-guard' },
+        { threadId: 'mine', machineId: 'remote', owner: actor.principal, resourceId: 'machine-guard' },
+      ];
+      for (const data of cases) {
+        const claim = store.upsertClaim(data);
+        assert.equal((await update({ threadId: 'mine', claimId: claim.claimId, resourceId: data.resourceId, machineId: 'local' })).code, 'forbidden');
+        assert.equal((await update({ threadId: data.threadId, resourceId: data.resourceId })).code, 'forbidden');
+        assert.deepEqual(store.getClaim(claim.claimId), claim);
+      }
+    } finally {
+      store.close();
+    }
+  });
+
+  test('explicit close clears the Thread lease only after the Host acknowledges closure', async () => {
+    const store = createGatewayStateStore();
+    const actor = { principal: 'operator' };
+    let hostAcknowledges = false;
+    const plane = createControlPlane({ stateStore: store,
+      openHubStream: mockProvider(req => {
+        assert.equal(req.op, 'session.close');
+        assert.equal(store.getSession('worker').status, 'draining');
+        assert.equal(store.getThread('thread').activeSessionId, 'worker');
+        return { ok: hostAcknowledges };
+      }) });
+    try {
+      store.upsertHost({ hostId: 'host', machineId: 'machine' });
+      store.upsertSession({ sessionId: 'worker', machineId: 'machine', provider: 'ahp', metadata: { hostId: 'host' } });
+      store.upsertThread({ threadId: 'thread', activeSessionId: 'worker' });
+      const close = () => plane.dispatch({ op: 'sessions.close', params: { sessionId: 'worker' } }, actor);
+      assert.equal((await close()).code, 'host-close-failed');
+      assert.equal(store.getSession('worker').status, 'active');
+      assert.equal(store.getThread('thread').activeSessionId, 'worker');
+      hostAcknowledges = true;
+      assert.equal((await close()).result.closed, true);
+      assert.equal(store.getThread('thread').activeSessionId, null);
+    } finally {
+      store.close();
+    }
+  });
+
+  test('automatic retirement checks live Host idleness and excludes suspended and unconfirmed detachments', async () => {
+    const store = createGatewayStateStore();
+    const calls = [];
+    const plane = createControlPlane({ stateStore: store, statePolicy: { allowedPrincipals: ['operator'] },
+      listLiveProviders: () => [{}],
+      openHubStream: mockProvider(req => {
+        calls.push([req.op, req.sessionId]);
+        if (req.sessionId === 'busy') return { ok: true, ahpIdle: false, queuedTurns: 1 };
+        return { ok: true, ahpIdle: true, queuedTurns: 0, closed: true };
+      }) });
+    try {
+      store.upsertHost({ hostId: 'host', machineId: 'machine' });
+      for (const [sessionId, status] of [['worker', 'active'], ['busy', 'active'], ['paused', 'suspended'], ['attached', 'idle'], ['dropped', 'idle']]) {
+        store.upsertSession({ sessionId, status, machineId: 'machine', provider: 'ahp', metadata: { hostId: 'host' } });
+      }
+      for (const sid of ['attached', 'dropped', 'worker']) {
+        const venueId = `venue-${sid}`;
+        store.upsertVenue({ venueId, machineId: 'machine', prefix: 'sample' });
+        const attachment = store.attachVenue({ sessionId: sid, venueId });
+        if (sid !== 'attached') store.detachVenue({ attachmentId: attachment.attachmentId,
+          reason: sid === 'worker' ? 'operator-detach' : 'transport-drop', cleanupConfirmed: sid === 'worker' });
+      }
+      const swept = plane.sweepIdleSessions();
+      assert.equal(plane.sweepIdleSessions(), swept);
+      await swept;
+      assert.deepEqual(calls, [['session.quietBoundary', 'busy'], ['session.quietBoundary', 'worker'], ['session.close', 'worker']]);
+      assert.equal(store.getSession('worker').status, 'closed');
+      assert.equal(store.getSession('busy').status, 'active');
+      assert.equal(store.getSession('paused').status, 'suspended');
+      assert.equal(store.getSession('attached').status, 'idle');
+      assert.equal(store.getSession('dropped').status, 'idle');
+    } finally {
+      store.close();
+    }
   });
 
   test('[os-boundary] aggressive idle session retirement respects quiet boundary, deliberate detach, suspended exclusion, and Host /state log reclamation gate', async () => {

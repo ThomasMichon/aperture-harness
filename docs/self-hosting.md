@@ -466,6 +466,8 @@ Set `disposeIfClean: true` on `venues.detach` or `sessions.stop` to let the allo
 
 The Host marks the session log terminal after it closes the runtime session. If the Session Logging producer uses nondefault paths, pass `--session-state-dir`, `--session-log-spool-dir`, and `--session-log-scope` to `aperture ahp host` to make it use the same source and cursor as the producer.
 
+The Gateway automatically checks whether detached sessions can be retired. A session closes only when the Host confirms it is idle and has no queued turns. Suspended sessions stay resumable unless their explicit suspension deadline expires.
+
 ## 9. End-to-End Verification Checklist
 
 1. **Minimal `/healthz`:** `curl -sS https://gateway.example.com/healthz` returns strictly `{"ok":true}`.

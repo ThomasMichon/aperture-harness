@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
-  realpathSync, renameSync, rmSync, statSync, writeFileSync,
+  realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 
@@ -551,6 +551,17 @@ export function createExternalCachePool({
     atomicCacheWrite(indexPath, `${JSON.stringify({ entries }, null, 2)}\n`);
   }
 
+  function pruneEmptyCacheParents(file) {
+    for (let dir = dirname(file); dir !== absRoot; dir = dirname(dir)) {
+      try { rmdirSync(dir); }
+      catch (err) {
+        if (err.code === 'ENOENT') continue;
+        if (err.code === 'ENOTEMPTY' || err.code === 'EEXIST' || err.code === 'EBUSY' || err.code === 'EPERM') break;
+        throw err;
+      }
+    }
+  }
+
   function assertOutsideWorktree(worktreeDir) {
     if (!worktreeDir) return;
     const realWt = realpathWithMissingTail(resolve(worktreeDir));
@@ -611,6 +622,7 @@ export function createExternalCachePool({
       const victim = victims[0];
       const victimPath = resolve(absRoot, victim.relPath);
       rmSync(victimPath, { force: true });
+      pruneEmptyCacheParents(victimPath);
       delete idx.entries[victim.key];
       evicted.push(victim.key);
     }

@@ -1390,6 +1390,7 @@ export function createGatewayHub({
     if (browserAuthHandler && (activeAhpProxies.size > 0 || activeSseClients.size > 0)) {
       browserAuthHandler.checkSecretRotation();
     }
+    controlPlane?.sweepIdleSessions().catch(err => reportStateError(err, 'idle-session-retirement'));
   }, Math.min(30_000, Math.max(5_000, Math.floor(heartbeatTimeoutMs / 3))));
   sweepTimer.unref();
 
@@ -1424,6 +1425,7 @@ export function createGatewayHub({
     },
     close() {
       clearInterval(sweepTimer);
+      controlPlane?.stopIdleRetirement();
       if (browserAuthHandler) {
         try { browserAuthHandler.close(); } catch {}
       }

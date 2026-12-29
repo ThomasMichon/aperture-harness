@@ -55,8 +55,12 @@ function deepMergePreservingUnknown(base, patch) {
   return out;
 }
 
+export function isGatewayStateId(value) {
+  return typeof value === 'string' && ID_RE.test(value);
+}
+
 function assertValidId(value, label = 'id') {
-  if (typeof value !== 'string' || !ID_RE.test(value)) {
+  if (!isGatewayStateId(value)) {
     throw new StateStoreError('invalid-input', `Invalid ${label}: ${String(value)}`);
   }
   return value;
@@ -1059,12 +1063,26 @@ export function createGatewayStateStore({
       revision: 0,
     };
     const prevRecord = existing;
-    doc.sessions[sessionId] = deepMergePreservingUnknown(base, patch);
+    return saveSessionRecord(sessionId, prevRecord, deepMergePreservingUnknown(base, patch));
+  }
+
+  function saveSessionRecord(sessionId, previous, record) {
+    const threads = doc.threads;
+    const cleared = [];
+    if (record.status === 'closed' && threads) {
+      for (const [id, thread] of Object.entries(threads)) {
+        if (thread?.activeSessionId !== sessionId) continue;
+        cleared.push([id, thread]);
+        threads[id] = { ...thread, activeSessionId: null, updatedAt: record.updatedAt, revision: (thread.revision ?? 0) + 1 };
+      }
+    }
+    doc.sessions[sessionId] = record;
     commitMutation(() => {
-      if (prevRecord) doc.sessions[sessionId] = prevRecord;
+      if (previous) doc.sessions[sessionId] = previous;
       else delete doc.sessions[sessionId];
+      for (const [id, thread] of cleared) threads[id] = thread;
     });
-    return structuredClone(doc.sessions[sessionId]);
+    return structuredClone(record);
   }
 
   function updateSessionStatus(sessionId, {
@@ -1091,9 +1109,7 @@ export function createGatewayStateStore({
       updatedAt: nowIso,
       revision: existing.revision + 1,
     };
-    doc.sessions[sessionId] = deepMergePreservingUnknown(existing, patch);
-    commitMutation(() => { doc.sessions[sessionId] = existing; });
-    return structuredClone(doc.sessions[sessionId]);
+    return saveSessionRecord(sessionId, existing, deepMergePreservingUnknown(existing, patch));
   }
 
   function getSession(sessionId) {

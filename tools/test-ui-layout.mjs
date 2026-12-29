@@ -374,6 +374,13 @@ async function main() {
           await page.click('#topo-mode-a');
           await page.waitForSelector('.topo-lanes [data-topo-node="thread:thread-layout"]', { state: 'attached' });
           await page.waitForSelector(custodyEdge, { state: 'attached' });
+          const beforeToggle = await page.locator(custodyEdge).getAttribute('d');
+          await page.locator('.topo-lanes .thread-obligation-drawer summary').click();
+          await page.waitForFunction(({ selector, before }) => {
+            const after = document.querySelector(selector)?.getAttribute('d');
+            return after && after !== before;
+          }, { selector: custodyEdge, before: beforeToggle });
+          await page.locator('.topo-lanes .thread-obligation-drawer summary').click();
           if (shotDir && (vp.name === '1280x800' || vp.name === '390x844')) {
             await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-topology-a.png`) });
           }

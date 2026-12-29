@@ -1041,8 +1041,9 @@ export function createAhpControlOps({
       assertValidId(activeSessionId, 'activeSessionId');
       const session = ensureCollection('sessions')[activeSessionId];
       if (!session) throw new StateStoreError('not-found', `Session not found: ${activeSessionId}`);
-      if (session.status === 'closed') {
-        throw new StateStoreError('conflict', `Closed session "${activeSessionId}" cannot hold a Thread execution lease`);
+      if (session.status === 'closed' || session.status === 'draining') {
+        const label = session.status === 'closed' ? 'Closed' : 'Draining';
+        throw new StateStoreError('conflict', `${label} session "${activeSessionId}" cannot hold a Thread execution lease`);
       }
     }
 
@@ -1185,20 +1186,7 @@ export function createAhpControlOps({
     if (machineId) assertValidName(machineId, 'machineId');
 
     const claims = ensureCollection('claims');
-    let existing = null;
-    if (claimId) {
-      assertValidId(claimId, 'claimId');
-      existing = claims[claimId] || null;
-    } else {
-      existing = Object.values(claims).find(
-        c => (
-          (threadId ? c.threadId === threadId : c.sessionId === sessionId)
-          && c.resourceKind === resourceKind
-          && c.resourceId === resourceId
-          && (c.status === 'active' || c.status === 'requires-settlement')
-        ),
-      ) || null;
-    }
+    const existing = findClaimForUpsert({ claimId, threadId, sessionId, resourceKind, resourceId });
 
     const effectiveThreadId = threadId || existing?.threadId || null;
     const effectiveSessionId = sessionId || existing?.sessionId || null;
@@ -1207,6 +1195,12 @@ export function createAhpControlOps({
       : (effectiveThreadId ? 'thread' : (existing?.ownerKind || 'session'));
     if (effectiveOwnerKind === 'thread' && !effectiveThreadId) {
       throw new StateStoreError('invalid-input', 'ownerKind="thread" requires a non-empty threadId');
+    }
+    if (effectiveSessionId && !effectiveThreadId) {
+      const target = ensureCollection('sessions')[effectiveSessionId];
+      if (target && (target.status === 'closed' || target.status === 'draining')) {
+        throw new StateStoreError('conflict', `Session "${effectiveSessionId}" is ${target.status} and cannot hold standalone custody`);
+      }
     }
 
     const id = existing?.claimId || claimId || `claim-${randomUUID().slice(0, 12)}`;
@@ -1261,6 +1255,19 @@ export function createAhpControlOps({
       else delete claims[id];
     });
     return structuredClone(claims[id]);
+  }
+
+  function findClaimForUpsert({ claimId, threadId, sessionId, resourceKind = 'worktree', resourceId }) {
+    assertOpen();
+    const claims = ensureCollection('claims');
+    if (claimId) {
+      assertValidId(claimId, 'claimId');
+      return Object.hasOwn(claims, claimId) ? structuredClone(claims[claimId]) : null;
+    }
+    const match = Object.values(claims).find(c => (threadId ? c.threadId === threadId : c.sessionId === sessionId)
+      && c.resourceKind === resourceKind && c.resourceId === resourceId
+      && (c.status === 'active' || c.status === 'requires-settlement'));
+    return match ? structuredClone(match) : null;
   }
 
   function getClaim(claimId) {
@@ -1340,8 +1347,11 @@ export function createAhpControlOps({
       throw new StateStoreError('not-found', `Target thread "${toThreadId}" not found`);
     }
     const targetSession = toSessionId ? sessions[toSessionId] : null;
-    if (toSessionId && (!targetSession || targetSession.status === 'closed')) {
-      throw new StateStoreError('not-found', `Target session "${toSessionId}" not found or closed`);
+    if (toSessionId && !targetSession) {
+      throw new StateStoreError('not-found', `Target session "${toSessionId}" not found`);
+    }
+    if (targetSession && (targetSession.status === 'closed' || targetSession.status === 'draining')) {
+      throw new StateStoreError('conflict', `Target session "${toSessionId}" is ${targetSession.status}`);
     }
 
     const nowIso = currentIso();
@@ -1484,6 +1494,7 @@ export function createAhpControlOps({
     archiveThread,
     recordThreadHandback,
     upsertClaim,
+    findClaimForUpsert,
     getClaim,
     listClaims,
     releaseClaim,

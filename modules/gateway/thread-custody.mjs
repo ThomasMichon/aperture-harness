@@ -65,12 +65,12 @@ export function evaluateIdleSessionRetirement({
   if (status === 'closed') {
     return { eligible: false, reason: 'already-closed' };
   }
-  if (status === 'suspended') {
+  const suspended = status === 'suspended';
+  if (suspended) {
     const ttlExpiresAtMs = session.metadata?.suspensionExpiresAt ? Date.parse(session.metadata.suspensionExpiresAt) : NaN;
     if (!Number.isFinite(ttlExpiresAtMs) || nowMs < ttlExpiresAtMs) {
       return { eligible: false, reason: 'suspended-excluded-from-idle-retirement' };
     }
-    return { eligible: true, reason: 'suspension-ttl-expired', closeImmediately: true };
   }
 
   // Check active or transiently disconnected Venue attachments: ONLY deliberately detached Venues permit retirement!
@@ -97,6 +97,8 @@ export function evaluateIdleSessionRetirement({
       blockingAttachmentIds: nonDeliberate.map(a => a.attachmentId),
     };
   }
+
+  if (suspended) return { eligible: true, reason: 'suspension-ttl-expired', closeImmediately: true };
 
   // Require a true quiet boundary: AHP idle event + zero queued continuation turns!
   const ahpIdle = quietBoundary?.ahpIdle === true || session.metadata?.ahpIdle === true;

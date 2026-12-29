@@ -1695,6 +1695,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       // Inline Thread Obligation Drawer (durable custody survives session retirement & Thread archival)
       const drawer = document.createElement('details');
       drawer.className = 'thread-obligation-drawer';
+      drawer.addEventListener('toggle', () => requestAnimationFrame(drawTopoTendrils));
       if (hasDirty) drawer.open = true;
       const summary = document.createElement('summary');
       summary.className = 'ep-sub';
