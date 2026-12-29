@@ -589,6 +589,35 @@ export function createControlPlane({
   const inFlightInstantiations = new Map(); // `${principal}\0${idempotencyKey}` -> Promise<result>
   const inFlightProvisions = new Map(); // `${principal}\0${idempotencyKey}` -> { fingerprint, promise }
   const completedProvisions = new Map(); // `${principal}\0${idempotencyKey}` -> { fingerprint, result }
+  const RESERVED_BLUEPRINT_META_KEYS = new Set([
+    'blueprintManaged', 'blueprintDigest', 'decommissioned', 'decommissionedAt',
+    'repoKey', 'forgeKind', 'role', 'locus', 'defaultBranch', 'accountBinding',
+    'delegate', 'worktreePolicy', 'containerPolicy', 'reconciledAt',
+  ]);
+  const ALLOCATOR_RUNTIME_META_KEYS = new Set([
+    'allocatorService', 'allocatorRole', 'venueService', 'venueRole', 'baseRef',
+  ]);
+  const pendingCommissioningOps = new Map(); // operationId -> { operationId, resumeToken, owner, sourceId, machineId, repoKey, params, providerOpId, providerResumeToken, createdAt }
+
+  function sanitizeNonAdminVenueSourceMetadata(meta) {
+    if (!isPlainObject(meta)) return {};
+    const out = {};
+    for (const [k, v] of Object.entries(meta)) {
+      if (RESERVED_BLUEPRINT_META_KEYS.has(k)) continue;
+      out[k] = v;
+    }
+    return out;
+  }
+
+  function extractAllocatorRuntimeMetadata(meta) {
+    if (!isPlainObject(meta)) return {};
+    const out = {};
+    for (const [k, v] of Object.entries(meta)) {
+      if (ALLOCATOR_RUNTIME_META_KEYS.has(k)) out[k] = v;
+    }
+    return out;
+  }
+
   const venueLocks = new Map(); // venueId -> Promise tail for strict per-venue lifecycle serialization
   const sessionProvisionLocks = new Map(); // sessionId -> Promise tail for serialized prefix selection + attach
   const sessionLifecycleLocks = new Map(); // sessionId -> Promise tail for serialized Stop / Resume / Close transitions
@@ -893,11 +922,37 @@ export function createControlPlane({
         case 'venueSources.upsert': {
           assertMachineAuthorized(params.machineId, actor, admin);
           const existing = typeof params.sourceId === 'string' ? store.getVenueSource(params.sourceId) : null;
-          assertOwnedOrAdmin(existing, actor, admin, `venueSource "${params.sourceId}"`);
-          result = store.upsertVenueSource({
-            ...params,
-            owner: admin && params.owner ? params.owner : actor.principal,
-          });
+          if (!admin && existing?.metadata?.blueprintManaged === true) {
+            // Machine-authorized allocators may refresh ONLY runtime registration fields on an existing
+            // Blueprint-managed source without modifying operator-approved identity, path, or policy!
+            if (existing.machineId !== params.machineId) {
+              throw new StateStoreError('forbidden', `Cannot reassign Blueprint-managed venueSource "${existing.sourceId}" across machines`);
+            }
+            const runtimeMeta = extractAllocatorRuntimeMetadata(params.metadata);
+            result = store.upsertVenueSource({
+              sourceId: existing.sourceId,
+              machineId: existing.machineId,
+              kind: existing.kind,
+              ...(params.platform !== undefined ? { platform: params.platform } : {}),
+              ...(params.capabilities !== undefined ? { capabilities: params.capabilities } : {}),
+              owner: existing.owner,
+              metadata: {
+                ...(existing.metadata || {}),
+                ...runtimeMeta,
+              },
+              expectedRevision: params.expectedRevision,
+            });
+          } else {
+            assertOwnedOrAdmin(existing, actor, admin, `venueSource "${params.sourceId}"`);
+            const safeMeta = admin
+              ? params.metadata
+              : sanitizeNonAdminVenueSourceMetadata(params.metadata);
+            result = store.upsertVenueSource({
+              ...params,
+              ...(params.metadata !== undefined ? { metadata: safeMeta } : {}),
+              owner: admin && params.owner ? params.owner : actor.principal,
+            });
+          }
           emitChange('venueSource.upserted', { sourceId: result.sourceId, machineId: result.machineId });
           break;
         }
@@ -2294,8 +2349,10 @@ export function createControlPlane({
                 op: 'venue.provision',
                 sourceId: source.sourceId,
                 repo: source.repo || reqRepo || null,
+                repoKey: source.metadata?.repoKey || null,
                 path: source.path || null,
                 kind: source.kind,
+                defaultPrefix: source.defaultPrefix || null,
                 branch: reqBranch,
                 baseRef: reqBaseRef,
                 prefix: requestedPrefix,
@@ -2304,19 +2361,46 @@ export function createControlPlane({
                 idempotencyKey: provIdemKey ? `${actor.principal}:${provIdemKey}` : null,
                 sourceMetadata: source.metadata || {},
                 metadata: isPlainObject(params.metadata) ? params.metadata : {},
+                ...(typeof params.operationId === 'string' && params.operationId.trim() ? { operationId: params.operationId.trim() } : {}),
+                ...(typeof params.resumeToken === 'string' && params.resumeToken.trim() ? { resumeToken: params.resumeToken.trim() } : {}),
               },
               timeoutMs: 45_000,
             });
             if (allocReply.ok && (allocReply.status === 'pending' || allocReply.status === 'converging')) {
+              const hasProviderHandle = typeof allocReply.operationId === 'string' && allocReply.operationId.trim().length > 0
+                && typeof allocReply.resumeToken === 'string' && allocReply.resumeToken.trim().length > 0;
+              const opId = hasProviderHandle ? allocReply.operationId.trim() : `prov-${randomUUID()}`;
+              const rTok = hasProviderHandle ? allocReply.resumeToken.trim() : `res-${randomUUID()}`;
+              pendingCommissioningOps.set(opId, {
+                operationId: opId,
+                resumeToken: rTok,
+                owner: actor.principal,
+                sourceId: source.sourceId,
+                machineId: source.machineId,
+                repoKey: source.metadata?.repoKey || null,
+                providerOperationId: hasProviderHandle ? allocReply.operationId.trim() : null,
+                providerResumeToken: hasProviderHandle ? allocReply.resumeToken.trim() : null,
+                params: {
+                  sourceId: source.sourceId,
+                  machineId: source.machineId,
+                  branch: reqBranch,
+                  baseRef: reqBaseRef,
+                  prefix: requestedPrefix,
+                  sessionId: targetSessionId,
+                  idempotencyKey: provIdemKey,
+                  metadata: isPlainObject(params.metadata) ? params.metadata : {},
+                },
+                createdAt: new Date().toISOString(),
+              });
               return {
                 status: 'converging',
                 resumable: true,
-                operationId: allocReply.operationId || `prov-${randomUUID()}`,
-                resumeToken: allocReply.resumeToken || `res-${randomUUID()}`,
+                operationId: opId,
+                resumeToken: rTok,
                 pollAfterMs: Number.isInteger(allocReply.pollAfterMs) && allocReply.pollAfterMs >= 500 ? allocReply.pollAfterMs : 3000,
                 sourceId: source.sourceId,
                 machineId: source.machineId,
-                detail: allocReply.detail || 'Compute is converging',
+                detail: allocReply.detail || 'Compute is converging; resume with venue.commission(operationId, resumeToken)',
               };
             }
             if (!allocReply.ok || typeof allocReply.venueId !== 'string' || !allocReply.venueId.trim()) {
@@ -2933,8 +3017,58 @@ export function createControlPlane({
           if (store.readOnly || store.standby) {
             throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing Venue commissioning');
           }
+          // Support resuming/polling a persisted converging commissioning operation by (operationId, resumeToken)!
+          if (typeof params.operationId === 'string' && params.operationId.trim()) {
+            const opRecord = pendingCommissioningOps.get(params.operationId.trim());
+            if (!opRecord) {
+              throw new StateStoreError('not-found', `Unknown or completed commissioning operationId: "${params.operationId.trim()}"`);
+            }
+            if (!admin && opRecord.owner !== actor.principal) {
+              throw new StateStoreError('forbidden', `Commissioning operation "${opRecord.operationId}" belongs to another principal`);
+            }
+            if (typeof params.resumeToken !== 'string' || params.resumeToken.trim() !== opRecord.resumeToken) {
+              throw new StateStoreError('forbidden', `Invalid resumeToken for commissioning operation "${opRecord.operationId}"`);
+            }
+            const resumedResp = await dispatch({
+              id: `${request.id ?? 'comm'}:resume`,
+              op: 'venues.provision',
+              params: {
+                ...opRecord.params,
+                ...(opRecord.providerOperationId ? { operationId: opRecord.providerOperationId } : {}),
+                ...(opRecord.providerResumeToken ? { resumeToken: opRecord.providerResumeToken } : {}),
+              },
+            }, actor);
+            if (!resumedResp.ok) {
+              throw new StateStoreError(resumedResp.code || 'provision-failed', resumedResp.message || 'Resumed Venue provisioning failed');
+            }
+            if (resumedResp.result?.status === 'converging' || resumedResp.result?.status === 'pending') {
+              result = {
+                ...resumedResp.result,
+                commissioned: false,
+                resumable: true,
+                operationId: opRecord.operationId,
+                resumeToken: opRecord.resumeToken,
+              };
+            } else {
+              pendingCommissioningOps.delete(opRecord.operationId);
+              result = {
+                status: 'ready',
+                commissioned: true,
+                operationId: opRecord.operationId,
+                sourceId: opRecord.sourceId,
+                repoKey: opRecord.repoKey,
+                machineId: opRecord.machineId,
+                ...resumedResp.result,
+              };
+            }
+            emitChange('venue.commissioned', { status: result.status, operationId: result.operationId, sourceId: result.sourceId });
+            break;
+          }
+
           const { commissionDeclaredVenue } = await import('./blueprint.mjs');
-          const declaredSources = store.listVenueSources({});
+          // Restrict commissioning candidates strictly to operator-approved Blueprint-managed sources so
+          // ordinary agent-registered or legacy venueSources.upsert records can NEVER bypass Blueprint approval!
+          const declaredSources = store.listVenueSources({}).filter(s => s?.metadata?.blueprintManaged === true);
           result = await commissionDeclaredVenue({
             venueSources: declaredSources,
             request: params,

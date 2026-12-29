@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { assertValidName } from './protocol.mjs';
 import {
   mergeVersionedState, readVersionedState, writeVersionedStateAtomic,
 } from '../state-contract.mjs';
@@ -31,6 +32,10 @@ const SAFE_PREFIX_RE = /^[a-z][a-z0-9_]{1,31}$/u;
 const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/u;
 const SAFE_VAULT_BINDING_RE = /^[a-z0-9][a-z0-9._:/@-]{1,127}$/iu;
 const RAW_SECRET_RE = /(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|bearer\s+\S+|basic\s+\S+)/iu;
+const SECRET_PROP_NAME_RE = /^(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?header|authorization|cookie|credential|pat|webhook[_-]?secret|signing[_-]?key|session[_-]?secret|refresh[_-]?token|access[_-]?token)$/iu;
+const SECRET_QUERY_PARAM_RE = /^(?:token|access_token|api_key|apikey|key|password|passwd|pwd|secret|sig|signature|auth|authorization|pat|client_secret)$/iu;
+const URL_WITH_SCHEME_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/giu;
+const MAX_BLUEPRINT_NESTING_DEPTH = 32;
 
 function assertSafeId(val, label) {
   if (typeof val !== 'string' || !SAFE_ID_RE.test(val.trim())) {
@@ -39,14 +44,58 @@ function assertSafeId(val, label) {
   return val.trim();
 }
 
+function assertValidMachineId(val, label) {
+  try {
+    return assertValidName(typeof val === 'string' ? val.trim() : val, label);
+  } catch (err) {
+    throw new Error(`Invalid ${label}: ${err.message}`);
+  }
+}
+
+function assertNoUrlCredentials(val, label) {
+  if (typeof val !== 'string') return;
+  URL_WITH_SCHEME_RE.lastIndex = 0;
+  let m;
+  while ((m = URL_WITH_SCHEME_RE.exec(val)) !== null) {
+    let parsed;
+    try { parsed = new URL(m[0]); } catch { continue; }
+    // Reject embedded URL password or non-git userinfo secrets (`https://alice:pw@host`, `https://tok@host`).
+    const user = decodeURIComponent(parsed.username || '');
+    const pass = decodeURIComponent(parsed.password || '');
+    if (pass || (user && !(parsed.protocol === 'ssh:' && user.toLowerCase() === 'git'))) {
+      throw new Error(`${label} contains credential-bearing URL userinfo; reference an Aperture Vault accountBinding instead`);
+    }
+    for (const [qk, qv] of parsed.searchParams.entries()) {
+      if (qv && SECRET_QUERY_PARAM_RE.test(qk)) {
+        throw new Error(`${label} contains credential-bearing URL query parameter "${qk}"`);
+      }
+    }
+    if (parsed.hash && parsed.hash.length > 1) {
+      const frag = parsed.hash.slice(1);
+      const fragParams = new URLSearchParams(frag);
+      for (const [fk, fv] of fragParams.entries()) {
+        if (fv && SECRET_QUERY_PARAM_RE.test(fk)) {
+          throw new Error(`${label} contains credential-bearing URL fragment parameter "${fk}"`);
+        }
+      }
+    }
+  }
+}
+
 function assertNoRawSecret(val, label) {
-  if (typeof val === 'string' && RAW_SECRET_RE.test(val)) {
-    throw new Error(`${label} must reference a Vault accountBinding ID, never an inline secret or token`);
+  if (typeof val === 'string') {
+    if (RAW_SECRET_RE.test(val)) {
+      throw new Error(`${label} must reference a Vault accountBinding ID, never an inline secret or token`);
+    }
+    assertNoUrlCredentials(val, label);
   }
 }
 
 function assertTreeContainsNoSecrets(val, path = 'blueprint', depth = 0) {
-  if (depth > 32 || val === null || val === undefined) return;
+  if (depth > MAX_BLUEPRINT_NESTING_DEPTH) {
+    throw new Error(`${path} exceeds maximum Knowledge Blueprint nesting depth (${MAX_BLUEPRINT_NESTING_DEPTH})`);
+  }
+  if (val === null || val === undefined) return;
   if (typeof val === 'string') {
     assertNoRawSecret(val, path);
     return;
@@ -59,9 +108,24 @@ function assertTreeContainsNoSecrets(val, path = 'blueprint', depth = 0) {
   }
   if (typeof val === 'object') {
     for (const [k, v] of Object.entries(val)) {
-      assertTreeContainsNoSecrets(v, `${path}.${k}`, depth + 1);
+      const childPath = `${path}.${k}`;
+      if (SECRET_PROP_NAME_RE.test(k) && typeof v === 'string' && v.trim()) {
+        const trimmed = v.trim();
+        if (!/^vault:[a-z0-9][a-z0-9._:/@-]{1,127}$/iu.test(trimmed)) {
+          throw new Error(`${childPath} must not contain a literal credential value; reference a Vault accountBinding (vault:...) instead`);
+        }
+      }
+      assertTreeContainsNoSecrets(v, childPath, depth + 1);
     }
   }
+}
+
+export function deriveDefaultSourceId(normalizedRepo, machineId = null) {
+  const norm = typeof normalizedRepo === 'string' ? normalizeRepoKey(normalizedRepo) : normalizedRepo;
+  const seed = `${norm.repoKey}\0${machineId ? String(machineId).trim().toLowerCase() : ''}`;
+  const digest = createHash('sha256').update(seed, 'utf8').digest('hex').slice(0, 8);
+  const rawBase = `${norm.forgeKind}-${norm.owner}-${norm.repo}`.toLowerCase().replace(/[^a-z0-9._:-]+/gu, '-').slice(0, 52).replace(/-+$/u, '');
+  return `${rawBase}-${digest}`;
 }
 
 function assertSafeSegment(val, label) {
@@ -130,8 +194,10 @@ export function normalizeRepoKey(input, { defaultForgeKind = 'github', defaultHo
       };
     }
 
+    // Preserve exact case of self-hosted mount `basePath` segments while folding case-insensitive
+    // identity components (`forgeKind`, `host`, `owner`, `repo`) to lowercase.
     const baseSegs = typeof input.basePath === 'string' && input.basePath.trim()
-      ? input.basePath.trim().replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean).map(s => assertSafeSegment(s, 'basePath').toLowerCase())
+      ? input.basePath.trim().replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean).map(s => assertSafeSegment(s, 'basePath'))
       : [];
     const owner = assertSafeSegment(String(input.owner || input.org || '').trim(), 'owner').toLowerCase();
     const repo = assertSafeSegment(String(input.repo || '').trim().replace(/\.git$/iu, ''), 'repo').toLowerCase();
@@ -154,7 +220,9 @@ export function normalizeRepoKey(input, { defaultForgeKind = 'github', defaultHo
     throw new Error('normalizeRepoKey input must be a non-empty string or object');
   }
   const raw = input.trim();
-  assertNoRawSecret(raw, 'repoKey');
+  if (RAW_SECRET_RE.test(raw)) {
+    throw new Error('repoKey must reference a Vault accountBinding ID, never an inline secret or token');
+  }
 
   // 2. Already prefixed canonical form: `<forge>:<instance>/<path...>`
   const prefixedMatch = /^(github|ado|gitea):([^/\s]+)\/(.+)$/iu.exec(raw);
@@ -198,17 +266,18 @@ export function normalizeRepoKey(input, { defaultForgeKind = 'github', defaultHo
     return normalizeRepoKey({ forgeKind: inferredForge, host, basePath, owner, repo });
   }
 
-  // 4. Full URL (`https://`, `http://`, `ssh://`) — strip embedded userinfo credentials!
+  // 4. Full URL (`https://`, `http://`, `ssh://`) — normalize default SSH port 22 as well!
   if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(raw)) {
     let parsed;
     try { parsed = new URL(raw); } catch {
       throw new Error(`Invalid repository URL: "${raw}"`);
     }
     const host = parsed.hostname.toLowerCase();
-    const port = parsed.port ? Number(parsed.port) : null;
+    const rawPort = parsed.port ? Number(parsed.port) : null;
+    const port = (parsed.protocol === 'ssh:' && rawPort === 22) ? null : rawPort;
     const segs = parsed.pathname.replace(/\.git$/iu, '').replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean);
     if (host === 'ssh.dev.azure.com' && segs[0] === 'v3' && segs.length === 4) {
-      return normalizeRepoKey({ forgeKind: 'ado', host: 'dev.azure.com', port: port === 22 ? null : port, org: segs[1], project: segs[2], repo: segs[3] });
+      return normalizeRepoKey({ forgeKind: 'ado', host: 'dev.azure.com', port, org: segs[1], project: segs[2], repo: segs[3] });
     }
     if (host === 'dev.azure.com' || host.endsWith('.visualstudio.com')) {
       // Handle `https://dev.azure.com/<org>/<project>/_git/<repo>` and `https://<org>.visualstudio.com/<project>/_git/<repo>`
@@ -245,7 +314,7 @@ function validateMachineEntry(m, idx) {
   if (!m || typeof m !== 'object' || Array.isArray(m)) {
     throw new Error(`Blueprint machines[${idx}] must be an object`);
   }
-  const machineId = assertSafeId(m.machineId, `machines[${idx}].machineId`);
+  const machineId = assertValidMachineId(m.machineId, `machines[${idx}].machineId`);
   const os = typeof m.os === 'string' && m.os.trim() ? m.os.trim().toLowerCase() : 'linux';
   const driver = typeof m.driver === 'string' && m.driver.trim() ? m.driver.trim() : 'local';
   const role = typeof m.role === 'string' && m.role.trim() ? m.role.trim() : 'worker';
@@ -272,7 +341,7 @@ function validateVenueSourceEntry(s, idx) {
     throw new Error(`Blueprint venueSources[${idx}] must be an object`);
   }
   const sourceId = assertSafeId(s.sourceId, `venueSources[${idx}].sourceId`);
-  const machineId = assertSafeId(s.machineId, `venueSources[${idx}].machineId`);
+  const machineId = assertValidMachineId(s.machineId, `venueSources[${idx}].machineId`);
   const locus = typeof s.locus === 'string' && s.locus.trim() ? s.locus.trim() : (typeof s.kind === 'string' && s.kind.trim() ? s.kind.trim() : 'worktree-root');
   if (!ALLOWED_LOCI.has(locus)) {
     throw new Error(`Invalid venueSources[${idx}].locus "${locus}" (expected ${[...ALLOWED_LOCI].join('|')})`);
@@ -527,11 +596,14 @@ export function saveKnowledgeBlueprint(blueprintPath, blueprintDoc) {
   merged.computeProfiles = mergeEntriesById(existing?.computeProfiles, validated.computeProfiles, 'profileId');
   merged.charters = mergeEntriesById(existing?.charters, validated.charters, 'charterId');
   merged.routines = mergeEntriesById(existing?.routines, validated.routines, 'routineId');
-  writeVersionedStateAtomic(abs, merged, {
+  // Re-validate the FINAL merged document before atomic write so preserved unknown fields or forbidden
+  // runtime fields from an existing file can NEVER bypass secret or runtime-state rejection!
+  const finalDoc = validateKnowledgeBlueprint(merged);
+  writeVersionedStateAtomic(abs, finalDoc, {
     supportedVersion: BLUEPRINT_SCHEMA_VERSION,
     label: 'knowledge-blueprint',
   });
-  return merged;
+  return finalDoc;
 }
 
 /**
@@ -591,6 +663,9 @@ export function reconcileBlueprintToGateway({
   for (const s of bp.venueSources) {
     declaredSourceIds.add(s.sourceId);
     const existing = typeof stateStore.getVenueSource === 'function' ? stateStore.getVenueSource(s.sourceId) : null;
+    const clearFields = [];
+    if (!s.path) clearFields.push('path');
+    if (!s.defaultPrefix) clearFields.push('defaultPrefix');
     stateStore.upsertVenueSource({
       sourceId: s.sourceId,
       machineId: s.machineId,
@@ -598,6 +673,7 @@ export function reconcileBlueprintToGateway({
       repo: s.repo || s.sourceId,
       path: s.path || undefined,
       defaultPrefix: s.defaultPrefix || undefined,
+      ...(clearFields.length > 0 ? { clearFields } : {}),
       owner: existing?.owner || actor,
       metadata: {
         ...(existing?.metadata || {}),
@@ -705,15 +781,21 @@ export function resolveDeclaredVenueSource(sources, {
 
   const needle = rawTarget.toLowerCase();
   const candidates = filterByMachine(list.filter(s => {
-    const sRepoKey = String(s.repoKey || s.metadata?.repoKey || '').toLowerCase();
+    const rawSRepoKey = typeof s.repoKey === 'string' && s.repoKey.trim()
+      ? s.repoKey.trim()
+      : (typeof s.metadata?.repoKey === 'string' && s.metadata.repoKey.trim() ? s.metadata.repoKey.trim() : '');
+    let canonicalSRepoKey = rawSRepoKey;
+    if (rawSRepoKey) {
+      try { canonicalSRepoKey = normalizeRepoKey(rawSRepoKey).repoKey; } catch {}
+    }
     const sRepo = String(s.repo || '').toLowerCase();
     const sId = String(s.sourceId || '').toLowerCase();
-    // When both the request and the declared source have canonical repoKeys, key equality is authoritative
-    // (never fall through to slug matching across different forges or instances!).
-    if (normalized && sRepoKey) {
-      return sRepoKey === normalized.repoKey;
+    // When both the request and the declared source have canonical repoKeys, exact key equality
+    // (preserving case-sensitive mount basePaths while folding host/owner/repo) is authoritative!
+    if (normalized && canonicalSRepoKey) {
+      return canonicalSRepoKey === normalized.repoKey;
     }
-    if (sRepoKey === needle || sId === needle || sRepo === needle) return true;
+    if (canonicalSRepoKey === rawTarget || sId === needle || sRepo === needle) return true;
     if (normalized && sRepo && sRepo === normalized.slug) return true;
     if (sRepo && sRepo.endsWith(`/${needle}`)) return true;
     return false;
@@ -792,7 +874,7 @@ export async function commissionDeclaredVenue({
       : `vault:${norm.forgeKind}/${norm.owner}`;
     const suggestedSourceId = sourceId
       ? assertSafeId(sourceId, 'sourceId')
-      : `${norm.forgeKind}-${norm.owner}-${norm.repo}`.toLowerCase().replace(/[^a-z0-9._:-]+/gu, '-').slice(0, 64);
+      : deriveDefaultSourceId(norm, machineId);
 
     return {
       status: 'scope-expansion-required',
@@ -860,17 +942,21 @@ export async function commissionDeclaredVenue({
   });
 
   if (out && (out.status === 'pending' || out.status === 'converging')) {
+    const hasProviderHandle = typeof out.operationId === 'string' && out.operationId.trim().length > 0
+      && typeof out.resumeToken === 'string' && out.resumeToken.trim().length > 0;
     return {
       status: 'converging',
       commissioned: false,
-      resumable: true,
-      operationId: out.operationId || operationId,
-      resumeToken: out.resumeToken || `res-${randomUUID()}`,
+      resumable: hasProviderHandle,
+      operationId: hasProviderHandle ? out.operationId.trim() : operationId,
+      ...(hasProviderHandle ? { resumeToken: out.resumeToken.trim() } : {}),
       pollAfterMs: Number.isInteger(out.pollAfterMs) && out.pollAfterMs >= 500 ? out.pollAfterMs : 3000,
       sourceId: matched.sourceId,
       repoKey: matched.repoKey || matched.metadata?.repoKey || null,
       machineId: matched.machineId,
-      detail: out.detail || 'Compute is converging; resume with operationId/resumeToken',
+      detail: out.detail || (hasProviderHandle
+        ? 'Compute is converging; resume with operationId and resumeToken'
+        : 'Compute is converging; provider did not return a resumable handle'),
     };
   }
 
@@ -919,10 +1005,10 @@ export function approveScopeExpansion({
     throw new Error(`Invalid scope-expansion role "${String(src.role)}" (expected ${[...ALLOWED_ROLES].join('|')})`);
   }
   const locus = typeof src.locus === 'string' && ALLOWED_LOCI.has(src.locus.trim()) ? src.locus.trim() : 'worktree-root';
-  const sourceId = assertSafeId(src.sourceId || `${norm.forgeKind}-${norm.owner}-${norm.repo}`, 'sourceId');
+  const targetMachineId = assertValidMachineId(src.machineId, 'machineId');
+  const sourceId = assertSafeId(src.sourceId || deriveDefaultSourceId(norm, targetMachineId), 'sourceId');
 
   const bp = loadKnowledgeBlueprint(blueprintPath);
-  const targetMachineId = assertSafeId(src.machineId, 'machineId');
   if (!bp.machines.some(m => m.machineId === targetMachineId)) {
     throw new Error(`Scope expansion target machineId "${targetMachineId}" is not declared in Blueprint machines[] inventory`);
   }

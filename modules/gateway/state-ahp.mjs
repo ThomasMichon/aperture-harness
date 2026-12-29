@@ -196,6 +196,7 @@ export function createAhpControlOps({
     policy = undefined,
     owner = null,
     metadata = undefined,
+    clearFields = undefined,
     expectedRevision = undefined,
   }) {
     assertWritable();
@@ -213,16 +214,17 @@ export function createAhpControlOps({
       checkExpectedRevision(null, expectedRevision, `venueSources/${sourceId}`);
     }
 
+    const clearSet = new Set(Array.isArray(clearFields) ? clearFields : []);
     const nowIso = currentIso();
     const patch = {
       sourceId,
       machineId,
       kind,
-      ...(path !== null ? { path: String(path) } : {}),
-      ...(repo !== null ? { repo: String(repo) } : {}),
-      ...(template !== null ? { template: String(template) } : {}),
-      ...(defaultPrefix !== null ? { defaultPrefix } : {}),
-      ...(platform !== null ? { platform: String(platform) } : {}),
+      ...(path !== null ? { path: String(path) } : (clearSet.has('path') ? { path: null } : {})),
+      ...(repo !== null ? { repo: String(repo) } : (clearSet.has('repo') ? { repo: null } : {})),
+      ...(template !== null ? { template: String(template) } : (clearSet.has('template') ? { template: null } : {})),
+      ...(defaultPrefix !== null ? { defaultPrefix } : (clearSet.has('defaultPrefix') ? { defaultPrefix: null } : {})),
+      ...(platform !== null ? { platform: String(platform) } : (clearSet.has('platform') ? { platform: null } : {})),
       ...(capabilities !== undefined ? { capabilities: normalizeStringList(capabilities) } : {}),
       ...(policy !== undefined ? { policy: assertBoundedJson(policy, 'policy') } : {}),
       ...(owner !== null ? { owner: String(owner) } : {}),
