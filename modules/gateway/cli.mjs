@@ -1,5 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
+import { findAuthorityRecoveryState, gatewayAuthorityStorePaths, restoredAuthorityAdmission } from './authority-store-paths.mjs';
+export { gatewayAuthorityStorePaths } from './authority-store-paths.mjs';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -46,41 +48,6 @@ export function parseArgs(argv) {
     }
   }
   return { positional, flags };
-}
-
-function canonicalAuthorityPath(path) {
-  const absolute = resolve(path);
-  let canonical;
-  try { canonical = realpathSync(absolute); } catch {
-    const parent = dirname(absolute);
-    canonical = parent === absolute ? absolute : join(canonicalAuthorityPath(parent), basename(absolute));
-  }
-  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
-}
-
-export function gatewayAuthorityStorePaths({ statePath, relationalPath, runtimeDir, configPath, cfg = {}, flags = {} } = {}) {
-  const stateIdentity = statePath || relationalPath;
-  const identityPath = stateIdentity || configPath;
-  const stateDir = stateIdentity ? dirname(canonicalAuthorityPath(stateIdentity)) : runtimeDir;
-  const namespace = identityPath
-    ? createHash('sha256').update(canonicalAuthorityPath(identityPath)).digest('hex').slice(0, 32)
-    : null;
-  function pathFor(flag, configured, filename) {
-    if (flags[flag]) return resolve(flags[flag]);
-    if (configured === false) return null;
-    if (typeof configured === 'string' && configured.trim()) return resolve(configured.trim());
-    if (!stateDir) return null;
-    if (!namespace) return join(stateDir, filename);
-    const scoped = join(stateDir, `${namespace}-${filename}`);
-    if (!existsSync(scoped) && existsSync(join(stateDir, filename))) {
-      throw new Error(`Unscoped ${filename} already exists; set --${flag} or its config path explicitly to preserve the Gateway's authority history`);
-    }
-    return scoped;
-  }
-  return {
-    resourceFencePath: pathFor('resource-fence-db', cfg.resourceFencePath, 'resource-fence.sqlite'),
-    writeBrokerPath: pathFor('write-broker-db', cfg.writeBrokerPath, 'write-broker.sqlite'),
-  };
 }
 
 export function gatewayAuthorityWritersReady({ stateStore, relationalConfigured, relationalStore, relationalStandby } = {}) {
@@ -882,7 +849,7 @@ export async function main(argv) {
       });
       if (terminating) break;
 
-      const recoveryStatePath = flags['recovery-state']
+      const configuredRecoveryPath = flags['recovery-state']
         ? resolve(flags['recovery-state'])
         : (cfg.recoveryStatePath ? resolve(cfg.recoveryStatePath) : null);
       const wikiPath = flags['working-wiki-path'] ?? cfg.workingWikiDir;
@@ -912,8 +879,14 @@ export async function main(argv) {
         : (cfg.artifactStoreDir ? resolve(cfg.artifactStoreDir) : null);
       const relCfg = cfg.relationalState && typeof cfg.relationalState === 'object' ? cfg.relationalState : null;
       const relSqlitePath = flags['relational-state-sqlite'] || relCfg?.sqlitePath || null;
+      const recoveryStatePath = configuredRecoveryPath ?? findAuthorityRecoveryState(statePath || relSqlitePath);
       const { assertNoInterruptedRestore } = await import('./state-store.mjs');
-      assertNoInterruptedRestore(statePath, relSqlitePath, recoveryStatePath, artifactStoreDir, workingWikiDir, forumStorePath, routinesStorePath);
+      assertNoInterruptedRestore(statePath, relSqlitePath, recoveryStatePath, artifactStoreDir, workingWikiDir,
+        forumStorePath, routinesStorePath);
+      const { resourceFencePath, writeBrokerPath } = gatewayAuthorityStorePaths({
+        statePath, relationalPath: relSqlitePath, runtimeDir, configPath: cfgPath, recoveryStatePath, cfg, flags,
+      });
+      assertNoInterruptedRestore(resourceFencePath, writeBrokerPath);
       let stateStore = null;
       if (statePath) {
         const { createGatewayStateStore } = await import('./state-store.mjs');
@@ -978,9 +951,6 @@ export async function main(argv) {
         throw new Error(`Invalid --healthz-mode value: "${healthzMode}" (expected "full" or "minimal")`);
       }
 
-      const { resourceFencePath, writeBrokerPath } = gatewayAuthorityStorePaths({
-        statePath: stateStore?.statePath, relationalPath: relSqlitePath, runtimeDir, configPath: cfgPath, cfg, flags,
-      });
       const hub = createGatewayHub({
         verifyAuth: buildVerifierFromConfig(cfg.auth),
         browserAuth: cfg.browserAuth === undefined ? null : cfg.browserAuth,
@@ -1024,7 +994,9 @@ export async function main(argv) {
       const tryActivateAuthority = () => {
         if (authorityActivated || !writersReady()) return;
         try {
-          hub.activateAuthority();
+          const admission = restoredAuthorityAdmission(recoveryStatePath);
+          if (!admission.ready) return;
+          hub.activateAuthority({ incarnationFloor: admission.floor });
           authorityActivated = true;
           hub.reconcileLivePresence();
         } catch (err) {

@@ -479,6 +479,9 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         { message: [`Attached:\n${['-----BEGIN', 'OPENSSH', 'PRIVATE', 'KEY-----'].join(' ')}\nexample`] },
         { options: { title: `Request failed: Bearer ${'a7B_'.repeat(6)}` } },
         { body: 'Request failed: Authorization: Bearer short-example' },
+        { body: 'Request failed: Authorization: token example-value' },
+        { title: 'Proxy-Authorization: Negotiate example-value' },
+        { options: { body: 'authorization: Digest username="example-user"' } },
       ]) {
         await assert.rejects(submit(payload), /must not contain authentication material/u);
       }
@@ -490,6 +493,24 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.equal(accepted.intent.status, 'committed');
       assert.equal(accepted.intent.payload.body, text);
       assert.equal(executions, 1);
+    } finally { broker.close(); }
+  });
+
+  test('broker actors retain the complete authenticated principal without relaxing request IDs', async () => {
+    const broker = openWriteBroker();
+    const actor = 'https://issuer.example.org/tenant#subject';
+    const request = { actor, repo: 'example/repo', allowedOperations: ['pr.comment'] };
+    try {
+      assert.throws(() => broker.issueGrant({ ...request, idempotencyKey: 'request#1' }), /idempotencyKey/u);
+      const { grantId } = broker.issueGrant(request);
+      const write = {
+        grantId, actor, target: { repo: 'example/repo' }, operation: 'pr.comment', idempotencyKey: 'comment-1',
+        executeFn: async () => ({ ok: true }),
+      };
+      await assert.rejects(broker.submitExternalWrite({ ...write, actor: 'https://other.example.org/tenant#subject' }), /bound to/u);
+      const result = await broker.submitExternalWrite(write);
+      assert.equal(result.intent.status, 'committed');
+      assert.equal(result.intent.actor, actor);
     } finally { broker.close(); }
   });
 
@@ -903,6 +924,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     mkdirSync(workspace);
     const path = join(dir, 'custody.sqlite');
     const fence = openResourceFence(path, { localMachineId: 'box' });
+    const operatorId = 'https://issuer.example.org/tenant#subject';
     let stopped = true;
     let recoveredBoundary;
     const makeAllocator = () => createWorktreeAllocator({
@@ -921,16 +943,22 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.equal((await initial.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'repo' })).ok, true);
       const [worker] = fence.listCustody();
       const resource = worker.resourceKey;
-      const result = await initial.handleAllocatorRpc({ op: 'custody.takeover', resource, operatorId: 'operator-a' });
+      const result = await initial.handleAllocatorRpc({ op: 'custody.takeover', resource, operatorId });
       assert.equal(result.ok, true, result.message);
+      assert.equal(result.custody.ownerId, operatorId);
       assert.ok(result.custody.processGroupId);
       assert.notEqual(result.custody.processGroupId, worker.processGroupId);
+      const hubFence = openResourceFence();
+      try {
+        hubFence.reconcileHostCustody({ machineId: 'box', custodyEntries: [result.custody] });
+        assert.equal(hubFence.getCustody(resource).ownerId, operatorId);
+      } finally { hubFence.close(); }
       await initial.disposeAll();
       fence.advanceIncarnation(2);
       replacement = makeAllocator();
       assert.equal(fence.getCustody(resource).state, 'fenced-prior-incarnation');
       const release = {
-        op: 'custody.release', resource, operatorId: 'operator-a',
+        op: 'custody.release', resource, operatorId,
         expectedContainmentToken: result.custody.containmentToken, confirmStopped: true,
       };
       assert.equal((await replacement.handleAllocatorRpc({ ...release, operatorId: 'operator-b' })).code, 'forbidden');

@@ -3,6 +3,7 @@ import { chmodSync, closeSync, existsSync, mkdirSync, openSync, realpathSync } f
 import { dirname, posix as posixPath } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { isLocalBoundaryStopProof } from './custody-attestation.mjs';
+import { assertPrincipal } from './principal.mjs';
 
 // Phase 7.3: Resource-Boundary Fencing & Custody Manager for Aperture Gateway.
 // Separates execution lease, resource custody, and mutation permission keyed strictly to the
@@ -35,7 +36,7 @@ function assertSafeId(val, label) {
 }
 
 export function assertCustodyOperatorId(value) {
-  return assertSafeId(typeof value === 'string' ? value.trim() : value, 'operatorId');
+  return assertPrincipal(value, 'operatorId');
 }
 
 /**
@@ -500,7 +501,7 @@ export function openResourceFence(dbPath = ':memory:', {
     ttlMs = 300_000,
   } = {}) {
     const { resourceKey, machineId: safeMachine } = resolveKeyAndMachine(resource, { forAcquire: true });
-    const safeOwner = assertSafeId(ownerId, 'ownerId');
+    const safeOwner = ownerKind === 'operator' ? assertCustodyOperatorId(ownerId) : assertSafeId(ownerId, 'ownerId');
     if (ownerKind !== 'worker' && ownerKind !== 'operator') {
       throw new Error(`Invalid ownerKind: ${String(ownerKind)}`);
     }
@@ -612,7 +613,7 @@ export function openResourceFence(dbPath = ':memory:', {
     ttlMs = 300_000,
   } = {}) {
     const { resourceKey, machineId: safeMachine } = resolveKeyAndMachine(resource);
-    const safeToOwner = assertSafeId(toOwnerId, 'toOwnerId');
+    const safeToOwner = toOwnerKind === 'operator' ? assertCustodyOperatorId(toOwnerId) : assertSafeId(toOwnerId, 'toOwnerId');
     if (toOwnerKind !== 'worker' && toOwnerKind !== 'operator') {
       throw new Error(`Invalid toOwnerKind: ${String(toOwnerKind)}`);
     }
@@ -940,7 +941,7 @@ export function openResourceFence(dbPath = ':memory:', {
               updated_at = excluded.updated_at
           `).run(
             parsed.resourceKey,
-            assertSafeId(entry.ownerId, 'entry.ownerId'),
+            entry.ownerKind === 'operator' ? assertCustodyOperatorId(entry.ownerId) : assertSafeId(entry.ownerId, 'entry.ownerId'),
             entry.ownerKind === 'operator' ? 'operator' : 'worker',
             safeMachine,
             persisted,

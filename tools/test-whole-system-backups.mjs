@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -14,9 +14,12 @@ import { openRoutinesAndInboxStore } from '../modules/gateway/routines-and-inbox
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateStore, resumeGuardPath } from '../modules/gateway/state-store.mjs';
 import { fileSource } from '../modules/gateway/backup-stream.mjs';
+import { findAuthorityRecoveryState, gatewayAuthorityStorePaths, restoredAuthorityAdmission } from '../modules/gateway/authority-store-paths.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { openRelationalGatewayStore } from '../modules/gateway/pg-state-store.mjs';
+import { openResourceFence } from '../modules/gateway/resource-fence.mjs';
+import { openWriteBroker } from '../modules/gateway/write-broker.mjs';
 import { openSessionLogCatalog } from '../modules/session-logging/catalog.mjs';
 import { ingestSessionSourceDelta, isTerminalBoundaryAccounted, loadSourceCursor, markSourceTerminal } from '../modules/session-logging/ingest.mjs';
 import { main as runGantry } from '../modules/gantry/cli.mjs';
@@ -581,6 +584,102 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       await resumeRestoredAutonomy({ recoveryStatePath, applyLiveResume: ctx => hub.stateStore.applyRecoveryResume(ctx) });
       assert.equal((await check()).result.allowed, true);
     } finally { await hub.close(); }
+  });
+
+  test('[os-boundary] whole-system restore preserves authority holds and does not replay in-flight writes', async () => {
+    const dir = makeTmp('restore-authority-');
+    const statePath = join(dir, 'state.json');
+    createGatewayStateStore({ statePath }).close();
+    const paths = gatewayAuthorityStorePaths({ statePath });
+    const fence = openResourceFence(paths.resourceFencePath, { localMachineId: 'host' });
+    const broker = openWriteBroker(paths.writeBrokerPath);
+    const resource = { kind: 'worktree', machineId: 'host', resolvedPath: '/srv/example/worktree' };
+    const grantRequest = { actor: 'worker', repo: 'example/repo', allowedOperations: ['pr.comment'] };
+    const write = {
+      actor: 'worker', target: { repo: 'example/repo' }, operation: 'pr.comment', payload: { body: 'A test comment' },
+    };
+    const { promise: started, resolve: markStarted } = Promise.withResolvers();
+    const { promise: finish, resolve: finishWrite } = Promise.withResolvers();
+    const backupKey = randomBytes(32);
+    const outputPath = join(dir, 'authority.apbk');
+    let custody;
+    let pending;
+    let committed;
+    try {
+      fence.advanceIncarnation(7);
+      broker.advanceIncarnation(7);
+      ({ custody } = fence.acquireWriteCustody({ resource, ownerId: 'worker', processGroupId: 'worker-boundary' }));
+      const { grantId } = broker.issueGrant(grantRequest);
+      ({ intent: committed } = await broker.submitExternalWrite({
+        ...write, grantId, idempotencyKey: 'committed-write', executeFn: async () => ({ ok: true }),
+      }));
+      pending = broker.submitExternalWrite({
+        ...write, grantId, idempotencyKey: 'pending-write',
+        executeFn: async () => { markStarted(); return finish; },
+      });
+      await Promise.race([started, pending]);
+      const backup = await createWholeSystemBackup({ backupKey, tier1: { statePath }, outputPath });
+      assert.equal(backup.manifest.authorityIncarnation, 7);
+      assert.equal(backup.manifest.authorityStores.resourceFence.incarnation, 7);
+      assert.equal(backup.manifest.authorityStores.writeBroker.incarnation, 7);
+    } finally {
+      finishWrite({ ok: true });
+      try { await pending; } finally { broker.close(); fence.close(); }
+    }
+
+    const restored = await restoreWholeSystemBackup({ backupKey, archivePath: outputPath, targetDir: join(dir, 'fresh') });
+    const { recoveryStatePath, tier1Path } = restored.paths;
+    assert.equal(realpathSync.native(findAuthorityRecoveryState(tier1Path)), realpathSync.native(recoveryStatePath));
+    assert.equal(findAuthorityRecoveryState(join(dir, 'fresh', 'other.json')), null);
+    const restoredPaths = gatewayAuthorityStorePaths({ statePath: tier1Path, recoveryStatePath });
+    assert.equal(restoredPaths.resourceFencePath, restored.paths.resourceFencePath);
+    assert.equal(restoredPaths.writeBrokerPath, restored.paths.writeBrokerPath);
+    const hub = createGatewayHub({
+      verifyAuth: async () => ({ ok: true, principal: 'operator' }),
+      statePath: tier1Path, recoveryStatePath, requireAuthorityActivation: true, ...restoredPaths,
+    });
+    try {
+      assert.equal(restoredAuthorityAdmission(recoveryStatePath).ready, false);
+      assert.equal(hub.writeBroker, null);
+      await reconcileRestoredGateway({
+        recoveryStatePath, verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true, grantsRevoked: true }),
+      });
+      const admission = restoredAuthorityAdmission(recoveryStatePath);
+      assert.equal(admission.ready, true);
+      assert.equal(hub.activateAuthority({ incarnationFloor: admission.floor }), restored.recoveryState.freshAuthorityIncarnation);
+      const hold = hub.resourceFence.getCustody(custody.resourceKey);
+      assert.equal(hold.state, 'fenced-prior-incarnation');
+      assert.equal(hold.containmentToken, custody.containmentToken);
+      const { grantId } = hub.writeBroker.issueGrant(grantRequest);
+      const retry = idempotencyKey => hub.writeBroker.submitExternalWrite({
+        ...write, grantId, idempotencyKey, executeFn: () => assert.fail('Restored writes must not execute again'),
+      });
+      assert.equal(hub.writeBroker.listIntents().find(i => i.idempotencyKey === 'pending-write').status, 'outcome-unknown');
+      await assert.rejects(retry('pending-write'), /refusing blind retry/iu);
+      const replay = await retry('committed-write');
+      assert.equal(replay.intent.status, 'committed');
+      assert.equal(replay.intent.intentId, committed.intentId);
+    } finally { await hub.close(); }
+  });
+
+  test('[os-boundary] overwrite restores the incumbent namespaced authority stores', async () => {
+    const dir = makeTmp('restore-authority-overwrite-');
+    const statePath = join(dir, 'state.json');
+    const paths = gatewayAuthorityStorePaths({ statePath });
+    const fence = openResourceFence(paths.resourceFencePath);
+    fence.advanceIncarnation(7);
+    fence.close();
+    const broker = openWriteBroker(paths.writeBrokerPath);
+    broker.close();
+    const backupKey = randomBytes(32);
+    const { envelope } = await createWholeSystemBackup({ backupKey, ...paths });
+    const restored = await restoreWholeSystemBackup({ backupKey, archiveBuffer: envelope, targetDir: dir, allowOverwrite: true });
+    const restoredPaths = gatewayAuthorityStorePaths({ statePath, recoveryStatePath: restored.paths.recoveryStatePath });
+    for (const key of Object.keys(paths)) {
+      assert.equal(realpathSync.native(restoredPaths[key]), realpathSync.native(paths[key]));
+      assert.equal(realpathSync.native(restored.paths[key]), realpathSync.native(paths[key]));
+    }
+    assert.ok(restored.recoveryState.freshAuthorityIncarnation > 7);
   });
 
   describe('Forum and CAS backup coordination', () => {

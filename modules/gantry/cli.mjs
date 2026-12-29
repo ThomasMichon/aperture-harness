@@ -496,17 +496,24 @@ export async function main(argv, { drivers = null, platform = process.platform }
       if (routinesStorePath !== null && (typeof routinesStorePath !== 'string' || !routinesStorePath.trim())) {
         throw new Error('--routines-store-path expects a Routines SQLite path');
       }
+      const resourceFencePath = flags['resource-fence-db'] ?? null;
+      const writeBrokerPath = flags['write-broker-db'] ?? null;
+      for (const [flag, path] of [['resource-fence-db', resourceFencePath], ['write-broker-db', writeBrokerPath]]) {
+        if (path !== null && (typeof path !== 'string' || !path.trim())) throw new Error(`--${flag} expects a SQLite path`);
+      }
       const retentionDays = flags['session-log-retention-days'] === undefined ? 90 : Number(flags['session-log-retention-days']);
       if (flags['session-log-retention-days'] === true || !Number.isFinite(retentionDays) || retentionDays <= 0) {
         throw new Error('--session-log-retention-days expects a positive number of days');
       }
-      if (!tier1 && !artifactStoreDir && !wikiRepoDir && !sessionLogDbPath && !forumStorePath && !routinesStorePath) {
-        throw new Error('gantry gateway backup requires at least one backup source (--state, --forum-store, --routines-store-path, --artifacts-dir, --wiki-dir, or --session-log-db)');
+      if (!tier1 && !artifactStoreDir && !wikiRepoDir && !sessionLogDbPath && !forumStorePath && !routinesStorePath && !resourceFencePath && !writeBrokerPath) {
+        throw new Error('gantry gateway backup requires at least one source (--state, --forum-store, --routines-store-path, --resource-fence-db, --write-broker-db, --artifacts-dir, --wiki-dir, or --session-log-db)');
       }
       const res = await createWholeSystemBackup({
         tier1,
         forumStorePath: forumStorePath ? resolve(forumStorePath.trim()) : null,
         routinesStorePath: routinesStorePath ? resolve(routinesStorePath.trim()) : null,
+        resourceFencePath: resourceFencePath ? resolve(resourceFencePath.trim()) : null,
+        writeBrokerPath: writeBrokerPath ? resolve(writeBrokerPath.trim()) : null,
         artifactStoreDir,
         wikiRepoDir,
         sessionLogDbPath,

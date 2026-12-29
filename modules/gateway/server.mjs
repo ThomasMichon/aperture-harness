@@ -2266,10 +2266,10 @@ export function createGatewayHub({
   }, Math.min(30_000, Math.max(5_000, Math.floor(heartbeatTimeoutMs / 3))));
   sweepTimer.unref();
 
-  function advanceAuthorityIncarnation() {
+  function advanceAuthorityIncarnation({ incarnationFloor = 1 } = {}) {
     const curFence = activeResourceFence ? activeResourceFence.authorityIncarnation : 0;
     const curBroker = activeWriteBroker ? activeWriteBroker.authorityIncarnation : 0;
-    const nextInc = Math.max(curFence, curBroker) + 1;
+    const nextInc = Math.max(curFence + 1, curBroker + 1, incarnationFloor);
     // Mark admissions closed BEFORE committing either DB so a partial failure between separate
     // SQLite databases (fence advanced while broker failed) keeps all write admissions closed!
     authorityTransitionError = `authority incarnation transition to ${nextInc} incomplete`;
@@ -2292,7 +2292,7 @@ export function createGatewayHub({
    * (used right after acquiring active writer ownership on startup or standby promotion) and
    * advances both atomically so the promoted Hub holds usable, current authority handles.
    */
-  function activateAuthority() {
+  function activateAuthority({ incarnationFloor = 1 } = {}) {
     if (isStateRestricted()) {
       throw new Error('Cannot activate Gateway authority while state store is in standby or read-only mode');
     }
@@ -2319,7 +2319,7 @@ export function createGatewayHub({
         authorityReady = true;
         return null;
       }
-      const next = advanceAuthorityIncarnation();
+      const next = advanceAuthorityIncarnation({ incarnationFloor });
       authorityReady = true;
       return next;
     } catch (err) {

@@ -1540,7 +1540,7 @@ export function createWorktreeAllocator({
         }
         let stagedKey = null;
         let res;
-        const operatorBoundary = createProcessBoundary({ venueId: `operator-${operatorId}` });
+        const operatorBoundary = createProcessBoundary({ venueId: 'operator' });
         try {
           res = activeFence.operatorTakeover({
             resource: targetResource,

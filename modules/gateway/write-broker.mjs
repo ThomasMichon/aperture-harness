@@ -3,6 +3,7 @@ import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, rea
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { scrubSessionExcerpt } from '../excerpt-scrubber.mjs';
+import { assertPrincipal } from './principal.mjs';
 
 // Phase 7.3: External & Forge Write Broker for Aperture Gateway.
 // - Holds external/forge write credentials strictly outside autonomous worker reach
@@ -23,7 +24,7 @@ const REVISION_REQUIRED_OPS = new Set(['git.push', 'pr.merge', 'pr.update']);
 const runningIntentIds = new Set();
 const EMBEDDED_HTTP_CREDENTIAL = /https?:\/\/[^/\s@]+@/iu;
 const WRITE_CREDENTIAL_FIELD = /^(?:auth(?:entication|orization)?|proxyauthorization|headers?|cookies?|credentials?|password|passwd|(?:client)?secret|apikey|privatekey|pat)$/iu;
-const WRITE_CREDENTIAL_LITERAL = /\b(?:proxy-)?authorization\s*:\s*(?:basic|bearer)\s+\S|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/iu;
+const WRITE_CREDENTIAL_LITERAL = /(?<![\w-])(?:proxy-)?authorization[ \t]*:[ \t]*(?:\r?\n[ \t]+)?[^\s]|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/iu;
 const FORGE_TOKEN_LITERAL = /\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,})\b/u;
 const WRITE_CREDENTIAL_URL_PARAM = /^(?:token|accesstoken|refreshtoken|apikey|key|password|passwd|pwd|secret|sig|signature|auth|authorization|pat|clientsecret|xamz(?:signature|credential|securitytoken)|xgoog(?:signature|credential))$/iu;
 
@@ -629,7 +630,7 @@ export function openWriteBroker(dbPath = ':memory:', {
     idempotencyKey = undefined,
     issuer = actor,
   } = {}) {
-    const safeActor = assertSafeId(actor, 'actor');
+    const safeActor = assertPrincipal(actor, 'actor');
     const safeProvider = assertSafeId(provider, 'provider');
     const safeRepo = assertSafeId(repo, 'repo');
     if (!Array.isArray(allowedOperations) || allowedOperations.length === 0) {
@@ -788,7 +789,7 @@ export function openWriteBroker(dbPath = ':memory:', {
     executeFn,
   } = {}) {
     assertSafeId(grantId, 'grantId');
-    const safeActor = assertSafeId(actor, 'actor');
+    const safeActor = assertPrincipal(actor, 'actor');
     const safeIdemKey = assertSafeId(idempotencyKey, 'idempotencyKey');
     if (!ALLOWED_OPERATIONS.has(operation)) {
       throw new Error(`Unsupported broker operation: ${String(operation)}`);
