@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { scrubSessionExcerpt } from '../excerpt-scrubber.mjs';
 
 // Phase 7.3: External & Forge Write Broker for Aperture Gateway.
 // - Holds external/forge write credentials strictly outside autonomous worker reach
@@ -34,6 +35,14 @@ function hasCredentialLiteral(text) {
     if (token.length >= 32 || (token.length >= 16 && /[0-9._~+/=]/u.test(token))) return true;
   }
   return false;
+}
+
+function sanitizeDiagnostic(value, fallback = null) {
+  const text = typeof value === 'string' && value ? value : fallback;
+  if (!text) return null;
+  const scrubbed = scrubSessionExcerpt(text, text.length).text;
+  if (scrubbed && (hasCredentialLiteral(scrubbed) || hasCredentialUrl(scrubbed))) return '[REDACTED]';
+  return scrubbed?.slice(0, 256) ?? fallback;
 }
 
 function hasCredentialUrl(text) {
@@ -481,7 +490,7 @@ export function openWriteBroker(dbPath = ':memory:', {
       payload: r.payload_json === null ? null : JSON.parse(r.payload_json),
       status: r.status,
       providerReceipt: r.provider_receipt_json ? JSON.parse(r.provider_receipt_json) : null,
-      errorDetail: r.error_detail,
+      errorDetail: sanitizeDiagnostic(r.error_detail),
       createdAt: r.created_at,
       updatedAt: r.updated_at,
     };
@@ -907,7 +916,7 @@ export function openWriteBroker(dbPath = ':memory:', {
           UPDATE write_intents
           SET status = 'rejected', error_detail = ?, updated_at = ?
           WHERE intent_id = ? AND status = 'pending' AND executor_id = ? AND authority_incarnation = ?
-        `).run(String(outcome.reason || 'provider-rejected').slice(0, 256), doneIso, intentId, safeExecutorId, admittedIncarnation);
+        `).run(sanitizeDiagnostic(outcome.reason, 'provider-rejected'), doneIso, intentId, safeExecutorId, admittedIncarnation);
         return { deduplicated: false, intent: formatIntent(db.prepare('SELECT * FROM write_intents WHERE intent_id = ?').get(intentId)) };
       }
 
@@ -916,7 +925,7 @@ export function openWriteBroker(dbPath = ':memory:', {
         UPDATE write_intents
         SET status = 'outcome-unknown', error_detail = ?, updated_at = ?
         WHERE intent_id = ? AND status = 'pending' AND executor_id = ? AND authority_incarnation = ?
-      `).run(String(outcome?.reason || 'ambiguous-provider-response').slice(0, 256), doneIso, intentId, safeExecutorId, admittedIncarnation);
+      `).run(sanitizeDiagnostic(outcome?.reason, 'ambiguous-provider-response'), doneIso, intentId, safeExecutorId, admittedIncarnation);
       return { deduplicated: false, intent: formatIntent(db.prepare('SELECT * FROM write_intents WHERE intent_id = ?').get(intentId)) };
     } catch (err) {
       const failIso = currentIso();
@@ -926,7 +935,7 @@ export function openWriteBroker(dbPath = ':memory:', {
         UPDATE write_intents
         SET status = ?, error_detail = ?, updated_at = ?
         WHERE intent_id = ? AND status = 'pending' AND executor_id = ? AND authority_incarnation = ?
-      `).run(nextStatus, String(err?.message || 'transport-error').slice(0, 256), failIso, intentId, safeExecutorId, admittedIncarnation);
+      `).run(nextStatus, sanitizeDiagnostic(err?.message, 'transport-error'), failIso, intentId, safeExecutorId, admittedIncarnation);
       return { deduplicated: false, intent: formatIntent(db.prepare('SELECT * FROM write_intents WHERE intent_id = ?').get(intentId)) };
     } finally {
       activeInFlightControllers.delete(intentId);

@@ -94,6 +94,11 @@ export function promoteGatewayStateWriter(stateStore, hub) {
   hub.reconcileLivePresence();
 }
 
+export function createHubCloseOnce(closeHub) {
+  let drain;
+  return () => drain ??= Promise.resolve().then(closeHub);
+}
+
 function readJsonFile(filePath) {
   return readVersionedState(filePath, { label: filePath });
 }
@@ -1166,11 +1171,8 @@ export async function main(argv) {
         ...(relationalStore ? { relationalDialect: relationalStore.dialect, relationalIncarnation: relationalStore.authorityIncarnation, relationalStandby } : {}),
       }));
 
-      await new Promise(resolveReload => {
-        let done = false;
-        const closeHub = async () => {
-          if (done) return;
-          done = true;
+      await new Promise((resolveReload, rejectReload) => {
+        const closeHub = createHubCloseOnce(async () => {
           cycleClosed = true;
           if (promoteTimer) { clearInterval(promoteTimer); promoteTimer = null; }
           if (relReconnectTimer) { clearInterval(relReconnectTimer); relReconnectTimer = null; }
@@ -1185,11 +1187,11 @@ export async function main(argv) {
             }
           }
           resolveReload();
-        };
+        });
         activeClose = closeHub;
         const stopConfigWatch = watchConfigFiles([cfgPath], changedPath => {
           console.log(JSON.stringify({ event: 'gateway-hub-config-changed', path: changedPath }));
-          closeHub();
+          closeHub().catch(rejectReload);
         });
       });
       activeClose = null;

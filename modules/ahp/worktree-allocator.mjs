@@ -662,6 +662,7 @@ export function createWorktreeAllocator({
   createProvisioningBoundary = null,
   recoverProcessBoundary = null,
   workerIdentity = null,
+  chownCreatedDirectory = chownSync,
   syncOperatorCustody = null,
 } = {}) {
   if (!worktreesRoot || typeof worktreesRoot !== 'string') {
@@ -1209,11 +1210,18 @@ export function createWorktreeAllocator({
           if (lstatSync(workspace, { throwIfNoEntry: false })) {
             throw new StateStoreError('invalid-input', `Refusing pre-existing worktree destination: ${workspace}`);
           }
-          mkdirSync(repoWorktreeBase, { recursive: true });
+          mkdirSync(dirname(repoWorktreeBase), { recursive: true });
+          let createdBase = false;
+          try {
+            mkdirSync(repoWorktreeBase);
+            createdBase = true;
+          } catch (err) {
+            if (err.code !== 'EEXIST' || !lstatSync(repoWorktreeBase).isDirectory()) throw err;
+          }
           if (realpathSync(repoWorktreeBase) !== repoWorktreeBase) {
             throw new StateStoreError('invalid-input', 'Worktree base changed during provisioning');
           }
-          if (workerIdentity) chownSync(repoWorktreeBase, workerIdentity.uid, workerIdentity.gid);
+          if (createdBase && workerIdentity) chownCreatedDirectory(repoWorktreeBase, workerIdentity.uid, workerIdentity.gid);
           const addRes = await runProvisioningGit(['worktree', 'add', '-b', branch, workspace, baseRef]);
           if (addRes.status !== 0) {
             throw new StateStoreError(

@@ -20,7 +20,7 @@ import { reserveStandaloneWorkspace, startAllocatorAuthority } from '../modules/
 import { attestCustodyReleases, createCustodyReleaseVerifier } from '../modules/gateway/custody-attestation.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
-import { gatewayAuthorityStorePaths, gatewayAuthorityWritersReady, promoteGatewayStateWriter } from '../modules/gateway/cli.mjs';
+import { createHubCloseOnce, gatewayAuthorityStorePaths, gatewayAuthorityWritersReady, promoteGatewayStateWriter } from '../modules/gateway/cli.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { openRelationalGatewayStore } from '../modules/gateway/pg-state-store.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
@@ -488,6 +488,40 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.equal(accepted.intent.status, 'committed');
       assert.equal(accepted.intent.payload.body, text);
       assert.equal(executions, 1);
+    } finally { broker.close(); }
+  });
+
+  test('broker sanitizes every provider diagnostic before storing or returning it', async () => {
+    const dbPath = join(makeTmp('broker-diagnostics-'), 'broker.sqlite');
+    const broker = openWriteBroker(dbPath);
+    const { grantId } = broker.issueGrant({ actor: 'worker-a', repo: 'example/repo', allowedOperations: ['pr.comment'] });
+    const token = `gh${'p'}_${'A9'.repeat(18)}`;
+    const credential = 'example-credential-value';
+    const pem = `${['-----BEGIN', 'OPENSSH', 'PRIVATE', 'KEY-----'].join(' ')}\n${credential}\n`;
+    const cases = [
+      ['exception', 'outcome-unknown', () => { throw new Error(`Authorization: Bearer ${credential}`); }],
+      ['rejection', 'rejected', () => ({ confirmedNotApplied: true, reason: `POST https://example.org/repo?access_token=${credential}` })],
+      ['ambiguous', 'outcome-unknown', () => ({ reason: pem })],
+      ['truncated-token', 'outcome-unknown', () => ({ reason: `${'x'.repeat(247)} ${token}` })],
+      ['clean', 'rejected', () => ({ confirmedNotApplied: true, reason: 'Revision mismatch' })],
+    ];
+    try {
+      for (const [idempotencyKey, status, executeFn] of cases) {
+        const reply = await broker.submitExternalWrite({
+          grantId, actor: 'worker-a', target: { repo: 'example/repo' }, operation: 'pr.comment',
+          idempotencyKey, payload: {}, executeFn,
+        });
+        const detail = reply.intent.errorDetail;
+        assert.equal(reply.intent.status, status);
+        assert.ok(detail.length <= 256);
+        assert.ok(!detail.includes(credential) && !detail.includes(token.slice(0, 8)));
+        if (idempotencyKey === 'clean') assert.equal(detail, 'Revision mismatch');
+      }
+      const stored = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        const details = stored.prepare('SELECT error_detail FROM write_intents').all().map(row => row.error_detail);
+        assert.ok(details.every(detail => !detail.includes(credential) && !detail.includes(token.slice(0, 8))));
+      } finally { stored.close(); }
     } finally { broker.close(); }
   });
 
@@ -1004,6 +1038,36 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       locks.close();
       try { await allocator.disposeAll(); } finally { fence.close(); }
     }
+  });
+
+  test('[os-boundary] provisioning changes ownership only when it creates the repo worktree parent', async () => {
+    const dir = makeTmp('fence-base-owner-');
+    const worktreesRoot = join(dir, 'venues');
+    const owned = join(worktreesRoot, 'existing');
+    const fresh = join(worktreesRoot, 'new');
+    const sourcePath = join(dir, 'anchor');
+    mkdirSync(owned, { recursive: true });
+    mkdirSync(sourcePath);
+    const ownership = [];
+    const allocator = createWorktreeAllocator({
+      worktreesRoot, hostFenceDir: join(dir, 'locks'),
+      sources: [
+        { sourceId: 'existing', repo: 'example/existing', path: sourcePath },
+        { sourceId: 'new', repo: 'example/new', path: sourcePath },
+      ],
+      workerIdentity: { uid: 65534, gid: 65534 },
+      chownCreatedDirectory: (...args) => ownership.push(args),
+      async gitRunner(args) { mkdirSync(args.at(-2)); return { status: 0 }; },
+      async launchVenue() { return { async dispose() {} }; },
+    });
+    try {
+      for (const sourceId of ['existing', 'new', 'new']) {
+        const result = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId });
+        assert.equal(result.ok, true, result.message);
+      }
+      assert.deepEqual(ownership, [[join(realpathSync(worktreesRoot), 'new'), 65534, 65534]]);
+      assert.ok(existsSync(fresh) && existsSync(owned));
+    } finally { await allocator.disposeAll(); }
   });
 
   test('provisioning refuses a held ancestor before creating any directories or running Git', async () => {
@@ -1900,6 +1964,28 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       await hub.close();
       fence.close();
     }
+  });
+
+  test('config reload and retirement share the same pending Gateway drain', async () => {
+    let finishDrain;
+    let drained = false;
+    let calls = 0;
+    const pending = new Promise(resolve => { finishDrain = resolve; });
+    const activeClose = createHubCloseOnce(async () => {
+      calls += 1;
+      await pending;
+      drained = true;
+    });
+    const reload = activeClose();
+    await Promise.resolve();
+    const retirement = activeClose();
+    assert.equal(retirement, reload);
+    assert.equal(drained, false);
+    finishDrain();
+    await retirement;
+    assert.equal(drained, true);
+    assert.equal(calls, 1);
+    assert.equal(activeClose(), reload);
   });
 
   test('promoting a state writer reconciles stale presence even with no authority databases', async () => {
