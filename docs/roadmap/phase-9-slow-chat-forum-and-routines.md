@@ -33,14 +33,19 @@ the stale assignment and admit a new review.
 
 For other assignments, send both `assignmentId` and `workerId` when reporting
 completion. An operator can set `operatorOverride: true` to cancel, supersede,
-or park an item without those IDs. In either case, the Gateway keeps the Venue
-locks on running work until the Host confirms suspension.
+or park an item without those IDs. Before releasing the Agenda Venue locks,
+the Gateway detaches the completed worker's Venues and confirms the Host
+closed the session. New work needs a fresh session; preempted work resumes
+in its original session.
 
 To admit work, supply exactly one stable `itemId` or `idempotencyKey`, and use
 the same value on retries. A parent does not reserve spend, a worker, or Venue
 locks until its child-success predicate is met. Set `requiresLlm: false` for
 work that can run during a model-provider outage; by default, zero-cost work
 is treated as non-LLM work.
+
+Only `outcome: "confirmed"` can refund unused spend. Other outcomes retain at
+least the reservation, including any known spend above it.
 
 ### 9.3 — Stateless `decision.ask` Router, Sharded Moderators & Knowledge Distillation
 - Deploy the stateless Copilot SDK **`decision.ask` Router** on an AHP Host container (invoked strictly for natural-language ambiguity; zero deterministic state or budget decisions routed through LLM).

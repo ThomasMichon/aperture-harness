@@ -121,7 +121,7 @@ describe('gateway central state store: schema contracts, backups, and domain inv
     );
   });
 
-  test('sessions CAS, tasks lease claim/renew/expiry/reclaim, and handoffs exactly-once consume', () => {
+  test('[os-boundary] sessions CAS, tasks lease claim/renew/expiry/reclaim, and handoffs exactly-once consume', () => {
     let clock = Date.parse('2026-07-01T00:00:00.000Z');
     const store = createGatewayStateStore({
       statePath: join(workDir, 'domain-state.json'),
@@ -282,7 +282,7 @@ describe('gateway central state store: schema contracts, backups, and domain inv
 
     store.close();
   });
-  test('review regressions: v2 migration version stamp, waiting-task reclaim, prototype IDs, canonical paths, and post-expiry consumed handoff', () => {
+  test('[os-boundary] review regressions: v2 migration version stamp, waiting-task reclaim, prototype IDs, canonical paths, and post-expiry consumed handoff', () => {
     let clock = Date.parse('2026-07-03T00:00:00.000Z');
 
     // 1. Forward migration persists supportedVersion (not hardcoded 1)

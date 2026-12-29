@@ -105,6 +105,7 @@ function initializeDatabase(db, dbPath, nowMs, fleetBudgetUsd, fleetSoftBudgetUs
       updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_agenda_status ON agenda_items(status, priority DESC);
+    CREATE INDEX IF NOT EXISTS idx_agenda_completed_worker ON agenda_items(json_extract(doc_json, '$.completedWorkerId'));
     CREATE TABLE IF NOT EXISTS budget_caps (
       scope_kind TEXT NOT NULL,
       scope_id TEXT NOT NULL,
@@ -375,22 +376,22 @@ export function openAgendaScheduler(dbPath, {
     return { allowed: true, softLimitExceeded: softAlerts.length > 0, softAlerts };
   }
 
-  function settleReservation({ reservationId, actualCostUsd = null, outcome = 'confirmed' }) {
+  function settleReservation({ reservationId, actualCostUsd = null, outcome = 'unknown' }) {
     const safeId = assertSafeId(reservationId, 'reservationId');
     const row = db.prepare('SELECT * FROM budget_reservations WHERE reservation_id = ?').get(safeId);
     if (!row) throw makeError('not-found', `Budget reservation not found: ${safeId}`);
     if (row.status === 'settled') return { reservationId: safeId, settledUsd: Number(row.settled_usd), outcome: row.outcome, deduplicated: true };
     const reserved = Number(row.reserved_usd);
     // Uncertain outcomes retain at least the reservation, including any known overage.
-    const isAmbiguous = ['ambiguous', 'unknown', 'uncertain'].includes(outcome);
+    const confirmed = outcome === 'confirmed';
     const reported = actualCostUsd == null ? reserved : assertFiniteNonNeg(actualCostUsd, 'actualCostUsd');
-    const settledUsd = isAmbiguous ? Math.max(reserved, reported) : reported;
+    const settledUsd = confirmed ? reported : Math.max(reserved, reported);
     const nowIso = currentIso();
     db.prepare(`
       UPDATE budget_reservations SET settled_usd = ?, status = 'settled', outcome = ?, updated_at = ?
       WHERE reservation_id = ?
     `).run(settledUsd, String(outcome), nowIso, safeId);
-    return { reservationId: safeId, reservedUsd: reserved, settledUsd, outcome: String(outcome), refunded: !isAmbiguous && settledUsd < reserved };
+    return { reservationId: safeId, reservedUsd: reserved, settledUsd, outcome: String(outcome), refunded: settledUsd < reserved };
   }
 
   function hasReservation(itemId, reservationId, status = 'reserved') {
@@ -691,6 +692,7 @@ export function openAgendaScheduler(dbPath, {
   const sameExecution = (a, b) => Boolean(a && b && a.status === b.status
     && a.assignmentId === b.assignmentId && a.workerId === b.workerId && a.activeReservationId === b.activeReservationId);
   const executionItems = () => [...listItems({ status: 'running' }), ...listItems({ status: 'suspended' })];
+  const completedWorker = db.prepare("SELECT 1 FROM agenda_items WHERE json_extract(doc_json, '$.completedWorkerId') = ? LIMIT 1");
 
   function eligibility(item, options, executions, victims = new Set(), hold = null) {
     const { availableWorkers = [], resolveWorker = worker => worker, resolveAuthor = savedAuthor, resumeWorkerFn } = options;
@@ -718,7 +720,7 @@ export function openAgendaScheduler(dbPath, {
     // An evicted session is still reserved for its own continuation, not a new task.
     const busy = new Set(executions.filter(e => e.itemId !== item.itemId).map(e => e.workerId));
     for (const [id, workerId] of transitions) if (id !== item.itemId && workerId) busy.add(workerId);
-    const workers = availableWorkers.map(resolveWorker).filter(w => w?.workerId && !busy.has(w.workerId)
+    const workers = availableWorkers.map(resolveWorker).filter(w => w?.workerId && !busy.has(w.workerId) && !completedWorker.get(w.workerId)
       && (continuing ? w.workerId === item.workerId && (!w.status || w.status === 'suspended') : (!w.status || w.status === 'active')));
     const author = item.excludeAuthor ? resolveAuthor(item) : null;
     if (continuing && item.excludeAuthor && !isDeepStrictEqual(item.assignedAuthorProvenance, author)) {
@@ -971,7 +973,7 @@ export function openAgendaScheduler(dbPath, {
     return { preempted: true, suspendedItems, dispatched };
   }
 
-  function finishItem(item, { status, actualCostUsd = null, outcome = 'confirmed', reviewEvidence } = {}) {
+  function finishItem(item, { status, actualCostUsd = null, outcome, reviewEvidence } = {}) {
     db.prepare('DELETE FROM venue_locks WHERE item_id = ?').run(item.itemId);
     const settlement = item.activeReservationId
       ? settleReservation({ reservationId: item.activeReservationId, actualCostUsd, outcome }) : null;
@@ -986,9 +988,9 @@ export function openAgendaScheduler(dbPath, {
   }
 
   function completeItem({
-    itemId, status = 'verified', actualCostUsd = null, outcome = 'confirmed',
+    itemId, status = 'verified', actualCostUsd = null, outcome,
     reviewerWorker, prHeadSha, assignmentId, workerId = reviewerWorker?.workerId,
-    operatorOverride = false, suspendWorkerFn, resolveAuthor = savedAuthor,
+    operatorOverride = false, suspendWorkerFn, retireWorkerFn, resolveAuthor = savedAuthor,
   }) {
     if (!TERMINAL_STATUSES.has(status)) {
       throw makeError('invalid-input', `Invalid completion status "${status}"`);
@@ -1044,7 +1046,7 @@ export function openAgendaScheduler(dbPath, {
         }
       }
       const result = { status, actualCostUsd, outcome, reviewEvidence };
-      if (interrupting && item.status === 'running') {
+      if (item.workerId && (retireWorkerFn || (interrupting && item.status === 'running'))) {
         if (transitions.has(itemId)) throw makeError('execution-transition-in-progress', `Agenda item "${itemId}" is already changing execution state`);
         return { item, result };
       }
@@ -1054,16 +1056,21 @@ export function openAgendaScheduler(dbPath, {
       armDeadline();
       return completion.done;
     }
-    return interruptAssignment(completion, suspendWorkerFn, fence);
+    const action = retireWorkerFn ?? suspendWorkerFn;
+    const unconfirmed = retireWorkerFn ? 'retirement-unconfirmed' : 'suspend-unconfirmed';
+    return finalizeAssignment(completion, action, unconfirmed, fence, resolveAuthor, reviewerWorker);
   }
 
-  async function interruptAssignment({ item, result }, suspendWorkerFn, fence) {
+  async function finalizeAssignment({ item, result }, workerAction, unconfirmed, fence, resolveAuthor, reviewerWorker) {
     transitions.set(item.itemId, item.workerId);
     try {
-      await callWorker(suspendWorkerFn, item, `agenda-${result.status}`, 'suspend-unconfirmed', fence);
+      await callWorker(workerAction, item, `agenda-${result.status}`, unconfirmed, fence);
       return transaction(() => {
         const current = getItem(item.itemId);
-        if (!sameExecution(current, item)) throw makeError('execution-changed', 'Agenda execution changed while suspending');
+        if (!sameExecution(current, item)) throw makeError('execution-changed', 'Agenda execution changed while finalizing its worker');
+        if (result.reviewEvidence) {
+          acceptReviewEvidence({ itemId: item.itemId, reviewerWorker, prHeadSha: result.reviewEvidence.prHeadSha, resolveAuthor });
+        }
         return finishItem(current, result);
       }, fence);
     } finally {

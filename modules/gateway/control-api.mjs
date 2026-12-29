@@ -989,7 +989,7 @@ export function createControlPlane({
     return { sess, hostRec, hostControlService };
   }
 
-  const deadlineStopAuthority = Symbol('agenda-deadline-stop');
+  const deadlineLifecycleAuthority = Symbol('agenda-deadline-lifecycle');
 
   function agendaWorker(store, sessionId) {
     if (typeof sessionId !== 'string' || !sessionId.trim()) return null;
@@ -1025,6 +1025,17 @@ export function createControlPlane({
     }, actor, authority, assertWriter);
     if (!reply.ok || reply.result?.hostSuspended !== true || reply.result.session?.status !== 'suspended') {
       throw new StateStoreError(reply.code || 'suspend-unconfirmed', reply.message || `Agenda worker "${workerId}" did not confirm suspension`);
+    }
+    return true;
+  }
+
+  async function retireAgendaWorker(actor, { workerId, reason, assertWriter }, authority = null) {
+    const reply = await dispatch({
+      op: 'sessions.close', params: { sessionId: workerId, reason, requireHostConfirmation: true },
+    }, actor, authority, assertWriter);
+    if (!reply.ok || reply.result?.closed !== true || reply.result.session?.status !== 'closed') {
+      throw new StateStoreError(reply.code || 'retirement-unconfirmed',
+        reply.message || `Agenda worker "${workerId}" did not confirm retirement`);
     }
     return true;
   }
@@ -1080,7 +1091,7 @@ export function createControlPlane({
         throw new StateStoreError('invalid-input', 'Control request params must be a JSON object');
       }
 
-      const admin = op === 'sessions.stop' && authority === deadlineStopAuthority
+      const admin = (op === 'sessions.stop' || op === 'sessions.close') && authority === deadlineLifecycleAuthority
         ? true : authorizeControlRequest({ op, actor }).admin;
       const store = requireStore();
       let result;
@@ -1922,6 +1933,7 @@ export function createControlPlane({
             throw new StateStoreError('invalid-input', 'sessions.close force parameter must be a boolean');
           }
           const sid = params.sessionId.trim();
+          const requireHostConfirmation = params.requireHostConfirmation === true;
           const force = params.force === true;
           const reason = typeof params.reason === 'string' && params.reason.trim()
             ? params.reason.trim().slice(0, 256)
@@ -1931,11 +1943,12 @@ export function createControlPlane({
           }
 
           result = await withSessionLifecycleLock(sid, async () => {
+            assertAgendaWriter?.();
             const sess = store.getSession(sid);
             if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
             assertMachineAuthorized(sess.machineId, actor, admin);
             assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
-            if (sess.status === 'closed') {
+            if (sess.status === 'closed' && !requireHostConfirmation) {
               return { session: sess, closed: true, deduplicated: true, releasedClaims: [], detachedVenueIds: [] };
             }
 
@@ -1965,10 +1978,14 @@ export function createControlPlane({
             const detachedVenueIds = [];
             for (const att of activeAtts) {
               await withVenueLock(att.venueId, async () => {
+                assertAgendaWriter?.();
                 const liveAtt = store.findAttachmentForDetach({ attachmentId: att.attachmentId });
                 if (!liveAtt || liveAtt.status === 'detached') return;
                 const v = store.getVenue(liveAtt.venueId);
                 const requiresRuntimeCleanup = liveAtt.status === 'attached' || (liveAtt.status === 'pending' && v?.state === 'draining');
+                if (requireHostConfirmation && requiresRuntimeCleanup && !v) {
+                  throw new StateStoreError('detach-unconfirmed', `Venue "${liveAtt.venueId}" is missing; cannot confirm detach`);
+                }
                 if (requiresRuntimeCleanup && v) {
                   const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
                   const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
@@ -1988,6 +2005,7 @@ export function createControlPlane({
                     request: { op: 'venue.detach', sessionId: sid, venueId: liveAtt.venueId, leaseId: liveAtt.leaseId },
                     timeoutMs: 4000,
                   });
+                  assertAgendaWriter?.();
                   if (detAck.ok !== true) {
                     try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
                     throw new StateStoreError(
@@ -2001,25 +2019,16 @@ export function createControlPlane({
               });
             }
 
-            // Re-read open claims AFTER Venue drain so any claim that became dirty mid-drain blocks closure!
-            const openClaimsAfterDrain = checkBlockingClaims();
-            const releaseClean = params.releaseCleanClaims !== false;
-            const releasedClaims = [];
-            for (const c of openClaimsAfterDrain) {
-              if (force || releaseClean) {
-                const rel = store.releaseClaim(c.claimId, { force, reason });
-                releasedClaims.push(rel);
-              }
-            }
-
             // Notify Host to tear down in-memory session handle.
+            assertAgendaWriter?.();
             const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
             const hostRec = hostId ? store.getHost(hostId) : null;
+            let hostAck;
             if (hostRec) {
               const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
                 ? hostRec.metadata.controlService.trim()
                 : hostRec.service;
-              await requestProviderJsonRpc({
+              hostAck = await requestProviderJsonRpc({
                 service: hostControlService,
                 role: hostRec.role,
                 machineId: hostRec.machineId,
@@ -2028,7 +2037,18 @@ export function createControlPlane({
                 timeoutMs: 4000,
               }).catch(() => {});
             }
+            if (requireHostConfirmation && (hostAck?.ok !== true || hostAck.closed !== true)) {
+              throw new StateStoreError('host-close-failed', `AHP Host did not confirm closing session "${sid}": ${hostAck?.message || 'no reply'}`);
+            }
 
+            assertAgendaWriter?.();
+            // A claim that became dirty during asynchronous teardown still blocks record retirement.
+            const openClaimsAfterDrain = checkBlockingClaims();
+            const releaseClean = params.releaseCleanClaims !== false;
+            const releasedClaims = [];
+            for (const c of openClaimsAfterDrain) {
+              if (force || releaseClean) releasedClaims.push(store.releaseClaim(c.claimId, { force, reason }));
+            }
             const latestSess = store.getSession(sid) || sess;
             const closedSess = store.updateSessionStatus(sid, {
               status: 'closed',
@@ -3274,7 +3294,7 @@ export function createControlPlane({
             ...params,
             reviewerWorker: reviewer?.status === 'active' ? reviewer : null,
             resolveAuthor: item => agendaAuthor(store, item),
-            suspendWorkerFn: worker => stopAgendaWorker(store, actor, worker),
+            retireWorkerFn: worker => retireAgendaWorker(actor, worker),
           });
           break;
         }
@@ -3678,7 +3698,14 @@ export function createControlPlane({
   return {
     operations: CONTROL_OPERATIONS,
     dispatch,
-    stopExpiredAgendaWorker: worker => stopAgendaWorker(requireStore(), { principal: 'gateway-agenda' }, worker, deadlineStopAuthority),
+    stopExpiredAgendaWorker: async worker => {
+      const store = requireStore();
+      const actor = { principal: 'gateway-agenda' };
+      if (store.getSession(worker.workerId)?.status !== 'closed') {
+        await stopAgendaWorker(store, actor, worker, deadlineLifecycleAuthority);
+      }
+      return retireAgendaWorker(actor, worker, deadlineLifecycleAuthority);
+    },
     authorizeHostTunnel,
     createStreamSession,
     subscribeEvents,

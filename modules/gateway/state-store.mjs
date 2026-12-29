@@ -1128,7 +1128,15 @@ export function createGatewayStateStore({
     };
     const nextSession = deepMergePreservingUnknown(existing, patch);
     if (agendaProvenance !== undefined) {
-      nextSession.agendaProvenance = assertBoundedJson(agendaProvenance, 'agendaProvenance');
+      const incoming = assertBoundedJson(agendaProvenance, 'agendaProvenance');
+      const prior = isPlainObject(existing.agendaProvenance) ? existing.agendaProvenance : {};
+      const merged = deepMergePreservingUnknown(prior, incoming);
+      // Authority is refreshed as a snapshot; missing known fields must not retain stale values.
+      for (const field of ['lineageId', 'threadId', 'prHeadSha']) {
+        if (Object.hasOwn(incoming, field)) merged[field] = incoming[field];
+        else delete merged[field];
+      }
+      nextSession.agendaProvenance = assertBoundedJson(merged, 'agendaProvenance');
     }
     doc.sessions[sessionId] = nextSession;
     commitMutation(() => { doc.sessions[sessionId] = existing; });

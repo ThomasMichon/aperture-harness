@@ -4,6 +4,7 @@ import { createConnection } from 'node:net';
 import { hostname } from 'node:os';
 import { resolve } from 'node:path';
 import { createGatewayControlClient } from '../gateway/control-api.mjs';
+import { createGatewayStateClient } from '../gateway/state-client.mjs';
 import { requestVaultOverGatewayStream } from '../vault/client.mjs';
 import { loadAhpSdkPackages } from './venue-runtime.mjs';
 
@@ -592,6 +593,8 @@ function buildControlToolsForSession({
 
 export function createHostSessionLifecycle({ sessionCache, resumeSession, onLog = () => {} }) {
   const tails = new Map();
+  // A Gateway snapshot may still report active after the Host has acknowledged a stop.
+  const stoppedLocally = new Set();
 
   function withSessionLifecycleLock(sessionId, run) {
     const next = (tails.get(sessionId) ?? Promise.resolve()).then(run);
@@ -615,6 +618,7 @@ export function createHostSessionLifecycle({ sessionCache, resumeSession, onLog 
         }
         sessionCache.delete(sessionId);
       }
+      stoppedLocally.add(sessionId);
       onLog({ event: 'host-session-suspended', sessionId });
       return { ok: true, sessionId, suspended: true, resumable: true };
     });
@@ -628,8 +632,18 @@ export function createHostSessionLifecycle({ sessionCache, resumeSession, onLog 
       }
       const record = await resumeSession(sessionId);
       sessionCache.set(sessionId, record);
+      stoppedLocally.delete(sessionId);
       onLog({ event: 'host-session-resumed', sessionId, sessionUri: record.sessionUri });
       return { ok: true, sessionId, sessionUri: record.sessionUri, resumed: true };
+    });
+  }
+
+  function rehydrate(sessionId, isStillActive) {
+    return withSessionLifecycleLock(sessionId, async () => {
+      if (sessionCache.has(sessionId) || stoppedLocally.has(sessionId) || !await isStillActive(sessionId)) return null;
+      const record = await resumeSession(sessionId);
+      sessionCache.set(sessionId, record);
+      return record;
     });
   }
 
@@ -637,15 +651,22 @@ export function createHostSessionLifecycle({ sessionCache, resumeSession, onLog 
     return withSessionLifecycleLock(sessionId, async () => {
       const record = sessionCache.get(sessionId);
       if (record) {
+        try {
+          if (typeof record.session?.destroy === 'function') await record.session.destroy();
+          else if (typeof record.session?.disconnect === 'function') await record.session.disconnect();
+          else return { ok: false, code: 'host-close-failed', message: 'Session handle cannot be retired' };
+        } catch (error) {
+          return { ok: false, code: 'host-close-failed', message: error.message };
+        }
         sessionCache.delete(sessionId);
-        try { await record.session?.destroy?.(); } catch {}
       }
+      stoppedLocally.add(sessionId);
       onLog({ event: 'host-session-closed', sessionId });
       return { ok: true, sessionId, closed: true };
     });
   }
 
-  return { withSessionLifecycleLock, suspend, resume, close };
+  return { withSessionLifecycleLock, suspend, resume, rehydrate, close };
 }
 
 /**
@@ -703,6 +724,7 @@ export async function startProductionAhpHost({
   let initPromise = null;
 
   const controlClient = createGatewayControlClient({ connector });
+  const stateClient = createGatewayStateClient({ connector });
   const effectiveHarnessMode = harnessMode || (pluginDir ? 'ro-slot' : 'checkout-free');
   const approveAll = async () => ({ kind: 'approved' });
   const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session }
@@ -822,22 +844,19 @@ export async function startProductionAhpHost({
       log({ event: 'host-reconcile-sessions-error', hostId, error: err?.message || String(err) });
       return;
     }
-    const candidates = (Array.isArray(sessions) ? sessions : []).filter(s =>
+    const isActiveOnHost = s =>
       s
       && s.provider === 'ahp'
       && (s.status === 'active' || s.status === 'idle' || s.status === 'starting')
-      && ((s.metadata?.hostId || s.machineId) === hostId || (!s.metadata?.hostId && s.machineId === machineId)),
-    );
+      && ((s.metadata?.hostId || s.machineId) === hostId || (!s.metadata?.hostId && s.machineId === machineId));
+    const candidates = (Array.isArray(sessions) ? sessions : []).filter(isActiveOnHost);
     let restored = 0;
     for (const s of candidates) {
-      if (sessionCache.has(s.sessionId)) continue;
       try {
-        const sess = await resumeManagedSession(s.sessionId);
-        const pub = await host.publishSession(s.sessionId);
-        const sessionUri = pub?.resource || pub?.sessionUri || `ahp-session:/${s.sessionId}`;
-        sessionCache.set(s.sessionId, { sessionId: s.sessionId, sessionUri, session: sess });
+        const record = await sessionLifecycle.rehydrate(s.sessionId, async sid => isActiveOnHost(await stateClient.getSession(sid)));
+        if (!record) continue;
         restored += 1;
-        log({ event: 'host-session-rehydrated', hostId, sessionId: s.sessionId, sessionUri });
+        log({ event: 'host-session-rehydrated', hostId, sessionId: s.sessionId, sessionUri: record.sessionUri });
       } catch (err) {
         log({ event: 'host-session-rehydrate-skipped', hostId, sessionId: s.sessionId, reason: err?.message || String(err) });
       }
@@ -1189,6 +1208,7 @@ export async function startProductionAhpHost({
     async dispose() {
       try { await upsertHostRecord('offline'); } catch {}
       controlClient.close();
+      stateClient.close();
       try { await host?.dispose?.(); } catch {}
       try { await client?.stop?.(); } catch {}
     },
