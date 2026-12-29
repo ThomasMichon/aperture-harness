@@ -186,6 +186,7 @@ if adopting:
         "schemaVersion": 1,
         "stateDir": payload["restoredStateDir"],
         "epoch": payload["recoveryEpochId"],
+        "tier1File": os.path.basename((recovery_config.get("state") or {}).get("path", "gateway-state.json")),
         "state": {key: value for key, value in (recovery_config.get("state") or {}).items() if key in layout_keys},
         "artifactStoreDir": recovery_config.get("artifactStoreDir"),
         "workingWikiDir": recovery_config.get("workingWikiDir"),
@@ -198,9 +199,10 @@ else:
 
 if adoption is not None:
     state_dir = adoption.get("stateDir")
-    if adoption.get("schemaVersion") != 1 or not isinstance(state_dir, str) or not os.path.isabs(state_dir) or not adoption.get("epoch"):
+    tier1_file = adoption.get("tier1File", "gateway-state.json")
+    if adoption.get("schemaVersion") != 1 or not isinstance(state_dir, str) or not os.path.isabs(state_dir) or not adoption.get("epoch") or tier1_file not in ("gateway-state.json", "state.json", "tier1-state.json"):
         raise RuntimeError("Invalid restored Gateway state binding; refusing to deploy against another state directory")
-    for filename in ("gateway-state.json", "recovery-state.json"):
+    for filename in (tier1_file, "recovery-state.json"):
         if not os.path.isfile(os.path.join(state_dir, filename)):
             raise RuntimeError(f"Restored Gateway {filename} is missing from its state mount")
     with open(os.path.join(state_dir, "recovery-state.json"), encoding="utf-8-sig") as fh:
@@ -209,7 +211,7 @@ if adoption is not None:
     cfg = json.loads(payload["hubConfigJson"])
     # Older bindings may contain superseded authorization. Only reuse layout defaults.
     saved_layout = {key: value for key, value in (adoption.get("state") or {}).items() if key in ("backupDir", "machineId", "autoMigrate")}
-    cfg["state"] = {**saved_layout, **(cfg.get("state") or {}), "path": "/var/lib/aperture-gateway/gateway-state.json"}
+    cfg["state"] = {**saved_layout, **(cfg.get("state") or {}), "path": f"/var/lib/aperture-gateway/{tier1_file}"}
     cfg["recoveryStatePath"] = "/var/lib/aperture-gateway/recovery-state.json"
     wiki_dir = adoption.get("workingWikiDir")
     if "workingWikiDir" not in adoption and os.path.isdir(os.path.join(state_dir, "working-wiki.git")):

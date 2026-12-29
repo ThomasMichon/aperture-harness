@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   buildVmResourceId, checkBastionExtension, findAzInvocation,
@@ -587,7 +587,7 @@ export async function main(argv, { drivers = null, platform = process.platform }
           browserAuth: config.browserAuth,
           heartbeatTimeoutMs: config.heartbeatTimeoutMs,
           providerPolicy: config.providerPolicy,
-          state: { path: '/var/lib/aperture-gateway/gateway-state.json', policy: config.state?.policy, machineId: config.state?.machineId },
+          state: { path: `/var/lib/aperture-gateway/${basename(res.paths.tier1Path)}`, policy: config.state?.policy, machineId: config.state?.machineId },
           artifactStoreDir: res.paths.artifactStoreDir ? '/var/lib/aperture-gateway/artifacts' : false,
           workingWikiDir: res.paths.wikiRepoDir ? '/var/lib/aperture-gateway/working-wiki.git' : null,
           engine: typeof flags.engine === 'string' ? flags.engine : (suiteOverlays.containerPolicy?.preferredEngine || 'auto'),

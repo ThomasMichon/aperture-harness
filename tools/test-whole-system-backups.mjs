@@ -1267,6 +1267,41 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.equal(existsSync(lockPath), false);
   });
 
+  test('[os-boundary] Gantry-layout overwrite fences state.json writers and preserves the incumbent authority floor', async () => {
+    const dir = makeTmp('restore-gantry-state-');
+    const targetDir = join(dir, 'target');
+    mkdirSync(targetDir);
+    const statePath = join(targetDir, 'state.json');
+    const incumbent = JSON.stringify({ schemaVersion: 1, authorityIncarnation: 4_000_000_000 });
+    writeFileSync(statePath, incumbent);
+    const backupKey = randomBytes(32);
+    const { envelope } = await createWholeSystemBackup({
+      backupKey, tier1: { snapshot: { schemaVersion: 1, authorityIncarnation: 7 } },
+    });
+    const options = {
+      archiveBuffer: envelope, backupKey, targetDir, allowOverwrite: true,
+      authorityCounterPath: join(dir, 'new-counter.json'),
+      allocateAuthorityIncarnation: ({ minAllowed }) => minAllowed,
+    };
+    const hubWriter = createGatewayStateStore({ statePath });
+    try {
+      await assert.rejects(restoreWholeSystemBackup(options), /state\.json is locked by active writer/iu);
+      assert.equal(readFileSync(statePath, 'utf8'), incumbent);
+      assert.equal(existsSync(options.authorityCounterPath), false);
+    } finally { hubWriter.close(); }
+
+    const unknown = join(targetDir, 'custom-state.json');
+    writeFileSync(unknown, incumbent);
+    await assert.rejects(restoreWholeSystemBackup(options), /unrecognized target layout/iu);
+    rmSync(unknown);
+    const restored = await restoreWholeSystemBackup(options);
+    assert.equal(restored.paths.tier1Path, statePath);
+    assert.equal(restored.recoveryState.tier1Path, 'state.json');
+    assert.ok(restored.recoveryState.freshAuthorityIncarnation > 4_000_000_000);
+    assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).authorityIncarnation, restored.recoveryState.freshAuthorityIncarnation);
+    assert.equal(existsSync(join(targetDir, 'gateway-state.json')), false);
+  });
+
   test('[os-boundary] overwrite clears a prior resume marker, but unknown Git cleanliness still needs triage', async () => {
     const dir = makeTmp('restore-prior-resume-');
     const backupKey = randomBytes(32);
@@ -1659,7 +1694,7 @@ fixture = json.load(sys.stdin)
 root = fixture["dir"]
 source = os.path.join(root, "restored")
 os.mkdir(source)
-for name, data in [("gateway-state.json", {}), ("recovery-state.json", {"recoveryEpochId": "epoch-a"})]:
+for name, data in [("state.json", {}), ("recovery-state.json", {"recoveryEpochId": "epoch-a"})]:
     with open(os.path.join(source, name), "w", encoding="utf-8") as f:
         json.dump(data, f)
 os.environ["HOME"] = os.environ["USERPROFILE"] = root
@@ -1696,7 +1731,8 @@ urllib.request.urlopen = lambda *a, **kw: Health()
 payload = {"action": "deploy", "namespace": "default", "roleId": "gateway", "containerName": "aperture-gateway",
            "port": 8797, "configHash": "desired-a", "files": {"Containerfile": ""}, "stateMount": True,
            "restoredStateDir": source, "recoveryEpochId": "epoch-a",
-           "hubConfigJson": json.dumps({"workingWikiDir": "/var/lib/aperture-gateway/working-wiki.git"})}
+           "hubConfigJson": json.dumps({"workingWikiDir": "/var/lib/aperture-gateway/working-wiki.git",
+                                        "state": {"path": "/var/lib/aperture-gateway/state.json"}})}
 script = compile(fixture["script"], "<reconciler>", "exec")
 def deploy(overrides):
     sys.stdin = io.StringIO(json.dumps({**payload, **overrides}))
@@ -1725,6 +1761,7 @@ assert syncs == ["epoch-a"], syncs
 with open(binding, encoding="utf-8") as f:
     saved = json.load(f)
     assert saved["stateDir"] == source
+    assert saved["tier1File"] == "state.json"
     assert saved["workingWikiDir"] == "/var/lib/aperture-gateway/working-wiki.git"
 commands.clear()
 assert deploy({"replace": True})["event"] == "redeployed"

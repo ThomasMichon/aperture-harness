@@ -1484,14 +1484,27 @@ export async function shipBackupToSinks({
   return results;
 }
 
+const JSON_TIER1_NAMES = ['gateway-state.json', 'state.json', 'tier1-state.json'];
+
 function assertCleanTargetDir(abs, { allowOverwrite = false } = {}) {
-  const entries = readdirSync(abs).filter(name => ![
-    'gateway-state.json.lock', 'gateway-state.sqlite.restore.lock', 'recovery-state.json.lock',
+  const entries = readdirSync(abs).map(name => process.platform === 'win32' ? name.toLowerCase() : name).filter(name => ![
+    ...JSON_TIER1_NAMES.map(name => `${name}.lock`), 'gateway-state.sqlite.restore.lock', 'recovery-state.json.lock',
   ].includes(name));
   if (entries.length > 0 && !allowOverwrite) {
     throw new Error(
       `Refusing to restore into non-empty target directory "${abs}" without allowOverwrite: true`,
     );
+  }
+  if (allowOverwrite) {
+    const managed = new Set([
+      ...JSON_TIER1_NAMES, ...JSON_TIER1_NAMES.map(resumeGuardPath), 'gateway-state.sqlite',
+      'gateway-state.sqlite-wal', 'gateway-state.sqlite-shm', 'gateway-state.sqlite-journal',
+      'recovery-state.json', '.resume-transition.json', 'backups', 'artifacts', 'working-wiki.git',
+      'session-logging.sqlite', 'session-logging.sqlite-wal', 'session-logging.sqlite-shm',
+      'session-logging.sqlite-journal', 'session-logging.quarantined.sqlite', 'spool', 'blobs', 'cursors', 'batches',
+    ]);
+    const unknown = entries.find(name => !managed.has(name));
+    if (unknown) throw new Error(`Refusing overwrite restore: unrecognized target layout entry "${unknown}"; restore into a new directory`);
   }
 }
 
@@ -2216,8 +2229,9 @@ async function restoreVerifiedWholeSystemBackup({
 
   const absTarget = resolve(targetDir);
   ensurePrivateDir(absTarget);
-  const existingJsonPath = join(absTarget, 'gateway-state.json');
-  const restoreLock = acquireGatewayFileLock(existingJsonPath, { purpose: 'whole-system-restore' });
+  const jsonPaths = JSON_TIER1_NAMES.map(name => join(absTarget, name));
+  const restoreLocks = [];
+  let jsonTier1Path = jsonPaths[0];
   const existingSqlitePath = join(absTarget, 'gateway-state.sqlite');
   const transitionJournalPath = join(absTarget, '.restore-transition.json');
   const recoveryPath = join(absTarget, 'recovery-state.json');
@@ -2226,6 +2240,7 @@ async function restoreVerifiedWholeSystemBackup({
   let sqliteLease = null;
   let sqlitePublished = false;
   try {
+  for (const path of jsonPaths) restoreLocks.push(acquireGatewayFileLock(path, { purpose: 'whole-system-restore' }));
   sqliteGate = acquireGatewayFileLock(`${existingSqlitePath}.restore`, { purpose: 'whole-system-restore' });
   recoveryLock = acquireGatewayFileLock(recoveryPath, { purpose: 'whole-system-restore' });
   if (existsSync(transitionJournalPath)) {
@@ -2236,7 +2251,7 @@ async function restoreVerifiedWholeSystemBackup({
         authorityIdentity: interrupted.authorityIdentity,
       });
       if (typeof committed !== 'boolean') throw new Error('Unable to verify interrupted PostgreSQL commit; journal retained');
-      restoreLock.assertOwnership();
+      for (const lock of restoreLocks) lock.assertOwnership();
       sqliteGate.assertOwnership();
       recoveryLock.assertOwnership();
       interrupted.status = committed ? 'committed' : 'committing';
@@ -2260,13 +2275,16 @@ async function restoreVerifiedWholeSystemBackup({
   // With allowOverwrite, refuse partial-tier archives OR backend-mismatched Tier 1 restores over
   // existing managed tiers (preventing mixed-authority / unreplaced-backend state)!
   if (allowOverwrite) {
-    const hasJsonT1 = existsSync(existingJsonPath);
-    const hasSqliteT1 = existsSync(join(absTarget, 'gateway-state.sqlite'));
+    const incumbentJsonPaths = jsonPaths.filter(path => existsSync(path));
+    if (incumbentJsonPaths.length > 1) throw new Error(`Refusing overwrite restore into "${absTarget}": multiple Tier 1 JSON files`);
+    const hasJsonT1 = incumbentJsonPaths.length === 1;
+    if (hasJsonT1) [jsonTier1Path] = incumbentJsonPaths;
+    const hasSqliteT1 = existsSync(existingSqlitePath);
     if (manifest.tier1?.backendKind === 'json' && hasSqliteT1) {
       throw new Error(`Refusing overwrite restore into "${absTarget}": target contains gateway-state.sqlite but archive Tier 1 backend is "json"`);
     }
     if (manifest.tier1?.backendKind === 'sqlite' && hasJsonT1) {
-      throw new Error(`Refusing overwrite restore into "${absTarget}": target contains gateway-state.json but archive Tier 1 backend is "sqlite"`);
+      throw new Error(`Refusing overwrite restore into "${absTarget}": target contains ${basename(jsonTier1Path)} but archive Tier 1 backend is "sqlite"`);
     }
     if (manifest.tier1?.backendKind === 'postgres' && (hasJsonT1 || hasSqliteT1)) {
       throw new Error(`Refusing overwrite restore into "${absTarget}": target contains file-backed Tier 1 state (gateway-state.json/sqlite) but archive Tier 1 backend is "postgres"`);
@@ -2284,7 +2302,7 @@ async function restoreVerifiedWholeSystemBackup({
       );
     }
     if (hasJsonT1) {
-      const incumbent = JSON.parse(readFileSync(existingJsonPath, 'utf8').replace(/^\uFEFF/u, ''));
+      const incumbent = JSON.parse(readFileSync(jsonTier1Path, 'utf8').replace(/^\uFEFF/u, ''));
       if (!incumbent || typeof incumbent !== 'object' || Array.isArray(incumbent)) {
         throw new Error('Cannot establish the authority floor of the existing Tier 1 JSON state');
       }
@@ -2474,7 +2492,7 @@ async function restoreVerifiedWholeSystemBackup({
           isIncompatibleJsonRecord(record, collection, id);
         }
       }
-      const tier1Out = join(absTarget, 'gateway-state.json');
+      const tier1Out = jsonTier1Path;
       const tier1Stage = join(absTarget, `.restore-t1-${randomBytes(4).toString('hex')}.json`);
       writeFilePrivateAtomic(tier1Stage, JSON.stringify(stateObj, null, 2));
       stagedPublications.push({ stagePath: tier1Stage, targetPath: tier1Out });
@@ -2791,7 +2809,7 @@ async function restoreVerifiedWholeSystemBackup({
     rpoHuman: formatRpoHuman(rpoMs),
     restoredAuthorityIncarnation: restoredIncarnation,
     freshAuthorityIncarnation,
-    tier1Path: manifest.tier1?.backendKind === 'json' ? 'gateway-state.json'
+    tier1Path: manifest.tier1?.backendKind === 'json' ? basename(jsonTier1Path)
       : (manifest.tier1?.backendKind === 'sqlite' ? 'gateway-state.sqlite' : restoredPaths.tier1Path),
     tier1BackendKind: restoredPaths.tier1BackendKind,
     filesRestored: true,
@@ -2828,7 +2846,7 @@ async function restoreVerifiedWholeSystemBackup({
   writeFilePrivateAtomic(recoveryStage, JSON.stringify(recoveryState, null, 2));
   stagedPublications.push({
     stagePath: recoveryStage, targetPath: recoveryPath,
-    retireTargets: [join(absTarget, '.resume-transition.json'), resumeGuardPath(existingJsonPath)],
+    retireTargets: [join(absTarget, '.resume-transition.json'), resumeGuardPath(jsonTier1Path)],
   });
   restoredPaths.recoveryStatePath = recoveryPath;
 
@@ -2854,7 +2872,7 @@ async function restoreVerifiedWholeSystemBackup({
   };
   // Both lease checks happen before any rename. The journal also blocks new opens
   // if the process stalls or dies while the filesystem paths are being replaced.
-  restoreLock.assertOwnership();
+  for (const lock of restoreLocks) lock.assertOwnership();
   sqliteGate.assertOwnership();
   recoveryLock.assertOwnership();
   sqliteLease?.assertOwnership?.();
@@ -2925,7 +2943,7 @@ async function restoreVerifiedWholeSystemBackup({
     finally {
       sqliteGate?.release();
       recoveryLock?.release();
-      restoreLock.release();
+      for (const lock of restoreLocks.reverse()) lock.release();
     }
   }
 }
