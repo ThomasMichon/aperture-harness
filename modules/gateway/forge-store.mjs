@@ -1152,18 +1152,21 @@ export function openForgeStore(dbPath = ':memory:', {
     for (const ref of Array.isArray(linked) ? linked : []) {
       if (resolveRepo(ref).descriptor.visibility !== 'public') fail();
     }
-    // Canonicalize only the URL authority; keep repository paths and mount case intact.
-    const content = fields.filter(value => value != null).map(value => decodeForgeHtmlReferences(
-      decodeReference(decodeForgeHtmlReferences(String(value))),
-    ).replace(
-      /(?:\bhttps?:\/\/|(?<![A-Za-z0-9_./:-])\/\/)[a-z0-9.-]+:\d+(?=$|[/?#\s<>"'`()[\],;])/giu,
-      authority => {
+    const canonicalizeUrls = value => value.replace(
+      /(?:\bhttps?:\/\/|(?<![A-Za-z0-9_./:-])\/\/)(?:[^\s<>"'`()[\]]|\([^\s<>"'`()[\]]*\))+/giu,
+      reference => {
         try {
-          const url = new URL(authority.startsWith('//') ? `${source.scheme === 'http' ? 'http' : 'https'}:${authority}` : authority);
-          return `${url.protocol}//${url.host}`;
-        } catch { return authority; }
+          const url = new URL(reference.startsWith('//') ? `${source.scheme === 'http' ? 'http' : 'https'}:${reference}` : reference);
+          return `${url.protocol}//${url.host}${url.pathname}${url.search}${url.hash}`;
+        } catch { return reference; }
       },
-    ));
+    );
+    const content = fields.filter(value => value != null).flatMap(value => {
+      const html = decodeForgeHtmlReferences(String(value));
+      const decoded = decodeForgeHtmlReferences(decodeReference(html));
+      // Parse both the rendered link and the decoded form used to match repository aliases.
+      return [decodeReference(canonicalizeUrls(html)), canonicalizeUrls(decoded)];
+    });
     const escapePattern = value => decodeReference(value).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
     const foldPattern = value => escapePattern(value).replace(/[a-z]/giu, letter => `[${letter.toLowerCase()}${letter.toUpperCase()}]`);
     const end = '(?:\\.[gG][iI][tT])?(?=$|[^A-Za-z0-9_.-]|\\.(?=\\s|$))';

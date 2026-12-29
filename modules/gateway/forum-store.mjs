@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { isSafeMetadataIdentifier, scrubSessionExcerpt } from '../excerpt-scrubber.mjs';
@@ -101,7 +101,17 @@ function tightenPrivateFile(filePath) {
 }
 
 export function assertSafeDatabasePaths(path, error = makeError) {
-  const absolute = resolve(path);
+  let absolute = resolve(path);
+  if (process.platform === 'darwin') {
+    // Resolve only the OS-owned aliases, never a caller-controlled temp or storage root.
+    for (const alias of ['/var', '/tmp']) {
+      if (absolute.startsWith(`${alias}/`) && lstatSync(alias, { throwIfNoEntry: false })?.isSymbolicLink()
+        && realpathSync.native(alias) === `/private${alias}`) {
+        absolute = `/private${absolute}`;
+        break;
+      }
+    }
+  }
   const directories = [];
   for (let dir = dirname(absolute); ; dir = dirname(dir)) {
     directories.push(dir);

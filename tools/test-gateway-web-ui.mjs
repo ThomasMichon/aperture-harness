@@ -19,10 +19,14 @@ test('the PR drawer watches one conversation at a time and cancels on hide or co
   const source = html.split('// --- PRs-as-Conversations Drawer')[1].split('// --- Interactive Fleet Topology')[0];
   const context = {
     AbortController, document, window: new EventTarget(), setTimeout, clearTimeout,
-    el: element, activeTab: 'workbench', chatSessionId: 'thread-1', chatSessionStatus: 'active',
+    el: element, activeTab: 'workbench', chatSessionId: 'worker-1', chatSessionStatus: 'active',
     async rpc(op, params, signal) {
       calls.push({ op, params });
-      if (op === 'prs.list') return { prs: ids.map(prId => ({ prId })) };
+      if (op === 'prs.list') {
+        assert.equal(params.sessionId, 'worker-1');
+        assert.equal(params.threadId, undefined);
+        return { prs: ids.map(prId => ({ prId, threadId: 'forum-thread-1' })) };
+      }
       assert.equal(op, 'prs.wait');
       return new Promise((resolve, reject) => {
         pending.push({ resolve, signal });
@@ -37,7 +41,7 @@ test('the PR drawer watches one conversation at a time and cancels on hide or co
   drawer.open = true;
   drawer.dispatchEvent(new Event('toggle'));
   await turn();
-  assert.equal(calls[0].params.threadId, 'thread-1');
+  assert.equal(calls[0].params.sessionId, 'worker-1');
   assert.deepEqual(calls.slice(1).map(c => c.params.prId), ['pr-1']);
   pending[0].resolve({ timedOut: true, events: [] });
   await turn();

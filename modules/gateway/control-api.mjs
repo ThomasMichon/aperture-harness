@@ -1210,6 +1210,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         forgeKind: { type: 'string', enum: ['github', 'ado', 'gitea'] },
         state: { type: 'string', enum: ['open', 'merged', 'closed'] },
         threadId: { type: 'string' },
+        sessionId: { type: 'string', description: 'List PRs for the selected session or its durable Forum Thread.' },
         limit: { type: 'integer' },
       },
     },
@@ -5369,7 +5370,20 @@ export function createControlPlane({
         case 'prs.list': {
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
-          result = { prs: forge.listPrs(params) };
+          const { sessionId, ...filters } = params;
+          if (sessionId !== undefined) {
+            if (filters.threadId !== undefined) {
+              throw new StateStoreError('invalid-input', 'Filter pull requests by either sessionId or threadId, not both');
+            }
+            const session = typeof sessionId === 'string' ? store.getSession(sessionId) : null;
+            if (!session) throw new StateStoreError('not-found', 'Selected session does not exist');
+            const binding = getForumStore?.()?.getWorkerBinding(sessionId);
+            if (!binding?.threadId && session.forumBound === true) {
+              throw new StateStoreError('forum-unavailable', 'Forum worker binding cannot be verified');
+            }
+            filters.threadId = binding?.threadId ?? sessionId;
+          }
+          result = { prs: forge.listPrs(filters) };
           break;
         }
         case 'prs.get': {

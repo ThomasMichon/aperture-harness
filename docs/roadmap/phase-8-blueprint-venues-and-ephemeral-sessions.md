@@ -34,7 +34,7 @@ Malformed responses from a readable GitHub policy endpoint stop the refresh; the
 
 After GitHub or Gitea accepts an inline review or reply, Gateway keeps the submitted comment locations and blocking flags until a refresh finds the native threads. New replies are nonblocking unless explicitly marked blocking. Azure DevOps team rollup votes do not count toward the required number of individual approvals.
 
-For a Forum-owned pull request, pass the `threadId` returned by `forum.threads.create`, not the current worker's session ID. Replacing or closing a worker session does not affect the Thread's claim. Use `claims.list` with `forumThreadId` to list those claims.
+For a Forum-owned pull request, pass the `threadId` returned by `forum.threads.create`, not the current worker's session ID. Replacing or closing a worker session does not affect the Thread's claim. Use `claims.list` with `forumThreadId` to list those claims. The Workbench PR drawer uses the selected worker's Forum Thread to list its PRs; sessions without a Forum binding show their own PRs.
 
 Reopening a PR restores its claim only if the owning Thread is still eligible, including when Gateway detects the reopen during polling. If the previous Thread has closed, supply a new `threadId` to `prs.update`. For an Azure DevOps review that includes multiple writes, supply an `idempotencyKey` and reuse it on retry.
 

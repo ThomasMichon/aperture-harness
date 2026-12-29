@@ -240,6 +240,29 @@ test('public PR writes treat explicit HTTP and HTTPS default ports as the same p
   } finally { store.close(); }
 });
 
+test('public PR writes match private repository URLs after normalizing dot segments', async () => {
+  const store = openForgeStore(':memory:', { allowOfflineSimulation: true });
+  try {
+    store.upsertRepo({ ...github, visibility: 'public' });
+    store.upsertRepo({ cloneUrl: 'https://code.example.org/Forge/private/service', forgeKind: 'gitea', visibility: 'private' });
+    const open = body => store.openPr({ repo: github.repoKey, title: 'Feature', headRef: 'feature', body });
+    const lexical = 'https://code.example.org/Forge/unused/../private/service';
+    const encoded = 'https://code.example.org/Forge/%2e/unused/%2E%2e/private/service/commits';
+    const relative = '//code.example.org:443/Forge/unused/.%2e/private/service.git';
+    const blocked = { code: 'visibility-violation' };
+    await assert.rejects(open(`See [repository](${lexical})`), blocked);
+    await assert.rejects(open(encoded), blocked);
+    await assert.rejects(open(relative), blocked);
+    await assert.rejects(open('[repository](https://code.example.org/Forge/unused(v1);x/../private/service)'), blocked);
+    const { pr: { prId } } = await open([
+      'https://code.example.org/forge/unused/../private/service', // Different mount.
+      'https://code.example.org/Forge/private/service/../../public/app', // Leaves the private repository.
+    ].join(' '));
+    await assert.rejects(store.updatePr({ prId, body: encoded }), blocked);
+    await assert.rejects(store.replyToPrThread({ prId, body: relative }), blocked);
+  } finally { store.close(); }
+});
+
 test('signed object-storage URLs never reach forge writes', async () => {
   let writes = 0;
   const adapterRegistry = registry(github, async () => {

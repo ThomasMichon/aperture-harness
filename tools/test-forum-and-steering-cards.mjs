@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -411,6 +411,24 @@ test('[os-boundary] Forum refuses SQLite symlinks before touching their targets'
   }
 });
 
+test('[os-boundary] Forum accepts a macOS system temp alias but rejects links below it', { skip: process.platform !== 'darwin' }, t => {
+  const temp = realpathSync.native(tmpdir());
+  if (!/^\/private\/(?:var|tmp)(?:\/|$)/u.test(temp)) {
+    t.skip('The configured macOS temp root does not use a system alias');
+    return;
+  }
+  const physical = makeTmp('forum-system-temp-');
+  const root = realpathSync.native(physical);
+  const alias = root.slice('/private'.length);
+  const store = openForumStore(join(alias, 'forum.sqlite'));
+  store.close();
+  assert.equal(existsSync(join(root, 'forum.sqlite')), true);
+  const target = mkdtempSync(join(root, 'other-'));
+  symlinkSync(target, join(root, 'linked'), 'dir');
+  assert.throws(() => openForumStore(join(alias, 'linked', 'subdir', 'forum.sqlite')), { code: 'unsafe-path' });
+  assert.equal(existsSync(join(target, 'subdir')), false);
+});
+
 test('A Hub binds the supplied Forum store before its first RPC', async t => {
   const forumStore = openForumStore(':memory:');
   const stateStore = createGatewayStateStore({ standby: true });
@@ -488,6 +506,18 @@ test('[os-boundary] a PR claim belongs to its Forum Thread, not its worker sessi
   const { pr: { prId, threadId: owningThread }, claim } = await call('prs.open', args);
   assert.equal(owningThread, threadId);
   assert.equal(claim.ownerId, threadId);
+  const legacyRepo = 'github:github.com/example/other';
+  hub.forgeStore.upsertRepo({ repoKey: legacyRepo });
+  hub.stateStore.upsertSession({ sessionId: 'standalone', machineId: 'work-node', owner: 'writer' });
+  const { pr: legacyPr } = await call('prs.open', { ...args, repo: legacyRepo, threadId: 'standalone' });
+  for (const [filter, expected] of [
+    [{ sessionId: 'worker' }, prId],
+    [{ sessionId: 'standalone' }, legacyPr.prId],
+    [{ threadId }, prId],
+  ]) {
+    const { prs } = await call('prs.list', { ...filter, state: 'open' });
+    assert.deepEqual(prs.map(pr => pr.prId), [expected]);
+  }
   const [record] = await call('claims.list', { forumThreadId: threadId });
   assert.equal(record.claimId, claim.claimId);
   assert.equal(record.sessionId, null);

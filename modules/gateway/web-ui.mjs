@@ -1870,7 +1870,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       if (!listEl || !sumEl) return;
       view.loading = true;
       try {
-        const res = await rpc('prs.list', { state: 'open', threadId: view.sessionId, limit: 25 }, signal);
+        const res = await rpc('prs.list', { state: 'open', sessionId: view.sessionId, limit: 25 }, signal);
         if (signal.aborted) return;
         const prs = Array.isArray(res?.prs) ? res.prs : [];
         visiblePrIds = prs.map(p => p.prId);
