@@ -553,6 +553,84 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.match(restoredWiki.getPage('topics/recovery.md').content, /Recovery Runbook/u);
   });
 
+  test('[os-boundary] rejects a Wiki head change before Session Logging capture finishes', async () => {
+    const dir = makeTmp('backup-wiki-drift-');
+    const wikiRepoDir = join(dir, 'wiki.git');
+    const sessionLogDbPath = join(dir, 'catalog.sqlite');
+    const wiki = openWorkingWiki(wikiRepoDir);
+    wiki.putPage('recovery.md', '# Original\n', { message: 'Add original page' });
+    createSampleSessionLogDb(sessionLogDbPath, { nowMs: Date.now() });
+    const outputPath = join(dir, 'drift.apbk');
+    await assert.rejects(createWholeSystemBackup({
+      wikiRepoDir, sessionLogDbPath, outputPath, backupKey: randomBytes(32),
+      async withConsistentCut(cut) {
+        const captured = cut();
+        // The cut captures the Wiki synchronously before awaiting the SQLite snapshot.
+        wiki.putPage('recovery.md', '# Updated\n', { message: 'Update the page during the cut' });
+        await captured;
+      },
+    }), /Working Wiki HEAD changed/iu);
+    assert.equal(existsSync(outputPath), false);
+  });
+
+  test('[os-boundary] Gantry rejects invalid archive retention limits before creating or changing a sink', async (t) => {
+    const dir = makeTmp('backup-invalid-limit-');
+    const keyPath = join(dir, 'backup.key');
+    const statePath = join(dir, 'gateway-state.json');
+    const sink = join(dir, 'sink');
+    const backupKey = randomBytes(32).toString('hex');
+    writeFileSync(keyPath, backupKey);
+    writeFileSync(statePath, '{"schemaVersion":1}');
+    mkdirSync(sink);
+    const archive = join(sink, 'existing.apbk');
+    writeFileSync(archive, encryptBackupEnvelope({}, { archiveId: 'existing', backupKey }).envelope);
+    const before = readFileSync(archive);
+    const args = ['gateway', 'backup', '--key-file', keyPath, '--state', statePath];
+    for (const invalid of ['--max-archives', '--max-archives=', '--max-archives=0', '--max-archives=-2', '--max-archives=0.5', '--max-archives=9007199254740992']) {
+      await assert.rejects(runGantry([...args, invalid, '--sink', sink]), /--max-archives requires a positive whole number/iu);
+    }
+    assert.deepEqual(readdirSync(sink), ['existing.apbk']);
+    assert.deepEqual(readFileSync(archive), before);
+    const report = t.mock.method(console, 'log', () => {});
+    await runGantry([...args, '--max-archives=2', '--sink', sink]);
+    assert.equal(JSON.parse(report.mock.calls[0].arguments[0]).ok, true);
+    assert.equal(readdirSync(sink).length, 2);
+  });
+
+  test('[os-boundary] malformed deletion inventory cannot activate the restored Session Logging catalog', async () => {
+    const dir = makeTmp('restore-deletion-inventory-');
+    const sessionLogDbPath = join(dir, 'catalog.sqlite');
+    const nowMs = Date.parse('2026-01-20T00:00:00Z');
+    const backupKey = randomBytes(32);
+    createSampleSessionLogDb(sessionLogDbPath, { nowMs });
+    const { envelope } = await createWholeSystemBackup({ sessionLogDbPath, nowMs, backupKey });
+    const targetDir = join(dir, 'restore');
+    const options = { archiveBuffer: envelope, targetDir, backupKey, nowMs };
+    const evidence = { authoritative: true, complete: true, verifiedAt: new Date(nowMs).toISOString(), extraTombstones: [], watermarks: [] };
+    for (const [invalid, message] of [
+      [{ extraTombstones: [{ session_id: 'sess-live' }] }, /tombstone.*sessionId/iu],
+      [{ extraTombstones: [null] }, /tombstone/iu],
+      [{ watermarks: [{ scopeKey: 'default', expiredBeforeTs: 'not-a-date' }] }, /watermark.*expiredBeforeTs/iu],
+      [{ watermarks: [{ scopeKey: 'default' }] }, /watermark.*no cutoff/iu],
+      [{ watermarks: undefined }, /watermarks must be an array/iu],
+    ]) {
+      await assert.rejects(restoreWholeSystemBackup({ ...options, currentRetentionEvidence: { ...evidence, ...invalid } }), message);
+      assert.equal(existsSync(join(targetDir, 'session-logging.sqlite')), false);
+    }
+    const restored = await restoreWholeSystemBackup({
+      ...options,
+      currentRetentionEvidence: {
+        ...evidence, extraTombstones: [{ sessionId: 'sess-live' }],
+        watermarks: [{ scopeKey: 'default', expiredBeforeTs: '2026-01-19T00:00:00Z' }],
+      },
+    });
+    const db = new DatabaseSync(restored.paths.sessionLogDbPath, { readOnly: true });
+    try {
+      assert.equal(db.prepare("SELECT COUNT(*) AS count FROM events WHERE session_id = 'sess-live'").get().count, 0);
+      assert.equal(db.prepare("SELECT expired_before_ts FROM retention_watermarks WHERE scope_key = 'default'").get().expired_before_ts, '2026-01-19T00:00:00.000Z');
+    } finally { db.close(); }
+  });
+
   test('[os-boundary] gantry gateway backup & gantry gateway restore CLI + PostgreSQL Tier 1 custom dump hook', async () => {
     const dir = makeTmp('backup-cli-');
     const keyFile = join(dir, 'vault-backup.key');

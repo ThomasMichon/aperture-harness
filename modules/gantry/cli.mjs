@@ -457,11 +457,21 @@ export async function main(argv, { drivers = null, platform = process.platform }
       const keyId = typeof flags['key-id'] === 'string' && flags['key-id'].trim() ? flags['key-id'].trim() : 'vault-backup-primary';
       const outputPath = typeof flags.out === 'string' && flags.out.trim() ? resolve(flags.out.trim()) : null;
       const sinks = [];
+      const maxArchivesValue = flags['max-archives'];
+      let maxArchives;
+      if (maxArchivesValue !== undefined) {
+        if (typeof maxArchivesValue !== 'string' || !/^[0-9]+$/u.test(maxArchivesValue)
+          || !Number.isSafeInteger(Number(maxArchivesValue)) || Number(maxArchivesValue) < 1) {
+          throw new Error('--max-archives requires a positive whole number');
+        }
+        maxArchives = Number(maxArchivesValue);
+        if (typeof flags.sink !== 'string' || !flags.sink.trim()) throw new Error('--max-archives requires --sink');
+      }
       if (typeof flags.sink === 'string' && flags.sink.trim()) {
         sinks.push({
           kind: 'sync-root',
           dir: resolve(flags.sink.trim()),
-          ...(flags['max-archives'] ? { maxArchives: Number(flags['max-archives']) } : {}),
+          ...(maxArchives === undefined ? {} : { maxArchives }),
         });
       }
       if (!outputPath && sinks.length === 0) {

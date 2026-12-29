@@ -15,7 +15,7 @@ import { openWorkingWiki } from './working-wiki.mjs';
 import { acquireGatewayFileLock, assertNoInterruptedRestore } from './state-store.mjs';
 import { isInteractiveRecoveryTask, readTaskDispatch } from './state-work.mjs';
 import { openSessionLogCatalog } from '../session-logging/catalog.mjs';
-import { acknowledgeBatchReceipt } from '../session-logging/ingest.mjs';
+import { acknowledgeBatchReceipt, assertSafeMetadataId } from '../session-logging/ingest.mjs';
 import {
   decodePackedIndex, describeSource, encodePackedIndex, fileSource, MAX_PACKED_BYTES,
   readExact, readSource, visitSource, writeAll, writeSource, writeSourceAsync,
@@ -968,6 +968,7 @@ export async function createWholeSystemBackup({
   let sessionLogCursorsB64 = {};
   let sessionLogBatchesB64 = {};
   let artPreRefs = [];
+  let capturedWiki = null;
 
   const captureCut = async () => {
     // 1. Pre-pin Tier 2 non-regenerable artifacts BEFORE reading Tier 1 (guards against GC deletion).
@@ -1082,9 +1083,9 @@ export async function createWholeSystemBackup({
     // 4. Capture Tier 3 local-only Working Wiki git bundle pinned to exact headOid & actual HEAD branch.
     if (wikiRepoDir) {
       const absWiki = resolve(wikiRepoDir);
-      const symRes = runGit(['symbolic-ref', 'HEAD'], { cwd: absWiki, allowFailure: true });
-      const detectedBranch = symRes.status === 0 && symRes.stdout.trim() ? symRes.stdout.trim() : 'refs/heads/main';
+      const detectedBranch = runGit(['symbolic-ref', 'HEAD'], { cwd: absWiki }).stdout.trim();
       const wiki = openWorkingWiki(absWiki, { branch: detectedBranch });
+      capturedWiki = wiki;
       const stageDir = mkdtempSync(join(dirname(absWiki), '.apbk-wiki-'));
       try {
         const bundlePath = join(stageDir, 'working-wiki.bundle');
@@ -1181,6 +1182,15 @@ export async function createWholeSystemBackup({
         batches: batchFiles.map(({ relPath, sizeBytes, sha256 }) => ({ relPath, sizeBytes, sha256 })),
       };
       sessionLogSqliteB64 = storeBytes(slBytes);
+    }
+
+    // Recheck the Wiki after the catalog cut: the bundle pins bytes, not the live branch tip.
+    if (capturedWiki) {
+      const branch = runGit(['symbolic-ref', 'HEAD'], { cwd: resolve(wikiRepoDir), allowFailure: true });
+      if (branch.status !== 0 || branch.stdout.trim() !== tier3Meta.branch
+        || capturedWiki.headOid() !== tier3Meta.headOid) {
+        throw new Error('Consistent cross-tier backup cut aborted: Working Wiki HEAD changed during snapshot; retry with a quiesced Wiki');
+      }
     }
 
     // 6. Verify Tier 1 file did not mutate mid-cut when running without an external coordinator!
@@ -1505,6 +1515,47 @@ function restoreArchivedWiki({ stageDir, bundleDir, tier, payload }) {
   const head = wiki.headOid();
   if (head !== tier.headOid) throw new Error(`Restored Working Wiki HEAD ${head} != manifest ${tier.headOid}`);
   return head;
+}
+
+function validateRetentionInventory(evidence) {
+  if (evidence === null || evidence === undefined) return null;
+  const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const timestamp = (value, label) => {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/u.test(value)) {
+      throw new Error(`Invalid ${label}: expected a UTC timestamp`);
+    }
+    const ms = Date.parse(value);
+    const canonical = value.includes('.') ? value : `${value.slice(0, -1)}.000Z`;
+    if (!Number.isFinite(ms) || new Date(ms).toISOString() !== canonical) throw new Error(`Invalid ${label}`);
+    return canonical;
+  };
+  if (!record(evidence)) throw new Error('Invalid Session Logging retention evidence');
+  const complete = evidence.authoritative === true && evidence.complete === true;
+  const entries = name => {
+    if (Array.isArray(evidence[name])) return evidence[name];
+    if (complete || Object.hasOwn(evidence, name)) throw new Error(`Invalid Session Logging retention inventory: ${name} must be an array`);
+    return [];
+  };
+  const extraTombstones = Array.from(entries('extraTombstones'), (entry, i) => {
+    const label = `Session Logging tombstone ${i + 1}`;
+    if (!record(entry)) throw new Error(`Invalid ${label}`);
+    const sessionId = assertSafeMetadataId(entry.sessionId, `${label} sessionId`);
+    const scopeKey = assertSafeMetadataId(entry.scopeKey === undefined ? 'default' : entry.scopeKey, `${label} scopeKey`);
+    if (entry.reason !== undefined && (typeof entry.reason !== 'string' || !entry.reason.trim())) {
+      throw new Error(`Invalid ${label} reason`);
+    }
+    return { scopeKey, sessionId, reason: entry.reason, deletedAt: entry.deletedAt === undefined ? undefined : timestamp(entry.deletedAt, `${label} deletedAt`) };
+  });
+  const watermarks = Array.from(entries('watermarks'), (entry, i) => {
+    const label = `Session Logging watermark ${i + 1}`;
+    if (!record(entry)) throw new Error(`Invalid ${label}`);
+    const scopeKey = assertSafeMetadataId(entry.scopeKey, `${label} scopeKey`);
+    const expiredBeforeTs = entry.expiredBeforeTs == null ? null : timestamp(entry.expiredBeforeTs, `${label} expiredBeforeTs`);
+    const budgetEvictedThroughTs = entry.budgetEvictedThroughTs == null ? null : timestamp(entry.budgetEvictedThroughTs, `${label} budgetEvictedThroughTs`);
+    if (expiredBeforeTs === null && budgetEvictedThroughTs === null) throw new Error(`Invalid ${label}: no cutoff supplied`);
+    return { scopeKey, expiredBeforeTs, budgetEvictedThroughTs };
+  });
+  return { complete, extraTombstones, watermarks };
 }
 
 function verifyRestoredBundleChecksums(bundle) {
@@ -2440,6 +2491,7 @@ async function restoreVerifiedWholeSystemBackup({
     const effectiveRetentionEvidence = typeof resolveRetentionEvidence === 'function'
       ? await resolveRetentionEvidence({ backupCreatedAt: manifest.createdAt, restoredAt, manifest })
       : currentRetentionEvidence;
+    const inventory = validateRetentionInventory(effectiveRetentionEvidence);
     const verifiedAtMs = typeof effectiveRetentionEvidence?.verifiedAt === 'string'
       ? Date.parse(effectiveRetentionEvidence.verifiedAt)
       : NaN;
@@ -2447,16 +2499,8 @@ async function restoreVerifiedWholeSystemBackup({
     // the recovery gap (both extraTombstones and watermarks arrays explicitly present, plus
     // authoritative: true and complete: true) verified within a 60s window of `restoredAt`.
     // Never accept a bare `{ verifiedAt, retentionDays }` timestamp without explicit gap coverage!
-    const hasCompleteAuthoritativeInventory = Boolean(
-      effectiveRetentionEvidence
-      && typeof effectiveRetentionEvidence === 'object'
-      && effectiveRetentionEvidence.authoritative === true
-      && effectiveRetentionEvidence.complete === true
-      && Array.isArray(effectiveRetentionEvidence.extraTombstones)
-      && Array.isArray(effectiveRetentionEvidence.watermarks),
-    );
     const hasVerifiedEvidence = Boolean(
-      hasCompleteAuthoritativeInventory
+      inventory?.complete
       && Number.isFinite(verifiedAtMs)
       && verifiedAtMs >= (nowMs - 60_000)
       && (!Number.isFinite(backupTsMs) || verifiedAtMs >= backupTsMs)
@@ -2480,8 +2524,8 @@ async function restoreVerifiedWholeSystemBackup({
       try {
         const hasTomb = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tombstones'").get());
         const hasWm = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='retention_watermarks'").get());
-        const needTomb = Array.isArray(effectiveRetentionEvidence.extraTombstones) && effectiveRetentionEvidence.extraTombstones.length > 0;
-        const needWm = Array.isArray(effectiveRetentionEvidence.watermarks) && effectiveRetentionEvidence.watermarks.length > 0;
+        const needTomb = inventory.extraTombstones.length > 0;
+        const needWm = inventory.watermarks.length > 0;
         // Always require BOTH tombstones and retention_watermarks tables so deletion policy and
         // expiry watermarks are durably enforced even when extra evidence arrays are empty!
         if (!hasTomb || !hasWm) {
@@ -2494,10 +2538,8 @@ async function restoreVerifiedWholeSystemBackup({
                 INSERT INTO tombstones (scope_key, session_id, deleted_at, reason) VALUES (?, ?, ?, ?)
                 ON CONFLICT(scope_key, session_id) DO NOTHING
               `);
-              for (const tb of effectiveRetentionEvidence.extraTombstones) {
-                if (tb && typeof tb.sessionId === 'string') {
-                  stmt.run(tb.scopeKey || 'default', tb.sessionId, tb.deletedAt || restoredAt, tb.reason || 'post-backup-delete');
-                }
+              for (const tb of inventory.extraTombstones) {
+                stmt.run(tb.scopeKey, tb.sessionId, tb.deletedAt ?? restoredAt, tb.reason ?? 'post-backup-delete');
               }
             }
             if (needWm) {
@@ -2515,10 +2557,8 @@ async function restoreVerifiedWholeSystemBackup({
                     THEN excluded.budget_evicted_through_ts ELSE retention_watermarks.budget_evicted_through_ts END,
                   updated_at = excluded.updated_at
               `);
-              for (const wm of effectiveRetentionEvidence.watermarks) {
-                if (wm && typeof wm.scopeKey === 'string') {
-                  stmtWm.run(wm.scopeKey, wm.expiredBeforeTs || null, wm.budgetEvictedThroughTs || null, restoredAt);
-                }
+              for (const wm of inventory.watermarks) {
+                stmtWm.run(wm.scopeKey, wm.expiredBeforeTs, wm.budgetEvictedThroughTs, restoredAt);
               }
             }
             db.exec('COMMIT');
