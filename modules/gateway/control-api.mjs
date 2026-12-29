@@ -2071,6 +2071,9 @@ export function createControlPlane({
       const hostId = typeof session.metadata?.hostId === 'string' ? session.metadata.hostId.trim() : null;
       const host = hostId ? store.getHost(hostId) : null;
       if (!host || host.machineId !== worker.machineId || host.status !== 'online') return null;
+      const service = typeof host.metadata?.controlService === 'string' && host.metadata.controlService.trim()
+        ? host.metadata.controlService.trim() : host.service;
+      if (!listLiveProviders?.({ service, role: host.role, machineId: host.machineId }).length) return null;
       return worker;
     };
     ids.forEach(resolveWorker);
@@ -3199,7 +3202,8 @@ export function createControlPlane({
               : (sourceHostSuspended || latestBeforeWrite.metadata?.hostSuspended === true);
             const suspendedMeta = {
               ...(latestBeforeWrite.metadata || {}),
-              ...(authority === agendaRolloutAuthority && { pauseKind: 'upgrade' }),
+              ...((authority === agendaRolloutAuthority || (authority === agendaLifecycleAuthority && params.reason === 'upgrade-pause'))
+                && { pauseKind: 'upgrade' }),
               ...(promotedTargetRec ? {
                 hostId: promotedTargetRec.hostId,
                 computeId: promotedTargetRec.computeId || promotedTargetRec.hostId,
@@ -3910,7 +3914,6 @@ export function createControlPlane({
 
           // 2. Mark target Host(s) draining, wait for Host quiet boundaries, detach live Venues, and mark active sessions suspended (pauseKind=upgrade).
           const pausedSessionIds = [];
-          const pauseErrors = [];
           const hostDrainResults = [];
           const hostIds = new Set(targetHosts.map(h => h.hostId));
           for (const h of targetHosts) {
@@ -3934,7 +3937,7 @@ export function createControlPlane({
 
           const allSessions = store.listSessions({}).filter(s => {
             if (s.provider !== 'ahp') return false;
-            if (s.status !== 'active' && s.status !== 'idle' && s.status !== 'starting') return false;
+            if (!['active', 'idle', 'starting'].includes(s.status) && !(s.status === 'suspended' && s.agendaAssignmentId)) return false;
             if (!admin && s.owner && s.owner !== actor.principal) return false;
             const sHostId = s.metadata?.hostId || s.machineId;
             if (hostIds.size > 0 && hostIds.has(sHostId)) return true;
@@ -3948,18 +3951,13 @@ export function createControlPlane({
 
           for (const s of allSessions) {
             assertMachineAuthorized(s.machineId, actor, admin);
-            try {
-              const assignment = findAgendaAssignment(s);
-              if (assignment) {
-                if (assignment.status === 'running') {
-                  await requireAgendaScheduler(store, true).pauseWorker(s.sessionId,
-                    worker => stopAgendaWorker(store, actor, worker, agendaRolloutAuthority), { rollout: true });
-                  pausedSessionIds.push(s.sessionId);
-                }
-                continue;
+            const assignment = findAgendaAssignment(s);
+            if (assignment) {
+              if (assignment.status === 'running') {
+                await requireAgendaScheduler(store, true).pauseWorker(s.sessionId,
+                  worker => stopAgendaWorker(store, actor, worker, agendaRolloutAuthority), { rollout: true });
+                pausedSessionIds.push(s.sessionId);
               }
-            } catch (error) {
-              pauseErrors.push({ sessionId: s.sessionId, code: error.code ?? 'pause-error', message: error.message });
               continue;
             }
             await withSessionLifecycleLock(s.sessionId, async () => {
@@ -4029,7 +4027,7 @@ export function createControlPlane({
             hostDrainResults,
             allocatorDrained,
             pausedSessionIds,
-            pauseErrors,
+            pauseErrors: [],
           };
           break;
         }

@@ -362,7 +362,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     for (const sessionId of ['w1', 'w2']) {
       store.upsertSession({ sessionId, machineId: 'host', owner: actor.principal, metadata: { hostId: 'host' } });
     }
-    const api = createControlPlane({ stateStore: store, getAgendaScheduler: () => sched, listLiveProviders: () => [] });
+    const api = createControlPlane({ stateStore: store, getAgendaScheduler: () => sched, ...agendaProviders(() => assert.fail('No lifecycle call expected')) });
     const dispatch = (idempotencyKey, availableWorkerIds = ['w1', 'w2']) => api.dispatch({
       op: 'agenda.dispatchNext', params: { idempotencyKey, availableWorkerIds },
     }, actor);
@@ -385,9 +385,11 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     store.upsertHost({ hostId: 'host', machineId: 'host', service: 'ahp-host', owner: actor.principal });
     store.upsertHost({ hostId: 'offline', machineId: 'host', service: 'ahp-host', owner: actor.principal, status: 'offline' });
     store.upsertHost({ hostId: 'starting', machineId: 'host', service: 'ahp-host', owner: actor.principal, status: 'starting' });
+    store.upsertHost({ hostId: 'disconnected', machineId: 'disconnected', owner: actor.principal, metadata: { controlService: 'disconnected-control' } });
     for (const [sessionId, machineId, hostId] of [
       ['no-host-id', 'host', undefined], ['removed-host', 'host', 'missing'],
       ['mismatched-host', 'elsewhere', 'host'], ['offline-worker', 'host', 'offline'], ['starting-worker', 'host', 'starting'],
+      ['disconnected-worker', 'disconnected', 'disconnected'],
       ['valid', 'host', 'host'], ['replacement', 'host', 'host'],
     ]) {
       store.upsertSession({ sessionId, machineId, owner: actor.principal, metadata: hostId ? { hostId } : {} });
@@ -398,10 +400,10 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
       ...agendaProviders(req => {
         hostOps.push(req.op);
         return { ok: true, suspended: true };
-      }),
+      }, service => service !== 'disconnected-control'),
     });
     const call = (op, params) => api.dispatch({ op, params }, actor);
-    const unbound = ['no-host-id', 'removed-host', 'mismatched-host', 'offline-worker', 'starting-worker'];
+    const unbound = ['no-host-id', 'removed-host', 'mismatched-host', 'offline-worker', 'starting-worker', 'disconnected-worker'];
     const contract = { requiredVenueLocks: ['shared'] };
     admit(sched, 'first', contract);
     assert.equal((await call('agenda.dispatchNext', { availableWorkerIds: unbound })).result.dispatched, null);
@@ -457,6 +459,35 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(sched.getItem('work').status, 'running');
     assert.equal(sched.getAccountedSpendUsd('fleet', 'global'), 4);
     assert.deepEqual(generations, [1, 2]);
+  });
+
+  test('Rollout pause propagates an Agenda suspension refusal and emits success only on confirmation', async t => {
+    const store = createGatewayStateStore();
+    const sched = openAgendaScheduler(':memory:');
+    t.after(() => { sched.close(); store.close(); });
+    const actor = { principal: 'operator', roles: ['admin'] };
+    store.upsertHost({ hostId: 'host', machineId: 'host', owner: actor.principal });
+    store.upsertSession({ sessionId: 'worker', provider: 'ahp', machineId: 'host', owner: actor.principal, metadata: { hostId: 'host' } });
+    const events = [];
+    let accepted = false;
+    const api = createControlPlane({
+      stateStore: store, getAgendaScheduler: () => sched, onEvent: ev => events.push(ev.type),
+      ...agendaProviders(req => req.op === 'session.suspend'
+        ? { ok: accepted, suspended: accepted, sessionId: req.sessionId } : { ok: true, drained: true }),
+    });
+    const pause = () => api.dispatch({ op: 'rollout.pause', params: { hostId: 'host' } }, actor);
+    admit(sched, 'work', { requiredVenueLocks: ['shared'] });
+    const original = sched.dispatchNext(asWorker('worker')).dispatched;
+    const refusal = await pause();
+    assert.equal(refusal.ok, false);
+    assert.equal(refusal.code, 'host-suspend-failed');
+    assert.equal(events.includes('rollout.paused'), false);
+    assert.equal(store.getSession('worker').status, 'active');
+    assert.equal(sched.getItem('work').suspendPending, true);
+    accepted = true;
+    assert.deepEqual((await pause()).result.pausedSessionIds, ['worker']);
+    assert.equal(events.filter(type => type === 'rollout.paused').length, 1);
+    assert.equal(sched.getItem('work').activeReservationId, original.reservationId);
   });
 
   test('An unavailable Agenda sidecar fences only previously assigned sessions', async t => {
@@ -654,7 +685,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     const actor = { principal: 'operator', roles: ['admin'] };
     store.upsertHost({ hostId: 'host', machineId: 'host', owner: actor.principal });
     store.upsertSession({ sessionId: 'worker', machineId: 'host', owner: actor.principal, metadata: { hostId: 'host' } });
-    const api = createControlPlane({ stateStore: store, getAgendaScheduler: () => sched, ...fixture });
+    const api = createControlPlane({ stateStore: store, getAgendaScheduler: () => sched, ...fixture, ...agendaProviders(() => assert.fail('No lifecycle call expected')) });
     const call = (op, params) => api.dispatch({ op, params }, actor);
     admit(sched, 'child');
     sched.dispatchNext(asWorker('first'));
@@ -972,8 +1003,14 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
         'health-observer': { principal: 'observer', roles: ['user'] },
       }),
     });
-    t.after(async () => { await hub.close(); sched.close(); store.close(); });
+    let connector;
+    t.after(async () => { await connector?.close(); await hub.close(); sched.close(); store.close(); });
     const address = await hub.listen(0, '127.0.0.1');
+    connector = createGatewayConnector({
+      machineId: 'host', endpoints: [`ws://127.0.0.1:${address.port}/gw`], auth: { scheme: 'bearer', token: 'health-admin' },
+    });
+    await connector.start();
+    await connector.registerProvider({ service: 'ahp-host', role: 'provider', onStream: () => assert.fail('No lifecycle call expected') });
     const call = async (op, params, token = 'health-admin') => {
       const reply = await fetch(`http://127.0.0.1:${address.port}/api/v1/rpc`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
@@ -1167,7 +1204,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(sched.getAccountedSpendUsd('threadLineage', 'victim'), 7);
   });
 
-  test('Preempt keeps locks on failed suspension and never restores a completed victim or canceled target', async t => {
+  test('Preempt keeps locks after unconfirmed suspension and never starts a canceled target', async t => {
     const sched = openAgendaScheduler(':memory:');
     t.after(() => sched.close());
     admit(sched, 'victim', { requiredVenueLocks: ['exclusive'] });
@@ -1175,17 +1212,19 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     admit(sched, 'target', { requiredVenueLocks: ['exclusive'] });
     const attempt = suspendWorkerFn => sched.requestPreempt({ itemId: 'target', ...asWorker('second'), suspendWorkerFn });
     await assert.rejects(attempt(async () => ({ ok: false, code: 'detach-unconfirmed' })), { code: 'detach-unconfirmed' });
-    assert.deepEqual(sched.getItem('victim'), original);
+    assert.equal(sched.getItem('victim').assignmentId, original.assignmentId);
+    assert.equal(sched.getItem('victim').status, 'running');
+    assert.equal(sched.getItem('victim').suspendPending, true);
     assert.equal(sched.dispatchNext(asWorker('second')).dispatched, null);
     const resumed = Promise.withResolvers();
     const preemption = attempt(() => resumed.promise);
     assert.equal((await attempt(async () => assert.fail('duplicate suspension'))).blocker, 'preempt-in-progress');
-    sched.completeItem(resultFor(sched, 'victim'));
+    assert.throws(() => sched.completeItem(resultFor(sched, 'victim')), { code: 'suspension-in-progress' });
     assert.equal(sched.dispatchNext(asWorker('second')).dispatched, null);
     sched.completeItem({ itemId: 'target', status: 'canceled' });
     resumed.resolve(true);
     assert.equal((await preemption).blocker, 'execution-changed');
-    assert.equal(sched.getItem('victim').status, 'verified');
+    assert.equal(sched.getItem('victim').status, 'suspended');
     assert.equal(sched.getItem('target').status, 'canceled');
   });
 
@@ -1541,7 +1580,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     }, admin);
     assert.equal((await cancel()).code, 'host-suspend-failed');
     hostAvailable = false;
-    assert.equal((await preempt('target')).code, 'host-suspend-failed');
+    assert.equal((await preempt('target')).result.preempted, false);
     assert.equal(sched.getItem('original').status, 'running');
     assert.equal(sched.dispatchNext(asWorker('second')).dispatched, null);
     hostAvailable = true;
@@ -1930,6 +1969,68 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     await sched.runRoutingInference(invoke, options);
     assert.equal(calls, 2);
   });
+
+  for (const preempt of [false, true]) {
+    test(`[os-boundary] A successor reconciles an orphaned ${preempt ? 'preemption' : 'rollout pause'} without losing its reason`, async t => {
+      let store;
+      let current;
+      t.after(() => { current?.close(); store?.close(); });
+      const path = join(scratch(t), 'agenda.sqlite');
+      let oldWriter = true;
+      const assertWriter = () => { if (!oldWriter) throw new StateStoreError('concurrent-writer', 'Writer lease expired'); };
+      const fence = { id: 'old-writer', assert: assertWriter, run: fn => { assertWriter(); return fn(); } };
+      const old = openAgendaScheduler(path, { captureWriterFence: () => fence });
+      const contract = { requiredVenueLocks: ['shared'] };
+      const reason = preempt ? 'preempted-by:target' : 'upgrade-pause';
+      let original;
+      try {
+        admit(old, 'work', contract);
+        original = old.dispatchNext(asWorker('first')).dispatched;
+        admit(old, 'target', contract);
+        const hostSuspended = worker => {
+          assert.equal(worker.reason, reason);
+          assert.equal(old.getItem('work').suspendPending, true);
+          oldWriter = false;
+          return true;
+        };
+        const pending = preempt
+          ? old.requestPreempt({ itemId: 'target', ...asWorker('second'), suspendWorkerFn: hostSuspended })
+          : old.pauseWorker('first', hostSuspended, { rollout: true });
+        await assert.rejects(pending, { code: 'concurrent-writer' });
+      } finally {
+        old.close();
+      }
+      store = createGatewayStateStore();
+      store.upsertHost({ hostId: 'host', machineId: 'host', owner: 'operator' });
+      store.upsertSession({ sessionId: 'first', machineId: 'host', owner: 'operator', provider: 'ahp', metadata: { hostId: 'host' } });
+      store.updateSessionStatus('first', { status: 'suspended', agendaAssignmentId: original.item.assignmentId });
+      current = openAgendaScheduler(path, { captureWriterFence: store.captureWriterFence });
+      const api = createControlPlane({
+        stateStore: store, getAgendaScheduler: () => current,
+        ...agendaProviders(req => {
+          assert.equal(req.op, 'session.suspend');
+          assert.equal(req.sessionId, 'first');
+          return { ok: true, suspended: true, sessionId: req.sessionId };
+        }),
+      });
+      assert.equal(current.getWorkerAssignment('first').transitioning, true);
+      assert.equal(current.dispatchNext(asWorker('second')).dispatched, null);
+      assert.deepEqual(await current.reconcilePendingTransitions(async () => false), []);
+      assert.equal(current.getItem('work').suspendPending, true);
+      assert.deepEqual(await current.reconcilePendingTransitions(api.suspendOrphanedAgendaWorker), ['work']);
+      assert.deepEqual(await current.reconcilePendingTransitions(async () => assert.fail('Already reconciled')), []);
+      const suspended = current.getItem('work');
+      assert.equal(suspended.status, 'suspended');
+      assert.equal(suspended.suspendPending, false);
+      assert.equal(suspended.suspendReason, reason);
+      assert.equal(suspended.rolloutPaused === true, !preempt);
+      assert.equal(store.getSession('first').metadata?.pauseKind === 'upgrade', !preempt);
+      assert.equal(suspended.activeReservationId, original.reservationId);
+      assert.equal(current.getAccountedSpendUsd('fleet', 'global'), 1);
+      assert.equal(current.getItem('target').workerId, null);
+      assert.equal(current.dispatchNext(asWorker('second')).dispatched.item.itemId, 'target');
+    });
+  }
 
   test('[os-boundary] Successor Hub suspends an orphaned continuation before allowing a new attempt', { timeout: 12_000 }, async t => {
     let newStore;

@@ -90,7 +90,9 @@ is treated as non-LLM work.
 
 Resume preempted Agenda work through the scheduler, not `sessions.resume`.
 Stop running Agenda work through preemption or Agenda completion, not
-`sessions.stop`. Dispatch requires a worker with a registered lifecycle Host.
+`sessions.stop`. Dispatch requires a worker whose Host control service is
+connected. If the Hub loses a suspension acknowledgement, its successor
+confirms suspension with the Host before releasing the worker's Venue locks.
 Use `agenda.complete` rather than `sessions.close` for a live assignment.
 To verify Forum work, pass the `artifactRevision` you evaluated. If the
 artifact changes before retirement finishes, evaluate the new revision before

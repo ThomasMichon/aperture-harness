@@ -290,7 +290,7 @@ export function openAgendaScheduler(dbPath, {
   let deadlineStop = null;
   let finishDeadlineExecution = null;
   let deadlineSweep = false;
-  let reconcilingResumes = false;
+  let reconcilingTransitions = false;
   let closed = false;
   const emit = (type, detail = {}) => {
     if (typeof onEvent === 'function') {
@@ -343,7 +343,8 @@ export function openAgendaScheduler(dbPath, {
     const item = JSON.parse(row.doc_json);
     return {
       itemId: item.itemId, assignmentId: item.assignmentId, status: item.status, resumePending: item.resumePending,
-      operatorPaused: item.operatorPaused, transitioning: transitions.has(item.itemId),
+      operatorPaused: item.operatorPaused, suspendPending: item.suspendPending === true,
+      transitioning: transitions.has(item.itemId) || item.suspendPending === true,
     };
   }
 
@@ -1091,6 +1092,7 @@ export function openAgendaScheduler(dbPath, {
     const runningItem = saveItem({
       ...item, status: 'running', workerId: worker.workerId, assignmentId, activeReservationId: reservationId,
       activeSinceMs: now, assignedAuthorProvenance: author, resumePending: continuing, preemptRequested: false,
+      ...(item.suspendReason && { suspendReason: null }),
       assignedReviewerIdentity: item.excludeAuthor ? workerIdentity(worker) : null,
       assignedReviewerOwner: item.excludeAuthor ? worker.owner ?? null : null,
       nonLlmAttempts: (item.nonLlmAttempts ?? 0) + (isNonLlm(item) ? 1 : 0),
@@ -1116,7 +1118,8 @@ export function openAgendaScheduler(dbPath, {
     if (!sameExecution(current, item)) return false;
     db.prepare('DELETE FROM venue_locks WHERE item_id = ?').run(item.itemId);
     saveItem({
-      ...current, status: 'suspended', resumePending: false, ...(rolloutPaused && { rolloutPaused: true }),
+      ...current, status: 'suspended', resumePending: false, suspendPending: false,
+      suspendSteeringCardId: null, ...(rolloutPaused && { rolloutPaused: true }),
       ...(operatorPaused && { operatorPaused: true }),
       ...(steeringCardId && { steeringCardId }),
       nonLlmActiveMs: isNonLlm(current) ? elapsedMs(current, nowMs()) : 0,
@@ -1124,6 +1127,27 @@ export function openAgendaScheduler(dbPath, {
     });
     failPendingResumeReceipt(current, error);
     return true;
+  }
+
+  function recordSuspension(item, reason, steeringCardId = null) {
+    const current = getItem(item.itemId);
+    if (!sameExecution(current, item)) throw makeError('execution-changed', 'Agenda assignment changed before suspension');
+    if (current.suspendPending) {
+      if (current.suspendReason !== reason || current.suspendSteeringCardId !== steeringCardId) {
+        throw makeError('suspension-in-progress', 'Another Agenda suspension is awaiting confirmation');
+      }
+      return current;
+    }
+    return saveItem({ ...current, suspendPending: true, suspendReason: reason, suspendSteeringCardId: steeringCardId, updatedAt: currentIso() });
+  }
+
+  async function confirmSuspension(item, suspendWorkerFn, fence) {
+    await callWorker(suspendWorkerFn, item, item.suspendReason, 'suspend-unconfirmed', fence);
+    return transaction(() => suspendAssignment(item, null, {
+      rolloutPaused: item.suspendReason === 'upgrade-pause' || item.rolloutPaused,
+      operatorPaused: item.suspendReason === 'operator-pause' || item.operatorPaused,
+      steeringCardId: item.suspendSteeringCardId ?? item.steeringCardId,
+    }), fence);
   }
 
   async function callWorker(fn, item, reason, code, fence) {
@@ -1211,49 +1235,54 @@ export function openAgendaScheduler(dbPath, {
     }
   }
 
-  async function reconcilePendingResumes(suspendWorkerFn) {
-    if (closed || reconcilingResumes || !suspendWorkerFn || isAutonomyPaused()) return [];
-    reconcilingResumes = true;
+  async function reconcilePendingTransitions(suspendWorkerFn) {
+    if (closed || reconcilingTransitions || !suspendWorkerFn || isAutonomyPaused()) return [];
+    reconcilingTransitions = true;
     const recovered = [];
     try {
       const fence = captureWriterFence();
       for (const item of listItems({ status: 'running' })) {
         if (isAutonomyPaused()) break;
-        if (closed || !item.resumePending || transitions.has(item.itemId)) continue;
+        if (closed || (!item.resumePending && !item.suspendPending) || transitions.has(item.itemId)) continue;
         const current = getItem(item.itemId);
-        if (!sameExecution(current, item) || !current.resumePending) continue;
+        if (!sameExecution(current, item) || (!current.resumePending && !current.suspendPending)) continue;
+        const phase = current.suspendPending ? 'suspend' : 'resume';
         transitions.set(item.itemId, item.workerId);
         try {
-          if (await confirmResumeSuspended(item, suspendWorkerFn, fence)) {
+          const confirmed = current.suspendPending
+            ? await confirmSuspension(current, suspendWorkerFn, fence)
+            : await confirmResumeSuspended(current, suspendWorkerFn, fence);
+          if (confirmed) {
             recovered.push(item.itemId);
-            emit('agenda.resume.reconciled', { itemId: item.itemId, workerId: item.workerId });
+            emit(`agenda.${phase}.reconciled`, { itemId: item.itemId, workerId: item.workerId });
           }
         } catch (error) {
-          emit('agenda.resume.unconfirmed', { itemId: item.itemId, workerId: item.workerId, code: error.code });
+          emit(`agenda.${phase}.unconfirmed`, { itemId: item.itemId, workerId: item.workerId, code: error.code });
         } finally {
           transitions.delete(item.itemId);
         }
       }
     } finally {
-      reconcilingResumes = false;
+      reconcilingTransitions = false;
       armDeadline();
     }
     return recovered;
   }
 
   async function pauseWorker(workerId, suspendWorkerFn, { rollout = false, steeringCardId } = {}) {
+    const reason = steeringCardId ? 'steering-wait' : rollout ? 'upgrade-pause' : 'operator-pause';
+    if (typeof suspendWorkerFn !== 'function') throw makeError('suspend-unconfirmed', 'No Host callback for suspension');
     const fence = captureWriterFence();
     const item = transaction(() => {
       const assignment = getWorkerAssignment(workerId);
-      if (!assignment || assignment.status !== 'running' || assignment.transitioning) {
+      if (!assignment || assignment.status !== 'running' || assignment.resumePending || transitions.has(assignment.itemId)) {
         throw makeError('agenda-pause-conflict', 'Agenda worker is not available to pause');
       }
-      return getItem(assignment.itemId);
+      return recordSuspension(getItem(assignment.itemId), reason, steeringCardId);
     }, fence);
     transitions.set(item.itemId, workerId);
     try {
-      await callWorker(suspendWorkerFn, item, steeringCardId ? 'steering-wait' : rollout ? 'upgrade-pause' : 'operator-pause', 'suspend-unconfirmed', fence);
-      if (!transaction(() => suspendAssignment(item, null, { rolloutPaused: rollout, operatorPaused: !rollout && !steeringCardId, steeringCardId }), fence)) {
+      if (!await confirmSuspension(item, suspendWorkerFn, fence)) {
         throw makeError('execution-changed', 'Agenda assignment changed while pausing');
       }
     } finally {
@@ -1342,6 +1371,7 @@ export function openAgendaScheduler(dbPath, {
 
   async function requestPreempt(options = {}) {
     const { itemId, suspendWorkerFn } = options;
+    const reason = `preempted-by:${itemId}`;
     const fence = captureWriterFence();
     const blocked = check => ({
       preempted: false, heldAtHead: true, blocker: check.blocker ?? check.reason,
@@ -1351,12 +1381,14 @@ export function openAgendaScheduler(dbPath, {
       assertAutonomyAllowed();
       const item = getItem(itemId);
       if (!item) throw makeError('not-found', `Agenda item not found: ${itemId}`);
+      if (item.suspendPending) return { done: blocked({ reason: 'suspension-in-progress' }) };
       if (item.status === 'running') return { done: { preempted: false, alreadyRunning: true, item } };
       if (TERMINAL_STATUSES.has(item.status)) throw makeError('conflict', `Cannot preempt terminal Agenda item "${itemId}"`);
       if (transitions.has(itemId)) return { done: blocked({ reason: 'preempt-in-progress' }) };
       const executions = executionItems();
       const prerequisites = prerequisiteClosure(item, options.resolveThread);
       const evictable = executions.filter(e => e.status === 'running' && e.evictable && e.workerId
+        && (!e.suspendPending || e.suspendReason === reason)
         && !prerequisites.itemIds.has(e.itemId) && !prerequisites.threadIds.has(e.threadId)
         && !transitions.has(e.itemId)).sort((a, b) => a.priority - b.priority || b.createdAt.localeCompare(a.createdAt));
       const locks = getVenueLockConflicts(item.requiredVenueLocks);
@@ -1394,19 +1426,19 @@ export function openAgendaScheduler(dbPath, {
       for (const victim of plan.victims) transitions.set(victim.itemId, victim.workerId);
       try {
         for (const [index, victim] of plan.victims.entries()) {
-          const check = transaction(() => {
+          const pending = transaction(() => {
             assertAutonomyAllowed();
             const item = getItem(itemId);
             if (!sameExecution(item, plan.item)) return null;
             const prerequisites = prerequisiteClosure(item, options.resolveThread);
             if (prerequisites.itemIds.has(victim.itemId) || prerequisites.threadIds.has(victim.threadId)) return null;
             const remaining = plan.victims.slice(index).filter(v => sameExecution(getItem(v.itemId), v));
-            return eligibility(item, options, executionItems(), new Set(remaining.map(v => v.itemId)), plan.hold);
+            const check = eligibility(item, options, executionItems(), new Set(remaining.map(v => v.itemId)), plan.hold);
+            const current = getItem(victim.itemId);
+            return check.worker && sameExecution(current, victim) ? recordSuspension(current, reason) : null;
           }, fence);
-          if (!check?.worker) break;
-          if (!sameExecution(getItem(victim.itemId), victim)) continue;
-          await callWorker(suspendWorkerFn, victim, `preempted-by:${itemId}`, 'suspend-unconfirmed', fence);
-          if (transaction(() => suspendAssignment(victim), fence)) suspendedItems.push(victim.itemId);
+          if (!pending) break;
+          if (await confirmSuspension(pending, suspendWorkerFn, fence)) suspendedItems.push(victim.itemId);
         }
         const outcome = transaction(() => {
           assertAutonomyAllowed();
@@ -1444,6 +1476,7 @@ export function openAgendaScheduler(dbPath, {
     failPendingResumeReceipt(item);
     const updated = saveItem({
       ...item, status, workerId: null, activeReservationId: null, activeSinceMs: null, resumePending: false,
+      suspendPending: false, suspendReason: null, suspendSteeringCardId: null,
       completedWorkerId: item.workerId,
       nonLlmActiveMs: isNonLlm(item) ? elapsedMs(item, nowMs()) : 0,
       ...(reviewEvidence && { reviewEvidence }),
@@ -1524,6 +1557,9 @@ export function openAgendaScheduler(dbPath, {
       }
       if (!interrupting && item.resumePending) {
         throw makeError('resume-unconfirmed', `Cannot complete Agenda item "${itemId}" before resume is confirmed`);
+      }
+      if (!interrupting && item.suspendPending) {
+        throw makeError('suspension-in-progress', `Cannot report an outcome for Agenda item "${itemId}" before suspension is confirmed`);
       }
       if (!interrupting && item.status === 'suspended') {
         throw makeError('stale-assignment', `Cannot report an outcome for suspended Agenda item "${itemId}"`);
@@ -1606,7 +1642,7 @@ export function openAgendaScheduler(dbPath, {
           retry = true;
           break;
         }
-        if (closed || item.resumePending || transitions.has(item.itemId) || !isNonLlm(item) || elapsedMs(item, nowMs()) < maxWallClockMs
+        if (closed || item.resumePending || item.suspendPending || transitions.has(item.itemId) || !isNonLlm(item) || elapsedMs(item, nowMs()) < maxWallClockMs
           || !sameExecution(getItem(item.itemId), item)) continue;
         transitions.set(item.itemId, item.workerId);
         try {
@@ -1639,7 +1675,7 @@ export function openAgendaScheduler(dbPath, {
     clearTimeout(deadlineTimer);
     if (closed || !deadlineStop || deadlineSweep) return;
     const now = nowMs();
-    const remaining = listItems({ status: 'running' }).filter(item => !item.resumePending && isNonLlm(item) && !transitions.has(item.itemId))
+    const remaining = listItems({ status: 'running' }).filter(item => !item.resumePending && !item.suspendPending && isNonLlm(item) && !transitions.has(item.itemId))
       .reduce((min, item) => Math.min(min, maxWallClockMs - elapsedMs(item, now)), Infinity);
     if (!Number.isFinite(remaining)) return;
     const delay = Math.min(2_147_483_647, Math.max(minDelayMs, isAutonomyPaused() ? 5000 : 0, remaining));
@@ -1713,7 +1749,7 @@ export function openAgendaScheduler(dbPath, {
     evaluateParentCompletion,
     acceptReviewEvidence,
     dispatchNext,
-    reconcilePendingResumes,
+    reconcilePendingTransitions,
     pauseWorker,
     resumeWorker,
     requestPreempt,

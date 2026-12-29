@@ -662,9 +662,9 @@ export function createGatewayHub({
   async function reconcileAgendaContinuations() {
     if (closing || !controlPlane || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) return;
     try {
-      await activeAgendaScheduler?.reconcilePendingResumes?.(controlPlane.suspendOrphanedAgendaWorker);
+      await activeAgendaScheduler?.reconcilePendingTransitions?.(controlPlane.suspendOrphanedAgendaWorker);
     } catch (error) {
-      if (error.code !== 'concurrent-writer') reportStateError(error, { store: 'agenda', op: 'resume-reconcile' });
+      if (error.code !== 'concurrent-writer') reportStateError(error, { store: 'agenda', op: 'lifecycle-reconcile' });
     }
   }
 
