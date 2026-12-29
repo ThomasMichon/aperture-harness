@@ -1,4 +1,7 @@
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { join } from 'node:path';
 import { createLengthPrefixedParser, packLengthPrefixed } from './protocol.mjs';
 
@@ -11,26 +14,178 @@ import { createLengthPrefixedParser, packLengthPrefixed } from './protocol.mjs';
 // - `fallback-ws`: tries ordered list of URLs (e.g., direct internal LAN DNS first, then external tunnel URL)
 // - `stdio-cmd`: runs an external tunnel command (configured by host/companion suite) speaking length-prefixed frames
 
+const HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
+const UNSAFE_HEADER_VALUE_RE = /[\r\n\0]/u;
+const RESERVED_WS_HEADERS = new Set([
+  'host',
+  'upgrade',
+  'connection',
+  'sec-websocket-key',
+  'sec-websocket-version',
+  'sec-websocket-accept',
+  'sec-websocket-extensions',
+  'content-length',
+  'transfer-encoding',
+]);
+
+export function normalizeUpgradeHeaders(raw, label = 'headers') {
+  if (raw === null || raw === undefined) return {};
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`Invalid ${label}: expected a plain object of HTTP header names to string values`);
+  }
+  const out = {};
+  const seenLower = new Map();
+  for (const [key, val] of Object.entries(raw)) {
+    if (typeof key !== 'string' || !key || key.length > 256 || !HTTP_HEADER_NAME_RE.test(key)) {
+      throw new Error(`Invalid ${label} header name`);
+    }
+    const lower = key.toLowerCase();
+    if (RESERVED_WS_HEADERS.has(lower)) {
+      throw new Error(`Invalid ${label}: header "${key}" is reserved for the WebSocket handshake`);
+    }
+    if (typeof val !== 'string' || val.length > 16_384 || UNSAFE_HEADER_VALUE_RE.test(val)) {
+      throw new Error(`Invalid ${label} value for header "${key}"`);
+    }
+    if (seenLower.has(lower)) {
+      delete out[seenLower.get(lower)];
+    }
+    seenLower.set(lower, key);
+    out[key] = val;
+  }
+  return out;
+}
+
+export function mergeUpgradeHeaders(base, override) {
+  const merged = normalizeUpgradeHeaders(base, 'headers');
+  const next = normalizeUpgradeHeaders(override, 'headers');
+  const lowerToKey = new Map(Object.keys(merged).map(k => [k.toLowerCase(), k]));
+  for (const [k, v] of Object.entries(next)) {
+    const lower = k.toLowerCase();
+    if (lowerToKey.has(lower)) {
+      delete merged[lowerToKey.get(lower)];
+    }
+    lowerToKey.set(lower, k);
+    merged[k] = v;
+  }
+  return merged;
+}
+
+const EDGE_AUTH_REDIRECT_LOCATION_RE = /(?:cloudflareaccess\.com|\/cdn-cgi\/access\/login|\/oauth2?\/|\/authorize\b|\/login\b)/iu;
+
+// Node's WHATWG WebSocket strips HTTP status codes on handshake failures. Probe the failed
+// WebSocket upgrade with node:http(s) so 401/403 (and Access login redirects) are classified
+// as authentication refusals rather than generic network outages.
+function probeWebSocketUpgradeRejection(wsUrl, headers, timeoutMs = 3000) {
+  let parsed;
+  try {
+    parsed = new URL(wsUrl);
+  } catch {
+    return Promise.resolve({ authRejected: false, statusCode: null, message: null });
+  }
+  const isSecure = parsed.protocol === 'wss:' || parsed.protocol === 'https:';
+  const reqFn = isSecure ? httpsRequest : httpRequest;
+  const httpUrl = new URL(wsUrl);
+  httpUrl.protocol = isSecure ? 'https:' : 'http:';
+
+  return new Promise(resolve => {
+    let settled = false;
+    let timer = null;
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(result);
+    };
+    let req;
+    try {
+      req = reqFn(httpUrl, {
+        method: 'GET',
+        headers: {
+          ...headers,
+          Connection: 'Upgrade',
+          Upgrade: 'websocket',
+          'Sec-WebSocket-Version': '13',
+          'Sec-WebSocket-Key': randomBytes(16).toString('base64'),
+        },
+      });
+    } catch {
+      finish({ authRejected: false, statusCode: null, message: null });
+      return;
+    }
+    timer = setTimeout(() => {
+      try { req.destroy(); } catch {}
+      finish({ authRejected: false, statusCode: null, message: null });
+    }, Math.max(250, Math.min(timeoutMs, 3000)));
+    timer.unref();
+
+    req.on('response', res => {
+      const code = res.statusCode || 0;
+      const location = String(res.headers.location || '');
+      const hasAuthChallenge = Boolean(res.headers['www-authenticate'] || res.headers['cf-access-domain']);
+      res.resume();
+      try { req.destroy(); } catch {}
+      if (code === 401 || code === 403) {
+        finish({
+          authRejected: true,
+          statusCode: code,
+          message: `Edge authentication rejected WebSocket upgrade (HTTP ${code})`,
+        });
+        return;
+      }
+      if ([301, 302, 303, 307, 308].includes(code) && (hasAuthChallenge || EDGE_AUTH_REDIRECT_LOCATION_RE.test(location))) {
+        finish({
+          authRejected: true,
+          statusCode: code,
+          message: `Edge authentication redirected WebSocket upgrade (HTTP ${code})`,
+        });
+        return;
+      }
+      finish({ authRejected: false, statusCode: code, message: null });
+    });
+    req.on('upgrade', (_res, socket) => {
+      try { socket.destroy(); } catch {}
+      finish({ authRejected: false, statusCode: 101, message: null });
+    });
+    req.on('error', () => finish({ authRejected: false, statusCode: null, message: null }));
+    req.end();
+  });
+}
+
 export function openWebSocketCarrier(url, { headers = {}, connectTimeoutMs = 10_000 } = {}) {
+  const validatedHeaders = normalizeUpgradeHeaders(headers, 'WebSocket upgrade headers');
   const frameListeners = [];
   const closeListeners = [];
   const errorListeners = [];
   let ws;
   let closed = false;
+  let opened = false;
+  let readySettled = false;
 
   const ready = new Promise((resolve, reject) => {
+    const settleResolve = () => {
+      if (readySettled) return;
+      readySettled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const settleReject = err => {
+      if (readySettled) return;
+      readySettled = true;
+      clearTimeout(timer);
+      reject(err);
+    };
     const timer = setTimeout(() => {
       try { ws?.close(); } catch {}
-      reject(new Error(`WebSocket carrier connect timeout (${connectTimeoutMs}ms): ${url}`));
+      settleReject(new Error(`WebSocket carrier connect timeout (${connectTimeoutMs}ms): ${url}`));
     }, connectTimeoutMs);
     timer.unref();
 
-    ws = new WebSocket(url, { headers });
+    ws = new WebSocket(url, { headers: validatedHeaders });
     ws.binaryType = 'arraybuffer';
 
     ws.addEventListener('open', () => {
-      clearTimeout(timer);
-      resolve();
+      opened = true;
+      settleResolve();
     });
     ws.addEventListener('message', ev => {
       const buf = Buffer.from(ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : ev.data);
@@ -44,9 +199,21 @@ export function openWebSocketCarrier(url, { headers = {}, connectTimeoutMs = 10_
     });
     ws.addEventListener('error', ev => {
       clearTimeout(timer);
-      const err = new Error(ev?.message || `WebSocket carrier error for ${url}`);
-      reject(err);
-      for (const fn of errorListeners) fn(err);
+      const baseErr = new Error(ev?.message || `WebSocket carrier error for ${url}`);
+      if (!opened && !readySettled) {
+        probeWebSocketUpgradeRejection(url, validatedHeaders, connectTimeoutMs)
+          .catch(() => ({ authRejected: false, statusCode: null, message: null }))
+          .then(probe => {
+            const finalErr = probe.authRejected
+              ? Object.assign(new Error(`${probe.message}: ${url}`), { code: 'edge-auth-rejected', statusCode: probe.statusCode })
+              : baseErr;
+            settleReject(finalErr);
+            for (const fn of errorListeners) fn(finalErr);
+          });
+        return;
+      }
+      settleReject(baseErr);
+      for (const fn of errorListeners) fn(baseErr);
     });
   });
 
@@ -72,6 +239,7 @@ export function openWebSocketCarrier(url, { headers = {}, connectTimeoutMs = 10_
 export async function openOrderedWebSocketCarrier(urls, opts = {}) {
   const list = Array.isArray(urls) ? urls : [urls];
   const errors = [];
+  let authRejection = null;
   for (const url of list) {
     const carrier = openWebSocketCarrier(url, opts);
     try {
@@ -79,8 +247,17 @@ export async function openOrderedWebSocketCarrier(urls, opts = {}) {
       return carrier;
     } catch (err) {
       carrier.close();
+      if (err?.code === 'edge-auth-rejected' && !authRejection) {
+        authRejection = err;
+      }
       errors.push(`${url}: ${err.message}`);
     }
+  }
+  if (authRejection) {
+    const err = new Error(`Gateway edge authentication rejected: ${errors.join('; ')}`);
+    err.code = 'edge-auth-rejected';
+    err.statusCode = authRejection.statusCode;
+    throw err;
   }
   throw new Error(`All Gateway endpoints unreachable: ${errors.join('; ')}`);
 }

@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { openOrderedWebSocketCarrier } from './carriers.mjs';
+import { normalizeUpgradeHeaders, openOrderedWebSocketCarrier } from './carriers.mjs';
 import {
   FRAME_CLOSE, FRAME_CONTROL, FRAME_DATA, MAX_CONTROL_BYTES, MAX_DATA_CHUNK_BYTES,
   PROTOCOL_V1, allocateStreamId, assertValidName, assertValidRole, decodeFrame,
@@ -30,6 +30,8 @@ export function createGatewayConnector({
   instanceId = randomUUID(),
   endpoints = [],
   openCarrier = null,
+  headers = null,
+  getHeaders = null,
   auth = null,
   getAuth = null,
   pipePath = null,
@@ -40,6 +42,9 @@ export function createGatewayConnector({
   allowOfflineStart = false,
 } = {}) {
   assertValidName(machineId, 'machineId');
+  if (headers !== null && headers !== undefined && typeof headers !== 'function') {
+    normalizeUpgradeHeaders(headers, 'headers');
+  }
 
   let carrier = null;
   let connected = false;
@@ -314,9 +319,34 @@ export function createGatewayConnector({
     }
     if (closed) return;
 
-    const c = openCarrier
-      ? await openCarrier()
-      : await openOrderedWebSocketCarrier(endpoints);
+    let resolvedHeaders = {};
+    if (!openCarrier) {
+      try {
+        const headerProvider = typeof getHeaders === 'function'
+          ? getHeaders
+          : (typeof headers === 'function' ? headers : null);
+        const rawHeaders = headerProvider ? await headerProvider() : headers;
+        resolvedHeaders = normalizeUpgradeHeaders(rawHeaders, 'headers');
+      } catch (err) {
+        lastError = err.message;
+        lastAuthError = err.message;
+        throw err;
+      }
+    }
+    if (closed) return;
+
+    let c;
+    try {
+      c = openCarrier
+        ? await openCarrier()
+        : await openOrderedWebSocketCarrier(endpoints, { headers: resolvedHeaders });
+    } catch (err) {
+      lastError = err.message;
+      if (err?.code === 'edge-auth-rejected') {
+        lastAuthError = err.message;
+      }
+      throw err;
+    }
     if (closed) {
       try { c.close(); } catch {}
       return;

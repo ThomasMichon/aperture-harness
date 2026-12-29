@@ -22,11 +22,14 @@ import { createWs101SubprotocolInjector, renderObservatoryHtml } from './web-ui.
 // Consumers open named streams without static ports; higher generations take new streams
 // immediately while active streams on older generations drain cleanly.
 
+const VALID_HEALTHZ_MODES = new Set(['full', 'minimal']);
+
 export function createGatewayHub({
   verifyAuth,
   tls = null,
   heartbeatTimeoutMs = 90_000,
   path = '/gw',
+  healthzMode = 'full',
   stateStore = null,
   statePath = null,
   stateBackupDir = null,
@@ -39,6 +42,9 @@ export function createGatewayHub({
 } = {}) {
   if (typeof verifyAuth !== 'function') {
     throw new Error('createGatewayHub requires a pluggable verifyAuth callback');
+  }
+  if (!VALID_HEALTHZ_MODES.has(healthzMode)) {
+    throw new Error(`Invalid healthzMode "${healthzMode}": expected "full" or "minimal"`);
   }
 
   const ownsStateStore = !stateStore && Boolean(statePath);
@@ -934,7 +940,11 @@ export function createGatewayHub({
     Promise.resolve((async () => {
       const reqPath = (req.url || '/').split('?')[0];
       if (reqPath === '/healthz') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        if (healthzMode === 'minimal') {
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
         res.end(JSON.stringify({
           ok: true,
           protocol: PROTOCOL_V1,
