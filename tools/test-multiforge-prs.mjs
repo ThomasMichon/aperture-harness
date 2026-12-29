@@ -464,7 +464,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
               return discover ? makeJsonResponse(200, [{ id: 40, path: 'source.mjs', line: 7, original_position: 3, body }])
                 : makeJsonResponse(503, {});
             }
-            if (path.endsWith('/reviews')) return makeJsonResponse(200, [{ id: 20, state: 'COMMENT', user: { login: 'reviewer' } }]);
+            if (path.endsWith('/reviews')) return makeJsonResponse(200, [{ id: 20, state: github ? 'COMMENTED' : 'COMMENT', user: { login: 'reviewer' } }]);
             if (path.endsWith('/comments')) return makeJsonResponse(200, []);
             if (path.includes('/protection/') || path.includes('/rules/branches/')) return makeJsonResponse(404, {});
             return makeJsonResponse(200, rawPr);
@@ -541,6 +541,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
       }[forgeKind];
       const repo = normalizeForgeRepo(spec);
       let malformed = false;
+      let invalidReview;
       const raw = forgeKind === 'ado'
         ? { pullRequestId: 1, title: 'Feature', status: 'active', createdBy: { uniqueName: 'author' } }
         : { number: 1, title: 'Feature', state: 'open', head: { ref: 'feature' } };
@@ -560,7 +561,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
           }
           if (path.endsWith('/reviews')) {
             if (forgeKind === 'gitea') return makeJsonResponse(200, [{ id: 1, state: 'COMMENT' }]);
-            return makeJsonResponse(200, malformed ? {} : [{ id: 1, state: 'CHANGES_REQUESTED', user: { login: 'reviewer' } }]);
+            return makeJsonResponse(200, invalidReview ?? (malformed ? {} : [{ id: 1, state: 'CHANGES_REQUESTED', user: { login: 'reviewer' } }]));
           }
           if (path.endsWith('/comments')) return makeJsonResponse(200, []);
           if (path.endsWith('/statuses')) return makeJsonResponse(200, { value: [] });
@@ -577,8 +578,65 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         malformed = true;
         await assert.rejects(store.getPr(prId, { refresh: true }), { code: 'forge-invalid-response' });
         assert.deepEqual(await store.getPr(prId), snapshot);
+        if (forgeKind === 'github') {
+          for (const invalid of [[{ id: 1 }], [{ state: 'APPROVED' }], [{ id: 1, state: 'UNKNOWN' }]]) {
+            invalidReview = invalid;
+            await assert.rejects(store.getPr(prId, { refresh: true }), { code: 'forge-invalid-response' });
+            assert.equal((await store.getPr(prId)).pr.reviewDecision, 'CHANGES_REQUESTED');
+          }
+        }
       } finally { store.close(); }
     }
+  });
+
+  test('invalid successful GitHub policy and discussion responses cannot erase a good snapshot', async () => {
+    const repo = normalizeForgeRepo('github:github.com/example/app');
+    const raw = { number: 1, title: 'Feature', state: 'open', head: { ref: 'feature' }, base: { ref: 'main' } };
+    let classic = makeJsonResponse(200, { checks: [{ context: 'classic-ci' }] });
+    let rules = makeJsonResponse(200, []);
+    let discussions = makeJsonResponse(200, [{ id: 1, body: 'Existing discussion' }]);
+    const adapterRegistry = createForgeAdapterRegistry({
+      accountBindings: { [repo.repoKey]: 'example-github' },
+      resolveVaultCredential: async () => ({ token: 'fixture-token' }),
+      async fetchFn(url) {
+        const path = new URL(url).pathname;
+        if (path.endsWith('/protection/required_status_checks')) return classic;
+        if (path.includes('/rules/branches/')) return rules;
+        if (path.endsWith('/graphql')) {
+          return makeJsonResponse(200, { data: { repository: { pullRequest: { reviewThreads: { pageInfo: {}, nodes: [] } } } } });
+        }
+        if (path.endsWith('/reviews')) return makeJsonResponse(200, []);
+        if (path.endsWith('/comments')) return discussions;
+        return makeJsonResponse(200, raw);
+      },
+    });
+    const store = openForgeStore(':memory:', { adapterRegistry });
+    try {
+      store.upsertRepo(repo);
+      const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: raw.title, headRef: raw.head.ref });
+      const snapshot = await store.getPr(prId, { refresh: true });
+      assert.ok(snapshot.pr.checks.some(check => check.name === 'classic-ci' && check.required));
+      assert.equal(snapshot.pr.threads.length, 1);
+      const assertRejected = async () => {
+        await assert.rejects(store.getPr(prId, { refresh: true }), { code: 'forge-invalid-response' });
+        assert.deepEqual(await store.getPr(prId), snapshot);
+      };
+      for (const invalid of [
+        new Response('<html>Unavailable</html>'), makeJsonResponse(200, null),
+        makeJsonResponse(200, { message: 'Unavailable' }), makeJsonResponse(200, { contexts: [], checks: [{}] }),
+      ]) {
+        classic = invalid;
+        await assertRejected();
+      }
+      classic = makeJsonResponse(403, {});
+      rules = makeJsonResponse(200, {});
+      await assertRejected();
+      rules = makeJsonResponse(404, {});
+      discussions = makeJsonResponse(200, {});
+      await assertRejected();
+      discussions = makeJsonResponse(200, []);
+      assert.equal((await store.getPr(prId, { refresh: true })).pr.threads.length, 0);
+    } finally { store.close(); }
   });
 
   test('merge uses the repository policy after refresh and refuses a policy change during credential resolution', async () => {

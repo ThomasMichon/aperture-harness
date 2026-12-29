@@ -345,7 +345,7 @@ function requireForgeList(value, label) {
   return value;
 }
 
-async function requestPaginatedItems(fetchFn, initialUrl, { headers = {}, extractItems = d => (Array.isArray(d) ? d : []), mode = 'link', preserveMarkers = false } = {}) {
+async function requestPaginatedItems(fetchFn, initialUrl, { headers = {}, extractItems = data => data, mode = 'link', preserveMarkers = false } = {}) {
   const initialOrigin = new URL(initialUrl).origin;
   const items = [];
   let nextUrl = initialUrl;
@@ -364,8 +364,7 @@ async function requestPaginatedItems(fetchFn, initialUrl, { headers = {}, extrac
       throw err;
     }
     const { data, headers: resHeaders } = await requestJsonWithMeta(fetchFn, nextUrl, { headers, preserveMarkers });
-    const batch = extractItems(data);
-    if (Array.isArray(batch)) items.push(...batch);
+    items.push(...requireForgeList(extractItems(data), 'Forge pagination'));
     if (mode === 'ado') {
       const token = getHeaderValue(resHeaders, 'x-ms-continuationtoken');
       if (token) {
@@ -568,6 +567,30 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
         'User-Agent': 'aperture-harness-forge-adapter/1',
     });
 
+  const reviewStates = new Set(['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED', 'PENDING']);
+  function extractReviews(data) {
+    const reviews = requireForgeList(data, 'GitHub reviews');
+    if (reviews.some(review => !Number.isSafeInteger(review?.id) || review.id < 1 || !reviewStates.has(review.state))) {
+      throw Object.assign(new Error('GitHub returned an invalid pull request review entry'), { code: 'forge-invalid-response' });
+    }
+    return reviews;
+  }
+
+  function extractClassicRequiredChecks(policy) {
+    const validContext = value => typeof value === 'string' && value.trim() !== '';
+    const invalid = () => Object.assign(new Error('GitHub returned invalid required status checks for branch protection'), { code: 'forge-invalid-response' });
+    if (!policy || typeof policy !== 'object' || Array.isArray(policy)
+        || (!Object.hasOwn(policy, 'contexts') && !Object.hasOwn(policy, 'checks'))) {
+      throw invalid();
+    }
+    const { contexts = [], checks = [] } = policy;
+    if (!Array.isArray(contexts) || !contexts.every(validContext)
+        || !Array.isArray(checks) || !checks.every(check => validContext(check?.context))) {
+      throw invalid();
+    }
+    return [...contexts, ...checks.map(check => check.context)];
+  }
+
   async function requiredChecksForBranch(root, branch, headers) {
     if (typeof branch !== 'string' || !branch) return [];
     const ref = encodeURIComponent(branch);
@@ -576,12 +599,12 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
       throw err;
     };
     const [classic, rules] = await Promise.all([
-      requestJson(fetchFn, `${root}/branches/${ref}/protection/required_status_checks`, { headers }).catch(optionalPolicy),
+      requestJson(fetchFn, `${root}/branches/${ref}/protection/required_status_checks`, { headers })
+        .then(extractClassicRequiredChecks).catch(optionalPolicy),
       requestPaginatedItems(fetchFn, `${root}/rules/branches/${ref}`, { headers }).catch(optionalPolicy),
     ]);
     return [
-      ...(Array.isArray(classic?.contexts) ? classic.contexts : []),
-      ...(Array.isArray(classic?.checks) ? classic.checks.map(check => check?.context) : []),
+      ...(classic || []),
       ...(rules || []).flatMap(rule => rule?.type === 'required_status_checks' && Array.isArray(rule.parameters?.required_status_checks)
         ? rule.parameters.required_status_checks.map(check => check?.context) : []),
     ].filter(context => typeof context === 'string' && context.length > 0);
@@ -783,7 +806,7 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
         ...await requiredChecksForBranch(root, prData.base?.ref, headers),
       ]);
       const reviewsRaw = await requestPaginatedItems(fetchFn, `${root}/pulls/${number}/reviews?per_page=100`, {
-        headers, extractItems: data => requireForgeList(data, 'GitHub reviews'),
+        headers, extractItems: extractReviews,
       });
       const issueCommentsRaw = await requestPaginatedItems(fetchFn, `${root}/issues/${number}/comments?per_page=100`, { headers });
       const inlineThreads = await fetchGitHubReviewThreadsGraphql(repo, number, headers, prData.updated_at);

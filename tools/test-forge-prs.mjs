@@ -234,6 +234,7 @@ test('body refresh emits an update and successful legacy status cannot hide a fa
   let check = 'failure';
   let merged = false;
   const adapterRegistry = registry(github, async (url, { method }) => {
+    if (url.includes('/branches/')) return response({}, 404);
     if (url.endsWith('/graphql')) {
       return response({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: {}, nodes: [] } } } } });
     }
@@ -278,6 +279,7 @@ test('GitHub verifies the forge author before approval and keeps acknowledged re
         : response({ message: 'Unavailable' }, 503);
     }
     const { pathname } = new URL(url);
+    if (pathname.includes('/branches/')) return response({}, 404);
     if (pathname.endsWith('/merge')) {
       mergeRequests++;
       merged = true;
@@ -342,6 +344,7 @@ test('empty or malformed forge merge acknowledgments do not settle claims', asyn
     let mergeOnPost = false;
     let reply = new Response(null, { status: 204 });
     const adapterRegistry = registry(repo, async url => {
+      if (url.includes('/branches/')) return response({}, 404);
       if (url.endsWith('/merge')) {
         if (mergeOnPost) remoteMerged = true;
         return reply;
