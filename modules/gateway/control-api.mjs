@@ -509,6 +509,109 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'agenda.admit',
+    mcpName: 'agenda_admit_item',
+    mutating: true,
+    description: 'Admit an explicit Thread execution contract into the Global Agenda DAG (rejecting un-admitted external issues, Discuss mode, and dependency cycles).',
+    inputSchema: {
+      type: 'object',
+      required: ['threadId'],
+      properties: {
+        itemId: { type: 'string' },
+        threadId: { type: 'string' },
+        lineageId: { type: 'string' },
+        routineId: { type: 'string' },
+        mode: { type: 'string', enum: ['Plan', 'Autopilot'] },
+        workClass: { type: 'string' },
+        priority: { type: 'number' },
+        estimatedCostUsd: { type: 'number' },
+        dependsOn: { type: 'array', items: { type: 'string' } },
+        childIds: { type: 'array', items: { type: 'string' } },
+        childSuccessPredicate: { type: 'string' },
+        requiredVenueLocks: { type: 'array', items: { type: 'string' } },
+        preferredWorkerId: { type: 'string' },
+        excludeAuthor: { type: 'boolean' },
+        authorProvenance: { type: 'object' },
+        providerId: { type: 'string' },
+        evictable: { type: 'boolean' },
+        isExternalTrackerIssue: { type: 'boolean' },
+        explicitAdmission: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    op: 'agenda.list',
+    mcpName: 'agenda_list_items',
+    mutating: false,
+    description: 'List Global Agenda DAG items ordered by priority.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string' },
+        lineageId: { type: 'string' },
+        routineId: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'agenda.dispatchNext',
+    mcpName: 'agenda_dispatch_next',
+    mutating: true,
+    description: 'Deterministically dispatch the highest-priority eligible Agenda item with atomic pre-dispatch spend reservation and Venue lock acquisition.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        availableWorkers: { type: 'array', items: { type: 'object' } },
+      },
+    },
+  },
+  {
+    op: 'agenda.preempt',
+    mcpName: 'agenda_request_preempt',
+    mutating: true,
+    description: 'Eligibility-checked Preempt: verifies dependencies, budget, and Venue locks before suspending the lowest-priority compatible worker.',
+    inputSchema: {
+      type: 'object',
+      required: ['itemId'],
+      properties: {
+        itemId: { type: 'string' },
+        availableWorkers: { type: 'array', items: { type: 'object' } },
+      },
+    },
+  },
+  {
+    op: 'agenda.complete',
+    mcpName: 'agenda_complete_item',
+    mutating: true,
+    description: 'Complete an Agenda item, releasing Venue locks and settling its pre-dispatch budget reservation (ambiguous outcomes never refund).',
+    inputSchema: {
+      type: 'object',
+      required: ['itemId'],
+      properties: {
+        itemId: { type: 'string' },
+        status: { type: 'string', enum: ['verified', 'failed', 'canceled', 'superseded', 'parked'] },
+        actualCostUsd: { type: 'number' },
+        outcome: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'agenda.budget.setCap',
+    mcpName: 'agenda_set_budget_cap',
+    mutating: true,
+    description: 'Configure hard and soft budget caps for a threadLineage, routine, or fleet scope.',
+    inputSchema: {
+      type: 'object',
+      required: ['scopeKind', 'hardLimitUsd'],
+      properties: {
+        scopeKind: { type: 'string', enum: ['threadLineage', 'routine', 'fleet'] },
+        scopeId: { type: 'string' },
+        hardLimitUsd: { type: 'number' },
+        softLimitUsd: { type: 'number' },
+      },
+    },
+  },
+  {
     op: 'connections.validate',
     mcpName: 'aperture_connections_validate',
     mutating: false,
@@ -587,6 +690,7 @@ export function createControlPlane({
   openHubStream = null,
   statePolicy = {},
   onEvent = null,
+  getAgendaScheduler = null,
 }) {
   const sseListeners = new Set();
   const inFlightInstantiations = new Map(); // `${principal}\0${idempotencyKey}` -> Promise<result>
@@ -3012,6 +3116,70 @@ export function createControlPlane({
             reason: typeof params.reason === 'string' ? params.reason : null,
           });
           emitChange('claim.transferred', { fromClaimId: params.claimId, toClaimId: result.claim.claimId, toSessionId: params.toSessionId });
+          break;
+        }
+        case 'agenda.admit': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing agenda mutation');
+          }
+          const sched = typeof getAgendaScheduler === 'function' ? getAgendaScheduler() : null;
+          if (!sched) throw new StateStoreError('not-found', 'Agenda scheduler is not configured on this Gateway Hub');
+          if (!admin) throw new StateStoreError('forbidden', 'agenda.admit requires admin/moderator authority');
+          result = sched.admitAgendaItem(params);
+          emitChange('agenda.item.admitted', { itemId: result.item.itemId, backpressure: result.backpressure });
+          break;
+        }
+        case 'agenda.list': {
+          const sched = typeof getAgendaScheduler === 'function' ? getAgendaScheduler() : null;
+          if (!sched) throw new StateStoreError('not-found', 'Agenda scheduler is not configured on this Gateway Hub');
+          result = sched.listItems(params);
+          break;
+        }
+        case 'agenda.dispatchNext': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing agenda dispatch');
+          }
+          const sched = typeof getAgendaScheduler === 'function' ? getAgendaScheduler() : null;
+          if (!sched) throw new StateStoreError('not-found', 'Agenda scheduler is not configured on this Gateway Hub');
+          if (!admin) throw new StateStoreError('forbidden', 'agenda.dispatchNext requires admin/scheduler authority');
+          result = sched.dispatchNext(params);
+          break;
+        }
+        case 'agenda.preempt': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing agenda preempt');
+          }
+          const sched = typeof getAgendaScheduler === 'function' ? getAgendaScheduler() : null;
+          if (!sched) throw new StateStoreError('not-found', 'Agenda scheduler is not configured on this Gateway Hub');
+          if (!admin) throw new StateStoreError('forbidden', 'agenda.preempt requires operator/admin authority');
+          result = await sched.requestPreempt({
+            ...params,
+            suspendWorkerFn: async ({ workerId, reason }) => {
+              if (workerId && store.getSession(workerId)) {
+                await dispatch({ op: 'sessions.stop', params: { sessionId: workerId, reason } }, actor);
+              }
+            },
+          });
+          break;
+        }
+        case 'agenda.complete': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing agenda completion');
+          }
+          const sched = typeof getAgendaScheduler === 'function' ? getAgendaScheduler() : null;
+          if (!sched) throw new StateStoreError('not-found', 'Agenda scheduler is not configured on this Gateway Hub');
+          if (!admin) throw new StateStoreError('forbidden', 'agenda.complete requires admin/scheduler authority');
+          result = sched.completeItem(params);
+          break;
+        }
+        case 'agenda.budget.setCap': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing budget cap mutation');
+          }
+          const sched = typeof getAgendaScheduler === 'function' ? getAgendaScheduler() : null;
+          if (!sched) throw new StateStoreError('not-found', 'Agenda scheduler is not configured on this Gateway Hub');
+          if (!admin) throw new StateStoreError('forbidden', 'agenda.budget.setCap requires operator/admin authority');
+          result = sched.setBudgetCap(params);
           break;
         }
         case 'connections.validate': {

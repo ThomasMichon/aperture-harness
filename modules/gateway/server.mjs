@@ -15,6 +15,7 @@ import {
 } from './state-service.mjs';
 import { createGatewayStateStore } from './state-store.mjs';
 import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
+import { openAgendaScheduler } from './agenda-scheduler.mjs';
 import { createBrowserAuthHandler } from './browser-auth.mjs';
 import { createWs101SubprotocolInjector, renderObservatoryHtml } from './web-ui.mjs';
 
@@ -38,6 +39,8 @@ export function createGatewayHub({
   stateBackupDir = null,
   artifactStore = null,
   artifactStoreDir = null,
+  agendaScheduler = null,
+  agendaStorePath = null,
   statePolicy = {},
   providerPolicy = {},
   hubMachineId = 'gateway-hub',
@@ -64,6 +67,9 @@ export function createGatewayHub({
 
   const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
   const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
+  const resolvedAgendaPath = agendaStorePath || (statePath ? `${statePath}.agenda.sqlite` : null);
+  const ownsAgendaScheduler = !agendaScheduler && Boolean(resolvedAgendaPath);
+  const activeAgendaScheduler = agendaScheduler || (resolvedAgendaPath ? openAgendaScheduler(resolvedAgendaPath) : null);
   const resolveArtifactScope = (actor) => {
     const raw = typeof actor.scopeKey === 'string' && actor.scopeKey.length > 0
       ? `scope:${actor.scopeKey}`
@@ -313,6 +319,7 @@ export function createGatewayHub({
     },
     openHubStream,
     statePolicy,
+    getAgendaScheduler: () => activeAgendaScheduler,
   }) : null;
 
   function reportStateError(err, ctx) {
@@ -1397,6 +1404,7 @@ export function createGatewayHub({
     server,
     stateStore: activeStateStore,
     artifactStore: activeArtifactStore,
+    agendaScheduler: activeAgendaScheduler,
     reconcileLivePresence,
     listProviders,
     attachStdio(readable, writable) {
@@ -1458,7 +1466,10 @@ export function createGatewayHub({
       }
       return new Promise((resolve, reject) => {
         server.close(() => {
-          // Close owned artifact store ONLY after active HTTP requests finish draining.
+          // Close owned artifact & agenda stores ONLY after active HTTP requests finish draining.
+          if (ownsAgendaScheduler && activeAgendaScheduler) {
+            try { activeAgendaScheduler.close(); } catch (err) { if (!storeErr) storeErr = err; }
+          }
           if (ownsArtifactStore && activeArtifactStore) {
             try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
           }
