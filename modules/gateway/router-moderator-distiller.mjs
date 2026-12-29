@@ -116,12 +116,24 @@ export function createStatelessRouter({
     };
   }
 
+  function parseStrictBoolean(val, field, defaultVal = false) {
+    if (val === undefined) return defaultVal;
+    if (typeof val !== 'boolean') {
+      throw makeError('invalid-router-output', `decision.ask field "${field}" must be a boolean (got ${typeof val})`);
+    }
+    return val;
+  }
+
   function validateRouterDecision(task, raw, domains) {
     if (task === 'domain-routing') {
       const shard = String(raw.domainShard || 'general').trim().toLowerCase();
+      const rawConf = raw.confidence === undefined ? 0.5 : Number(raw.confidence);
+      if (!Number.isFinite(rawConf) || rawConf < 0 || rawConf > 1) {
+        throw makeError('invalid-router-output', `decision.ask confidence must be a finite number in [0, 1] (got "${String(raw.confidence)}")`);
+      }
       return {
         domainShard: domains.has(shard) ? shard : 'general',
-        confidence: Math.max(0, Math.min(1, Number(raw.confidence ?? 0.5))),
+        confidence: rawConf,
         rationale: typeof raw.rationale === 'string' ? raw.rationale.trim().slice(0, 500) : '',
       };
     }
@@ -139,17 +151,17 @@ export function createStatelessRouter({
     }
     if (task === 'knowledge-gate') {
       return {
-        valuable: Boolean(raw.valuable),
+        valuable: parseStrictBoolean(raw.valuable, 'valuable', false),
         topicKey: typeof raw.topicKey === 'string' && raw.topicKey.trim() ? raw.topicKey.trim().toLowerCase().slice(0, 80) : null,
         summary: typeof raw.summary === 'string' ? raw.summary.trim().slice(0, 1000) : '',
-        suggestExternalPromotion: Boolean(raw.suggestExternalPromotion),
+        suggestExternalPromotion: parseStrictBoolean(raw.suggestExternalPromotion, 'suggestExternalPromotion', false),
       };
     }
     if (task === 'sweep-classify') {
       const recommendation = ['archive', 'park', 'promote', 'keep'].includes(raw.recommendation) ? raw.recommendation : 'park';
       return {
         recommendation,
-        knowledgeWorthy: Boolean(raw.knowledgeWorthy),
+        knowledgeWorthy: parseStrictBoolean(raw.knowledgeWorthy, 'knowledgeWorthy', false),
         topicKey: typeof raw.topicKey === 'string' && raw.topicKey.trim() ? raw.topicKey.trim().toLowerCase().slice(0, 80) : null,
         summary: typeof raw.summary === 'string' ? raw.summary.trim().slice(0, 1000) : '',
       };
@@ -184,8 +196,10 @@ export function createModeratorCoordinator({
   }
   const allowedProposers = new Set(['router', ...registeredModerators]);
   const proposals = [];
+  const proposalsById = new Map();
 
   async function submitAgendaProposal({
+    proposalId = null,
     proposerId,
     proposerRole = 'moderator',
     domainShard = 'general',
@@ -207,8 +221,17 @@ export function createModeratorCoordinator({
       );
     }
 
+    const effectiveId = proposalId ? assertSafeId(proposalId, 'proposalId') : `prop-${randomUUID().slice(0, 12)}`;
+    if (proposalsById.has(effectiveId)) {
+      const prior = proposalsById.get(effectiveId);
+      if (prior.proposerId !== safeProposer || prior.kind !== kind || prior.threadId !== safeThread) {
+        throw makeError('conflict', `proposalId "${effectiveId}" already used with different proposer, kind, or threadId`);
+      }
+      return { ...prior, deduplicated: true };
+    }
+
     const proposal = {
-      proposalId: `prop-${randomUUID().slice(0, 12)}`,
+      proposalId: effectiveId,
       proposerId: safeProposer,
       proposerRole,
       domainShard: String(domainShard || 'general').trim().toLowerCase(),
@@ -223,6 +246,7 @@ export function createModeratorCoordinator({
     const committed = await commitProposalFn(proposal);
     const record = { ...proposal, committed: true, commitResult: committed };
     proposals.push(record);
+    proposalsById.set(effectiveId, record);
     return record;
   }
 
@@ -242,25 +266,50 @@ export function createModeratorCoordinator({
     const stallCutoff = now - autopilotStallHours * 3_600_000;
 
     const archivedDiscuss = [];
+    const deferredDiscuss = [];
     const quietPlans = [];
     const stalledAutopilot = [];
     const distillationJobs = [];
 
     for (const thr of (Array.isArray(threads) ? threads : [])) {
       if (!thr || !thr.threadId) continue;
-      if (thr.conversationStatus === 'archived' || thr.conversationStatus === 'resolved') continue;
       const updatedMs = Date.parse(thr.updatedAt || thr.createdAt || 0);
       if (!Number.isFinite(updatedMs)) continue;
 
+      // Autopilot stall checks MUST run even if conversationStatus is archived/resolved (separate lifecycles)!
+      if (thr.mode === 'Autopilot') {
+        if (updatedMs <= stallCutoff && thr.executionStatus !== 'verified' && thr.executionStatus !== 'parked' && thr.executionStatus !== 'canceled') {
+          stalledAutopilot.push({
+            threadId: thr.threadId,
+            title: thr.title,
+            conversationStatus: thr.conversationStatus || 'open',
+            executionStatus: thr.executionStatus,
+            stalledHours: Math.round((now - updatedMs) / 3_600_000),
+            surfaceInOperatorInbox: true,
+          });
+        }
+        continue;
+      }
+
+      if (thr.conversationStatus === 'archived' || thr.conversationStatus === 'resolved') continue;
+
       if (thr.mode === 'Discuss' && updatedMs <= discussCutoff) {
-        let knowledgeCheck = { valuable: false, topicKey: null, summary: '' };
-        if (router && typeof router.routeEvent === 'function') {
+        // Defer Discuss archival whenever the knowledge router is unavailable rather than falsely reporting knowledgeChecked!
+        if (!router || typeof router.routeEvent !== 'function') {
+          deferredDiscuss.push({ threadId: thr.threadId, reason: 'knowledge-router-unavailable' });
+          continue;
+        }
+        let knowledgeCheck;
+        try {
           const routed = await router.routeEvent({
             eventType: 'sweep-classify',
             task: 'knowledge-gate',
             payload: { threadId: thr.threadId, title: thr.title, summary: thr.summary || '' },
           });
           knowledgeCheck = routed.decision;
+        } catch (err) {
+          deferredDiscuss.push({ threadId: thr.threadId, reason: `knowledge-router-error:${err?.message || String(err)}` });
+          continue;
         }
         if (knowledgeCheck.valuable && typeof enqueueDistillationFn === 'function') {
           const job = await enqueueDistillationFn({
@@ -277,15 +326,6 @@ export function createModeratorCoordinator({
         archivedDiscuss.push({ threadId: thr.threadId, knowledgeValuable: knowledgeCheck.valuable });
       } else if (thr.mode === 'Plan' && updatedMs <= planCutoff) {
         quietPlans.push(thr);
-      } else if (thr.mode === 'Autopilot' && updatedMs <= stallCutoff && thr.executionStatus !== 'verified' && thr.executionStatus !== 'parked' && thr.executionStatus !== 'canceled') {
-        // Autopilot NEVER silently decays — surface prominently as stalled Dashboard/Inbox exception!
-        stalledAutopilot.push({
-          threadId: thr.threadId,
-          title: thr.title,
-          executionStatus: thr.executionStatus,
-          stalledHours: Math.round((now - updatedMs) / 3_600_000),
-          surfaceInOperatorInbox: true,
-        });
       }
     }
 
@@ -324,6 +364,7 @@ export function createModeratorCoordinator({
 
     return {
       archivedDiscuss,
+      deferredDiscuss,
       quietPlanCount: quietPlans.length,
       planSweepCard,
       stalledAutopilot,
@@ -356,7 +397,8 @@ export function createKnowledgeDistiller({
   }
   const pendingJobs = [];
   const topicSightings = new Map(); // topicKey -> Set<sourceThreadId>
-  const promotedNominations = new Set();
+  const promotedNominations = new Map(); // topicKey -> { commitRev, proposalRevision }
+  const SAFE_TOPIC_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,79}$/u;
 
   function enqueueDistillation({
     sourceThreadId,
@@ -375,8 +417,14 @@ export function createKnowledgeDistiller({
       );
     }
     const safeThread = assertSafeId(sourceThreadId, 'sourceThreadId');
-    const cleanTopic = String(topicKey || '').trim().toLowerCase().replace(/[^a-z0-9._-]+/gu, '-').replace(/^-+|-+$/gu, '');
-    if (!cleanTopic) throw makeError('invalid-input', 'topicKey must be non-empty');
+    const rawTopic = String(topicKey || '').trim().toLowerCase();
+    if (rawTopic.includes('..') || rawTopic.includes('/') || rawTopic.includes('\\') || rawTopic.startsWith('.')) {
+      throw makeError('invalid-input', `Invalid topicKey "${String(topicKey)}": path traversal or leading dot is forbidden`);
+    }
+    const cleanTopic = rawTopic.replace(/[^a-z0-9_-]+/gu, '-').replace(/^-+|-+$/gu, '');
+    if (!cleanTopic || !SAFE_TOPIC_SLUG_RE.test(cleanTopic)) {
+      throw makeError('invalid-input', `Invalid topicKey "${String(topicKey)}": must normalize to a valid slug`);
+    }
     const cleanSummary = typeof summary === 'string' ? summary.trim().slice(0, 4000) : '';
     if (!cleanSummary) throw makeError('invalid-input', 'summary must be non-empty');
 
@@ -405,37 +453,68 @@ export function createKnowledgeDistiller({
     while (pendingJobs.length > 0 && processed.length < maxJobs) {
       const job = pendingJobs.shift();
       const relPath = `topics/${job.topicKey}.md`;
-      const content = [
-        `# ${job.title}`,
-        '',
-        '> Recency-weighted contextual ramp-in brief (local Working Wiki; never silent standing authority).',
-        '',
-        `- **Source Thread:** \`${job.sourceThreadId}\``,
+
+      // Consolidate existing topic brief instead of overwriting prior accumulated knowledge!
+      let existingContent = '';
+      try {
+        const readFn = typeof workingWiki.getPage === 'function'
+          ? workingWiki.getPage
+          : (typeof workingWiki.readPage === 'function' ? workingWiki.readPage : null);
+        if (readFn) {
+          const prev = await readFn(relPath);
+          if (prev && typeof prev.content === 'string') existingContent = prev.content;
+        }
+      } catch { /* First brief for this topic. */ }
+
+      const sectionHeader = `## Entry from \`${job.sourceThreadId}\``;
+      const newSection = [
+        sectionHeader,
         ...(job.tags.length > 0 ? [`- **Tags:** ${job.tags.join(', ')}`] : []),
         '',
         job.summary,
         '',
       ].join('\n');
 
+      let content;
+      if (existingContent.trim()) {
+        if (existingContent.includes(sectionHeader)) {
+          const re = new RegExp(`${sectionHeader.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}[\\s\\S]*?(?=\\n## Entry from |$)`, 'u');
+          content = existingContent.replace(re, newSection.trimEnd()) + '\n';
+        } else {
+          content = `${existingContent.trimEnd()}\n\n${newSection}`;
+        }
+      } else {
+        content = [
+          `# ${job.title}`,
+          '',
+          '> Recency-weighted contextual ramp-in brief (local Working Wiki; never silent standing authority).',
+          '',
+          newSection,
+        ].join('\n');
+      }
+
       const writePage = typeof workingWiki.putPage === 'function' ? workingWiki.putPage : workingWiki.writeEntry;
       const wikiRes = await writePage(relPath, content, {
-        message: `distill(${job.topicKey}): update brief from ${job.sourceThreadId}`,
+        message: `distill(${job.topicKey}): consolidate brief from ${job.sourceThreadId}`,
       });
 
       let set = topicSightings.get(job.topicKey);
       if (!set) { set = new Set(); topicSightings.set(job.topicKey, set); }
       set.add(job.sourceThreadId);
 
+      const currentCommitRev = wikiRes?.commitOid || wikiRes?.commitSha || String(set.size);
+      const prevNom = promotedNominations.get(job.topicKey) || null;
       let nominationCard = null;
       const isMature = set.size >= maturityMinSightings || job.suggestExternalPromotion;
-      if (isMature && !promotedNominations.has(job.topicKey)) {
-        promotedNominations.add(job.topicKey);
+      const revisionChanged = !prevNom || prevNom.commitRev !== currentCommitRev;
+      if (isMature && revisionChanged) {
+        const nextProposalRev = (prevNom?.proposalRevision || 0) + 1;
         const cardSpec = {
           kind: 'standalone',
           title: `Promote distilled rule "${job.topicKey}" to external Knowledge Repo?`,
           contextBrief: `Topic "${job.topicKey}" has ${set.size} independent sighting(s) in the local Working Wiki. Explicit operator approval is required before opening a Knowledge Repo promotion PR.`,
-          proposalRevision: set.size,
-          targetRevisions: { [`wiki:${relPath}`]: wikiRes?.commitOid || wikiRes?.commitSha || String(set.size) },
+          proposalRevision: nextProposalRev,
+          targetRevisions: { [`wiki:${relPath}`]: currentCommitRev },
           proposalAction: 'knowledge.promote',
           questions: [{
             id: 'promote',
@@ -449,7 +528,13 @@ export function createKnowledgeDistiller({
             recommendedDefault: 'keep-local',
           }],
         };
-        nominationCard = typeof emitPromotionCardFn === 'function' ? await emitPromotionCardFn(cardSpec) : cardSpec;
+        if (typeof emitPromotionCardFn === 'function') {
+          nominationCard = await emitPromotionCardFn(cardSpec);
+        } else {
+          nominationCard = cardSpec;
+        }
+        // Only record nomination marker AFTER card emission succeeds so failed callbacks remain retryable!
+        promotedNominations.set(job.topicKey, { commitRev: currentCommitRev, proposalRevision: nextProposalRev });
         nominations.push({ topicKey: job.topicKey, card: nominationCard });
       }
 

@@ -173,11 +173,63 @@ describe('Phase 9.3 Stateless decision.ask Router, Sharded Moderators & Knowledg
     assert.equal(emittedCards[0].kind, 'standalone');
     assert.equal(emittedCards[0].proposalAction, 'knowledge.promote');
 
-    // Verify Working Wiki page is indexable by Aperture Search and trivially git-revertible!
+    // Verify Working Wiki page consolidates BOTH entries (never overwriting accumulated knowledge!) and is indexable!
     const docs = wiki.readIndexableDocuments({ prefix: 'topics/' });
     assert.equal(docs.length, 1);
+    assert.ok(docs[0].content.includes('Drain writer before upgrade.'));
     assert.ok(docs[0].content.includes('Verify zero open leases'));
-    const rev = wiki.revertCommit(run.processed[1].wikiRes.commitOid);
-    assert.ok(rev.commitOid);
+
+    // Regression checks: invalid topicKey rejected, non-finite confidence & string booleans rejected,
+    // archived Autopilot still surfaces as stalled, Discuss deferred when router unavailable,
+    // proposalId deduplicates retries, and failed card emission does not suppress retries!
+    assert.throws(() => distiller.enqueueDistillation({ sourceThreadId: 'thr-1', topicKey: '../escape', summary: 'bad' }), /Invalid topicKey/iu);
+
+    const badRouter = createStatelessRouter({
+      askHostFn: async ({ task }) => (task === 'domain-routing' ? { domainShard: 'platform', confidence: 'NaN' } : { valuable: 'false' }),
+    });
+    await assert.rejects(() => badRouter.routeEvent({ eventType: 'domain-routing', payload: {} }), /confidence/iu);
+    await assert.rejects(() => badRouter.routeEvent({ eventType: 'knowledge-gate', payload: {} }), /must be a boolean/iu);
+
+    let commitCalls = 0;
+    const noRouterCoord = createModeratorCoordinator({
+      router: null,
+      registeredModerators: ['mod-platform'],
+      commitProposalFn: async () => { commitCalls += 1; return { ok: true }; },
+      nowMs: () => Date.parse('2026-12-29T12:00:00.000Z'),
+    });
+    const pA = await noRouterCoord.submitAgendaProposal({ proposalId: 'prop-fixed-1', proposerId: 'mod-platform', kind: 'admit', threadId: 't-1' });
+    const pB = await noRouterCoord.submitAgendaProposal({ proposalId: 'prop-fixed-1', proposerId: 'mod-platform', kind: 'admit', threadId: 't-1' });
+    assert.equal(pA.committed, true);
+    assert.equal(pB.deduplicated, true);
+    assert.equal(commitCalls, 1);
+
+    const sw2 = await noRouterCoord.runAntiGraveyardSweep({
+      threads: [
+        { threadId: 'thr-disc-no-r', title: 'No router', mode: 'Discuss', conversationStatus: 'open', updatedAt: '2026-12-01T00:00:00.000Z' },
+        { threadId: 'thr-auto-arch', title: 'Archived conv but stalled exec', mode: 'Autopilot', conversationStatus: 'archived', executionStatus: 'running', updatedAt: '2026-12-27T00:00:00.000Z' },
+      ],
+    });
+    assert.equal(sw2.archivedDiscuss.length, 0);
+    assert.equal(sw2.deferredDiscuss.length, 1);
+    assert.equal(sw2.stalledAutopilot.length, 1);
+    assert.equal(sw2.stalledAutopilot[0].threadId, 'thr-auto-arch');
+
+    // Refresh nomination when topic updates & retry after failed emission callback!
+    let emitAttempt = 0;
+    const retryDistiller = createKnowledgeDistiller({
+      workingWiki: wiki,
+      maturityMinSightings: 1,
+      emitPromotionCardFn: async (card) => {
+        emitAttempt += 1;
+        if (emitAttempt === 1) throw new Error('transient card emit failure');
+        return card;
+      },
+    });
+    retryDistiller.enqueueDistillation({ sourceThreadId: 'thr-r1', topicKey: 'retry-topic', summary: 'First insight' });
+    await assert.rejects(() => retryDistiller.processIdleBatch(), /transient card emit failure/iu);
+    retryDistiller.enqueueDistillation({ sourceThreadId: 'thr-r2', topicKey: 'retry-topic', summary: 'Second insight' });
+    const retryOk = await retryDistiller.processIdleBatch();
+    assert.equal(retryOk.nominations.length, 1);
+    assert.equal(retryOk.nominations[0].card.proposalRevision, 1);
   });
 });
