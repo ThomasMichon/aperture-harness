@@ -287,6 +287,8 @@ export async function createPgWireClient({
       const len = rxBuf.readInt32BE(1);
       if (len < 4) {
         fatalErr = new Error(`Malformed PostgreSQL frame length: ${len}`);
+        closed = true;
+        try { sock.destroy(fatalErr); } catch { /* Best-effort socket destroy. */ }
         break;
       }
       const total = 1 + len;
@@ -319,6 +321,13 @@ export async function createPgWireClient({
     if (fatalErr) return Promise.reject(fatalErr);
     if (rxBuf.length >= 5) {
       const len = rxBuf.readInt32BE(1);
+      if (len < 4) {
+        const err = new Error(`Malformed PostgreSQL frame length: ${len}`);
+        fatalErr = err;
+        closed = true;
+        try { sock.destroy(err); } catch { /* Best-effort socket destroy. */ }
+        return Promise.reject(err);
+      }
       if (rxBuf.length >= 1 + len) {
         const type = String.fromCharCode(rxBuf[0]);
         const payload = Buffer.from(rxBuf.subarray(5, 1 + len));

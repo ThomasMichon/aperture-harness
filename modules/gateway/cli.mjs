@@ -779,6 +779,11 @@ export async function main(argv) {
               throw new Error('gateway-hub relationalState must be an object { pg?, sqlitePath?, leaseTtlMs?, drainTimeoutMs? }');
             }
           }
+          if (c.artifactStoreDir !== undefined && c.artifactStoreDir !== null) {
+            if (typeof c.artifactStoreDir !== 'string' || !c.artifactStoreDir.trim()) {
+              throw new Error('gateway-hub artifactStoreDir must be a non-empty string');
+            }
+          }
           buildVerifierFromConfig(c.auth);
         },
       });
@@ -842,6 +847,10 @@ export async function main(argv) {
         throw new Error(`Invalid --healthz-mode value: "${healthzMode}" (expected "full" or "minimal")`);
       }
 
+      const artifactStoreDir = flags['artifact-store-dir']
+        ? resolve(flags['artifact-store-dir'])
+        : (cfg.artifactStoreDir ? resolve(cfg.artifactStoreDir) : null);
+
       const hub = createGatewayHub({
         verifyAuth: buildVerifierFromConfig(cfg.auth),
         browserAuth: cfg.browserAuth === undefined ? null : cfg.browserAuth,
@@ -849,6 +858,7 @@ export async function main(argv) {
         path: cfg.path || '/gw',
         healthzMode,
         stateStore,
+        artifactStoreDir,
         statePolicy: stateCfg?.policy || {},
         providerPolicy: cfg.providerPolicy || {},
         hubMachineId: stateCfg?.machineId || 'gateway-hub',

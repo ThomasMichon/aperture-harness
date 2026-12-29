@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import {
@@ -11,9 +11,10 @@ import {
   GATEWAY_CONTROL_PROTOCOL, GATEWAY_CONTROL_SERVICE, createControlPlane,
 } from './control-api.mjs';
 import {
-  GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, createGatewayStateStreamSession, isAdminActor,
+  GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
 import { createGatewayStateStore } from './state-store.mjs';
+import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
 import { createBrowserAuthHandler } from './browser-auth.mjs';
 import { createWs101SubprotocolInjector, renderObservatoryHtml } from './web-ui.mjs';
 
@@ -35,6 +36,8 @@ export function createGatewayHub({
   stateStore = null,
   statePath = null,
   stateBackupDir = null,
+  artifactStore = null,
+  artifactStoreDir = null,
   statePolicy = {},
   providerPolicy = {},
   hubMachineId = 'gateway-hub',
@@ -58,6 +61,46 @@ export function createGatewayHub({
   if (browserAuthHandler && !activeStateStore) {
     throw new Error('browserAuth requires a Gateway stateStore (statePath or stateStore) to serve /ui and /api/v1/*');
   }
+
+  const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
+  const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
+  const resolveArtifactScope = (actor) => {
+    const raw = typeof actor.scopeKey === 'string' && actor.scopeKey.length > 0
+      ? `scope:${actor.scopeKey}`
+      : `principal:${String(actor.principal || 'default')}`;
+    // Canonicalize every identity through the same SHA-256 encoding so raw and hashed forms can never collide.
+    return `id:${createHash('sha256').update(raw, 'utf8').digest('hex')}`;
+  };
+  const handleArtifactsHttp = activeArtifactStore
+    ? createArtifactApiHandler(activeArtifactStore, {
+      authenticate: async (req) => {
+        const isMutation = req.method !== 'GET' && req.method !== 'HEAD';
+        const authRes = await authenticateHttpActor(req, {
+          requireCsrf: isMutation,
+          requireSameOrigin: isMutation,
+        });
+        if (!authRes.ok) {
+          if (authRes.status === 403) {
+            return { forbidden: true, error: authRes.message || 'Forbidden' };
+          }
+          return null;
+        }
+        if (Array.isArray(statePolicy?.allowedPrincipals) && statePolicy.allowedPrincipals.length > 0) {
+          if (!statePolicy.allowedPrincipals.includes(authRes.actor.principal)) {
+            return {
+              forbidden: true,
+              error: `Principal "${authRes.actor.principal}" is not in gateway-state allowedPrincipals`,
+            };
+          }
+        }
+        return {
+          scopeKey: resolveArtifactScope(authRes.actor),
+          admin: isAdminActor(authRes.actor, statePolicy),
+          canWrite: canActorWriteState(authRes.actor, statePolicy),
+        };
+      },
+    })
+    : null;
 
   const builtinStateProvider = activeStateStore ? {
     registrationId: 'builtin-gateway-state',
@@ -950,6 +993,7 @@ export function createGatewayHub({
             ok: true,
             actor: {
               principal: verdict.principal,
+              scopeKey: typeof verdict.scopeKey === 'string' && verdict.scopeKey.length > 0 ? verdict.scopeKey : null,
               roles: Array.isArray(verdict.roles) ? verdict.roles : [],
               allowedMachines: Array.isArray(verdict.allowedMachines) ? [...verdict.allowedMachines] : null,
               machineId: null,
@@ -1002,6 +1046,10 @@ export function createGatewayHub({
           state: activeStateStore && !activeStateStore.closed ? activeStateStore.summary() : null,
         }));
         return;
+      }
+      if (handleArtifactsHttp && reqPath.startsWith('/api/v1/artifacts')) {
+        const handled = await handleArtifactsHttp(req, res);
+        if (handled) return;
       }
       if (browserAuthHandler?.hasOidc && reqPath === '/auth/login' && req.method === 'GET') {
         try {
@@ -1337,6 +1385,7 @@ export function createGatewayHub({
   return {
     server,
     stateStore: activeStateStore,
+    artifactStore: activeArtifactStore,
     reconcileLivePresence,
     listProviders,
     attachStdio(readable, writable) {
@@ -1398,6 +1447,10 @@ export function createGatewayHub({
       }
       return new Promise((resolve, reject) => {
         server.close(() => {
+          // Close owned artifact store ONLY after active HTTP requests finish draining.
+          if (ownsArtifactStore && activeArtifactStore) {
+            try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+          }
           if (storeErr) reject(storeErr);
           else resolve();
         });

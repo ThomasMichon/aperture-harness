@@ -208,7 +208,7 @@ def inspect_container(cname):
         "mounts": item.get("Mounts") or [],
     }
 
-def check_cross_namespace_storage_conflicts():
+def check_storage_conflicts():
     target_data = os.path.realpath(spec["dataDir"])
     target_pw = os.path.realpath(spec["passwordFile"])
     rc, out, err = run_oci(["ps", "-a", "--filter", f"label=aperture.role={spec['kind']}", "--format", "{{.Names}}"], timeout=20)
@@ -220,7 +220,7 @@ def check_cross_namespace_storage_conflicts():
         if other == name:
             continue
         info = inspect_container(other)
-        if not info or info["namespace"] == spec["namespace"]:
+        if not info:
             continue
         for m in info["mounts"]:
             src = m.get("Source") or m.get("source") or ""
@@ -229,7 +229,7 @@ def check_cross_namespace_storage_conflicts():
             real_src = os.path.realpath(src)
             if real_src == target_data or real_src == target_pw:
                 raise RuntimeError(
-                    f"Cross-namespace storage conflict: '{other}' (namespace={info['namespace']}) already mounts {real_src}"
+                    f"Storage conflict: '{other}' (namespace={info['namespace']}) already mounts {real_src}"
                 )
 
 def ensure_internal_network(net_name):
@@ -280,7 +280,11 @@ def restore_backup(bname):
     # Remove any failed replacement container occupying name before restoring backup_name.
     failed_existing = inspect_container(name)
     if failed_existing:
-        if not failed_existing["managed"] or failed_existing["role"] != spec["kind"]:
+        if (
+            not failed_existing["managed"]
+            or failed_existing["role"] != spec["kind"]
+            or failed_existing["namespace"] != spec["namespace"]
+        ):
             raise RuntimeError(f"Refusing to remove unowned container during rollback: {name}")
         rc_rm, out_rm, err_rm = run_oci(["rm", "-f", name], timeout=20)
         if rc_rm != 0:
@@ -300,7 +304,7 @@ pw_mode = stat.S_IMODE(os.stat(spec["passwordFile"]).st_mode)
 if (pw_mode & 0o077) != 0:
     raise RuntimeError(f"Refusing group/other-readable PostgreSQL secret file (mode {oct(pw_mode)}): {spec['passwordFile']}")
 
-check_cross_namespace_storage_conflicts()
+check_storage_conflicts()
 
 if spec.get("podName"):
     verify_pod_isolation(spec["podName"])
