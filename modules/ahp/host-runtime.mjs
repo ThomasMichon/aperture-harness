@@ -836,10 +836,21 @@ export async function startProductionAhpHost({
   const controlClient = createGatewayControlClient({ connector });
   const effectiveHarnessMode = harnessMode || (pluginDir ? 'ro-slot' : 'checkout-free');
   const approveAll = async () => ({ kind: 'approved' });
-  const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session }
+  const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session, published }
   const idempotencyMap = new Map(); // idempotencyKey -> sessionId
   const importedBundles = new Map(); // sessionId -> bundleSha256 (for idempotent migration retries)
-  const inFlightResumes = new Map(); // sessionId -> Promise<{ sessionId, sessionUri }>
+  const sessionOpQueues = new Map(); // sessionId -> Promise tail (strictly serializes resume/publish/suspend/close/export/import)
+
+  function withSessionOpLock(sid, fn) {
+    const prev = sessionOpQueues.get(sid) || Promise.resolve();
+    const run = prev.catch(() => {}).then(fn);
+    const tail = run.catch(() => {});
+    sessionOpQueues.set(sid, tail);
+    tail.finally(() => {
+      if (sessionOpQueues.get(sid) === tail) sessionOpQueues.delete(sid);
+    });
+    return run;
+  }
 
   async function acquireCopilotToken() {
     if (githubTokenEnv && process.env[githubTokenEnv]) {
@@ -917,27 +928,8 @@ export async function startProductionAhpHost({
     return session;
   }
 
-  async function resumeManagedSession(targetSessionId, { config = {}, publish = false } = {}) {
-    if (inFlightResumes.has(targetSessionId)) {
-      const prev = inFlightResumes.get(targetSessionId);
-      if (!publish) return await prev;
-      const pubRun = (async () => {
-        const joined = await prev;
-        if (!joined.published) {
-          const pub = await host.publishSession(targetSessionId);
-          joined.sessionUri = pub?.resource || pub?.sessionUri || joined.sessionUri;
-          joined.published = true;
-        }
-        return joined;
-      })();
-      inFlightResumes.set(targetSessionId, pubRun);
-      try {
-        return await pubRun;
-      } finally {
-        if (inFlightResumes.get(targetSessionId) === pubRun) inFlightResumes.delete(targetSessionId);
-      }
-    }
-    const run = (async () => {
+  async function resumeManagedSession(targetSessionId, { config = {}, publish = false, checkCentralOwnership = false } = {}) {
+    return withSessionOpLock(targetSessionId, async () => {
       await ensureHostReady();
       const cached = sessionCache.get(targetSessionId);
       if (cached) {
@@ -948,29 +940,31 @@ export async function startProductionAhpHost({
         }
         return cached;
       }
-      // Verify central Gateway ownership via sessions.list before resuming so a reconnecting Window
-      // on a former source Host cannot resurrect a session that has migrated or is migrating elsewhere,
-      // and a destination Host cannot resume a stale snapshot before state transfer completes.
-      const allSessions = await controlClient.call('sessions.list', {});
-      const central = Array.isArray(allSessions) ? allSessions.find(s => s && s.sessionId === targetSessionId) : null;
-      if (central) {
-        if (central.status === 'closed') {
-          throw new Error(`Session "${targetSessionId}" is closed and cannot be resumed on "${hostId}"`);
-        }
-        const pendingTarget = typeof central.metadata?.pendingMigrationTargetHostId === 'string' && central.metadata.pendingMigrationTargetHostId.trim()
-          ? central.metadata.pendingMigrationTargetHostId.trim()
-          : null;
-        if (pendingTarget && pendingTarget !== hostId) {
-          throw new Error(`Session "${targetSessionId}" is migrating to "${pendingTarget}"; refusing resume on "${hostId}"`);
-        }
-        if (pendingTarget === hostId && central.metadata?.migrationStateTransferred !== true) {
-          throw new Error(`Session "${targetSessionId}" state transfer to "${hostId}" has not completed yet; refusing premature resume`);
-        }
-        const ownerHost = typeof central.metadata?.hostId === 'string' && central.metadata.hostId.trim()
-          ? central.metadata.hostId.trim()
-          : null;
-        if (ownerHost && ownerHost !== hostId && pendingTarget !== hostId) {
-          throw new Error(`Session "${targetSessionId}" is owned by Host "${ownerHost}"; refusing resume on "${hostId}"`);
+      // For direct native AHP client reconnects (not Hub-mediated session.resume / rollout.resume,
+      // which already verify ownership and share the serialized control stream), verify central Gateway
+      // ownership and disallow reviving centrally suspended, closed, or migrated sessions.
+      if (checkCentralOwnership) {
+        const allSessions = await controlClient.call('sessions.list', {});
+        const central = Array.isArray(allSessions) ? allSessions.find(s => s && s.sessionId === targetSessionId) : null;
+        if (central) {
+          if (central.status === 'closed' || central.status === 'suspended') {
+            throw new Error(`Session "${targetSessionId}" is ${central.status} and cannot be resumed directly on "${hostId}"`);
+          }
+          const pendingTarget = typeof central.metadata?.pendingMigrationTargetHostId === 'string' && central.metadata.pendingMigrationTargetHostId.trim()
+            ? central.metadata.pendingMigrationTargetHostId.trim()
+            : null;
+          if (pendingTarget && pendingTarget !== hostId) {
+            throw new Error(`Session "${targetSessionId}" is migrating to "${pendingTarget}"; refusing resume on "${hostId}"`);
+          }
+          if (pendingTarget === hostId && central.metadata?.migrationStateTransferred !== true) {
+            throw new Error(`Session "${targetSessionId}" state transfer to "${hostId}" has not completed yet; refusing premature resume`);
+          }
+          const ownerHost = typeof central.metadata?.hostId === 'string' && central.metadata.hostId.trim()
+            ? central.metadata.hostId.trim()
+            : null;
+          if (ownerHost && ownerHost !== hostId && pendingTarget !== hostId) {
+            throw new Error(`Session "${targetSessionId}" is owned by Host "${ownerHost}"; refusing resume on "${hostId}"`);
+          }
         }
       }
       let resumedRef = null;
@@ -991,7 +985,6 @@ export async function startProductionAhpHost({
         systemMessage: { mode: 'append', content: HOST_SYSTEM_GUIDANCE },
         permissions: { onRequest: approveAll },
       });
-      // Cache the live SDK handle immediately before publication so teardown/export never misses it if publish fails.
       const entry = { sessionId: targetSessionId, sessionUri: `ahp-session:/${targetSessionId}`, session: resumedRef, published: false };
       sessionCache.set(targetSessionId, entry);
       if (publish) {
@@ -1000,13 +993,7 @@ export async function startProductionAhpHost({
         entry.published = true;
       }
       return entry;
-    })();
-    inFlightResumes.set(targetSessionId, run);
-    try {
-      return await run;
-    } finally {
-      if (inFlightResumes.get(targetSessionId) === run) inFlightResumes.delete(targetSessionId);
-    }
+    });
   }
 
   async function reconcileActiveSessions() {
@@ -1117,7 +1104,7 @@ export async function startProductionAhpHost({
         localServer: { hostname: '127.0.0.1', port: 0, requireConnectionToken: false },
         allowCreatingNewSessions: true,
         createSession: async ({ config }) => createManagedSession({ config }),
-        resumeSession: async ({ sessionId, config }) => (await resumeManagedSession(sessionId, { config, publish: false })).session,
+        resumeSession: async ({ sessionId, config }) => (await resumeManagedSession(sessionId, { config, publish: false, checkCentralOwnership: true })).session,
         onExit: exit => log({ event: 'ahp-host-exit', hostId, exit }),
       });
 
@@ -1292,78 +1279,73 @@ export async function startProductionAhpHost({
       if (req.op === 'session.suspend') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: 'session.suspend requires sessionId' };
-        if (inFlightResumes.has(sid)) {
-          try { await inFlightResumes.get(sid); } catch {}
-        }
-        const rec = sessionCache.get(sid);
-        if (rec) {
-          // Disconnect live in-memory session handle FIRST; retain cache entry and propagate failure
-          // if disconnection fails so a still-running session cannot be exported or overwritten.
-          try {
-            if (typeof rec.session?.disconnect === 'function') await rec.session.disconnect();
-            else if (typeof rec.session?.abort === 'function') await rec.session.abort();
-          } catch (err) {
-            return { ok: false, code: 'suspend-failed', message: `Failed to suspend session "${sid}": ${err?.message || String(err)}` };
+        return await withSessionOpLock(sid, async () => {
+          const rec = sessionCache.get(sid);
+          if (rec) {
+            try {
+              if (typeof rec.session?.disconnect === 'function') await rec.session.disconnect();
+              else if (typeof rec.session?.abort === 'function') await rec.session.abort();
+            } catch (err) {
+              return { ok: false, code: 'suspend-failed', message: `Failed to suspend session "${sid}": ${err?.message || String(err)}` };
+            }
+            sessionCache.delete(sid);
           }
-          sessionCache.delete(sid);
-        }
-        log({ event: 'host-session-suspended', hostId, sessionId: sid });
-        return { ok: true, sessionId: sid, suspended: true, resumable: true };
+          log({ event: 'host-session-suspended', hostId, sessionId: sid });
+          return { ok: true, sessionId: sid, suspended: true, resumable: true };
+        });
       }
       if (req.op === 'session.state.export') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: 'session.state.export requires sessionId' };
-        if (sessionCache.has(sid) || inFlightResumes.has(sid)) {
-          return { ok: false, code: 'session-active', message: `Session "${sid}" is active or resuming on "${hostId}"; suspend it before exporting state` };
-        }
-        const exported = exportSessionStateFiles(absBaseDir, sid);
-        log({ event: 'host-session-state-exported', hostId, sessionId: sid, fileCount: exported.fileCount, totalBytes: exported.totalBytes });
-        return { ok: true, ...exported };
+        return await withSessionOpLock(sid, async () => {
+          if (sessionCache.has(sid)) {
+            return { ok: false, code: 'session-active', message: `Session "${sid}" is active on "${hostId}"; suspend it before exporting state` };
+          }
+          const exported = exportSessionStateFiles(absBaseDir, sid);
+          log({ event: 'host-session-state-exported', hostId, sessionId: sid, fileCount: exported.fileCount, totalBytes: exported.totalBytes });
+          return { ok: true, ...exported };
+        });
       }
       if (req.op === 'session.state.import') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: 'session.state.import requires sessionId' };
         const reqSha = typeof req.bundleSha256 === 'string' && req.bundleSha256.trim() ? req.bundleSha256.trim() : null;
-        if (sessionCache.has(sid) || inFlightResumes.has(sid)) {
-          // Idempotent retry after a lost sessions.resume acknowledgement: if the exact same bundle
-          // was already imported and is resuming/active on this Host, converge cleanly without touching disk.
-          if (reqSha && importedBundles.get(sid) === reqSha) {
-            log({ event: 'host-session-state-import-deduplicated', hostId, sessionId: sid, bundleSha256: reqSha });
-            return { ok: true, sessionId: sid, bundleSha256: reqSha, deduplicated: true, alreadyActive: true, written: 0, totalBytes: 0 };
+        return await withSessionOpLock(sid, async () => {
+          if (sessionCache.has(sid)) {
+            if (reqSha && importedBundles.get(sid) === reqSha) {
+              log({ event: 'host-session-state-import-deduplicated', hostId, sessionId: sid, bundleSha256: reqSha });
+              return { ok: true, sessionId: sid, bundleSha256: reqSha, deduplicated: true, alreadyActive: true, written: 0, totalBytes: 0 };
+            }
+            return { ok: false, code: 'session-active', message: `Session "${sid}" is already active on "${hostId}"` };
           }
-          return { ok: false, code: 'session-active', message: `Session "${sid}" is already active or resuming on "${hostId}"` };
-        }
-        const imported = importSessionStateFiles(absBaseDir, sid, req.files);
-        importedBundles.set(sid, reqSha || imported.bundleSha256);
-        log({ event: 'host-session-state-imported', hostId, sessionId: sid, written: imported.written, totalBytes: imported.totalBytes });
-        return { ok: true, ...imported };
+          const imported = importSessionStateFiles(absBaseDir, sid, req.files);
+          importedBundles.set(sid, reqSha || imported.bundleSha256);
+          log({ event: 'host-session-state-imported', hostId, sessionId: sid, written: imported.written, totalBytes: imported.totalBytes });
+          return { ok: true, ...imported };
+        });
       }
       if (req.op === 'session.resume') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: 'session.resume requires sessionId' };
-        const existing = sessionCache.get(sid);
-        if (existing && existing.published) {
-          return { ok: true, sessionId: existing.sessionId, sessionUri: existing.sessionUri, resumed: true, alreadyActive: true };
-        }
-        const entry = await resumeManagedSession(sid, { publish: true });
+        const entry = await resumeManagedSession(sid, { publish: true, checkCentralOwnership: false });
         log({ event: 'host-session-resumed', hostId, sessionId: sid, sessionUri: entry.sessionUri });
         return { ok: true, sessionId: sid, sessionUri: entry.sessionUri, resumed: true };
       }
       if (req.op === 'session.close') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
-        if (sid && inFlightResumes.has(sid)) {
-          try { await inFlightResumes.get(sid); } catch {}
-        }
-        const rec = sessionCache.get(sid || req.sessionId);
-        if (rec) {
-          try { await rec.session?.destroy?.(); }
-          catch (err) {
-            return { ok: false, code: 'close-failed', message: `Failed to close session "${sid || req.sessionId}": ${err?.message || String(err)}` };
+        const targetSid = sid || req.sessionId;
+        return await withSessionOpLock(targetSid, async () => {
+          const rec = sessionCache.get(targetSid);
+          if (rec) {
+            try { await rec.session?.destroy?.(); }
+            catch (err) {
+              return { ok: false, code: 'close-failed', message: `Failed to close session "${targetSid}": ${err?.message || String(err)}` };
+            }
+            sessionCache.delete(targetSid);
           }
-          sessionCache.delete(sid || req.sessionId);
-        }
-        log({ event: 'host-session-closed', hostId, sessionId: sid || req.sessionId });
-        return { ok: true, sessionId: sid || req.sessionId, closed: true };
+          log({ event: 'host-session-closed', hostId, sessionId: targetSid });
+          return { ok: true, sessionId: targetSid, closed: true };
+        });
       }
       if (req.op === 'session.send' || req.op === 'session.transcript') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';

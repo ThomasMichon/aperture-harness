@@ -1420,7 +1420,8 @@ export function createControlPlane({
               throw new StateStoreError('conflict', `Session "${sid}" was closed concurrently and cannot transition to suspended`);
             }
             const transferCompleted = latestBeforeWrite.metadata?.migrationStateTransferred === true;
-            const promotedTargetRec = (pendingMigHostId && pendingMigSuspended && transferCompleted) ? store.getHost(pendingMigHostId) : null;
+            const canReconcilePending = Boolean(pendingMigHostId && pendingMigSuspended && transferCompleted);
+            const promotedTargetRec = canReconcilePending ? store.getHost(pendingMigHostId) : null;
             const suspendedMeta = {
               ...(latestBeforeWrite.metadata || {}),
               ...(promotedTargetRec ? {
@@ -1430,8 +1431,8 @@ export function createControlPlane({
                 hostRole: promotedTargetRec.role,
                 previousHostId: hostId,
               } : {}),
-              pendingMigrationTargetHostId: pendingMigSuspended ? null : pendingMigHostId,
-              ...(pendingMigSuspended ? { migrationStateTransferred: false } : {}),
+              pendingMigrationTargetHostId: (!pendingMigHostId || canReconcilePending) ? null : pendingMigHostId,
+              ...(canReconcilePending ? { migrationStateTransferred: false } : {}),
               hostSuspended,
               suspendedAt: new Date().toISOString(),
               suspendReason: typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : 'operator-stop',
@@ -1523,25 +1524,29 @@ export function createControlPlane({
               const sourceHostRec = sourceHostId ? store.getHost(sourceHostId) : null;
               try {
                 if (params.skipStateTransfer === true) {
-                  if (sess.metadata?.hostSuspended !== true) {
-                    if (!sourceHostRec) {
-                      throw new StateStoreError('host-suspend-failed', `Source AHP Host "${sourceHostId || 'unknown'}" has not confirmed suspension and is unavailable for skipStateTransfer migration`);
-                    }
+                  if (sourceHostRec) {
                     assertMachineAuthorized(sourceHostRec.machineId, actor, admin);
                     const srcCtrl = typeof sourceHostRec.metadata?.controlService === 'string' && sourceHostRec.metadata.controlService.trim()
                       ? sourceHostRec.metadata.controlService.trim()
                       : sourceHostRec.service;
-                    const srcSusp = await requestProviderJsonRpc({
-                      service: srcCtrl,
-                      role: sourceHostRec.role,
-                      machineId: sourceHostRec.machineId,
-                      actor,
-                      request: { op: 'session.suspend', sessionId: sid },
-                      timeoutMs: 5000,
-                    });
-                    if (srcSusp.ok !== true) {
-                      throw new StateStoreError('host-suspend-failed', `Source AHP Host "${sourceHostRec.hostId}" did not confirm suspension before skipStateTransfer migration: ${srcSusp.message || 'no reply'}`);
+                    const liveSrc = listLiveProviders({ service: srcCtrl, role: sourceHostRec.role, machineId: sourceHostRec.machineId })[0];
+                    if (liveSrc) {
+                      const srcSusp = await requestProviderJsonRpc({
+                        service: srcCtrl,
+                        role: sourceHostRec.role,
+                        machineId: sourceHostRec.machineId,
+                        actor,
+                        request: { op: 'session.suspend', sessionId: sid },
+                        timeoutMs: 5000,
+                      });
+                      if (srcSusp.ok !== true) {
+                        throw new StateStoreError('host-suspend-failed', `Source AHP Host "${sourceHostRec.hostId}" did not confirm suspension before skipStateTransfer migration: ${srcSusp.message || 'no reply'}`);
+                      }
+                    } else if (sess.metadata?.hostSuspended !== true) {
+                      throw new StateStoreError('host-suspend-failed', `Source AHP Host "${sourceHostRec.hostId}" is offline without confirmed suspension; refusing skipStateTransfer migration`);
                     }
+                  } else if (sess.metadata?.hostSuspended !== true) {
+                    throw new StateStoreError('host-suspend-failed', `Source AHP Host "${sourceHostId || 'unknown'}" has not confirmed suspension and is unavailable for skipStateTransfer migration`);
                   }
                 } else {
                   if (!sourceHostRec) {
