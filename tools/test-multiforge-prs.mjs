@@ -604,6 +604,46 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
     } finally { store.close(); }
   });
 
+  test('Azure DevOps merge checks use the iteration matching the head and keep PR-wide statuses', async () => {
+    const repo = normalizeForgeRepo('ado:dev.azure.com/example/web/app');
+    const entries = [
+      { id: 20, iterationId: 1, context: { name: 'validate' }, state: 'succeeded' },
+      { id: 21, iterationId: 0, context: { name: 'license' }, state: 'succeeded' },
+      { id: 22, context: { name: 'policy' }, state: 'succeeded' },
+    ];
+    let mergeWrites = 0;
+    const adapterRegistry = createForgeAdapterRegistry({
+      accountBindings: { [repo.repoKey]: 'example-ado' },
+      resolveVaultCredential: async () => ({ token: 'fixture-token' }),
+      async fetchFn(url, { method }) {
+        const path = new URL(url).pathname;
+        if (path.endsWith('/threads')) return makeJsonResponse(200, { value: [] });
+        if (path.endsWith('/statuses')) return makeJsonResponse(200, { value: entries });
+        if (path.endsWith('/iterations')) return makeJsonResponse(200, { value: [
+          { id: 1, sourceRefCommit: { commitId: 'old-head' } },
+          { id: 2, sourceRefCommit: { commitId: 'current-head' } },
+          { id: 3, sourceRefCommit: { commitId: 'other-head' } },
+        ] });
+        if (method === 'PATCH') mergeWrites++;
+        return makeJsonResponse(200, {
+          pullRequestId: 1, title: 'Feature', status: method === 'PATCH' ? 'completed' : 'active',
+          lastMergeSourceCommit: { commitId: 'current-head' },
+        });
+      },
+    });
+    const store = openForgeStore(':memory:', { adapterRegistry });
+    try {
+      store.upsertRepo({ ...repo, prProfile: { mergePolicy: 'self-merge', requiredChecks: ['validate', 'license', 'policy'], requiredApprovals: 0 } });
+      const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: 'Feature', headRef: 'feature' });
+      await assert.rejects(store.mergePr({ prId }), /validate.*missing/u);
+      assert.deepEqual((await store.getPr(prId)).pr.checks.map(check => check.name), ['license', 'policy']);
+      assert.equal(mergeWrites, 0);
+      entries.push({ id: 19, iterationId: 2, context: { name: 'validate' }, state: 'succeeded' });
+      assert.equal((await store.mergePr({ prId })).merged, true);
+      assert.equal(mergeWrites, 1);
+    } finally { store.close(); }
+  });
+
   test('Gitea resolves native inline comments and falls back only when the endpoint is unsupported', async () => {
     const repo = normalizeForgeRepo('gitea:forge.example.org/team/app');
     let status = 404;

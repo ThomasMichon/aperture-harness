@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -768,6 +768,47 @@ test('reconciling waits settle claims before returning stored terminal events, w
   }
 });
 
+test('a claim transfer during a forge read does not lose the stored merge event', async () => {
+  const state = createGatewayStateStore({ statePath: null });
+  const merged = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const adapterRegistry = registry(ado, async (url, { method }) => {
+    if (/\/(threads|statuses)\?/u.test(url)) return response({ value: [] });
+    if (method === 'GET') {
+      started.resolve();
+      await merged.promise;
+    }
+    return response({ pullRequestId: 1, title: 'Feature', status: method === 'GET' ? 'completed' : 'active' });
+  });
+  const store = openForgeStore(':memory:', { adapterRegistry });
+  store.bindGatewayState(state);
+  try {
+    state.upsertSession({ sessionId: 'thread-1', machineId: 'example-machine', owner: 'first-owner' });
+    state.upsertSession({ sessionId: 'thread-2', machineId: 'example-machine', owner: 'next-owner' });
+    store.upsertRepo(ado);
+    const opened = await store.openPr({ repo: ado.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1' });
+    const { prId } = opened.pr;
+    const syncing = store.syncPrBackground(prId, {
+      authorizeClaim(claim) {
+        assert.equal(claim.ownerId, 'thread-2');
+        throw Object.assign(new Error('Claim transferred'), { code: 'forbidden' });
+      },
+    });
+    await started.promise;
+    const { claim } = state.transferClaim(opened.claim.claimId, { toSessionId: 'thread-2' });
+    merged.resolve();
+    await assert.rejects(syncing, { code: 'forbidden' });
+    assert.equal(state.getClaim(claim.claimId).status, 'requires-settlement');
+    const observed = await store.waitForPrEvents({ prId, sinceCursor: opened.cursor, until: 'pr.merged' });
+    assert.equal(observed.events[0].eventType, 'pr.merged');
+    assert.equal((await store.getPr(prId)).pr.state, 'merged');
+  } finally {
+    merged.resolve();
+    store.close();
+    state.close();
+  }
+});
+
 test('background reconciliation restores a closed PR claim when the forge reopens it', async () => {
   let status = 'active';
   const adapterRegistry = registry(ado, async url => {
@@ -793,6 +834,42 @@ test('background reconciliation restores a closed PR claim when the forge reopen
   } finally {
     store.close();
     state.close();
+  }
+});
+
+test('a corrupt forge database fails closed without disabling the Gateway Hub', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'forge-corrupt-'));
+  const file = join(dir, 'forges.sqlite');
+  writeFileSync(file, 'not a SQLite database');
+  const stateStore = createGatewayStateStore({ statePath: null });
+  const diagnostics = [];
+  const hub = createGatewayHub({
+    stateStore, closeStateStore: true, forgeStorePath: file,
+    verifyAuth: async () => ({ ok: true, principal: 'writer', roles: ['admin'] }),
+    onStateError(error, context) { diagnostics.push({ error, context }); },
+  });
+  try {
+    const { port } = await hub.listen();
+    const base = `http://127.0.0.1:${port}`;
+    const rpc = async (op, params = {}) => (await fetch(`${base}/api/v1/rpc`, {
+      method: 'POST', headers: { Authorization: 'Bearer fixture', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ op, params }),
+    })).json();
+    assert.equal(hub.forgeStore, null);
+    assert.equal(hub.forgeStoreError.code, 'forge-unavailable');
+    const health = await (await fetch(`${base}/healthz`)).json();
+    assert.equal(health.ok, true);
+    assert.equal(health.forge.code, 'forge-unavailable');
+    assert.equal(diagnostics[0].context.op, 'forge.open');
+    assert.equal((await rpc('sessions.list')).ok, true);
+    assert.equal((await rpc('prs.list')).code, 'forge-unavailable');
+    stateStore.upsertSession({ sessionId: 'thread-1', machineId: 'example-machine', owner: 'writer' });
+    assert.equal((await rpc('sessions.close', { sessionId: 'thread-1' })).code, 'forge-unavailable');
+    assert.notEqual(stateStore.getSession('thread-1').status, 'closed');
+    assert.equal(diagnostics.length, 1);
+  } finally {
+    await hub.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

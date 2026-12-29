@@ -1229,7 +1229,27 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
         mode: 'ado',
         extractItems: d => requireForgeList(d?.value, 'Azure DevOps statuses'),
       });
-      return mapAdoPr(repo, prData, { threadsRaw, statusesRaw, prProfile });
+      const isPrWide = status => status.iterationId == null || status.iterationId === 0 || status.iterationId === '0';
+      const headSha = prData.lastMergeSourceCommit?.commitId;
+      let currentIteration = null;
+      if (headSha && statusesRaw.some(status => !isPrWide(status))) {
+        const iterations = await requestPaginatedItems(fetchFn, `${base}/pullrequests/${number}/iterations?api-version=7.1`, {
+          headers,
+          mode: 'ado',
+          extractItems: d => requireForgeList(d?.value, 'Azure DevOps iterations'),
+        });
+        for (const iteration of iterations) {
+          if (iteration?.sourceRefCommit?.commitId === headSha && hasNativeId(iteration)
+              && (currentIteration == null || Number(iteration.id) > Number(currentIteration))) {
+            currentIteration = iteration.id;
+          }
+        }
+      }
+      return mapAdoPr(repo, prData, {
+        threadsRaw, prProfile,
+        statusesRaw: statusesRaw.filter(status => isPrWide(status)
+          || (currentIteration != null && String(status.iterationId) === String(currentIteration))),
+      });
     },
     async replyToThread(repo, number, { threadId = null, body, path = null, line = null, explicitBinding = null, checkpoint = runWrite }) {
       const { cred, headers } = await authContextFor(repo, explicitBinding);

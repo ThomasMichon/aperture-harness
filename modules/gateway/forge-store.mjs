@@ -1201,7 +1201,8 @@ export function openForgeStore(dbPath = ':memory:', {
       prProfile: effectiveProfile,
     });
     const saved = savePrDoc({ ...remote, prProfile: effectiveProfile, prProfileOverride }, { threadId: localDoc?.threadId || null });
-    if (reconcileClaims) {
+    try {
+      if (!reconcileClaims) return withPrClaim(saved);
       const ownerToRestore = claimRestorationThread(saved, getPrClaim(parsed.prId));
       const reconcile = () => {
         assertWritable();
@@ -1221,9 +1222,11 @@ export function openForgeStore(dbPath = ':memory:', {
         if (err.code !== 'thread-reassignment-required') throw err;
         if (localDoc?.state !== saved.state) emitPrEvent(saved.prId, 'pr.claim_required', { state: saved.state });
       }
+      return withPrClaim(saved);
+    } finally {
+      // A failed claim reconciliation must not hide changes already saved in the snapshot.
+      emitSnapshotDiffEvents(localDoc, saved);
     }
-    emitSnapshotDiffEvents(localDoc, saved);
-    return withPrClaim(saved);
   }
 
   async function openPr({

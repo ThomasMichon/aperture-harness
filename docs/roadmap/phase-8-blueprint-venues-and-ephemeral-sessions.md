@@ -26,6 +26,7 @@ The Hub defaults to `<state-file>.forges.sqlite`. Set `forges.storePath` to reus
 `prs.wait` reads recorded events without contacting the forge or modifying Gateway state. The visible Workbench drawer uses it to watch the selected Thread's open pull requests. Authorized writers can use `prs.waitReconcile` to poll the forge, update snapshots, and reconcile claims. Before returning a merge or close event, `prs.waitReconcile` settles any outstanding claim if the stored PR is still merged or closed.
 
 For GitHub, Gateway combines the checks in the repository's PR profile with required check names from readable base-branch protection and active rulesets. Keep required checks in the local profile if Vault or GitHub does not allow those policy reads.
+For Azure DevOps, Gateway uses checks from the iteration that matches the current PR head, plus checks that apply to the whole PR.
 Pull requests use the current repository policy plus any explicit policy overrides supplied at creation. Replacing a repository check does not retain the old check unless the PR explicitly requires it.
 Malformed responses from a readable GitHub policy endpoint stop the refresh; they do not mean the branch has no required checks.
 
@@ -38,6 +39,7 @@ Version 1 Blueprints can still load legacy references such as `vault:github/pers
 For repeat-safe PR creation, comments, and reviews, supply an `idempotencyKey`. On a lost response, retry with the same key: Gateway looks for the original write on the forge rather than submitting it again. If Gateway cannot confirm the result, it reports `forge-write-unconfirmed`; do not switch to a new key until you confirm the previous write did not take effect.
 Gateway also treats a response without the expected native write ID as unconfirmed. If recovery finds the PR already merged or closed, it does not open a new ownership claim.
 An unconfirmed Thread-bound create blocks Thread closure until recovery completes. Retry `prs.open` with the original parameters and the same key, or omit the key again if the first request used no key.
+If the forge database cannot open, Gateway reports the failure in full `/healthz` output. Unrelated services remain available, but PR operations and Thread closure fail closed until the forge database is available again after restart or configuration reload.
 
 Gateway uses native resolution for GitHub inline review threads and on Gitea instances that support it. Gateway saves resolution locally for GitHub discussions and for Gitea threads without native resolution. Local resolution requires an active PR claim, permission to manage that claim, and Vault access to the pull request.
 

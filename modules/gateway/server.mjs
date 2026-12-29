@@ -214,17 +214,25 @@ export function createGatewayHub({
       })
     : null);
   let activeForgeStore = forgeStore;
+  let forgeStoreError = null;
   let forgeRetiring = false;
   function getForgeStore() {
-    if (activeForgeStore || forgeRetiring || !forgeStorePath || !activeStateStore
+    if (activeForgeStore || forgeRetiring || forgeStoreError || !forgeStorePath || !activeStateStore
         || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) return activeForgeStore;
-    activeStateStore.assertWritable();
-    activeForgeStore = openForgeStore(forgeStorePath, {
-      adapterRegistry: effectiveForgeAdapterRegistry,
-      accountBindings: forgeAccountBindings,
-      allowOfflineSimulation: Boolean(forgeAllowOfflineSimulation),
-    });
-    activeForgeStore.bindGatewayState(activeStateStore);
+    try {
+      activeForgeStore = activeStateStore.withWriterLease(() => openForgeStore(forgeStorePath, {
+        adapterRegistry: effectiveForgeAdapterRegistry,
+        accountBindings: forgeAccountBindings,
+        allowOfflineSimulation: Boolean(forgeAllowOfflineSimulation),
+      }));
+      activeForgeStore.bindGatewayState(activeStateStore);
+    } catch (err) {
+      forgeStoreError = {
+        code: err.code === 'unsupported-schema' ? 'unsupported-schema' : 'forge-unavailable',
+        message: 'Forge store could not be opened; check Gateway diagnostics',
+      };
+      reportStateError(err, { op: 'forge.open' });
+    }
     return activeForgeStore;
   }
   if (forgeStore) forgeStore.bindGatewayState?.(activeStateStore);
@@ -640,7 +648,11 @@ export function createGatewayHub({
     },
     openHubStream,
     statePolicy,
-    getForgeStore,
+    getForgeStore: () => {
+      const forge = getForgeStore();
+      if (!forge && forgeStoreError) throw new StateStoreError(forgeStoreError.code, forgeStoreError.message);
+      return forge;
+    },
     getForumStore: () => activeForumStore || (!forumStoreError ? initializeForumStore() : null),
     getForumStoreError: () => forumStoreError,
     getArtifactStore: () => activeArtifactStore,
@@ -1395,6 +1407,7 @@ export function createGatewayHub({
           providers: registrations.size + (builtinStateProvider ? 1 : 0) + (builtinControlProvider ? 1 : 0),
           state: activeStateStore && !activeStateStore.closed ? activeStateStore.summary() : null,
           ...(forumStoreError ? { forum: { ok: false, ...forumStoreError } } : {}),
+          ...(forgeStoreError ? { forge: { ok: false, ...forgeStoreError } } : {}),
         }));
         return;
       }
@@ -1776,6 +1789,7 @@ export function createGatewayHub({
     stateStore: activeStateStore,
     artifactStore: activeArtifactStore,
     get forgeStore() { return getForgeStore(); },
+    get forgeStoreError() { return forgeStoreError; },
     get forumStore() { return activeForumStore || (!forumStoreError ? initializeForumStore() : null); },
     get forumStoreError() { return forumStoreError; },
     initializeForumStore,
