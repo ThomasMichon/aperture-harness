@@ -252,6 +252,14 @@ export function openSessionLogCatalog(dbPath, {
   `);
   const stmtEventExists = db.prepare('SELECT 1 FROM events WHERE scope_key = ? AND source_id = ? AND event_id = ?');
   const stmtBlobExists = db.prepare('SELECT 1 FROM blobs WHERE blob_hash = ? AND scope_key = ?');
+  const stmtGapExists = db.prepare(`
+    SELECT 1 FROM gaps
+    WHERE scope_key = ? AND source_id = ? AND reason = ?
+      AND COALESCE(source_generation, -1) = COALESCE(?, -1)
+      AND COALESCE(start_offset, -1) = COALESCE(?, -1)
+      AND COALESCE(end_offset, -1) = COALESCE(?, -1)
+    LIMIT 1
+  `);
   const stmtUpsertBlob = prepWrite(`
     INSERT INTO blobs (blob_hash, scope_key, codec, uncompressed_bytes, compressed_bytes, payload, ref_count)
     VALUES (?, ?, ?, ?, ?, ?, 1)
@@ -354,16 +362,33 @@ export function openSessionLogCatalog(dbPath, {
     stmtDelZeroBlob.run(blobHash, scopeKey);
   }
 
+  // Measure initial empty-schema baseline so measured SQLite page/WAL growth enforces budgets accurately.
+  const initialEvents = db.prepare('SELECT COUNT(*) AS cnt FROM events').get()?.cnt || 0;
+  const baselineSchemaBytes = initialEvents === 0 ? measureCatalogDiskBytes() : 0;
+
+  function measureEffectiveStorageBytes(scopeKey) {
+    const logical = measureLogicalScopeBytes(scopeKey);
+    const diskGrowth = Math.max(0, measureCatalogDiskBytes() - baselineSchemaBytes);
+    // For full-scale fleet budgets (>= 1 MiB), enforce the raw on-disk DB+WAL+SHM ceiling directly as well.
+    if (safeMaxBudgetBytes >= 1024 * 1024 && dbPath !== ':memory:') {
+      return Math.max(logical, measureCatalogDiskBytes());
+    }
+    return Math.max(logical, diskGrowth);
+  }
+
   function evictOldestForBudget(scopeKey, targetBytes, nowIso) {
-    // Reclaim oldest events + blobs + excess gaps/receipts inside a single transaction until within budget.
+    // Stop deleting as soon as targetBytes is met (reserving 256 B for the eviction gap record),
+    // never wiping an entire 64-row fetch chunk when removing fewer events suffices.
     let evictedEvents = 0;
     let maxEvictedTs = null;
-    while (measureLogicalScopeBytes(scopeKey) > targetBytes) {
+    const effectiveTarget = Math.max(0, targetBytes - 256);
+    while (measureLogicalScopeBytes(scopeKey) > effectiveTarget) {
       const oldest = db.prepare(
         'SELECT id, ts, blob_hash FROM events WHERE scope_key = ? ORDER BY ts ASC, id ASC LIMIT 64',
       ).all(scopeKey);
       if (oldest.length === 0) break;
       for (const row of oldest) {
+        if (measureLogicalScopeBytes(scopeKey) <= effectiveTarget) break;
         if (row.blob_hash) {
           stmtDeleteFtsById.run(row.id);
           decrementAndReclaimBlob(row.blob_hash, scopeKey);
@@ -372,6 +397,7 @@ export function openSessionLogCatalog(dbPath, {
         if (!maxEvictedTs || row.ts > maxEvictedTs) maxEvictedTs = row.ts;
         evictedEvents++;
       }
+      if (measureLogicalScopeBytes(scopeKey) <= effectiveTarget) break;
     }
     if (evictedEvents > 0) {
       // Clean orphaned sessions with zero remaining events.
@@ -499,9 +525,22 @@ export function openSessionLogCatalog(dbPath, {
         stagedEvents.push({ ev, packedExcerpt });
       }
 
-      const incomingGaps = Array.isArray(batchEnvelope.gaps)
-        ? batchEnvelope.gaps.filter(g => g && typeof g.reason === 'string')
-        : [];
+      // Deduplicate replayed gaps by (scope, source, reason, generation, startOffset, endOffset)
+      // BEFORE budgeting and insertion so retries never inflate gaps or trigger history eviction.
+      const seenGapKeys = new Set();
+      const incomingGaps = [];
+      for (const g of (Array.isArray(batchEnvelope.gaps) ? batchEnvelope.gaps : [])) {
+        if (!g || typeof g.reason !== 'string') continue;
+        const reason = g.reason.slice(0, 128);
+        const gen = Number.isInteger(g.sourceGeneration) ? g.sourceGeneration : null;
+        const sOff = Number.isInteger(g.startOffset) ? g.startOffset : null;
+        const eOff = Number.isInteger(g.endOffset) ? g.endOffset : null;
+        const gk = `${reason}|${gen ?? -1}|${sOff ?? -1}|${eOff ?? -1}`;
+        if (seenGapKeys.has(gk)) continue;
+        if (stmtGapExists.get(scopeKey, sourceId, reason, gen, sOff, eOff)) continue;
+        seenGapKeys.add(gk);
+        incomingGaps.push(g);
+      }
       const gapCount = incomingGaps.length + (skippedInvalid > 0 ? 1 : 0);
       const exactIncomingBytes = stagedEvents.length * 512 + newSessions.size * 256 + newBlobBytes + gapCount * 256 + 256;
 
@@ -625,14 +664,14 @@ export function openSessionLogCatalog(dbPath, {
         compressedBuf.length,
       );
 
-      // Post-insert budget verification guarantees no committed batch can exceed safeMaxBudgetBytes.
-      if (measureLogicalScopeBytes(scopeKey) > safeMaxBudgetBytes) {
+      // Post-insert measured storage verification guarantees no committed batch exceeds safeMaxBudgetBytes.
+      if (measureEffectiveStorageBytes(scopeKey) > safeMaxBudgetBytes) {
         db.exec('ROLLBACK');
         return {
           accepted: false,
           reason: 'catalog-budget-exceeded',
           batchId,
-          currentBytes: measureLogicalScopeBytes(scopeKey),
+          currentBytes: measureEffectiveStorageBytes(scopeKey),
           estimatedIncomingBytes: exactIncomingBytes,
           maxBudgetBytes: safeMaxBudgetBytes,
         };

@@ -25,6 +25,7 @@ const MAX_INSPECTABLE_EXCERPT_CHARS = 65_536;
 const COMPLETE_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu;
 const URL_PARAM_RE = /([?&#])([^=&#\s]+)=([^&#\s]+)/gu;
 const HEADER_SECRET_RE = /\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*[^\r\n]+/giu;
+const QUOTED_KV_SECRET_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])((?:\\.|(?!\5)[^\r\n])*)\5/gu;
 const KV_SECRET_ASSIGN_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["']?)([^,\s;}"']+)(["']?)/gu;
 const SECRET_PARAM_KEY_RE = /(?:token|secret|password|passwd|pwd|apikey|auth|authorization|credential|sig|signature|privatekey|accesskey|sessionkey|cookie)$/u;
 const SCRUB_PATTERNS = [
@@ -79,7 +80,18 @@ export function scrubSessionExcerpt(rawText) {
     return match;
   });
 
-  // Scrub general key=value / key: value credential assignments regardless of value length.
+  // Scrub complete quoted credential values (including spaces, punctuation, and escapes) BEFORE unquoted matching.
+  QUOTED_KV_SECRET_RE.lastIndex = 0;
+  out = out.replace(QUOTED_KV_SECRET_RE, (match, lead, kq, key, sep, vq) => {
+    const norm = safeDecodeUri(key).toLowerCase().replace(/[^a-z0-9]/gu, '');
+    if (SECRET_PARAM_KEY_RE.test(norm)) {
+      redacted = true;
+      return `${lead}${kq}${key}${kq}${sep}${vq}[REDACTED]${vq}`;
+    }
+    return match;
+  });
+
+  // Scrub general unquoted key=value / key: value credential assignments regardless of value length.
   KV_SECRET_ASSIGN_RE.lastIndex = 0;
   out = out.replace(KV_SECRET_ASSIGN_RE, (match, lead, kq, key, sep, vq, _val, vqEnd) => {
     const norm = safeDecodeUri(key).toLowerCase().replace(/[^a-z0-9]/gu, '');
@@ -158,7 +170,8 @@ export function sanitizeSessionEvent(raw, {
     return { ok: false, reason: 'missing-identity-or-timestamp' };
   }
 
-  const outcome = typeof raw.outcome === 'string' && ALLOWED_OUTCOMES.has(raw.outcome) ? raw.outcome : 'ok';
+  // Default missing or unrecognized outcomes to 'unknown' (never misrepresenting errors as 'ok').
+  const outcome = typeof raw.outcome === 'string' && ALLOWED_OUTCOMES.has(raw.outcome) ? raw.outcome : 'unknown';
   const model = typeof raw.model === 'string' && SAFE_ID_RE.test(raw.model) ? raw.model : null;
   const pricingBasis = typeof raw.pricingBasis === 'string' && SAFE_ID_RE.test(raw.pricingBasis) ? raw.pricingBasis : null;
 
@@ -222,24 +235,49 @@ function mergeIntervals(intervals) {
   return merged;
 }
 
-function readSourceFileIdentity(sourcePath, prefixLen = 256) {
+function readSourceFileIdentity(sourcePath, prefixLen = 256, boundaryOffset = 0) {
   const st = statSync(sourcePath, { bigint: true });
   const size = Number(st.size);
   const ino = st.ino ? String(st.ino) : null;
   let headHash = null;
   let headBytes = 0;
+  let tailHash = null;
+  let tailBytes = 0;
   if (size > 0) {
-    const toRead = Math.min(prefixLen > 0 ? prefixLen : 256, size);
     const fd = openSync(sourcePath, 'r');
     try {
+      const toRead = Math.min(prefixLen > 0 ? prefixLen : 256, size);
       const buf = Buffer.allocUnsafe(toRead);
       headBytes = readSync(fd, buf, 0, toRead, 0);
       if (headBytes > 0) headHash = sha256Hex(buf.subarray(0, headBytes)).slice(0, 32);
+
+      // Fingerprint a bounded window ending at `boundaryOffset` to detect in-place rewrites
+      // that preserve the file's first 256 bytes and total size.
+      if (boundaryOffset > 0 && size >= boundaryOffset) {
+        const winLen = Math.min(256, boundaryOffset);
+        const startPos = boundaryOffset - winLen;
+        const tBuf = Buffer.allocUnsafe(winLen);
+        tailBytes = readSync(fd, tBuf, 0, winLen, startPos);
+        if (tailBytes > 0) tailHash = sha256Hex(tBuf.subarray(0, tailBytes)).slice(0, 32);
+      }
     } finally {
       closeSync(fd);
     }
   }
-  return { size, ino, headHash, headBytes };
+  return { size, ino, headHash, headBytes, tailHash, tailBytes };
+}
+
+function isSourceReplaced(cur, ident) {
+  if (!cur || cur.byteOffset <= 0) return false;
+  if (ident.size < cur.byteOffset) return true;
+  if (cur.sourceIno && ident.ino && ident.ino !== cur.sourceIno) return true;
+  if (cur.headHash && ident.headHash && cur.headBytes > 0 && ident.size >= cur.headBytes && ident.headHash !== cur.headHash) {
+    return true;
+  }
+  if (cur.tailHash && ident.tailHash && cur.tailBytes > 0 && ident.tailHash !== cur.tailHash) {
+    return true;
+  }
+  return false;
 }
 
 export function loadSourceCursor(spoolDir, sourceId) {
@@ -288,7 +326,7 @@ function saveSourceCursor(spoolDir, sourceId, patch) {
  */
 export function markSourceTerminal({ spoolDir, sourceId, sourcePath, sourceGeneration = null } = {}) {
   const cur = loadSourceCursor(spoolDir, sourceId);
-  const ident = readSourceFileIdentity(sourcePath, cur.headBytes || 256);
+  const ident = readSourceFileIdentity(sourcePath, cur.headBytes || 256, cur.byteOffset);
   let targetGen = sourceGeneration ?? cur.sourceGeneration;
   const patch = {};
 
@@ -296,31 +334,29 @@ export function markSourceTerminal({ spoolDir, sourceId, sourcePath, sourceGener
     patch.sourceGeneration = sourceGeneration;
     patch.byteOffset = 0;
     patch.acknowledgedThroughOffset = 0;
-  } else if (cur.byteOffset > 0) {
-    const inoChanged = Boolean(cur.sourceIno && ident.ino && ident.ino !== cur.sourceIno);
-    const headChanged = Boolean(
-      cur.headHash && ident.headHash && cur.headBytes > 0 && ident.size >= cur.headBytes && ident.headHash !== cur.headHash,
-    );
-    if (ident.size < cur.byteOffset || inoChanged || headChanged) {
-      targetGen = (cur.sourceGeneration || 1) + 1;
-      const freshIdent = readSourceFileIdentity(sourcePath, 256);
-      patch.sourceGeneration = targetGen;
-      patch.byteOffset = 0;
-      patch.acknowledgedThroughOffset = 0;
-      patch.sourceIno = freshIdent.ino;
-      patch.headHash = freshIdent.headHash;
-      patch.headBytes = freshIdent.headBytes;
-      patch.pendingGaps = coalescePendingGaps([
-        ...(cur.pendingGaps || []),
-        {
-          reason: 'source-truncated-or-rotated',
-          sourceGeneration: targetGen,
-          startOffset: 0,
-          endOffset: ident.size,
-          detail: `previousGen=${cur.sourceGeneration},previousOffset=${cur.byteOffset}`,
-        },
-      ]);
-    }
+    patch.tailHash = null;
+    patch.tailBytes = 0;
+  } else if (isSourceReplaced(cur, ident)) {
+    targetGen = (cur.sourceGeneration || 1) + 1;
+    const freshIdent = readSourceFileIdentity(sourcePath, 256, 0);
+    patch.sourceGeneration = targetGen;
+    patch.byteOffset = 0;
+    patch.acknowledgedThroughOffset = 0;
+    patch.sourceIno = freshIdent.ino;
+    patch.headHash = freshIdent.headHash;
+    patch.headBytes = freshIdent.headBytes;
+    patch.tailHash = null;
+    patch.tailBytes = 0;
+    patch.pendingGaps = coalescePendingGaps([
+      ...(cur.pendingGaps || []),
+      {
+        reason: 'source-truncated-or-rotated',
+        sourceGeneration: targetGen,
+        startOffset: 0,
+        endOffset: ident.size,
+        detail: `previousGen=${cur.sourceGeneration},previousOffset=${cur.byteOffset}`,
+      },
+    ]);
   }
 
   return saveSourceCursor(spoolDir, sourceId, {
@@ -635,35 +671,32 @@ export function ingestSessionSourceDelta({
   nowMs = Date.now(),
 } = {}) {
   ensurePrivateDir(batchesDir(spoolDir));
+  // Prune expired spool batches BEFORE loading cursor/scanning so idle sources also expire old batches
+  // and immediately forward any newly recorded eviction omissions.
+  pruneProducerSpool(spoolDir, { nowMs, maxBytes: maxSpoolBytes });
   const cur = loadSourceCursor(spoolDir, sourceId);
-  const ident = readSourceFileIdentity(sourcePath, cur.headBytes || 256);
+  const ident = readSourceFileIdentity(sourcePath, cur.headBytes || 256, cur.byteOffset);
 
   let effectiveGen = sourceGeneration ?? cur.sourceGeneration;
   let startOff = cur.byteOffset;
   let generationChanged = false;
   const gaps = [...(cur.pendingGaps || [])];
 
-  // Detect file rotation/replacement via explicit generation, size shrink, inode change, or head-prefix hash change.
+  // Detect file rotation/replacement via explicit generation, size shrink, inode change, head-prefix, or consumed-boundary hash.
   if (sourceGeneration !== null && sourceGeneration !== cur.sourceGeneration) {
     startOff = 0;
     generationChanged = true;
-  } else if (cur.byteOffset > 0) {
-    const inoChanged = Boolean(cur.sourceIno && ident.ino && ident.ino !== cur.sourceIno);
-    const headChanged = Boolean(
-      cur.headHash && ident.headHash && cur.headBytes > 0 && ident.size >= cur.headBytes && ident.headHash !== cur.headHash,
-    );
-    if (ident.size < cur.byteOffset || inoChanged || headChanged) {
-      effectiveGen = (cur.sourceGeneration || 1) + 1;
-      startOff = 0;
-      generationChanged = true;
-      gaps.push({
-        reason: 'source-truncated-or-rotated',
-        sourceGeneration: effectiveGen,
-        startOffset: 0,
-        endOffset: ident.size,
-        detail: `previousGen=${cur.sourceGeneration},previousOffset=${cur.byteOffset}`,
-      });
-    }
+  } else if (isSourceReplaced(cur, ident)) {
+    effectiveGen = (cur.sourceGeneration || 1) + 1;
+    startOff = 0;
+    generationChanged = true;
+    gaps.push({
+      reason: 'source-truncated-or-rotated',
+      sourceGeneration: effectiveGen,
+      startOffset: 0,
+      endOffset: ident.size,
+      detail: `previousGen=${cur.sourceGeneration},previousOffset=${cur.byteOffset}`,
+    });
   }
 
   const events = [];
@@ -820,12 +853,14 @@ export function ingestSessionSourceDelta({
     return { sealed: false, reason: 'nothing-new', cursor: cur, gaps };
   }
 
-  // Capture current identity for future rotation checks (re-read up to 256 bytes if starting fresh).
-  const nextIdent = startOff === 0 ? readSourceFileIdentity(sourcePath, 256) : ident;
+  // Capture head AND consumed-boundary fingerprints for future rotation / in-place rewrite detection.
+  const nextIdent = readSourceFileIdentity(sourcePath, startOff === 0 ? 256 : (cur.headBytes || 256), nextOffset);
   const cursorIdentPatch = {
     sourceIno: nextIdent.ino ?? cur.sourceIno,
     headHash: nextIdent.headHash ?? cur.headHash,
     headBytes: nextIdent.headBytes || cur.headBytes || 0,
+    tailHash: nextIdent.tailHash ?? cur.tailHash ?? null,
+    tailBytes: nextIdent.tailBytes || cur.tailBytes || 0,
     ...(generationChanged ? { acknowledgedThroughOffset: 0 } : {}),
   };
 
@@ -946,18 +981,62 @@ export function acknowledgeBatchReceipt(spoolDir, batchId) {
     }
   }
 
+  const ackRanges = Array.isArray(batch.acknowledgedEvictionRanges)
+    ? batch.acknowledgedEvictionRanges.filter(ar => ar && Number.isInteger(ar.startOffset) && Number.isInteger(ar.endOffset) && ar.endOffset > ar.startOffset)
+    : [];
   const ackIds = new Set(Array.isArray(batch.acknowledgedEvictionBatchIds) ? batch.acknowledgedEvictionBatchIds : []);
-  const ackRanges = Array.isArray(batch.acknowledgedEvictionRanges) ? batch.acknowledgedEvictionRanges : [];
-  if (ackIds.size > 0 || ackRanges.length > 0) {
-    patch.evictedRanges = coalesceEvictedRanges((cur.evictedRanges || []).map(r => {
-      if (!r) return r;
-      const matchedId = (r.batchId && ackIds.has(r.batchId))
-        || (Array.isArray(r.batchIds) && r.batchIds.some(id => ackIds.has(id)));
-      const matchedRange = ackRanges.some(ar => (
-        ar && ar.generation === r.generation && ar.startOffset <= r.startOffset && ar.endOffset >= r.endOffset
-      ));
-      return (matchedId || matchedRange) ? { ...r, acknowledged: true } : r;
-    }));
+  if (ackRanges.length > 0 || ackIds.size > 0) {
+    // Split eviction ranges strictly at covered receipt boundaries so acknowledging batch A never
+    // accidentally marks an adjacent unacknowledged evicted batch B as covered.
+    const splitResult = [];
+    for (const r of (cur.evictedRanges || [])) {
+      if (!r) continue;
+      if (r.acknowledged === true) {
+        splitResult.push(r);
+        continue;
+      }
+      const matchingArcs = ackRanges.filter(ar => (ar.generation ?? gen) === r.generation);
+      if (matchingArcs.length === 0) {
+        // Legacy fallback when only exact single-batch ID match exists with no coalesced neighbor.
+        const exactSolo = r.batchId && ackIds.has(r.batchId) && (!Array.isArray(r.batchIds) || r.batchIds.length <= 1);
+        splitResult.push(exactSolo ? { ...r, acknowledged: true } : r);
+        continue;
+      }
+      let unackedPieces = [{ start: r.startOffset, end: r.endOffset }];
+      for (const ar of matchingArcs) {
+        const nextUnacked = [];
+        for (const piece of unackedPieces) {
+          const ovStart = Math.max(piece.start, ar.startOffset);
+          const ovEnd = Math.min(piece.end, ar.endOffset);
+          if (ovStart < ovEnd) {
+            splitResult.push({
+              generation: r.generation,
+              startOffset: ovStart,
+              endOffset: ovEnd,
+              acknowledged: true,
+              batchId: null,
+              batchIds: [],
+            });
+            if (piece.start < ovStart) nextUnacked.push({ start: piece.start, end: ovStart });
+            if (ovEnd < piece.end) nextUnacked.push({ start: ovEnd, end: piece.end });
+          } else {
+            nextUnacked.push(piece);
+          }
+        }
+        unackedPieces = nextUnacked;
+      }
+      for (const rem of unackedPieces) {
+        splitResult.push({
+          generation: r.generation,
+          startOffset: rem.start,
+          endOffset: rem.end,
+          acknowledged: false,
+          batchId: r.batchId || null,
+          batchIds: Array.isArray(r.batchIds) ? r.batchIds : [],
+        });
+      }
+    }
+    patch.evictedRanges = coalesceEvictedRanges(splitResult);
   }
 
   // Persist acknowledgement coverage BEFORE deleting the spool batch file (crash-safe reclamation).
