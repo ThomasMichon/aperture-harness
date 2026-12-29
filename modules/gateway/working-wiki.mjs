@@ -172,9 +172,18 @@ export function openWorkingWiki(repoDir, {
     };
   }
 
+  const SAFE_GIT_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/u;
+  function assertSafeGitRef(rawRef, label = 'ref') {
+    if (typeof rawRef !== 'string' || !SAFE_GIT_REF_RE.test(rawRef) || rawRef.includes('..') || rawRef.includes('@{') || rawRef.endsWith('/') || rawRef.endsWith('.lock')) {
+      throw new Error(`Invalid Git ${label}: ${String(rawRef)}`);
+    }
+    return rawRef;
+  }
+
   function getPage(rawPath, { ref = branch } = {}) {
     const pagePath = normalizeWikiPagePath(rawPath);
-    const rev = ref === branch ? headOid() : ref;
+    const safeRef = assertSafeGitRef(ref, 'ref');
+    const rev = safeRef === branch ? headOid() : safeRef;
     if (!rev) return null;
     const res = runGit(absRepoDir, ['show', `${rev}:${pagePath}`], { allowFailure: true });
     if (res.status !== 0) return null;
@@ -186,7 +195,8 @@ export function openWorkingWiki(repoDir, {
   }
 
   function listPages({ prefix = null, ref = branch } = {}) {
-    const rev = ref === branch ? headOid() : ref;
+    const safeRef = assertSafeGitRef(ref, 'ref');
+    const rev = safeRef === branch ? headOid() : safeRef;
     if (!rev) return [];
     const args = ['ls-tree', '-r', '--name-only', rev];
     const out = runGit(absRepoDir, args).stdout.trim();
@@ -200,7 +210,8 @@ export function openWorkingWiki(repoDir, {
   }
 
   function history(rawPath = null, { limit = 50, ref = branch } = {}) {
-    const rev = ref === branch ? headOid() : ref;
+    const safeRef = assertSafeGitRef(ref, 'ref');
+    const rev = safeRef === branch ? headOid() : safeRef;
     if (!rev) return [];
     const safeLimit = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 500) : 50;
     const args = ['log', '-n', String(safeLimit), '--format=%H%x1f%an%x1f%aI%x1f%s', rev];
@@ -214,9 +225,10 @@ export function openWorkingWiki(repoDir, {
   }
 
   function diff(fromRef, toRef = branch, { path: rawPath = null } = {}) {
-    if (!fromRef || typeof fromRef !== 'string') throw new Error('fromRef is required');
-    const resolvedTo = toRef === branch ? (headOid() || branch) : toRef;
-    const args = ['diff', fromRef, resolvedTo];
+    const safeFrom = assertSafeGitRef(fromRef, 'fromRef');
+    const safeTo = assertSafeGitRef(toRef, 'toRef');
+    const resolvedTo = safeTo === branch ? (headOid() || branch) : safeTo;
+    const args = ['diff', safeFrom, resolvedTo];
     if (rawPath) args.push('--', normalizeWikiPagePath(rawPath));
     return runGit(absRepoDir, args).stdout;
   }

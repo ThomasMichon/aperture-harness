@@ -651,31 +651,56 @@ export function openArtifactStore(rootDir, {
 export function createArtifactApiHandler(store, {
   authenticate,
   maxObjectBytes = DEFAULT_MAX_OBJECT_BYTES,
+  maxConcurrentUploadBytes = 64 * 1024 * 1024,
 } = {}) {
+  let inFlightUploadBytes = 0;
+
   async function readBoundedBody(req, limit) {
     // Drain oversized requests completely instead of throwing inside `for await` so HTTP clients
-    // receive a clean 413 response rather than an abrupt TCP connection reset.
+    // receive a clean 413/503 response rather than an abrupt TCP connection reset.
     return new Promise((resolveBody, rejectBody) => {
       const chunks = [];
       let total = 0;
-      let oversized = false;
+      let reserved = 0;
+      let rejectedErr = null;
+      const releaseReserved = () => {
+        if (reserved > 0) {
+          inFlightUploadBytes = Math.max(0, inFlightUploadBytes - reserved);
+          reserved = 0;
+        }
+      };
       req.on('data', (chunk) => {
         total += chunk.length;
+        if (rejectedErr) return;
         if (total > limit) {
-          oversized = true;
+          releaseReserved();
           chunks.length = 0;
+          rejectedErr = Object.assign(new Error('Artifact payload too large'), { statusCode: 413 });
           return;
         }
-        if (!oversized) chunks.push(chunk);
+        if (inFlightUploadBytes + chunk.length > maxConcurrentUploadBytes) {
+          releaseReserved();
+          chunks.length = 0;
+          rejectedErr = Object.assign(new Error('Concurrent upload memory budget exceeded'), { statusCode: 503 });
+          return;
+        }
+        inFlightUploadBytes += chunk.length;
+        reserved += chunk.length;
+        chunks.push(chunk);
       });
       req.on('end', () => {
-        if (oversized) {
-          rejectBody(Object.assign(new Error('Artifact payload too large'), { statusCode: 413 }));
+        releaseReserved();
+        if (rejectedErr) {
+          rejectBody(rejectedErr);
         } else {
           resolveBody(Buffer.concat(chunks));
         }
       });
-      req.on('error', rejectBody);
+      req.on('close', releaseReserved);
+      req.on('error', (err) => {
+        releaseReserved();
+        rejectBody(err);
+      });
     });
   }
 
@@ -760,7 +785,7 @@ export function createArtifactApiHandler(store, {
             'content-disposition': `attachment; filename="${item.sha256}"`,
             'content-security-policy': "default-src 'none'; sandbox",
             'etag': `"${item.sha256}"`,
-            'cache-control': 'private, immutable',
+            'cache-control': 'no-store',
             'x-content-type-options': 'nosniff',
           });
           res.end(item.data);
@@ -772,7 +797,8 @@ export function createArtifactApiHandler(store, {
             return true;
           }
           const del = store.remove(sha, { scopeKey: auth.scopeKey });
-          sendJson(res, del.deleted ? 200 : 404, { ok: del.deleted, ...del });
+          // Omit cross-scope `blobReclaimed` from HTTP responses so callers cannot probe whether another scope holds the same blob.
+          sendJson(res, del.deleted ? 200 : 404, { ok: del.deleted, deleted: del.deleted, sha256: del.sha256 });
           return true;
         }
       }
