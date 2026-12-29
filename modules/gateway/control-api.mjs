@@ -2979,7 +2979,7 @@ export function createControlPlane({
           }
           const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
           if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
-          const driver = typeof getComputeDriver === 'function' ? getComputeDriver(params.profileId) : null;
+          const driver = typeof getComputeDriver === 'function' ? getComputeDriver(params.profileId, { actor }) : null;
           result = await pools.provisionCompute({
             ...params,
             actor: actor.principal,
@@ -2996,7 +2996,9 @@ export function createControlPlane({
           const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
           if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
           const inst = params.instanceId ? pools.getInstance(params.instanceId) : null;
-          const driver = inst?.profileId && typeof getComputeDriver === 'function' ? getComputeDriver(inst.profileId) : null;
+          const driver = inst?.profileId && typeof getComputeDriver === 'function'
+            ? getComputeDriver(inst.profileId, { actor, providerMachineId: inst?.metadata?.providerMachineId || null })
+            : null;
           result = await pools.acquireExclusiveLease({
             ...params,
             ownerId: actor.principal,
@@ -3027,7 +3029,9 @@ export function createControlPlane({
             throw new StateStoreError('forbidden', `Compute lease "${params.leaseId}" belongs to "${targetLease.ownerId}", not "${actor.principal}"`);
           }
           const inst = pools.getInstance(targetLease.instanceId);
-          const driver = inst?.profileId && typeof getComputeDriver === 'function' ? getComputeDriver(inst.profileId) : null;
+          const driver = inst?.profileId && typeof getComputeDriver === 'function'
+            ? getComputeDriver(inst.profileId, { actor, providerMachineId: inst?.metadata?.providerMachineId || null })
+            : null;
           result = await pools.releaseLease({
             ...params,
             ...(typeof driver?.stopAttributablePids === 'function' ? { stopAttributablePids: driver.stopAttributablePids } : {}),

@@ -303,14 +303,18 @@ export function createGatewayHub({
     });
   }
 
-  async function callComputeDriverProvider({ service = 'compute-driver', role = null, machineId = null, payload, timeoutMs = 30_000 }) {
-    const opened = await openHubStream({ service, role, machineId, actor: { principal: hubMachineId, roles: ['admin'] }, timeoutMs });
+  const MAX_COMPUTE_DRIVER_REPLY_BYTES = 128 * 1024;
+
+  async function callComputeDriverProvider({ service = 'compute-driver', role = null, machineId = null, actor = null, payload, timeoutMs = 30_000 }) {
+    const callerActor = actor || { principal: hubMachineId, roles: ['admin'] };
+    const opened = await openHubStream({ service, role, machineId, actor: callerActor, timeoutMs });
     if (!opened?.ok) {
       throw new Error(opened?.message || `No live compute driver provider for "${service}"`);
     }
     return new Promise((resolveCall, rejectCall) => {
       let settled = false;
       const chunks = [];
+      let totalBytes = 0;
       const finish = (err, val) => {
         if (settled) return;
         settled = true;
@@ -333,8 +337,15 @@ export function createGatewayHub({
         }
       };
       opened.stream.onData(chunk => {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        if (chunks[chunks.length - 1].includes(0x0a)) parseReply(Buffer.concat(chunks));
+        if (settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > MAX_COMPUTE_DRIVER_REPLY_BYTES) {
+          finish(new Error(`Compute driver "${service}" reply exceeded ${MAX_COMPUTE_DRIVER_REPLY_BYTES} bytes`));
+          return;
+        }
+        chunks.push(buf);
+        if (buf.includes(0x0a)) parseReply(Buffer.concat(chunks));
       });
       opened.stream.onClose(() => { if (!settled) parseReply(Buffer.concat(chunks)); });
       try {
@@ -345,18 +356,32 @@ export function createGatewayHub({
     });
   }
 
+  function isProviderMachineAllowedForActor(machineId, actor) {
+    if (!actor || !Array.isArray(actor.allowedMachines) || actor.allowedMachines.length === 0 || actor.allowedMachines.includes('*')) {
+      return true;
+    }
+    return actor.allowedMachines.includes(machineId);
+  }
+
   const effectiveGetComputeDriver = typeof getComputeDriver === 'function'
     ? getComputeDriver
-    : (profileId) => {
+    : (profileId, { actor = null, providerMachineId = null } = {}) => {
       if (!activeComputePoolStore || !profileId) return null;
       const profile = activeComputePoolStore.getProfile(profileId);
       if (!profile) return null;
-      const driverRole = profile.driver || profile.engine || 'provider';
-      const liveProv = findProvider({ service: 'compute-driver', role: driverRole })
-        || findProvider({ service: 'compute-driver', role: null });
+      // Require exact configured driver role; never fall back to a wildcard role that could route
+      // Codespaces requests to Podman or vice versa!
+      const driverRole = profile.driver || profile.engine;
+      if (!driverRole) return null;
+      const candidates = listProviders({ service: 'compute-driver', role: driverRole })
+        .filter(p => isProviderMachineAllowedForActor(p.machineId, actor));
+      const liveProv = providerMachineId
+        ? candidates.find(p => p.machineId === providerMachineId) || null
+        : (candidates[0] || null);
       if (!liveProv) return null;
-      const callOpts = { service: liveProv.service, role: liveProv.role, machineId: liveProv.machineId };
+      const callOpts = { service: liveProv.service, role: liveProv.role, machineId: liveProv.machineId, actor };
       return {
+        providerMachineId: liveProv.machineId,
         create: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.create', ...req } }),
         lookupByCorrelation: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.lookup', ...req } }),
         resumeInteractive: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.resume', ...req } }),
@@ -371,7 +396,7 @@ export function createGatewayHub({
     if (computeReconcileInFlight || !activeComputePoolStore) return;
     if (activeStateStore && (activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly)) return;
     const pending = activeComputePoolStore.listIntents({})
-      .filter(i => i.status === 'pending-create' || i.status === 'awaiting-interactive');
+      .filter(i => i.status === 'pending-create' || i.status === 'awaiting-interactive' || i.status === 'billing-exception');
     if (pending.length === 0) return;
     computeReconcileInFlight = true;
     const profileIds = [...new Set(pending.map(i => i.profileId))];
@@ -380,8 +405,26 @@ export function createGatewayHub({
       if (!drv || typeof drv.lookupByCorrelation !== 'function') return;
       await activeComputePoolStore.reconcileProvisionalIntents({
         profileId: pid,
-        lookupByCorrelation: drv.lookupByCorrelation,
-        deleteProvisional: typeof drv.deleteProvisional === 'function' ? drv.deleteProvisional : null,
+        lookupByCorrelation: (req) => {
+          const targetDrv = req?.intent?.providerMachineId
+            ? effectiveGetComputeDriver(pid, { providerMachineId: req.intent.providerMachineId })
+            : drv;
+          if (!targetDrv || typeof targetDrv.lookupByCorrelation !== 'function') {
+            throw new Error(`Creating compute provider "${req?.intent?.providerMachineId}" is currently unavailable`);
+          }
+          return targetDrv.lookupByCorrelation(req);
+        },
+        deleteProvisional: typeof drv.deleteProvisional === 'function'
+          ? (req) => {
+              const targetDrv = req?.intent?.providerMachineId
+                ? effectiveGetComputeDriver(pid, { providerMachineId: req.intent.providerMachineId })
+                : drv;
+              if (!targetDrv || typeof targetDrv.deleteProvisional !== 'function') {
+                throw new Error(`Creating compute provider "${req?.intent?.providerMachineId}" is currently unavailable for cleanup`);
+              }
+              return targetDrv.deleteProvisional(req);
+            }
+          : null,
       });
     })).catch(() => {}).finally(() => { computeReconcileInFlight = false; });
   }
