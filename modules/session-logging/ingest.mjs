@@ -32,7 +32,7 @@ const QUOTED_KV_SECRET_RE = /(^|[\s,;{(\[])(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0
 const UNTERMINATED_QUOTED_KV_SECRET_RE = /(^|[\s,;{(\[])(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])(?:\\.|(?!\5)[^\\])*\\?$/gu;
 const ESCAPED_QUOTE_CODEPOINT_RE = /\\(?:u002[27]|u\{0*2[27]\}|x2[27])|\\["']/iu;
 const STRUCTURED_KV_CANDIDATE_RE = /(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+)\1\s*(?:=|:(?!\/\/))\s*(?:[\[{]|[|>][+-]?\d*(?:\s*(?:#[^\r\n]*)?(?:\r?\n|$)))/gu;
-const KV_SECRET_ASSIGN_RE = /(^|[\s,;{(\[])(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["']?)([^,\s;}"'\)\]]+)(["']?)/gu;
+const KV_SECRET_ASSIGN_RE = /(^|[\s,;{(\["'])((?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+))(\s*(?:=(?!=)|:(?!\/\/))\s*)(["']?)([^,\s;}"'\)\]]+)(["']?)/gu;
 const SECRET_PARAM_KEY_RE = /(?:token|secret|secretkey|password|passwd|pwd|apikey|auth|authorization|credential|sig|signature|privatekey|accesskey|sessionkey|cookie)$/u;
 
 function hasStructuredCredentialValue(text) {
@@ -207,11 +207,11 @@ export function scrubSessionExcerpt(rawText) {
 
   // Scrub general unquoted key=value / key: value credential assignments regardless of value length.
   KV_SECRET_ASSIGN_RE.lastIndex = 0;
-  out = out.replace(KV_SECRET_ASSIGN_RE, (match, lead, kq, key, sep, vq, _val, vqEnd) => {
+  out = out.replace(KV_SECRET_ASSIGN_RE, (match, lead, fullKey, key, sep, vq, _val, vqEnd) => {
     const norm = safeDecodeUri(key).toLowerCase().replace(/[^a-z0-9]/gu, '');
     if (SECRET_PARAM_KEY_RE.test(norm)) {
       redacted = true;
-      return `${lead}${kq}${key}${kq}${sep}${vq}[REDACTED]${vqEnd}`;
+      return `${lead}${fullKey}${sep}${vq}[REDACTED]${vqEnd}`;
     }
     return match;
   });

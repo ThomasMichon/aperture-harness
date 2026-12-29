@@ -620,6 +620,11 @@ export function openSessionLogCatalog(dbPath, {
           if (!trimmed) continue;
           let parsed;
           try { parsed = JSON.parse(trimmed); } catch { skippedInvalid++; continue; }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { skippedInvalid++; continue; }
+          const recVer = parsed.schemaVersion ?? 1;
+          if (!Number.isInteger(recVer) || recVer < 1 || recVer > SESSION_LOG_SCHEMA_VERSION) {
+            throw new Error(`Unsupported session-log record schemaVersion: ${String(parsed.schemaVersion)}`);
+          }
 
           const check = sanitizeSessionEvent(parsed, {
             sourceId,
@@ -939,18 +944,21 @@ export function openSessionLogCatalog(dbPath, {
           }
           finalTrackedScopeBytes += exactIncomingBytes;
         }
-        // Apply allocation-aware physical disk ceiling across ALL batch types (including gap-only & receipt-only),
-        // accounting for actual SQLite reusable freelist pages rather than estimated logical row bytes!
+        // Apply allocation-aware physical disk ceiling across ALL batch types (including gap-only & receipt-only):
+        // reusable freelist pages can offset ONLY estimated additional allocation, NEVER reducing below
+        // existing measured disk bytes (so a DB already above maxPhysicalBytes is never accepted).
         if (safeMaxPhysicalBytes !== null) {
-          const effectivePhysical = Math.max(0, measureCatalogDiskBytes() - measureReusableFreelistBytes()) + estimatedPhysicalDelta;
+          const currentDisk = measureCatalogDiskBytes();
+          const freelistBytes = measureReusableFreelistBytes();
+          const effectivePhysical = currentDisk + Math.max(0, estimatedPhysicalDelta - freelistBytes);
           if (effectivePhysical > safeMaxPhysicalBytes) {
             db.exec('ROLLBACK');
             return {
               accepted: false,
               reason: 'catalog-physical-budget-exceeded',
               batchId,
-              currentPhysicalBytes: measureCatalogDiskBytes(),
-              reusableFreelistBytes: measureReusableFreelistBytes(),
+              currentPhysicalBytes: currentDisk,
+              reusableFreelistBytes: freelistBytes,
               maxPhysicalBytes: safeMaxPhysicalBytes,
             };
           }
