@@ -17,6 +17,7 @@ import {
 import { createGatewayStateStore, StateStoreError } from './state-store.mjs';
 import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
 import { openRoutinesAndInboxStore } from './routines-and-inbox.mjs';
+import { openForumStore } from './forum-store.mjs';
 import {
   createKnowledgeDistiller,
   createModeratorCoordinator,
@@ -48,6 +49,9 @@ export function createGatewayHub({
   artifactStoreDir = null,
   routinesStore = null,
   routinesStorePath = null,
+  forumStore = null,
+  forumStorePath = null,
+  steeringDecisionHandlers,
   workingWiki = null,
   workingWikiDir = null,
   statelessRouter = null,
@@ -140,6 +144,28 @@ export function createGatewayHub({
     }
     throw new StateStoreError('routines-store-unavailable', 'The routines database cannot be inspected');
   }
+  const persistentStatePath = activeStateStore?.statePath || statePath;
+  const resolvedForumPath = forumStorePath || (persistentStatePath ? `${persistentStatePath}.forum.sqlite` : null);
+  const ownsForumStore = !forumStore && Boolean(resolvedForumPath);
+  let activeForumStore = forumStore;
+  let forumStoreError = null;
+  function initializeForumStore() {
+    if (!ownsForumStore || activeForumStore || activeStateStore?.standby || activeStateStore?.readOnly) return activeForumStore;
+    try {
+      const open = () => openForumStore(resolvedForumPath);
+      activeForumStore = activeStateStore?.withWriterLease ? activeStateStore.withWriterLease(open) : open();
+      forumStoreError = null;
+    } catch (err) {
+      forumStoreError = err.code === 'unsupported-schema'
+        ? { code: err.code, message: err.message }
+        : { code: 'forum-unavailable', message: 'Forum store could not be opened; check Gateway diagnostics' };
+      reportStateError(err, { op: 'forum.open' });
+    }
+    if (activeStateStore?.withWriterLease) activeForumStore?.bindWriterLease?.(activeStateStore.withWriterLease);
+    return activeForumStore;
+  }
+  if (activeStateStore?.withWriterLease) activeForumStore?.bindWriterLease?.(activeStateStore.withWriterLease);
+  initializeForumStore();
   const defaultAskDecisionHostFn = async ({ task, payload, actor = null, stateless, transcript }) => {
     const callerActor = actor || { principal: hubMachineId, roles: ['admin'] };
     const allowedByActor = (machineId) => {
@@ -370,9 +396,9 @@ export function createGatewayHub({
 
   // Opens a Hub-initiated multiplexed stream to a live registered provider (used for
   // active connection probing, Host acknowledgement, and direct Hub AHP WebSocket proxying).
-  function openHubStream({ service, role = null, machineId = null, actor = null, timeoutMs = 5000 }) {
+  function openHubStream({ service, role = null, machineId = null, registrationId = null, actor = null, timeoutMs = 5000 }) {
     const providerReg = findProvider({ service, role, machineId });
-    if (!providerReg || providerReg.builtin) {
+    if (!providerReg || providerReg.builtin || (registrationId && providerReg.registrationId !== registrationId)) {
       return Promise.resolve({
         ok: false,
         code: 'provider-not-found',
@@ -511,6 +537,10 @@ export function createGatewayHub({
     getRoutinesStore,
     getRoutinesStoreForInspection,
     onRoutineTickError: (err, context) => reportStateError(err, { subsystem: 'routines-tick', ...context }),
+    getForumStore: () => activeForumStore || (!forumStoreError ? initializeForumStore() : null),
+    getForumStoreError: () => forumStoreError,
+    getArtifactStore: () => activeArtifactStore,
+    steeringDecisionHandlers,
     getStatelessRouter: () => activeStatelessRouter,
     getModeratorCoordinator: () => activeModeratorCoordinator,
     getKnowledgeDistiller: () => getEffectiveKnowledgeDistiller(),
@@ -969,9 +999,9 @@ export function createGatewayHub({
                   stateStore: activeStateStore,
                   actor,
                   policy: statePolicy,
-                  createBackup: reason => writerAuthority.withWriterFence(() => {
-                    writerAuthority.assertWritable();
-                    return activeStateStore.createBackup(reason, { routinesStore: activeRoutinesStore, routinesStorePath: resolvedRoutinesPath });
+                  backupOptions: () => ({
+                    routinesStore: activeRoutinesStore, routinesStorePath: resolvedRoutinesPath,
+                    forumStore: activeForumStore, forumStorePath: resolvedForumPath,
                   }),
                   sendData: sendStreamData,
                   closeStream: closeBuiltInStream,
@@ -1263,6 +1293,7 @@ export function createGatewayHub({
           connections: connections.size,
           providers: registrations.size + (builtinStateProvider ? 1 : 0) + (builtinControlProvider ? 1 : 0),
           state: activeStateStore && !activeStateStore.closed ? activeStateStore.summary() : null,
+          ...(forumStoreError ? { forum: { ok: false, ...forumStoreError } } : {}),
         }));
         return;
       }
@@ -1649,6 +1680,9 @@ export function createGatewayHub({
     stateStore: activeStateStore,
     artifactStore: activeArtifactStore,
     get routinesStore() { return getRoutinesStore(false); },
+    get forumStore() { return activeForumStore || (!forumStoreError ? initializeForumStore() : null); },
+    get forumStoreError() { return forumStoreError; },
+    initializeForumStore,
     statelessRouter: activeStatelessRouter,
     moderatorCoordinator: activeModeratorCoordinator,
     get knowledgeDistiller() { return getEffectiveKnowledgeDistiller(); },
@@ -1724,6 +1758,9 @@ export function createGatewayHub({
             try { activeRoutinesStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
           }
           routinesReader?.close();
+          if (ownsForumStore && activeForumStore) {
+            try { activeForumStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+          }
           if (ownsArtifactStore && activeArtifactStore) {
             try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
           }

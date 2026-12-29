@@ -9,7 +9,8 @@ import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
-import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
+import { openForumStore } from '../modules/gateway/forum-store.mjs';
+import { createGatewayStateStore, restoreGatewayStateBackup } from '../modules/gateway/state-store.mjs';
 import { deriveLogicalOccurrenceId, openRoutinesAndInboxStore } from '../modules/gateway/routines-and-inbox.mjs';
 
 const identity = 'operator@example.invalid';
@@ -97,7 +98,7 @@ test('[os-boundary] Hub retries lost Host acknowledgements and never revives a w
         closes++;
         if (closes === 1) return; // Host stopped the worker but the reply was lost.
         stateStore.upsertClaim({ ...claim, status: undefined, dirtyState: 'dirty' });
-        return { ok: true, closed: true };
+        return { ok: true, closed: true, sessionId: req.sessionId };
       }
       return { ok: false };
     });
@@ -291,6 +292,8 @@ test('[os-boundary] live and offline backups include a restorable routines SQLit
   const state = createGatewayStateClient({ connector: conn });
   let routine;
   let occurrence;
+  let forumThread;
+  let liveBackup;
   const confirmBackup = snapshot => {
     assert.equal(snapshot.routinesBackupPath, `${snapshot.backupPath}.routines.sqlite`);
     assert.ok(existsSync(snapshot.backupPath));
@@ -323,18 +326,31 @@ test('[os-boundary] live and offline backups include a restorable routines SQLit
     await hub.routinesStore.evaluateOccurrence({ ...evidence(occurrence, 'pending'), evaluateFn: () => 'not-yet' });
     await control.call('inbox.upsert', { itemId: 'test-card', cardId: 'card-backup', kind: 'steering-card', title: 'Proceed?' });
     await control.call('inbox.answerSteeringCard', { cardId: 'card-backup', text: 'Proceed' });
-    confirmBackup(await state.createBackup('live-routines'));
+    forumThread = await control.call('forum.threads.create', { title: 'Forum backup thread' });
+    liveBackup = await state.createBackup('live-routines');
+    confirmBackup(liveBackup);
   } finally {
     await control.close();
     await state.close();
     await conn.close();
     await hub.close();
   }
-  const offline = createGatewayStateStore({ statePath, readOnly: true });
+  const offline = createGatewayStateStore({ statePath });
   try {
     confirmBackup(offline.createBackup('offline-routines'));
   } finally {
     offline.close();
+  }
+  const restored = restoreGatewayStateBackup({ backupPath: liveBackup.backupPath, statePath: `${statePath}.restored` });
+  const forum = openForumStore(restored.forumStorePath);
+  const routines = openRoutinesAndInboxStore(restored.routinesStorePath);
+  try {
+    assert.equal(forum.getThread(forumThread.threadId).title, 'Forum backup thread');
+    assert.equal(routines.getOccurrence(occurrence.occurrenceId).lastVerdict, 'not-yet');
+    assert.equal(routines.getRecoveryStatus().paused, true);
+  } finally {
+    forum.close();
+    routines.close();
   }
 });
 

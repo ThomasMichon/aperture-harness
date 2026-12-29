@@ -186,6 +186,25 @@ podman run -d --name aperture-gateway \
 
 If you host Gateway inside an appliance platform (such as a Home Assistant Add-on or Kubernetes pod), bind `/data` to the platform's backed-up storage and wire its health watchdog to `http://127.0.0.1:8765/healthz`.
 
+### Back up and restore Gateway state
+
+`aperture gateway state backup` returns a JSON `backupPath` and the available SQLite companions: `forumBackupPath` and `routinesBackupPath`. Run it on the active Gateway writer, not a standby. Keep the files together with their original names. The SQLite snapshots include committed updates; you do not need the live databases' WAL files.
+
+Restore offline to unused state paths. The destination must not contain SQLite sidecar files (`-wal`, `-shm`, or `-journal`).
+
+```bash
+aperture gateway state restore <backup.json> --state-file <new-state.json>
+```
+
+If using a non-default Forum or Routines database path, pass `--forum-store-path <forum.sqlite>` or `--routines-store-path <routines.sqlite>` to restore and to offline backups. Set the same Forum path in `forumStorePath` in the Hub config or pass `--forum-store <forum.sqlite>` to `gateway serve`. Configure the Hub to use the restored state paths before starting it. This command restores Gateway state and both SQLite companions; it does not copy the separate Tier 2 object store.
+
+Use a real directory and file for the Forum database. Gateway rejects symbolic links at the database and its SQLite sidecar paths.
+Forum snapshots are staged in an owner-only directory before publication. On Windows this requires a filesystem with access-control lists and Windows PowerShell.
+
+During Gateway handover, the standby defers opening Forum SQLite until it owns the writer lease. If the Forum database is unavailable after startup, Forum-bound workers stay fenced, but ordinary sessions remain available for repair.
+
+An empty database does not restore a Forum worker's authority. If Gateway state marks a Session as Forum-bound but the binding is missing, restore the matching Forum snapshot or use a fresh Session. Admitting the old Session to a new Thread does not repair the binding.
+
 ---
 
 ## 4. BYO Authelia OIDC Provider (`auth.example.com`)
@@ -464,7 +483,7 @@ A fresh Gateway Hub starts with `Machines` online but `AHP Hosts: 0`, `Repo Sour
 - The Hub records admitted schedule slots before contacting Hosts. It dispatches new starts separately from retry work. The Hub reports start failures with the routine ID and UTC slot.
 - An occurrence runs only after its AHP Host acknowledges both session creation and the initial assignment. Set `instructions` when you register the routine. The Hub sends those instructions with the declared exit criteria. If an acknowledgment is lost, it retries on the original Host with the same session and assignment keys.
 - If you supply an `idempotencyKey` to `routines.startOccurrence`, reuse it only for the same routine and slot. The Hub rejects that key for any other occurrence.
-- Define `exitCriteria` with a unique `id` (or `kind`) for each check. A trusted producer calls `routines.evaluateOccurrence` with `occurrenceId`, `executionRevision`, `artifactRevision`, and evidence such as `{"evidenceId":"check-run-42","checks":{"required-checks":"passed"}}`. Check states are `passed`, `failed`, `pending`, and `unavailable`. Reuse the same `evidenceId` when redelivering an observation. Send a new ID for a new upstream observation, even if its check states have not changed. If the Hub returns `backoff`, wait until the occurrence's `nextBackoffAt` before resending.
+- Define at most 20 `exitCriteria`, with a unique `id` (or `kind`) for each check. A trusted producer calls `routines.evaluateOccurrence` with `occurrenceId`, `executionRevision`, `artifactRevision`, and evidence such as `{"evidenceId":"check-run-42","checks":{"required-checks":"passed"}}`. Check states are `passed`, `failed`, `pending`, and `unavailable`. Reuse the same `evidenceId` when redelivering an observation. Send a new ID for a new upstream observation, even if its check states have not changed. If the Hub returns `backoff`, wait until the occurrence's `nextBackoffAt` before resending.
 - Review progress in **Slow-Chat Inbox → Automated / Routines**. Actionable exceptions and Steering Cards appear in **Operator Inbox**. Submit a Steering Card response to save it and proceed to the next card. If advancement fails after a response was saved, select **Continue Triage** without re-entering the response.
 - Use `inbox.upsert` with the item ID and only the fields to change. The Gateway keeps the existing values and document fields you omit.
 - Passing evidence cancels remediation that has not been delivered. The Hub confirms session closure before releasing ownership claims. If closure fails, the Operator Inbox shows the session and error until closure succeeds. Settle or transfer claims if the exception requests it. The Hub retries closure without rerunning the work.
@@ -473,7 +492,7 @@ A fresh Gateway Hub starts with `Machines` online but `AHP Hosts: 0`, `Repo Sour
 
 `aperture gateway state backup` returns `backupPath` and, when the routines database exists, `routinesBackupPath`. Run a live backup on the active writer, not a standby Hub. Keep both files together. The SQLite snapshot includes committed changes without requiring a copy of the live `-wal` or `-shm` files.
 
-To restore on a fresh Host, stop the Hub before copying the backup files. Copy `backupPath` to the configured central state path and `routinesBackupPath` to the same path with `.routines.sqlite` appended. Then start the Hub. Do not replace only one file from a different backup.
+To restore on a fresh Host, use `aperture gateway state restore <backup.json> --state-file <new-state.json>` before starting the Hub. Do not replace only one file from a different backup.
 
 The restored SQLite backup pauses routine starts and retries. The Operator Inbox shows a recovery notice. You can still read the Inbox and repair sessions and ownership claims while the hold is active.
 

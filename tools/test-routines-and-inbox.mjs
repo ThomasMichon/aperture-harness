@@ -28,6 +28,32 @@ function start(store, routine, scheduleSlotKey) {
 }
 
 describe('Routine and Inbox regression cases', () => {
+  test('routine registration and graduation reject oversized criteria without changing the contract', async () => {
+    const stateStore = createGatewayStateStore();
+    const routinesStore = openRoutinesAndInboxStore(':memory:');
+    try {
+      const control = createControlPlane({ stateStore, getRoutinesStore: () => routinesStore, listLiveProviders: () => [] });
+      const rpc = (op, params) => control.dispatch({ op, params }, { principal: 'operator@example.invalid', roles: ['admin'] });
+      const criteria = Array.from({ length: 20 }, (_, i) => ({ id: `check-${i + 1}` }));
+      const registration = { routineId: 'strict-checks', title: 'Required checks' };
+      const accepted = await rpc('routines.register', { ...registration, exitCriteria: criteria });
+      assert.deepEqual(accepted.result.exitCriteria, criteria);
+      const oversized = [...criteria, { id: 'required-check-21' }];
+      for (const [op, params] of [
+        ['routines.register', { ...registration, title: 'Do not overwrite' }],
+        ['routines.graduate', { threadId: 'forum-one', title: 'Graduated checks' }],
+      ]) {
+        const rejected = await rpc(op, { ...params, exitCriteria: oversized });
+        assert.equal(rejected.code, 'invalid-input');
+        assert.match(rejected.message, /at most 20 checks/u);
+      }
+      assert.deepEqual(routinesStore.getRoutine(registration.routineId), accepted.result);
+    } finally {
+      routinesStore.close();
+      stateStore.close();
+    }
+  });
+
   test('finishing an occurrence leaves the routine in the strongest remaining active state', async () => {
     let now = Date.UTC(2026, 0, 1);
     const store = openRoutinesAndInboxStore(':memory:', { nowMs: () => now });
@@ -181,7 +207,7 @@ describe('Routine and Inbox regression cases', () => {
       }
       let contacted = 0;
       const control = createControlPlane({
-        stateStore: store, listLiveProviders: () => [],
+        stateStore: store, listLiveProviders: () => [{ registrationId: 'host-provider', generation: 1 }],
         openHubStream: () => { contacted++; return { ok: false, code: 'host-unreachable' }; },
       });
       for (const metadata of [{ hostCloseAcknowledged: true }, { hostClosePending: true }]) {
@@ -208,15 +234,15 @@ describe('Routine and Inbox regression cases', () => {
         stateStore.upsertHost({ hostId: 'host-' + suffix, machineId: 'machine-' + suffix, service: 'ahp-host', role: 'provider' });
       }
       const control = createControlPlane({
-        stateStore, getRoutinesStore: () => routinesStore, listLiveProviders: () => [],
+        stateStore, getRoutinesStore: () => routinesStore, listLiveProviders: () => [{ registrationId: 'host-provider', generation: 1 }],
         async openHubStream({ machineId }) {
           let onData;
           return { ok: true, stream: {
             onData(fn) { onData = fn; }, onClose() {}, end() {},
             write(bytes) {
-              const { op } = JSON.parse(bytes.toString());
+              const { op, sessionId } = JSON.parse(bytes.toString());
               requestLog.push([op, machineId]);
-              const result = op === 'session.send' ? { ok: true, turnId: 'remediation', status: 'started' } : { ok: true, closed: true };
+              const result = op === 'session.send' ? { ok: true, turnId: 'remediation', status: 'started' } : { ok: true, closed: true, sessionId };
               onData(Buffer.from(`${JSON.stringify(result)}\n`));
             },
           } };

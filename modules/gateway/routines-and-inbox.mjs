@@ -33,6 +33,13 @@ function loadDatabaseSync() {
 //        snapshot reload signal on cursor gap (`reloadRequired: true`), zero runtime dependency on Grafana!
 
 export const ROUTINES_SCHEMA_VERSION = 1;
+export const MAX_ROUTINE_EXIT_CRITERIA = 20;
+
+function validateExitCriteria(exitCriteria) {
+  if (exitCriteria !== undefined && (!Array.isArray(exitCriteria) || exitCriteria.length > MAX_ROUTINE_EXIT_CRITERIA)) {
+    throw makeError('invalid-input', `exitCriteria must be an array of at most ${MAX_ROUTINE_EXIT_CRITERIA} checks`);
+  }
+}
 
 export const ROUTINE_STATES = Object.freeze(new Set([
   'idle', 'starting', 'start-failed', 'running', 'awaiting-eval', 'paused', 'completed', 'escalated', 'recovery-skipped',
@@ -553,7 +560,7 @@ export function openRoutinesAndInboxStore(dbPath, {
         : sourceThreadId ? assertSafeId(sourceThreadId, 'sourceThreadId') : null,
       triggerKind: String(triggerKind ?? existing?.triggerKind ?? 'schedule'),
       scheduleCron: scheduleCron === undefined ? existing?.scheduleCron ?? null : typeof scheduleCron === 'string' ? scheduleCron.trim() || null : null,
-      exitCriteria: Array.isArray(exitCriteria) ? exitCriteria.slice(0, 20) : existing?.exitCriteria ?? [],
+      exitCriteria: exitCriteria ?? existing?.exitCriteria ?? [],
       instructions: typeof instructions === 'string' ? instructions.trim().slice(0, 32_000) : existing?.instructions ?? '',
       maxConcurrentOccurrences: capacity,
       remediationPolicy: {
@@ -585,6 +592,7 @@ export function openRoutinesAndInboxStore(dbPath, {
   function registerRoutine(params = {}) {
     const { routineId, idempotencyKey, title, sourceThreadId, triggerKind, scheduleCron, exitCriteria, instructions,
       maxConcurrentOccurrences, maxRemediationAttempts, remediationBackoffMs, cannotVerifyBackoffMs, owner, metadata, machineScope } = params;
+    validateExitCriteria(exitCriteria);
     const id = routineId == null ? null : assertSafeId(routineId, 'routineId');
     const key = idempotencyKey == null ? null : assertSafeId(idempotencyKey, 'idempotencyKey');
     if (!id && !key) throw makeError('invalid-input', 'routines.register requires routineId or idempotencyKey');
@@ -617,6 +625,7 @@ export function openRoutinesAndInboxStore(dbPath, {
   }
 
   function graduateThreadToRoutine({ threadId, title, idempotencyKey, scheduleCron, exitCriteria, instructions, approvedBy = 'operator', maxRemediationAttempts, maxConcurrentOccurrences, machineScope }) {
+    validateExitCriteria(exitCriteria);
     const safeThread = assertSafeId(threadId, 'threadId');
     if (typeof title !== 'string' || !title.trim()) throw makeError('invalid-input', 'Routine title must be non-empty');
     const key = idempotencyKey == null ? `title:${title.trim()}` : `key:${assertSafeId(idempotencyKey, 'idempotencyKey')}`;

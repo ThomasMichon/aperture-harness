@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createGatewayStateClient } from './state-client.mjs';
 import { assertPublicSessionMetadata } from './state-service.mjs';
-import { createGatewayStateStore } from './state-store.mjs';
+import { createGatewayStateStore, restoreGatewayStateBackup } from './state-store.mjs';
 
 function parseOptionalJson(raw, flagName) {
   if (raw === undefined || raw === null) return undefined;
@@ -34,8 +34,17 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
   const [sub] = subArgs;
   if (!sub) {
     throw new Error(
-      'Usage: gateway state <summary|machines|sessions|session-upsert|tasks|task-create|task-claim|task-renew|task-release|task-complete|task-fail|task-cancel|handoffs|handoff-create|handoff-claim|handoff-consume|handoff-cancel|assets|asset-upsert|asset-reconcile|asset-lease|asset-renew|asset-release|backup>',
+      'Usage: gateway state <summary|machines|sessions|session-upsert|tasks|task-create|task-claim|task-renew|task-release|task-complete|task-fail|task-cancel|handoffs|handoff-create|handoff-claim|handoff-consume|handoff-cancel|assets|asset-upsert|asset-reconcile|asset-lease|asset-renew|asset-release|backup|restore>',
     );
+  }
+  if (sub === 'restore') {
+    if (typeof flags['state-file'] !== 'string' || !subArgs[1]) {
+      throw new Error('Usage: gateway state restore <backup.json> --state-file <new-state.json> [--forum-store-path <new-forum.sqlite>]');
+    }
+    const restored = restoreGatewayStateBackup({ backupPath: subArgs[1], statePath: flags['state-file'],
+      forumStorePath: flags['forum-store-path'], routinesStorePath: flags['routines-store-path'] });
+    console.log(JSON.stringify(restored, null, 2));
+    return;
   }
 
   const READ_ONLY_SUBCOMMANDS = new Set(['summary', 'machines', 'sessions', 'tasks', 'handoffs', 'assets']);
@@ -75,8 +84,10 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
         break;
 
       case 'backup':
-        output = await target.createBackup(flags.reason || 'cli', localStore && flags['routines-store-path']
-          ? { routinesStorePath: resolve(flags['routines-store-path']) } : undefined);
+        output = localStore
+          ? localStore.createBackup(flags.reason || 'cli', { forumStorePath: flags['forum-store-path'],
+            routinesStorePath: flags['routines-store-path'] ? resolve(flags['routines-store-path']) : undefined })
+          : await client.createBackup(flags.reason || 'cli');
         break;
 
       case 'machines':
