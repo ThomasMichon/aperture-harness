@@ -984,7 +984,7 @@ export function createControlPlane({
   // Application-level JSON-RPC exchange over a Hub-initiated provider stream.
   // Used for Vault (`{ op: "status" }`), Host session creation (`{ op: "session.create", ... }`),
   // Host readiness (`{ op: "ping" }`), and Venue readiness/attachment (`{ op: "status" | "venue.attach" }`).
-  async function requestProviderJsonRpc({ service, role = null, machineId = null, registrationId = null, actor, request, timeoutMs = 3000, maxReplyBytes = 128 * 1024 }) {
+  async function requestProviderJsonRpc({ service, role = null, machineId = null, registrationId = null, actor, request, timeoutMs = 3000, maxReplyBytes = 128 * 1024, sendUnderLock = null }) {
     if (typeof openHubStream !== 'function') {
       return { ok: false, code: 'probe-unavailable', message: 'Hub stream probing is unavailable' };
     }
@@ -1049,10 +1049,17 @@ export function createControlPlane({
           decodeAndFinish(chunks.length ? Buffer.concat(chunks) : Buffer.alloc(0));
         }
       });
+      const send = () => {
+        if (!settled) opened.stream.write(Buffer.from(`${JSON.stringify(request)}\n`, 'utf8'));
+      };
+      const onWriteError = err => {
+        finish({ ok: false, code: err instanceof StateStoreError ? err.code : 'write-failed', message: err.message });
+      };
       try {
-        opened.stream.write(Buffer.from(`${JSON.stringify(request)}\n`, 'utf8'));
+        if (sendUnderLock) Promise.resolve(sendUnderLock(send)).catch(onWriteError);
+        else send();
       } catch (err) {
-        finish({ ok: false, code: 'write-failed', message: err.message });
+        onWriteError(err);
       }
     });
   }
@@ -1137,13 +1144,17 @@ export function createControlPlane({
     }
   }
 
-  function withForumWorker(forum, thread, fn) {
+  function withForumWorker(forum, thread, store, actor, admin, fn) {
     const sessionId = thread.activeSessionId;
     if (!sessionId) return fn(null);
     return withSessionLifecycleLock(sessionId, () => {
       if (forum.getThread(thread.threadId)?.activeSessionId !== sessionId) {
         throw new StateStoreError('conflict', 'Forum worker binding changed; retry against the current Thread');
       }
+      const session = store.getSession(sessionId);
+      if (!session) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
+      assertMachineAuthorized(session.machineId, actor, admin);
+      assertOwnedOrAdmin(session, actor, admin, `session "${sessionId}"`);
       return fn(sessionId);
     });
   }
@@ -2138,10 +2149,15 @@ export function createControlPlane({
             throw new StateStoreError('invalid-input', 'sessions.send idempotencyKey must be a non-empty string of at most 256 characters');
           }
           const wait = params.wait === true;
-          const { sess, hostRec, hostControlService } = resolveChatHost(store, sid, actor, admin);
-          if (sess.status === 'closed' || sess.status === 'suspended') {
-            throw new StateStoreError('conflict', `Session "${sid}" is ${sess.status}; resume it before sending messages`);
+          function currentChatTarget() {
+            const target = resolveChatHost(store, sid, actor, admin);
+            assertForumWorkerAuthority(sid);
+            if (target.sess.status === 'closed' || target.sess.status === 'suspended') {
+              throw new StateStoreError('conflict', `Session "${sid}" is ${target.sess.status}; resume it before sending messages`);
+            }
+            return target;
           }
+          const { sess, hostRec, hostControlService } = currentChatTarget();
           // Keys are scoped to the caller so one principal cannot collide with or replay another's sends.
           const scopedIdempotencyKey = typeof params.idempotencyKey === 'string'
             ? createHash('sha256').update(`${actor.principal}\0${params.idempotencyKey.trim()}`).digest('hex')
@@ -2154,6 +2170,14 @@ export function createControlPlane({
             request: { op: 'session.send', sessionId: sid, text: params.text, wait, timeoutMs, idempotencyKey: scopedIdempotencyKey },
             timeoutMs: wait ? timeoutMs + 5000 : 5000,
             maxReplyBytes: MAX_CONTROL_REPLY_BYTES,
+            sendUnderLock: send => withSessionLifecycleLock(sid, () => {
+              const current = currentChatTarget();
+              if (current.hostRec.hostId !== hostRec.hostId || current.hostRec.revision !== hostRec.revision
+                || current.sess.generation !== sess.generation || current.hostControlService !== hostControlService) {
+                throw new StateStoreError('conflict', `Session "${sid}" changed Host or generation; retry the send`);
+              }
+              send();
+            }),
           });
           if (reply.ok !== true) {
             throw new StateStoreError(reply.code || 'host-send-failed', `AHP Host "${hostRec.hostId}" did not send to session "${sid}": ${reply.message || 'no reply'}`);
@@ -3351,7 +3375,7 @@ export function createControlPlane({
             isOperator: admin,
             stopActiveWritersFn: info => onStopActiveWriters ? onStopActiveWriters(info) : stopForumWorker(info, actor, held),
           });
-          result = params.inputType === 'steer' ? await withForumWorker(forum, target, post) : await post(null);
+          result = params.inputType === 'steer' ? await withForumWorker(forum, target, store, actor, admin, post) : await post(null);
           emitChange('forum.input.posted', { threadId: result.thread.threadId, inputId: result.input.inputId });
           break;
         }
@@ -3363,7 +3387,7 @@ export function createControlPlane({
           const target = forum.getThread(params.threadId);
           if (!target) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
           assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
-          result = await withForumWorker(forum, target, held => forum.setThreadMode({
+          result = await withForumWorker(forum, target, store, actor, admin, held => forum.setThreadMode({
             ...params,
             actor: actor.principal,
             stopActiveWritersFn: info => onStopActiveWriters ? onStopActiveWriters(info) : stopForumWorker(info, actor, held),
@@ -3410,7 +3434,7 @@ export function createControlPlane({
           if (!target) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
           assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
           const artStore = typeof getArtifactStore === 'function' ? getArtifactStore() : null;
-          result = await withForumWorker(forum, target, () =>
+          result = await withForumWorker(forum, target, store, actor, admin, () =>
             forum.attachSanitizedExecutionArtifact({ ...params, artifactStore: artStore, actor: actor.principal }));
           emitChange('forum.attachment.added', { threadId: result.thread.threadId, attachmentId: result.attachment.attachmentId });
           break;

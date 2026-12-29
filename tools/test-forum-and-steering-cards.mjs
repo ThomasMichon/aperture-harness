@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, describe, test } from 'node:test';
+import { createHostSessionLifecycle } from '../modules/ahp/host-runtime.mjs';
 import { openArtifactStore } from '../modules/gateway/artifact-store.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { resolveForumStorePath } from '../modules/gateway/cli.mjs';
@@ -32,6 +33,125 @@ async function callOp(cp, op, params, actor) {
   assert.equal(res.ok, true, `${op} failed: ${res.message || res.code}`);
   return res.result;
 }
+
+test('Host waits for restoration before acknowledging suspension and skips stale restores', async () => {
+  const lifecycle = createHostSessionLifecycle();
+  const restoring = Promise.withResolvers();
+  const complete = Promise.withResolvers();
+  const events = [];
+  const restore = lifecycle.restore('worker', async () => {
+    restoring.resolve();
+    await complete.promise;
+    events.push('published');
+    return { ok: true };
+  });
+  await restoring.promise;
+  const suspend = lifecycle.suspend('worker', () => {
+    events.push('disconnected');
+    return { ok: true };
+  });
+  await Promise.resolve();
+  assert.deepEqual(events, []);
+  complete.resolve();
+  await Promise.all([restore, suspend]);
+  assert.deepEqual(events, ['published', 'disconnected']);
+  assert.equal(await lifecycle.restore('worker', () => assert.fail('Stale restore restarted the worker')), null);
+  assert.equal((await lifecycle.restore('worker', () => ({ ok: true }), true)).ok, true);
+  assert.equal(await lifecycle.restore('worker', () => 'current'), 'current');
+});
+
+test('Machine authorization precedes Forum mutations and delayed chat forwarding rechecks fencing', async t => {
+  const stateStore = createGatewayStateStore();
+  const forum = openForumStore(':memory:');
+  t.after(() => { forum.close(); stateStore.close(); });
+  stateStore.upsertHost({ hostId: 'host', machineId: 'worker-machine' });
+  stateStore.upsertSession({ sessionId: 'worker', machineId: 'worker-machine', metadata: { hostId: 'host' } });
+  const { threadId } = forum.createThread({ title: 'Authorized worker', mode: 'Autopilot' });
+  const admitted = forum.admitExecutionContract({ threadId, activeSessionId: 'worker' });
+  const connecting = Promise.withResolvers();
+  const connected = Promise.withResolvers();
+  const cp = createControlPlane({
+    stateStore, getForumStore: () => forum, listLiveProviders: () => [],
+    openHubStream: async () => {
+      connecting.resolve();
+      return connected.promise;
+    },
+    onStopActiveWriters: () => ({ stopped: false }),
+  });
+  const operator = { principal: 'operator', roles: ['admin'] };
+  const restricted = { ...operator, allowedMachines: ['operator-machine'] };
+  const steer = { threadId, inputType: 'steer', body: 'Use the new design' };
+  for (const [op, params] of [
+    ['forum.threads.setMode', { threadId, mode: 'Plan' }],
+    ['forum.threads.postInput', steer],
+    ['forum.threads.attachArtifact', { threadId, executionRevision: 1, artifactRevision: 1, payload: { summary: 'Updated' } }],
+  ]) {
+    assert.equal((await cp.dispatch({ op, params }, restricted)).code, 'forbidden');
+    assert.deepEqual(forum.getThread(threadId), admitted);
+  }
+  const prompt = { op: 'sessions.send', params: { sessionId: 'worker', text: 'Proceed', wait: true } };
+  const sending = cp.dispatch(prompt, operator);
+  await connecting.promise;
+  const changed = await callOp(cp, 'forum.threads.postInput', steer, operator);
+  assert.equal(changed.thread.quiescenceState, 'pending-quiescence');
+  let sent = false;
+  connected.resolve({ ok: true, stream: { write() { sent = true; }, end() {}, onData() {}, onClose() {} } });
+  assert.equal((await sending).code, 'forbidden');
+  assert.equal((await cp.dispatch(prompt, operator)).code, 'forbidden');
+  assert.equal(sent, false);
+  assert.equal(stateStore.getSession('worker').status, 'active');
+});
+
+test('Custody settles only with an explicit zero count and confirmed worker quiescence', async t => {
+  const forum = openForumStore(':memory:');
+  t.after(() => forum.close());
+  const { threadId } = forum.createThread({ title: 'Worker custody', mode: 'Autopilot' });
+  forum.admitExecutionContract({ threadId, activeSessionId: 'worker' });
+  const verify = (executionRevision, params = {}) => forum.recordDeliverableVerification({
+    threadId, executionRevision, artifactRevision: 1, ...params,
+  });
+  assert.equal(verify(1, { openCustodyCount: 0 }).custodyUnresolved, true);
+  await forum.setThreadMode({ threadId, mode: 'Plan', stopActiveWritersFn: () => false });
+  assert.equal(verify(2, { openCustodyCount: 0 }).custodyUnresolved, true);
+  await forum.setThreadMode({ threadId, mode: 'Plan', stopActiveWritersFn: () => true });
+  assert.equal(verify(2, { openCustodyCount: 1 }).custodyUnresolved, true);
+  const unknown = verify(2);
+  assert.equal(unknown.custodyRetained, true);
+  assert.equal(unknown.custodyUnresolved, true);
+  const settled = verify(2, { openCustodyCount: 0 });
+  assert.equal(settled.custodyRetained, false);
+  assert.equal(settled.custodyUnresolved, false);
+  assert.equal(settled.conversationStatus, 'resolved');
+});
+
+test('[os-boundary] Forum refuses SQLite symlinks before touching their targets', t => {
+  const dir = makeTmp('forum-links-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const target = join(dir, 'unowned.sqlite');
+  writeFileSync(target, 'Original file content');
+  for (const suffix of ['', '-wal', '-shm']) {
+    const path = join(dir, `forum${suffix.length}.sqlite`);
+    try {
+      symlinkSync(target, `${path}${suffix}`, 'file');
+    } catch (err) {
+      if (process.platform === 'win32' && ['EPERM', 'EACCES'].includes(err.code)) {
+        t.skip('Windows runner does not allow file symlinks');
+        return;
+      }
+      throw err;
+    }
+    assert.throws(() => openForumStore(path), { code: 'unsafe-path' });
+    assert.equal(readFileSync(target, 'utf8'), 'Original file content');
+  }
+});
+
+test('A Hub binds the supplied Forum store before its first RPC', async t => {
+  const forumStore = openForumStore(':memory:');
+  const stateStore = createGatewayStateStore({ standby: true });
+  const hub = createGatewayHub({ stateStore, forumStore, verifyAuth: () => null });
+  t.after(async () => { await hub.close(); forumStore.close(); stateStore.close(); });
+  assert.throws(() => hub.forumStore.createThread({ title: 'Standby cannot write' }), { code: 'standby-writer' });
+});
 
 describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fencing & Steering Cards', () => {
   after(() => {

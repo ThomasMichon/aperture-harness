@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, linkSync, mkdirSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { isSafeMetadataIdentifier, scrubSessionExcerpt } from '../excerpt-scrubber.mjs';
@@ -94,6 +94,14 @@ function tightenPrivateFile(filePath) {
   try { chmodSync(filePath, 0o600); } catch {}
 }
 
+function assertSafeDatabasePaths(path) {
+  for (const file of [dirname(path), path, `${path}-wal`, `${path}-shm`, `${path}-journal`]) {
+    if (lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw makeError('unsafe-path', 'Forum SQLite files and their directory must not be symbolic links');
+    }
+  }
+}
+
 function writeDatabaseSnapshot(db, destination) {
   const path = resolve(destination);
   const dir = dirname(path);
@@ -111,6 +119,7 @@ function writeDatabaseSnapshot(db, destination) {
 
 export function snapshotForumDatabase(source, destination) {
   const DatabaseSync = loadDatabaseSync();
+  assertSafeDatabasePaths(resolve(source));
   const db = new DatabaseSync(source, { readOnly: true });
   try {
     return writeDatabaseSnapshot(db, destination);
@@ -268,6 +277,7 @@ export function openForumStore(dbPath, {
   const isMemory = dbPath === ':memory:';
   if (!isMemory) {
     const absPath = resolve(dbPath);
+    assertSafeDatabasePaths(absPath);
     mkdirSync(dirname(absPath), { recursive: true, mode: 0o700 });
     dbPath = absPath;
   }
@@ -280,6 +290,7 @@ export function openForumStore(dbPath, {
       throw makeError('unsupported-schema', `Unsupported forum schemaVersion ${label}`);
     }
     if (!isMemory) {
+      assertSafeDatabasePaths(dbPath);
       db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;');
       tightenPrivateFile(dbPath);
     }
@@ -979,21 +990,22 @@ export function openForumStore(dbPath, {
    * If `openCustodyCount > 0`, reports `deliverableVerified: true, custodyUnresolved: true`
    * ("deliverable verified; custody unresolved") rather than closing clean!
    */
-  function recordDeliverableVerification({ threadId, executionRevision, artifactRevision, openCustodyCount = 0, actor = 'evaluator', idempotencyKey } = {}) {
+  function recordDeliverableVerification({ threadId, executionRevision, artifactRevision, openCustodyCount, actor = 'evaluator', idempotencyKey } = {}) {
     return mutate('verifyDeliverable', actor, idempotencyKey, { threadId, executionRevision, artifactRevision, openCustodyCount }, () => {
       const thr = getThread(threadId);
       if (!thr) throw makeError('not-found', `Forum thread not found: ${threadId}`);
       assertCurrentRevisions(thr, executionRevision, artifactRevision);
-      if (!Number.isSafeInteger(openCustodyCount) || openCustodyCount < 0) {
+      if (openCustodyCount !== undefined && (!Number.isSafeInteger(openCustodyCount) || openCustodyCount < 0)) {
         throw makeError('invalid-input', 'openCustodyCount must be a non-negative integer');
       }
-      const hasCustody = openCustodyCount > 0 || thr.custodyRetained || thr.quiescenceState === 'pending-quiescence';
+      const hasCustody = openCustodyCount !== 0 || Boolean(thr.activeSessionId) || thr.quiescenceState !== 'quiescent';
       db.prepare('DELETE FROM forum_steering_resumes WHERE thread_id = ?').run(thr.threadId);
       return saveThread({
         ...thr,
         executionStatus: 'verified',
         deliverableVerified: true,
         custodyUnresolved: hasCustody,
+        custodyRetained: hasCustody && thr.custodyRetained,
         conversationStatus: hasCustody ? 'awaiting-operator' : 'resolved',
         statusChip: hasCustody ? 'Deliverable verified · custody unresolved' : 'Verified · settled',
         updatedAt: currentIso(),

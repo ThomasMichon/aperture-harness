@@ -28,6 +28,8 @@ If the Session or Host changes after worker suspension, re-emit the pending card
 
 Plan contracts are read-only. The current Host cannot enforce read-only permissions on an active Session, so Gateway admits Plan contracts without a worker and rejects writable Venue policies. A worker fenced by a downgrade or superseding revision cannot resume with the old grant, even after its Session is no longer active on the Thread. Use a fresh Session for a new Autopilot execution.
 
+Verification settles custody only after the worker is quiescent and claims are reconciled with an explicit zero count. If the count is unknown or the worker remains bound, the Thread reports a verified deliverable with unresolved custody.
+
 ### 9.2 — Deterministic Gateway Scheduler, Global Agenda DAG & Budget Governance
 - Implement Gateway's deterministic Global Agenda DAG scheduler over admitted Thread execution contracts: explicit `dependsOn` edges, parent child-success predicates, Venue exclusivity locks, WIP backpressure caps, eligibility-checked **Preempt**, and soft affinity + trusted-provenance `excludeAuthor` separation of duties.
 - Implement pre-dispatch spend reservations across `(threadLineage, routine, fleet)` (covering routing, retries, and child threads), separate non-LLM caps, provider outage circuit breakers, and quota-pressure load shedding.
