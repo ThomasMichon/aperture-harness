@@ -149,7 +149,7 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
     const hubDir = makeTmp('tier2-hub-');
     const hub = createGatewayHub({
       artifactStoreDir: join(hubDir, 'cas'),
-      verifyAuth: async (token) => (token === 'valid-tok' ? { ok: true, principal: 'op-1', roles: ['admin'] } : { ok: false }),
+      verifyAuth: async ({ auth }) => (auth?.token === 'valid-tok' ? { ok: true, principal: 'op-1', roles: ['admin'] } : { ok: false }),
     });
     const addr = await hub.listen(0, '127.0.0.1');
     try {
@@ -172,6 +172,7 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
 
   let sharedWiki = null;
   let sharedC1 = null;
+  let sharedC2 = null;
 
   test('[os-boundary] Tier 3 Working Wiki commits atomically in bare Git with optimistic concurrency', { skip: !HAS_GIT }, () => {
     const dir = makeTmp('tier3-wiki-shared-');
@@ -188,17 +189,18 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
     assert.throws(() => sharedWiki.putPage('topics/brief.md', 'stale', {
       expectedCommitOid: '0'.repeat(40),
     }), /conflict/iu);
+
+    sharedC2 = sharedWiki.putPage('topics/brief.md', 'Section A: degraded.\n\nSection B: baseline.\n', { expectedCommitOid: sharedC1.commitOid });
   });
 
   test('[os-boundary] Tier 3 Working Wiki 3-way reverts degraded edits while preserving later unrelated edits', { skip: !HAS_GIT }, () => {
-    // c2 degrades Section A; c3 adds Section C. Reverting c2 must restore Section A WITHOUT losing Section C!
-    const c2 = sharedWiki.putPage('topics/brief.md', 'Section A: degraded.\n\nSection B: baseline.\n', { expectedCommitOid: sharedC1.commitOid });
-    const c3 = sharedWiki.putPage('topics/brief.md', 'Section A: degraded.\n\nSection B: baseline.\n\nSection C: later valid addition.\n', { expectedCommitOid: c2.commitOid });
-    const d = sharedWiki.diff(sharedC1.commitOid, c2.commitOid, { path: 'topics/brief.md' });
+    // c2 degraded Section A; c3 adds Section C. Reverting c2 must restore Section A WITHOUT losing Section C!
+    const c3 = sharedWiki.putPage('topics/brief.md', 'Section A: degraded.\n\nSection B: baseline.\n\nSection C: later valid addition.\n', { expectedCommitOid: sharedC2.commitOid });
+    const d = sharedWiki.diff(sharedC1.commitOid, sharedC2.commitOid, { path: 'topics/brief.md' });
     assert.ok(d.includes('-Section A: clean.'));
     assert.ok(d.includes('+Section A: degraded.'));
 
-    const rev = sharedWiki.revertCommit(c2.commitOid, { reason: 'distiller degraded section A' });
+    const rev = sharedWiki.revertCommit(sharedC2.commitOid, { reason: 'distiller degraded section A' });
     assert.equal(rev.reverted, true);
     const afterText = sharedWiki.getPage('topics/brief.md').content;
     assert.ok(afterText.includes('Section A: clean.'), 'Reverted section A must be restored');
