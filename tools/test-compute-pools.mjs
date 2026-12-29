@@ -533,6 +533,11 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     const plane = createControlPlane({ stateStore, getComputePoolStore: () => pools, getComputeDriver: () => ({ create }) });
     const admin = { principal: 'operator@example.org', roles: ['admin'] };
     const request = { profileId, idempotencyKey: 'grant-key' };
+    const restricted = await plane.dispatch({
+      op: 'compute.profiles.upsert', params: { profileId, permissionGrant: true, machineId: 'another-host' },
+    }, { ...admin, allowedMachines: ['restricted-host'] });
+    assert.equal(restricted.code, 'forbidden');
+    assert.match(restricted.message, /fleet-wide/u);
     for (const value of ['false', 1, null]) {
       for (const flag of ['permissionGrant', 'cleanupPreauthorized']) {
         assert.equal((await plane.dispatch({
@@ -1160,33 +1165,36 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     assert.equal(deleteProvisional.mock.callCount(), 1);
   });
 
-  test('an expired stopped VM raises a billing exception without clearing its unsettled operation', async t => {
+  test('expired outstanding operations surface billing risk in every provider state', async t => {
     let clock = Date.now();
     const pools = openComputePoolStore(':memory:', { nowMs: () => clock });
     t.after(() => pools.close());
-    const profileId = 'expired-operation';
-    pools.upsertProfile({ profileId, tier: 'C', estimatedCostUsd: 1, cleanupPreauthorized: true, quota: { budgetLimitUsd: 1 } });
     const create = t.mock.fn(async () => ({ status: 'pending-create' }));
-    const request = { profileId, idempotencyKey: 'first', driver: { create }, ttlSec: 60 };
-    const { intent } = await pools.provisionCompute(request);
-    let observation = { state: 'stopped', unused: true, providerHandle: 'orphan-vm' };
-    const deleteProvisional = t.mock.fn(async () => ({ deleted: true }));
-    const sweep = () => pools.reconcileProvisionalIntents({ profileId, lookupByCorrelation: async () => observation, deleteProvisional });
-    assert.equal((await sweep()).billingExceptions.length, 0);
-    clock = Date.parse(intent.expiresAt);
-    const [exception] = (await sweep()).billingExceptions;
-    assert.equal(exception.status, 'billing-exception');
-    assert.equal(exception.providerHandle, 'orphan-vm');
-    assert.deepEqual(exception.providerOperation, intent.providerOperation);
-    assert.match(exception.billingException.actionRequired, /finished or was cancelled/u);
-    clock += 1_000;
-    assert.deepEqual((await sweep()).billingExceptions, [exception]);
-    assert.equal(deleteProvisional.mock.callCount(), 0);
-    assert.equal((await pools.provisionCompute({ ...request, idempotencyKey: 'another' })).reason, 'budget-exhausted');
+    for (const state of ['stopped', 'running', 'provisioning', 'unknown']) {
+      const profileId = `expired-${state}`;
+      pools.upsertProfile({ profileId, tier: 'C', estimatedCostUsd: 1, cleanupPreauthorized: true, quota: { budgetLimitUsd: 1 } });
+      const request = { profileId, idempotencyKey: `first-${state}`, driver: { create }, ttlSec: 60 };
+      const { intent } = await pools.provisionCompute(request);
+      let observation = state === 'unknown' ? null : { state, unused: state === 'stopped', providerHandle: 'orphan-vm' };
+      const deleteProvisional = t.mock.fn(async () => ({ deleted: true }));
+      const sweep = () => pools.reconcileProvisionalIntents({ profileId, lookupByCorrelation: async () => observation, deleteProvisional });
+      clock = Date.parse(intent.expiresAt);
+      const [exception] = (await sweep()).billingExceptions;
+      assert.equal(exception.status, 'billing-exception');
+      assert.equal(exception.providerHandle, observation?.providerHandle || null);
+      assert.equal(exception.billingException.providerState, state);
+      assert.deepEqual(exception.providerOperation, intent.providerOperation);
+      assert.match(exception.billingException.actionRequired, /finished or was cancelled/u);
+      clock += 1_000;
+      assert.deepEqual((await sweep()).billingExceptions, [exception]);
+      assert.equal(deleteProvisional.mock.callCount(), 0);
+      assert.equal((await pools.provisionCompute({ ...request, idempotencyKey: `another-${state}` })).reason, 'budget-exhausted');
 
-    observation = { ...observation, operationsSettled: true, settledOperationId: intent.providerOperation.operationId };
-    assert.equal((await sweep()).cleanedUp[0].status, 'cleaned-up');
-    assert.equal(deleteProvisional.mock.callCount(), 1);
+      observation = { state: 'stopped', unused: true, providerHandle: 'orphan-vm',
+        operationsSettled: true, settledOperationId: intent.providerOperation.operationId };
+      assert.equal((await sweep()).cleanedUp[0].status, 'cleaned-up');
+      assert.equal(deleteProvisional.mock.callCount(), 1);
+    }
   });
 
   test('shutdown fences a reconciliation lookup even when injected stores stay open', async t => {
@@ -1217,6 +1225,26 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(deleteProvisional.mock.callCount(), 0);
     assert.equal(pools.listIntents()[0].status, 'pending-create');
+  });
+
+  test('attachments fail closed only for compute-managed Venues when no pool store is available', async t => {
+    const stateStore = createGatewayStateStore({ statePath: null });
+    t.after(() => stateStore.close());
+    const actor = { principal: 'operator@example.org', roles: ['admin'] };
+    const machineId = 'venue-host';
+    stateStore.upsertSession({ sessionId: 'session', machineId, owner: actor.principal, status: 'active' });
+    const getters = [undefined, () => null, () => { throw new StateStoreError('compute-store-unavailable', 'Store failed to open'); }];
+    for (const [index, getComputePoolStore] of getters.entries()) {
+      const control = createControlPlane({ stateStore, getComputePoolStore, listLiveProviders: () => [] });
+      const computeId = `compute-${index}`;
+      const ordinaryId = `ordinary-${index}`;
+      stateStore.upsertVenue({ venueId: computeId, machineId, prefix: `compute_${index}`, metadata: { computeInstanceId: `instance-${index}` } });
+      stateStore.upsertVenue({ venueId: ordinaryId, machineId, prefix: `ordinary_${index}` });
+      const attach = venueId => control.dispatch({ op: 'venues.attach', params: { sessionId: 'session', venueId } }, actor);
+      assert.equal((await attach(computeId)).code, 'compute-store-unavailable');
+      assert.deepEqual(stateStore.listAttachments({ venueId: computeId }), []);
+      assert.equal((await attach(ordinaryId)).result.status, 'pending');
+    }
   });
 
   test('[os-boundary] damaged and future compute stores do not prevent Hub startup', async t => {
@@ -1310,6 +1338,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       let allocatorPaused = true;
       const stillExecuting = new Set();
       let quiescenceChecks = 0;
+      let custodyCheck = null;
       await peer.registerProvider({
         service: 'venue', role: 'provider',
         onStream: async stream => {
@@ -1348,6 +1377,12 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
               assert.equal(req.workspacePath, reply.workspace);
               assert.equal(req.venueId, reply.venueId);
               assert.ok(req.fenceToken);
+              if (custodyCheck) {
+                const { started, finish } = custodyCheck;
+                started.resolve();
+                finish.promise.then(() => stream.write(Buffer.from('{"ok":true,"workspaceClean":true}\n')));
+                return;
+              }
               reply = { ok: true, workspaceClean: true };
             }
             if (req.op === 'venue.provision') {
@@ -1443,10 +1478,33 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       await assert.rejects(attachRecovered(), { code: 'exclusive-lease-held' });
       assert.equal((await client.call('compute.lease.release', { leaseId: lease.leaseId, dirtyState: 'clean' })).disposable, true);
       assert.equal(operations.at(-1).op, 'venue.verifyWorkspace');
-      assert.equal((await client.call('compute.lease.exclusive', { instanceId: recovered.instance.instanceId })).lease.status, 'active');
+      const exclusive = await client.call('compute.lease.exclusive', { instanceId: recovered.instance.instanceId });
+      assert.equal(exclusive.lease.status, 'active');
+      const dirty = await client.call('compute.lease.release', { leaseId: exclusive.lease.leaseId, dirtyState: 'dirty' });
+      assert.equal((await attachRecovered()).status, 'attached');
+      clock += 24 * 60 * 60 * 1_000;
+      const recoveredVenueId = recovered.instance.metadata.venueId;
+      assert.equal(stateStore.listAttachments({ venueId: recoveredVenueId })[0].status, 'detached');
+      const settle = () => client.call('compute.custody.settle', { custodyId: dirty.custodyId });
+      await assert.rejects(settle(), { code: 'custody-unverified' });
+      assert.equal(operations.length, 5, 'Unsettled executions must block Git verification');
+      stillExecuting.delete(recoveredVenueId);
+      custodyCheck = { started: Promise.withResolvers(), finish: Promise.withResolvers() };
+      const settling = settle();
+      await custodyCheck.started.promise;
+      const attachRequest = attachRecovered();
+      try {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(stillExecuting.has(recoveredVenueId), false);
+        assert.equal(pools.getCustody(dirty.custodyId).status, 'unsettled-dirty');
+      } finally {
+        custodyCheck.finish.resolve();
+      }
+      assert.equal((await settling).status, 'settled');
+      assert.equal((await attachRequest).status, 'attached');
       await allocator.deregister();
       assert.equal((await client.call('compute.provision', request)).instance.instanceId, result.instance.instanceId);
-      assert.equal(operations.length, 5);
+      assert.equal(operations.length, 6);
     } finally {
       client.close();
       member.close();
@@ -2745,7 +2803,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     t.mock.timers.enable({ apis: ['setTimeout'] });
     let receive;
     const requests = [];
-    const slowOps = ['compute.provision', 'compute.lease.exclusive', 'compute.lease.subvenue', 'compute.lease.release'];
+    const slowOps = ['compute.provision', 'compute.lease.exclusive', 'compute.lease.subvenue', 'compute.lease.release', 'compute.custody.settle'];
     const sent = Promise.withResolvers();
     const client = createGatewayControlClient({
       connector: {
@@ -2765,7 +2823,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     const calls = Promise.allSettled(slowOps.map(op => client.call(op)));
     await sent.promise;
     t.mock.timers.tick(30_000);
-    const serial = op => op === 'compute.provision' || op === 'compute.lease.release';
+    const serial = op => ['compute.provision', 'compute.lease.release', 'compute.custody.settle'].includes(op);
     const reply = ({ id, op }) => receive(Buffer.from(`${JSON.stringify({ id, ok: true, result: op })}\n`));
     requests.filter(({ op }) => !serial(op)).forEach(reply);
     t.mock.timers.tick(89_000);

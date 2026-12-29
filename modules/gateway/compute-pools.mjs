@@ -1136,7 +1136,6 @@ export function openComputePoolStore(dbPath = ':memory:', {
           correlationId: intent.correlationId,
           error: lookupErr?.message || String(lookupErr),
         });
-        continue;
       }
       assertWritable();
       if (isLiveIntentGuarded(intent.intentId)) continue;
@@ -1144,10 +1143,28 @@ export function openComputePoolStore(dbPath = ':memory:', {
       if (current?.doc_json !== JSON.stringify(intent)) continue;
       const reconcilableStatuses = UNRESOLVED_INTENT_STATUSES;
       const expired = Date.parse(intent.expiresAt) <= nowMs();
-      if (!found) continue;
-      const providerOperationsSettled = isTerminalAbsence(found) || (found.operationsSettled === true
+      const providerOperationsSettled = isTerminalAbsence(found) || (found?.operationsSettled === true
         && (!intent.providerOperation || found.settledOperationId === intent.providerOperation.operationId));
       const clearProviderOperation = providerOperationsSettled ? { providerOperation: null } : {};
+      const providerHandle = [found?.providerHandle, found?.instanceId, intent.providerHandle].find(usableProviderReference) || null;
+      if (intent.providerOperation !== null && !providerOperationsSettled) {
+        if (intent.status === 'billing-exception' && intent.billingException) {
+          billingExceptions.push(intent);
+        } else if (intent.status === 'pending-create' && expired) {
+          const ex = saveIntentIfStatusIn(intent, 'pending-create', {
+            status: 'billing-exception',
+            providerHandle,
+            billingException: {
+              reason: 'Provisional cloud VM expired before the provider confirmed the operation settled',
+              providerState: found?.state || 'unknown',
+              stoppedIsNotZeroCost: true,
+              actionRequired: 'Confirm that provisioning finished or was cancelled before authorizing deletion. The resource can still incur charges.',
+            },
+          }, assertWritable);
+          if (ex) billingExceptions.push(ex);
+        }
+      }
+      if (!found) continue;
       if (found.exists === false) {
         // A point-in-time miss cannot rule out an already-sent create still reaching the provider.
         if (!isTerminalAbsence(found)) {
@@ -1173,7 +1190,6 @@ export function openComputePoolStore(dbPath = ':memory:', {
         continue;
       }
 
-      const providerHandle = [found.providerHandle, found.instanceId, intent.providerHandle].find(usableProviderReference) || null;
       const healthyAndUsable = intent.status !== 'billing-exception' && intent.status !== 'cleaning-up' && found.state === 'running' && !expired && found.unused !== true;
       if (healthyAndUsable) {
         try {
@@ -1215,24 +1231,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       // Automatic deletion requires BOTH cleanupPreauthorized AND positive `found.unused === true`
       // identification, AND atomically claiming status='cleaning-up' BEFORE deleting so an interactive
       // resume or adoption can NEVER race with VM deletion!
-      if (intent.providerOperation !== null && !providerOperationsSettled) {
-        if (intent.status === 'billing-exception' && intent.billingException) {
-          billingExceptions.push(intent);
-        } else if (intent.status === 'pending-create' && expired && found.state === 'stopped' && found.unused === true) {
-          const ex = saveIntentIfStatusIn(intent, 'pending-create', {
-            status: 'billing-exception',
-            providerHandle,
-            billingException: {
-              reason: 'Provisional cloud VM expired before the provider confirmed the operation settled',
-              providerState: 'stopped',
-              stoppedIsNotZeroCost: true,
-              actionRequired: 'Confirm that provisioning finished or was cancelled before authorizing deletion. A stopped VM can still incur charges.',
-            },
-          }, assertWritable);
-          if (ex) billingExceptions.push(ex);
-        }
-        continue;
-      }
+      if (intent.providerOperation !== null && !providerOperationsSettled) continue;
       if (found.unused === true && providerHandle && intent.cleanupPreauthorized === true && typeof deleteProvisional === 'function') {
         const claimedForDelete = saveIntentIfStatusIn(intent, reconcilableStatuses, {
           status: 'cleaning-up',

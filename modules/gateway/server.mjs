@@ -561,14 +561,15 @@ export function createGatewayHub({
   }
 
   async function callComputeDriverProvider({
-    service = 'compute-driver', role = null, machineId = null, actor = null, payload, timeoutMs = 30_000, requiredCapability = null,
+    service = 'compute-driver', role = null, machineId = null, registrationId = null,
+    actor = null, payload, timeoutMs = 30_000, requiredCapability = null,
     beforeSend = null, classifyPreSend = false,
   }) {
     const preSendError = err => classifyPreSend ? new ComputeCreateNotSentError(err) : err;
     const callerActor = actor || { principal: hubMachineId, roles: ['admin'] };
     let opened;
     try {
-      opened = await openHubStream({ service, role, machineId, actor: callerActor, timeoutMs, requiredCapability });
+      opened = await openHubStream({ service, role, machineId, registrationId, actor: callerActor, timeoutMs, requiredCapability });
     } catch (err) {
       throw preSendError(err);
     }
@@ -730,6 +731,23 @@ export function createGatewayHub({
           const isAttached = () => activeStateStore.listAttachments({ venueId })
             .some(attachment => attachment.status === 'pending' || attachment.status === 'attached');
           if (isAttached()) return { workspaceClean: false };
+          const runtimeRouting = { service: venue.metadata?.service || 'venue', role: venue.metadata?.role || 'provider', machineId };
+          const runtimeProviders = () => listProviders(runtimeRouting);
+          const [runtime, competing] = runtimeProviders();
+          if (!runtime || competing) return { workspaceClean: false };
+          const isQuiescent = async () => {
+            const [current, overlap] = runtimeProviders();
+            if (overlap || current?.registrationId !== runtime.registrationId || isAttached()) return false;
+            const reply = await callComputeDriverProvider({
+              ...runtimeRouting, actor, registrationId: runtime.registrationId, timeoutMs: 3000,
+              payload: { op: 'venue.verifyQuiescent', venueId },
+            });
+            assertComputeWritable();
+            const [after, newOverlap] = runtimeProviders();
+            return reply?.ok === true && reply.venueId === venueId && reply.quiescent === true
+              && after?.registrationId === runtime.registrationId && !newOverlap && !isAttached();
+          };
+          if (!await isQuiescent()) return { workspaceClean: false };
           const source = sourceOnAllocator(venue.sourceId);
           const reply = await call({
             ...req,
@@ -740,7 +758,7 @@ export function createGatewayHub({
             idempotencyKey: instance.correlationId,
           });
           assertComputeWritable();
-          return { workspaceClean: reply?.workspaceClean === true && !isAttached() };
+          return { workspaceClean: reply?.workspaceClean === true && await isQuiescent() };
         },
         async create({ profile: template, correlationId }) {
           const { sourceId = template.profileId, baseRef } = template;

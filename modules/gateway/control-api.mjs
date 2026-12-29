@@ -1268,6 +1268,10 @@ function computeProviderMachine(instance) {
   return instance?.providerMachineId || instance?.metadata?.providerMachineId || null;
 }
 
+function computeWorktreeVenue(instance) {
+  return instance?.engine === 'worktree' ? instance.metadata?.venueId : null;
+}
+
 export function assertVenueSourceAllocatable(source, actor, admin) {
   if (!source) throw new StateStoreError('not-found', 'Declared Venue source not found');
   // Blueprint sources are available to authorized fleet members; other sources retain their owner restriction.
@@ -1441,11 +1445,15 @@ export function createControlPlane({
   }
 
   function attachVenueWithComputeGuard(store, params) {
+    const computeManaged = Boolean(store.getVenue(params.venueId)?.metadata?.computeInstanceId);
     let pools;
     try {
       pools = getComputePoolStore?.();
     } catch (err) {
-      if (err?.code !== 'compute-store-unavailable' || store.getVenue(params.venueId)?.metadata?.computeInstanceId) throw err;
+      if (err?.code !== 'compute-store-unavailable' || computeManaged) throw err;
+    }
+    if (!pools && computeManaged) {
+      throw new StateStoreError('compute-store-unavailable', 'Cannot attach a compute-managed Venue without its compute store');
     }
     if (pools?.hasExclusiveVenueLease(params.venueId)) {
       throw new StateStoreError('exclusive-lease-held', `Venue "${params.venueId}" is held by an exclusive compute lease`);
@@ -5091,9 +5099,9 @@ export function createControlPlane({
         }
         // --- Phase 8.3: Tiered Compute Provisioning & Managed Container/Codespace Reuse Pools ---
         case 'compute.profiles.upsert': {
+          assertFleetAdmin(actor, admin, op);
           const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
           if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
-          if (!admin) throw new StateStoreError('forbidden', 'compute.profiles.upsert requires admin role');
           assertComputeWritable();
           result = pools.upsertProfile(params, { assertWritable: assertComputeWritable });
           emitChange('compute.profile.upserted', { profileId: result.profileId, tier: result.tier });
@@ -5152,7 +5160,7 @@ export function createControlPlane({
           const inst = params.instanceId ? pools.getInstance(params.instanceId) : null;
           const instMachineId = computeProviderMachine(inst);
           if (instMachineId) assertMachineAuthorized(instMachineId, actor, admin);
-          const venueId = inst?.engine === 'worktree' ? inst.metadata?.venueId : null;
+          const venueId = computeWorktreeVenue(inst);
           const acquire = async () => {
             assertComputeWritable();
             if (venueId) {
@@ -5261,7 +5269,7 @@ export function createControlPlane({
           if (!terminalLease && Array.isArray(params.pids) && params.pids.length && typeof driver?.stopAttributablePids !== 'function') {
             throw new StateStoreError('process-tracking-unavailable', 'The creating compute driver cannot clean up reported PIDs');
           }
-          result = await pools.releaseLease({
+          const release = () => pools.releaseLease({
             leaseId: params.leaseId,
             dirtyState: params.dirtyState,
             ownerId: actor.principal,
@@ -5273,6 +5281,8 @@ export function createControlPlane({
             verifiesSubVenueCleanliness: driver?.verifiesSubVenueCleanliness === true,
             verifyExclusiveWorkspace: typeof driver?.verifyCustody === 'function' ? req => driver.verifyCustody(req) : null,
           });
+          const venueId = computeWorktreeVenue(inst);
+          result = venueId ? await withVenueLock(venueId, release) : await release();
           assertComputeWritable();
           emitChange('compute.lease.released', { leaseId: params.leaseId, disposable: result.disposable });
           break;
@@ -5293,11 +5303,13 @@ export function createControlPlane({
             actor, providerMachineId: machineId, driverRole: inst.metadata?.driverRole || null, engine: inst.engine,
           }) : null;
           assertComputeWritable();
-          result = await pools.settleSubVenueCustody(params.custodyId, {
+          const settle = () => pools.settleSubVenueCustody(params.custodyId, {
             reason: params.reason,
             assertWritable: assertComputeWritable,
             verifyCustody: typeof driver?.verifyCustody === 'function' ? req => driver.verifyCustody(req) : null,
           });
+          const venueId = computeWorktreeVenue(inst);
+          result = venueId ? await withVenueLock(venueId, settle) : await settle();
           assertComputeWritable();
           emitChange('compute.custody.settled', { custodyId: params.custodyId });
           break;
@@ -5687,9 +5699,9 @@ export function createGatewayControlClient({
     const t = await ensureTransport();
     const id = randomUUID();
     // Provision retries and shared release can each make two serial provider calls.
-    const defaultOpTimeout = op === 'compute.provision' || op === 'compute.lease.release'
+    const defaultOpTimeout = ['compute.provision', 'compute.lease.release', 'compute.custody.settle'].includes(op)
       ? Math.max(timeoutMs, 125_000)
-      : ['venues.provision', 'venue.commission', 'compute.lease.exclusive', 'compute.lease.subvenue', 'compute.custody.settle', 'rollout.pause', 'rollout.resume'].includes(op)
+      : ['venues.provision', 'venue.commission', 'compute.lease.exclusive', 'compute.lease.subvenue', 'rollout.pause', 'rollout.resume'].includes(op)
       ? Math.max(timeoutMs, 65_000)
       : (op === 'sessions.send' && params.wait === true)
         ? Math.max(timeoutMs, (Number.isInteger(params.timeoutMs) ? params.timeoutMs : 60_000) + 10_000)
