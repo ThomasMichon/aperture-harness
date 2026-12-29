@@ -540,6 +540,30 @@ test('Venue attachment and provisioning hold the Session lifecycle lock through 
   }
 });
 
+test('provisioning a Forum worker records custody on its current Forum Thread', async t => {
+  const stateStore = createGatewayStateStore();
+  const forum = openForumStore(':memory:');
+  t.after(() => { forum.close(); stateStore.close(); });
+  const actor = { principal: 'operator', roles: ['admin'] };
+  const sessionId = 'forum-worker';
+  stateStore.upsertSession({ sessionId, machineId: 'machine', owner: actor.principal });
+  stateStore.upsertVenueSource({ sourceId: 'source', machineId: 'machine', kind: 'worktree-root' });
+  stateStore.upsertThread({ threadId: 'legacy-thread', activeSessionId: sessionId, owner: actor.principal });
+  const cp = createControlPlane({ stateStore, getForumStore: () => forum, listLiveProviders: () => [{}],
+    openHubStream: localRpcProvider(req => req.op === 'venue.provision'
+      ? { ok: true, venueId: 'forum-venue', prefix: 'sample', kind: 'worktree', workspace: join(process.cwd(), 'example-worktree') }
+      : { ok: true }) });
+  const { threadId } = await callOp(cp, 'forum.threads.create', { title: 'Forum worktree', mode: 'Autopilot' }, actor);
+  await callOp(cp, 'forum.threads.admitContract', { threadId, activeSessionId: sessionId }, actor);
+  const { claim } = await callOp(cp, 'venues.provision', { sourceId: 'source', sessionId, prefix: 'sample' }, actor);
+  assert.equal(claim.threadId, threadId);
+  assert.equal(claim.ownerKind, 'thread');
+  assert.equal(stateStore.getThread(threadId).owner, actor.principal);
+  assert.equal(stateStore.getThread(threadId).activeSessionId, null);
+  assert.deepEqual(stateStore.listClaims({ threadId }).map(c => c.claimId), [claim.claimId]);
+  assert.equal(stateStore.listClaims({ threadId: 'legacy-thread' }).length, 0);
+});
+
 test('Steering Card listing paginates and answering one card leaves other decisions visible', async t => {
   const stateStore = createGatewayStateStore();
   const forum = openForumStore(':memory:');

@@ -498,10 +498,14 @@ If the Gateway restarts during idle retirement, its next sweep retries the recor
 
 If `sessions.close` cannot confirm whether the Host closed the session, the Gateway leaves it `draining` and blocks new work. Retry `sessions.close` to confirm the outcome.
 
+After a forced close, retry `sessions.close` when the Host is available. The Gateway saves the Host's terminal log boundary if it was not available before. If the Host has already confirmed closure but has no boundary, supply the fallback `terminalBoundary` on that retry.
+
 To save a Thread handback, pass the current worker's `sessionId` and the Thread's current `revision` as `expectedRevision` to `threads.handback` or `threads.upsert`. If you also pass `expectedExecutionRevision`, it must match the current execution generation. Save the handback before moving the execution lease to another worker.
 
 To assign or clear an existing Thread's worker lease, pass its current `revision` as `expectedRevision`. Use `threads.archive` to archive a Thread, and pass `expectedRevision` if it has a worker lease. If the change conflicts, read the Thread again before deciding whether to retry.
 Supply a stable `threadId` when creating a Thread, and reuse it if you retry the request.
+
+A worktree provisioned for a Forum worker belongs to the worker's current Forum Thread. The Forum store controls that worker lease; the Gateway custody record lets the Thread retain its worktree claims after the worker stops.
 
 ## 9. End-to-End Verification Checklist
 

@@ -1400,6 +1400,46 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     }
   });
 
+  test('closed Host reconciliation records a confirmed terminal boundary or a later valid fallback', async () => {
+    const store = createGatewayStateStore();
+    const actor = { principal: 'operator' };
+    let available = false;
+    let closeCalls = 0;
+    const boundary = sessionId => ({ sourceId: sessionId, scopeKey: 'default', sourceGeneration: 1, terminalPosition: 64 });
+    const plane = createControlPlane({ stateStore: store, listLiveProviders: () => available ? [{ registrationId: 'host-provider' }] : [],
+      openHubStream: mockProvider(req => {
+        assert.equal(req.op, 'session.close');
+        closeCalls += 1;
+        return { ok: true, closed: true, sessionId: req.sessionId,
+          terminalBoundary: req.sessionId === 'worker-observed' ? boundary(req.sessionId) : undefined };
+      }) });
+    try {
+      store.upsertHost({ hostId: 'host', machineId: 'machine' });
+      for (const sessionId of ['worker-observed', 'worker-fallback']) {
+        available = false;
+        store.upsertSession({ sessionId, machineId: 'machine', provider: 'ahp', metadata: { hostId: 'host' } });
+        const close = params => callOp(plane, 'sessions.close', { sessionId, ...params }, actor);
+        const check = () => callOp(plane, 'sessions.checkStateReclamation', {
+          sessionId, accounting: { gatewayReceipt: { ...boundary(sessionId), startOffset: 0, endOffset: 64 } },
+        }, actor);
+        const forced = await close({ force: true, reason: 'Host unavailable', terminalBoundary: boundary(sessionId) });
+        assert.equal(forced.hostClosed, false);
+        assert.equal((await check()).reason, 'missing-terminal-boundary');
+        available = true;
+        const reconciled = await close({ terminalBoundary: boundary('another-session') });
+        assert.equal(reconciled.hostClosed, true);
+        if (sessionId === 'worker-fallback') {
+          assert.equal((await check()).reason, 'missing-terminal-boundary');
+          assert.equal((await close({ terminalBoundary: boundary(sessionId) })).hostClosed, true);
+        }
+        assert.equal((await check()).reclaimable, true);
+      }
+      assert.equal(closeCalls, 2);
+    } finally {
+      store.close();
+    }
+  });
+
   test('automatic retirement checks live Host idleness and excludes suspended and unconfirmed detachments', async () => {
     const store = createGatewayStateStore();
     const calls = [];
@@ -1543,6 +1583,11 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       store.close();
 
       restarted = createGatewayStateStore({ statePath });
+      const unavailable = createControlPlane({ stateStore: restarted, openHubStream: async () => ({ ok: false, code: 'provider-offline' }) });
+      const retry = await unavailable.dispatch({ op: 'sessions.retireIdle', params: { sessionId } }, actor);
+      assert.equal(retry.code, 'host-close-failed');
+      assert.equal(restarted.getSession(sessionId).status, 'draining');
+      assert.equal(restarted.getSession(sessionId).metadata.idleRetirement.id, recordedId);
       const second = createControlPlane({ stateStore: restarted, listLiveProviders: () => [{}],
         openHubStream: mockProvider(req => {
           assert.equal(req.op, 'session.close');
@@ -1783,8 +1828,8 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
         sessionId: 'sess-idle', quietBoundary: { ahpIdle: true, queuedTurns: 0 },
       }, admin);
       assert.equal(busyRetirement.evaluation.reason, 'host-session-not-idle');
-      assert.equal(busyRetirement.session.status, 'idle');
-      assert.equal(store.getSession('sess-idle').metadata.idleRetirement, null);
+      assert.equal(busyRetirement.session.status, 'draining');
+      assert.ok(store.getSession('sess-idle').metadata.idleRetirement.id);
       busy = false;
       const retired = await callOp(dispatcher, 'sessions.retireIdle', {
         sessionId: 'sess-idle',

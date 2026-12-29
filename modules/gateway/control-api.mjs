@@ -1529,12 +1529,14 @@ export function createControlPlane({
     return ack.ok ? ack : null;
   }
 
-  function terminalBoundaryForClose(session, observed, requested) {
-    const valid = b => isPlainObject(b) && Number.isSafeInteger(b.sourceGeneration) && b.sourceGeneration > 0
+  function validTerminalBoundary(session, b) {
+    return isPlainObject(b) && Number.isSafeInteger(b.sourceGeneration) && b.sourceGeneration > 0
       && Number.isSafeInteger(b.terminalPosition) && b.terminalPosition >= 0
       && hasTerminalLogIdentity(b) && b.sourceId === session.sessionId;
-    const supplied = [session.metadata?.terminalBoundary, requested].find(valid);
-    const boundary = valid(observed) ? observed : supplied;
+  }
+
+  function terminalBoundaryForClose(session, observed, requested) {
+    const boundary = [observed, session.metadata?.terminalBoundary, requested].find(b => validTerminalBoundary(session, b));
     if (!boundary) return null;
     return {
       sourceGeneration: boundary.sourceGeneration,
@@ -1606,8 +1608,12 @@ export function createControlPlane({
 
   function listSessionCustody(store, sessionId) {
     const claims = new Map(store.listClaims({ sessionId }).filter(isOpenClaim).map(claim => [claim.claimId, claim]));
-    for (const thread of store.listThreads({ activeSessionId: sessionId })) {
-      for (const claim of store.listClaims({ threadId: thread.threadId }).filter(isOpenClaim)) {
+    const threadIds = new Set(store.listThreads({ activeSessionId: sessionId }).map(thread => thread.threadId));
+    const forum = getForumStore?.();
+    const binding = forum?.getWorkerBinding(sessionId);
+    if (binding?.threadId && forum.getThread(binding.threadId)?.activeSessionId === sessionId) threadIds.add(binding.threadId);
+    for (const threadId of threadIds) {
+      for (const claim of store.listClaims({ threadId }).filter(isOpenClaim)) {
         if (!isStandaloneClaim(claim)) claims.set(claim.claimId, claim);
       }
     }
@@ -1770,14 +1776,39 @@ export function createControlPlane({
     return { remaining, errors, confirmed };
   }
 
-  async function reconcileClosedHosts(store, session, actor, admin) {
-    if (session.hostClosedRevision === session.revision) return { session, hostClosed: true };
+  function terminalBoundaryFromCloseOutcome(session, { confirmed, remaining }) {
+    const host = session.metadata?.migrationStateTransferred
+      ? session.metadata?.pendingMigrationTargetHostId : session.metadata?.hostId;
+    const hostId = typeof host === 'string' ? host.trim() : null;
+    return remaining.includes(hostId) ? null : confirmed.get(hostId)?.ack.terminalBoundary;
+  }
+
+  async function reconcileClosedHosts(store, session, actor, admin, requestedBoundary = null) {
+    const existingBoundary = session.metadata?.terminalBoundary;
+    if (session.hostClosedRevision === session.revision) {
+      if (validTerminalBoundary(session, existingBoundary) || !validTerminalBoundary(session, requestedBoundary)) {
+        return { session, hostClosed: true };
+      }
+      const boundary = terminalBoundaryForClose(session, null, requestedBoundary);
+      const updated = store.updateSessionStatus(session.sessionId, {
+        status: 'closed', metadata: { terminalBoundary: boundary }, expectedRevision: session.revision,
+      }, { hostClosed: true });
+      return { session: updated, hostClosed: true };
+    }
     const ids = closeTargetIds(session);
     if (!ids.length) return { session, hostClosed: false };
-    const { remaining } = await closeSessionHosts(store, session, actor, admin, ids);
+    const outcome = await closeSessionHosts(store, session, actor, admin, ids);
+    const { remaining } = outcome;
     const hostClosed = remaining.length === 0;
     const metadata = { ...session.metadata };
-    if (!remaining.includes(metadata.pendingMigrationTargetHostId)) metadata.pendingMigrationTargetHostId = null;
+    const boundary = terminalBoundaryForClose(session, terminalBoundaryFromCloseOutcome(session, outcome),
+      hostClosed ? requestedBoundary : null);
+    if (boundary) metadata.terminalBoundary = boundary;
+    if (!remaining.includes(metadata.pendingMigrationTargetHostId)) {
+      metadata.pendingMigrationTargetHostId = null;
+      metadata.migrationStateTransferred = false;
+      metadata.migrationTransferId = null;
+    }
     const updated = store.updateSessionStatus(session.sessionId, {
       status: 'closed', metadata, expectedRevision: session.revision,
     }, { hostClosed, pendingHostCloseIds: remaining });
@@ -1818,6 +1849,38 @@ export function createControlPlane({
       || thread.quiescenceState !== 'active' || !allowed.includes(thread.executionStatus)) {
       throw new StateStoreError('forbidden', 'Session no longer has current writable Forum authority');
     }
+    return thread;
+  }
+
+  function threadHoldsCustodyLease(store, threadId, sessionId) {
+    const thread = store.getThread(threadId);
+    if (thread?.metadata?.forumCustodyProjection === true) {
+      const forum = getForumStore?.();
+      return forum?.getWorkerBinding(sessionId)?.threadId === threadId
+        && forum.getThread(threadId)?.activeSessionId === sessionId;
+    }
+    return thread?.activeSessionId === sessionId;
+  }
+
+  function resolveProvisioningCustodyThread(store, session) {
+    const forumThread = assertForumWorkerAuthority(session.sessionId);
+    if (!forumThread) return selectProvisioningThread(store, session);
+    const existing = store.getThread(forumThread.threadId);
+    if (existing && (existing.metadata?.forumCustodyProjection !== true || existing.owner !== forumThread.owner)) {
+      if (existing.owner === forumThread.owner && (!existing.activeSessionId || existing.activeSessionId === session.sessionId)
+        && existing.status !== 'archived') {
+        return store.upsertThread({
+          threadId: existing.threadId, expectedRevision: existing.revision, activeSessionId: null,
+          metadata: { forumCustodyProjection: true },
+        });
+      }
+      throw new StateStoreError('conflict', `Custody Thread "${forumThread.threadId}" conflicts with its Forum binding`);
+    }
+    // The Forum store owns the worker lease. This record gives custody operations a stable owner, not another lease.
+    return existing || store.upsertThread({
+      threadId: forumThread.threadId, owner: forumThread.owner, title: forumThread.title,
+      metadata: { forumCustodyProjection: true },
+    });
   }
 
   function withForumWorker(forum, thread, store, actor, admin, fn) {
@@ -2674,7 +2737,7 @@ export function createControlPlane({
               const prior = claimsByVenue.get(venueId);
               if (!prior || isStandaloneClaim(prior)) claimsByVenue.set(venueId, claim);
               if (!isStandaloneClaim(claim) && !venueSpecs.has(venueId)
-                && store.getThread(claim.threadId)?.activeSessionId === sid) venueSpecs.set(venueId, { venueId });
+                && threadHoldsCustodyLease(store, claim.threadId, sid)) venueSpecs.set(venueId, { venueId });
             }
             const rawDescriptors = [...venueSpecs.values()].map(sp => {
               const v = store.getVenue(sp.venueId);
@@ -2992,9 +3055,8 @@ export function createControlPlane({
                 if (descriptor.claimId) {
                   const claim = store.getClaim(descriptor.claimId);
                   vid ||= claimVenueId(store, claim);
-                  const thread = claim?.threadId ? store.getThread(claim.threadId) : null;
                   const holdsCustody = claim && (isStandaloneClaim(claim)
-                    ? claim.sessionId === sid : thread?.activeSessionId === sid);
+                    ? claim.sessionId === sid : threadHoldsCustodyLease(store, claim.threadId, sid));
                   if (!holdsCustody || !isOpenClaim(claim)) {
                     throw new StateStoreError('claim-unavailable', `Saved custody claim "${descriptor.claimId}" is no longer held by this session or its Thread`);
                   }
@@ -3181,7 +3243,8 @@ export function createControlPlane({
             assertMachineAuthorized(sess.machineId, actor, admin);
             assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
             if (sess.status === 'closed') {
-                    return { ...await reconcileClosedHosts(store, sess, actor, admin), closed: true, deduplicated: true, releasedClaims: [], detachedVenueIds: [] };
+              return { ...await reconcileClosedHosts(store, sess, actor, admin, params.terminalBoundary),
+                closed: true, deduplicated: true, releasedClaims: [], detachedVenueIds: [] };
             }
             if (pendingIdleRetirement(sess)) {
               throw new StateStoreError('conflict', `Session "${sid}" has idle retirement in progress; retry sessions.retireIdle`);
@@ -3293,10 +3356,9 @@ export function createControlPlane({
             const latestSess = store.getSession(sid) || sess;
             const { remaining, confirmed } = hostOutcome;
             const pendingCloseTarget = latestSess.metadata?.pendingMigrationTargetHostId;
-            const observedHostId = latestSess.metadata?.migrationStateTransferred ? pendingCloseTarget : latestSess.metadata?.hostId;
-            const hostClose = confirmed.get(observedHostId)?.ack;
             const hostClosed = confirmed.size > 0 && remaining.length === 0;
-            const terminalBoundary = terminalBoundaryForClose(latestSess, hostClose?.terminalBoundary, params.terminalBoundary);
+            const terminalBoundary = terminalBoundaryForClose(latestSess, terminalBoundaryFromCloseOutcome(latestSess, hostOutcome),
+              hostClosed || !closeTargetIds(latestSess).length ? params.terminalBoundary : null);
             const closedSess = store.updateSessionStatus(sid, {
               status: 'closed',
               expectedRevision: latestSess.revision,
@@ -3391,13 +3453,13 @@ export function createControlPlane({
             try {
               const latestBlocking = getBlockingClaims();
               if (latestBlocking.length) {
-                const restored = restore();
+                const restored = pending ? sess : restore();
                 return { ...blockedByClaims(latestBlocking), session: restored };
               }
               hostClose = await closeHostSession(sess, actor, { required: true, idleOnly: intent.idleOnly, admin, retirementId: intent.id });
             } catch (err) {
               const hostRefused = err.code === 'session-not-idle' || err.detail?.explicitRejection === true;
-              if (hostRefused && pendingIdleRetirement(store.getSession(sid))?.id === intent.id) restore();
+              if (!pending && hostRefused && pendingIdleRetirement(store.getSession(sid))?.id === intent.id) restore();
               if (err.code === 'session-not-idle') {
                 return { retired: false, session: store.getSession(sid), evaluation: { eligible: false, reason: 'host-session-not-idle' } };
               }
@@ -4283,7 +4345,7 @@ export function createControlPlane({
                 });
 
             const currentWorker = targetSession && store.getSession(targetSession.sessionId);
-            const owningThread = currentWorker ? selectProvisioningThread(store, currentWorker) : null;
+            const owningThread = currentWorker && worktreeAsset ? resolveProvisioningCustodyThread(store, currentWorker) : null;
             let claim = null;
             if (targetSession && worktreeAsset) {
               claim = store.upsertClaim({
@@ -4668,6 +4730,9 @@ export function createControlPlane({
           if (typeof params.threadId === 'string') {
             const existing = store.getThread(params.threadId);
             if (existing) assertOwnedOrAdmin(existing, actor, admin, `thread "${params.threadId}"`);
+            if (existing?.metadata?.forumCustodyProjection === true || params.metadata?.forumCustodyProjection !== undefined) {
+              throw new StateStoreError('conflict', 'Forum custody Thread records are managed by the Gateway');
+            }
           }
           if (params.handback !== undefined) authorizeHandbackSession(store, params.sessionId, actor, admin);
           if (typeof params.activeSessionId === 'string') {
@@ -4692,6 +4757,9 @@ export function createControlPlane({
           }
           const existing = typeof params.threadId === 'string' ? store.getThread(params.threadId) : null;
           if (!existing) throw new StateStoreError('not-found', `Thread not found: ${params.threadId}`);
+          if (existing.metadata?.forumCustodyProjection === true) {
+            throw new StateStoreError('conflict', 'Forum custody Thread records are managed by the Gateway');
+          }
           assertOwnedOrAdmin(existing, actor, admin, `thread "${params.threadId}"`);
           result = store.archiveThread(params.threadId, {
             reason: typeof params.reason === 'string' ? params.reason : null,
