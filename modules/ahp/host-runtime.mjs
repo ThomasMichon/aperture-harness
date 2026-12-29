@@ -939,8 +939,18 @@ export async function startProductionAhpHost({
     }
     const run = (async () => {
       await ensureHostReady();
+      const cached = sessionCache.get(targetSessionId);
+      if (cached) {
+        if (publish && !cached.published) {
+          const pub = await host.publishSession(targetSessionId);
+          cached.sessionUri = pub?.resource || pub?.sessionUri || cached.sessionUri;
+          cached.published = true;
+        }
+        return cached;
+      }
       // Verify central Gateway ownership via sessions.list before resuming so a reconnecting Window
-      // on a former source Host cannot resurrect a session that has migrated or is migrating elsewhere.
+      // on a former source Host cannot resurrect a session that has migrated or is migrating elsewhere,
+      // and a destination Host cannot resume a stale snapshot before state transfer completes.
       const allSessions = await controlClient.call('sessions.list', {});
       const central = Array.isArray(allSessions) ? allSessions.find(s => s && s.sessionId === targetSessionId) : null;
       if (central) {
@@ -952,6 +962,9 @@ export async function startProductionAhpHost({
           : null;
         if (pendingTarget && pendingTarget !== hostId) {
           throw new Error(`Session "${targetSessionId}" is migrating to "${pendingTarget}"; refusing resume on "${hostId}"`);
+        }
+        if (pendingTarget === hostId && central.metadata?.migrationStateTransferred !== true) {
+          throw new Error(`Session "${targetSessionId}" state transfer to "${hostId}" has not completed yet; refusing premature resume`);
         }
         const ownerHost = typeof central.metadata?.hostId === 'string' && central.metadata.hostId.trim()
           ? central.metadata.hostId.trim()
@@ -978,15 +991,14 @@ export async function startProductionAhpHost({
         systemMessage: { mode: 'append', content: HOST_SYSTEM_GUIDANCE },
         permissions: { onRequest: approveAll },
       });
-      let sessionUri = `ahp-session:/${targetSessionId}`;
-      let isPublished = false;
+      // Cache the live SDK handle immediately before publication so teardown/export never misses it if publish fails.
+      const entry = { sessionId: targetSessionId, sessionUri: `ahp-session:/${targetSessionId}`, session: resumedRef, published: false };
+      sessionCache.set(targetSessionId, entry);
       if (publish) {
         const pub = await host.publishSession(targetSessionId);
-        sessionUri = pub?.resource || pub?.sessionUri || sessionUri;
-        isPublished = true;
+        entry.sessionUri = pub?.resource || pub?.sessionUri || entry.sessionUri;
+        entry.published = true;
       }
-      const entry = { sessionId: targetSessionId, sessionUri, session: resumedRef, published: isPublished };
-      sessionCache.set(targetSessionId, entry);
       return entry;
     })();
     inFlightResumes.set(targetSessionId, run);

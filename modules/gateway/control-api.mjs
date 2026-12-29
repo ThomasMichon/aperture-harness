@@ -1389,6 +1389,8 @@ export function createControlPlane({
             for (const targetId of hostIdsToSuspend) {
               const hostRec = store.getHost(targetId);
               if (!hostRec) continue;
+              assertMachineAuthorized(hostRec.machineId, actor, admin);
+              assertOwnedOrAdmin(hostRec, actor, admin, `host "${hostRec.hostId}"`);
               const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
                 ? hostRec.metadata.controlService.trim()
                 : hostRec.service;
@@ -1417,7 +1419,8 @@ export function createControlPlane({
             if (!latestBeforeWrite || latestBeforeWrite.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" was closed concurrently and cannot transition to suspended`);
             }
-            const promotedTargetRec = (pendingMigHostId && pendingMigSuspended) ? store.getHost(pendingMigHostId) : null;
+            const transferCompleted = latestBeforeWrite.metadata?.migrationStateTransferred === true;
+            const promotedTargetRec = (pendingMigHostId && pendingMigSuspended && transferCompleted) ? store.getHost(pendingMigHostId) : null;
             const suspendedMeta = {
               ...(latestBeforeWrite.metadata || {}),
               ...(promotedTargetRec ? {
@@ -1428,6 +1431,7 @@ export function createControlPlane({
                 previousHostId: hostId,
               } : {}),
               pendingMigrationTargetHostId: pendingMigSuspended ? null : pendingMigHostId,
+              ...(pendingMigSuspended ? { migrationStateTransferred: false } : {}),
               hostSuspended,
               suspendedAt: new Date().toISOString(),
               suspendReason: typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : 'operator-stop',
@@ -1846,6 +1850,8 @@ export function createControlPlane({
                 }
                 continue;
               }
+              assertMachineAuthorized(hostRec.machineId, actor, admin);
+              assertOwnedOrAdmin(hostRec, actor, admin, `host "${hostRec.hostId}"`);
               const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
                 ? hostRec.metadata.controlService.trim()
                 : hostRec.service;
