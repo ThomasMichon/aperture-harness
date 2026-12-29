@@ -3307,9 +3307,15 @@ export function createControlPlane({
           const mId = typeof params.machineId === 'string' && params.machineId.trim() ? params.machineId.trim().toLowerCase() : null;
           if (mId) assertMachineAuthorized(mId, actor, admin);
           let entries = fence.listCustody({ state: params.state || null, machineId: mId });
-          if (!admin && Array.isArray(actor.allowedMachines) && !actor.allowedMachines.includes('*')) {
-            const allowed = new Set(actor.allowedMachines.map(m => String(m).toLowerCase()));
-            entries = entries.filter(e => allowed.has(e.machineId));
+          if (!admin) {
+            entries = entries.filter(e => {
+              try {
+                assertMachineAuthorized(e.machineId, actor, admin);
+                return true;
+              } catch {
+                return false;
+              }
+            });
           }
           result = {
             authorityIncarnation: fence.authorityIncarnation,

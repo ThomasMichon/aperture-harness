@@ -972,7 +972,7 @@ export function openResourceFence(dbPath = ':memory:', {
     };
   }
 
-  function operatorTakeover({ resource, operatorId, settledProof, ttlMs = 300_000, recordReleaseOutbox = false } = {}) {
+  function operatorTakeover({ resource, operatorId, settledProof, ttlMs = 300_000, recordReleaseOutbox = false, beforeCommitFn = null } = {}) {
     const { resourceKey, machineId: safeMachine } = resolveKeyAndMachine(resource);
     const safeOp = assertSafeId(operatorId, 'operatorId');
     if (!Number.isFinite(ttlMs) || ttlMs < 1000) throw new Error('ttlMs must be >= 1000');
@@ -1023,8 +1023,12 @@ export function openResourceFence(dbPath = ':memory:', {
       `).run(resourceKey, safeOp, safeMachine, persisted, containmentToken, nowIso, expIso, nowIso);
 
       const saved = db.prepare('SELECT * FROM resource_custody WHERE resource_key = ?').get(resourceKey);
+      const formatted = formatRow(saved);
+      if (typeof beforeCommitFn === 'function') {
+        beforeCommitFn(formatted);
+      }
       db.exec('COMMIT');
-      return { acquired: true, renewed: false, previousOwner: existing?.owner_id ?? null, custody: formatRow(saved) };
+      return { acquired: true, renewed: false, previousOwner: existing?.owner_id ?? null, custody: formatted };
     } catch (err) {
       db.exec('ROLLBACK');
       throw err;

@@ -997,25 +997,25 @@ export function createWorktreeAllocator({
             method: 'operator-settled',
           });
         }
-        // Validate the stop proof and atomically persist the Hub release outbox INSIDE operatorTakeover's
-        // transaction so an invalid/stale proof NEVER pollutes pending_hub_releases!
+        // Validate the stop proof, transfer the host-wide workspace lockfile inside beforeCommitFn, and
+        // atomically persist the Hub release outbox INSIDE operatorTakeover's transaction so a lock-transfer
+        // failure rolls SQLite back cleanly and retries always remain consistent!
         const res = activeFence.operatorTakeover({
           resource: targetResource,
           operatorId: req.operatorId.trim(),
           settledProof,
           recordReleaseOutbox: true,
           ...(req.ttlMs !== undefined ? { ttlMs: Number(req.ttlMs) } : {}),
+          beforeCommitFn: (nextCustody) => {
+            transferHostWorkspaceLock(
+              nextCustody.resourceKey,
+              expectedOldToken,
+              nextCustody.ownerId,
+              nextCustody.containmentToken,
+              { managedLocally: Boolean(entry) },
+            );
+          },
         });
-        if (res?.custody) {
-          // Transfer host-wide lockfile to the operator's new custody token only after ownership/token checks pass.
-          transferHostWorkspaceLock(
-            res.custody.resourceKey,
-            expectedOldToken,
-            res.custody.ownerId,
-            res.custody.containmentToken,
-            { managedLocally: Boolean(entry) },
-          );
-        }
         // Forget the managed Venue ONLY AFTER custody takeover and host-lock transfer have both succeeded!
         if (entry) {
           managedVenues.delete(entry.venueId);

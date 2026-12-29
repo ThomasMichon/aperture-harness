@@ -1187,9 +1187,13 @@ export function createGatewayHub({
         }
         const admin = isAdminActor(authRes.actor, statePolicy);
         let custody = activeResourceFence.listCustody();
-        if (!admin && Array.isArray(authRes.actor.allowedMachines) && !authRes.actor.allowedMachines.includes('*')) {
-          const allowed = new Set(authRes.actor.allowedMachines.map(m => String(m).toLowerCase()));
-          custody = custody.filter(e => allowed.has(e.machineId));
+        if (!admin) {
+          custody = custody.filter(e => isMachineAuthorizedForPrincipal({
+            machineId: e.machineId,
+            principal: authRes.actor.principal,
+            roles: authRes.actor.roles,
+            allowedMachines: authRes.actor.allowedMachines,
+          }).ok);
         }
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify({ ok: true, authorityIncarnation: activeResourceFence.authorityIncarnation, custody }));

@@ -459,6 +459,11 @@ export function openWriteBroker(dbPath = ':memory:', {
       db.exec('ROLLBACK');
       throw err;
     }
+    for (const [id, entry] of activeInFlightControllers.entries()) {
+      if (entry?.grantId === grantId) {
+        try { entry.controller.abort(new Error(`Write grant "${grantId}" revoked`)); } catch {}
+      }
+    }
     return { revoked: true, grantId };
   }
 
@@ -628,7 +633,7 @@ export function openWriteBroker(dbPath = ':memory:', {
     // response can NEVER overwrite a recovery, reconciliation, or prior-incarnation hold.
     const admittedIncarnation = handleIncarnation;
     const execController = new AbortController();
-    activeInFlightControllers.set(intentId, execController);
+    activeInFlightControllers.set(intentId, { controller: execController, grantId });
     const assertIncarnationCurrent = () => {
       if (brokerClosed) {
         throw new Error(`External write intent "${intentId}" cancelled: write broker is shutting down`);
@@ -636,6 +641,10 @@ export function openWriteBroker(dbPath = ':memory:', {
       const livePersisted = readPersistedIncarnation();
       if (execController.signal.aborted || livePersisted !== admittedIncarnation) {
         throw new Error(`External write intent "${intentId}" fenced at provider-send boundary (incarnation ${admittedIncarnation} != ${livePersisted})`);
+      }
+      const liveGrant = db.prepare('SELECT revoked, expires_at, authority_incarnation FROM grants WHERE grant_id = ?').get(grantId);
+      if (!liveGrant || liveGrant.revoked || liveGrant.authority_incarnation !== livePersisted || liveGrant.expires_at <= currentIso()) {
+        throw new Error(`External write intent "${intentId}" fenced at provider-send boundary: grant "${grantId}" is revoked or expired`);
       }
     };
     try {
@@ -742,7 +751,8 @@ export function openWriteBroker(dbPath = ':memory:', {
   function shutdown({ reason = 'broker-shutdown' } = {}) {
     const wasClosed = brokerClosed;
     brokerClosed = true;
-    for (const ctrl of activeInFlightControllers.values()) {
+    for (const entry of activeInFlightControllers.values()) {
+      const ctrl = entry?.controller || entry;
       try { ctrl.abort(new Error(reason)); } catch {}
     }
     activeInFlightControllers.clear();
