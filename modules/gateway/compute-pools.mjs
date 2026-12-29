@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
+import { assertTreeContainsNoSecrets } from './blueprint.mjs';
 import { StateStoreError } from './state-store.mjs';
 
 let cachedDatabaseSync = null;
@@ -252,6 +253,11 @@ export function openComputePoolStore(dbPath = ':memory:', {
 
   function writeProfile(input) {
     if (!isPlainObject(input)) throw makeError('invalid-input', 'Profile must be an object');
+    try {
+      assertTreeContainsNoSecrets(input, 'compute profile');
+    } catch {
+      throw makeError('invalid-input', 'Compute profile contains invalid credential material or exceeds safe nesting; use an Aperture Vault binding reference instead');
+    }
     for (const flag of ['permissionGrant', 'cleanupPreauthorized']) {
       if (input[flag] !== undefined && typeof input[flag] !== 'boolean') {
         throw makeError('invalid-input', `${flag} must be a boolean`);
@@ -481,7 +487,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
     return (liveCreateIntentCounts.get(intentId) || 0) > 0;
   }
 
-  function saveIntentIfStatusIn(intent, allowedStatuses, patch) {
+  function writeIntentIfCurrent(intent, allowedStatuses, patch) {
     const allowed = Array.isArray(allowedStatuses) ? allowedStatuses : [allowedStatuses];
     const nowIso = currentIso();
     const doc = { ...intent, ...patch, updatedAt: nowIso };
@@ -493,6 +499,10 @@ export function openComputePoolStore(dbPath = ':memory:', {
     ).run(doc.status, doc.providerHandle || null, JSON.stringify(doc), nowIso, doc.intentId, intent.updatedAt, JSON.stringify(intent), ...allowed);
     if (!res || Number(res.changes || 0) === 0) return null;
     return doc;
+  }
+
+  function saveIntentIfStatusIn(intent, allowedStatuses, patch, assertWritable) {
+    return transaction(() => writeIntentIfCurrent(intent, allowedStatuses, patch), assertWritable);
   }
 
   const scopeKeys = ['trustScope', 'dataScope', 'credentialScope'];
@@ -561,7 +571,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
     const ready = { ...intent, status: 'ready', providerHandle, instanceId };
     return transaction(() => {
       const done = allowedStatuses
-        ? saveIntentIfStatusIn(intent, allowedStatuses, { ...ready, reconciledAt: currentIso() })
+        ? writeIntentIfCurrent(intent, allowedStatuses, { ...ready, reconciledAt: currentIso() })
         : saveIntent(ready);
       if (!done) return null;
       const instance = writeInstance({
@@ -610,7 +620,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
         providerHandle: resRes.providerHandle ?? intent.providerHandle ?? null,
         interactivePrompt: resRes.interactivePrompt || intent.interactivePrompt || 'Complete interactive sign-in / MFA to finish VM enrollment',
         resumeToken: resRes.resumeToken || intent.resumeToken,
-      });
+      }, assertWritable);
       if (!updated) throw makeError('conflict', `Compute intent "${intent.intentId}" changed during continuation`);
       return {
         status: 'awaiting-interactive',
@@ -770,7 +780,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
             if (currentRow) return replayIntent(JSON.parse(String(currentRow.doc_json)));
           }
           if (found?.exists === false && existingIntent.status !== 'awaiting-interactive') {
-            const marked = saveIntentIfStatusIn(existingIntent, 'pending-create', { status: 'confirmed-absent' });
+            const marked = saveIntentIfStatusIn(existingIntent, 'pending-create', { status: 'confirmed-absent' }, assertWritable);
             if (marked) Object.assign(existingIntent, marked);
           }
         }
@@ -853,58 +863,53 @@ export function openComputePoolStore(dbPath = ':memory:', {
     // Tier B & C: Atomically enforce quota, budget (including unresolved intents & billing-exceptions),
     // and operator permission grant AND reserve the pre-spend intent inside BEGIN IMMEDIATE BEFORE calling driver!
     if (!scopedIdemKey) throw makeError('invalid-input', `An idempotencyKey is required to provision billable Tier ${tier} compute`);
-    const maxActive = Number(profile.quota?.maxActive ?? 4);
-    const budgetLimitUsd = Number(profile.quota?.budgetLimitUsd ?? 100);
-    let cost;
-    if (estimatedCostUsd === undefined || estimatedCostUsd === null || estimatedCostUsd === '') {
-      cost = [retryOf?.budgetUsd, profile.quota?.defaultEstimatedCostUsd, profile.estimatedCostUsd]
-        .find(value => Number.isFinite(value) && value >= 0);
-      if (cost === undefined) {
-        return {
+    const reservation = transaction(() => {
+      const currentProfile = getProfile(profile.profileId);
+      if (!currentProfile) throw makeError('not-found', `Compute profile not found: ${profile.profileId}`);
+      const maxActive = Number(currentProfile.quota?.maxActive ?? 4);
+      const budgetLimitUsd = Number(currentProfile.quota?.budgetLimitUsd ?? 100);
+      let cost;
+      if (estimatedCostUsd === undefined || estimatedCostUsd === null || estimatedCostUsd === '') {
+        cost = [currentProfile.quota?.defaultEstimatedCostUsd, currentProfile.estimatedCostUsd, retryOf?.budgetUsd]
+          .find(value => Number.isFinite(value) && value >= 0);
+        if (cost === undefined) {
+          return { blocked: {
+            status: 'steering-required',
+            tier,
+            reason: 'cost-estimate-required',
+            steeringCard: {
+              title: `Cost estimate required for ${profile.profileId}`,
+              profileId: profile.profileId,
+              summary: `Supply a cost estimate before provisioning billable Tier ${tier} compute.`,
+            },
+          } };
+        }
+      } else {
+        cost = typeof estimatedCostUsd === 'number' || (typeof estimatedCostUsd === 'string' && estimatedCostUsd.trim())
+          ? Number(estimatedCostUsd) : NaN;
+        if (!Number.isFinite(cost) || cost < 0) {
+          throw makeError('invalid-input', `Invalid estimatedCostUsd "${String(estimatedCostUsd)}": expected a finite non-negative number`);
+        }
+      }
+
+      if ((tier === 'B' || currentProfile.tier === 'B')
+        && !(currentProfile.tier === 'B' && currentProfile.permissionGrant === true) && operatorGrant !== true) {
+        return { blocked: {
           status: 'steering-required',
-          tier,
-          reason: 'cost-estimate-required',
+          tier: 'B',
+          reason: 'permission-grant-required',
           steeringCard: {
-            title: `Cost estimate required for ${profile.profileId}`,
+            title: `Operator permission required for Tier B compute (${profile.profileId})`,
             profileId: profile.profileId,
-            summary: `Supply a cost estimate before provisioning billable Tier ${tier} compute.`,
+            summary: `Profile "${profile.profileId}" has no active autonomous permissionGrant; approve grant to provision.`,
           },
-        };
+        } };
       }
-    } else {
-      cost = typeof estimatedCostUsd === 'number' || (typeof estimatedCostUsd === 'string' && estimatedCostUsd.trim())
-        ? Number(estimatedCostUsd) : NaN;
-      if (!Number.isFinite(cost) || cost < 0) {
-        throw makeError('invalid-input', `Invalid estimatedCostUsd "${String(estimatedCostUsd)}": expected a finite non-negative number`);
+
+      const selectedDriver = getDriver(retryOf);
+      if (typeof selectedDriver?.create !== 'function') {
+        throw makeError('driver-unavailable', `No compute driver supplied for Tier ${tier} profile "${profile.profileId}"`);
       }
-    }
-
-    if (tier === 'B' && !(profile.tier === 'B' && profile.permissionGrant === true) && operatorGrant !== true) {
-      return {
-        status: 'steering-required',
-        tier: 'B',
-        reason: 'permission-grant-required',
-        steeringCard: {
-          title: `Operator permission required for Tier B compute (${profile.profileId})`,
-          profileId: profile.profileId,
-          summary: `Profile "${profile.profileId}" has no active autonomous permissionGrant; approve grant to provision.`,
-        },
-      };
-    }
-
-    // Validate compute driver availability BEFORE reserving quota/budget so missing drivers never leak reservations!
-    const selectedDriver = getDriver(retryOf);
-    if (typeof selectedDriver?.create !== 'function') {
-      throw makeError('driver-unavailable', `No compute driver supplied for Tier ${tier} profile "${profile.profileId}"`);
-    }
-
-    const expiresAt = new Date(nowMs() + Math.max(60, Number(ttlSec || 3600)) * 1000).toISOString();
-    let preIntent = null;
-    let quotaBlocked = null;
-
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      assertWritable();
       const registeredActive = db.prepare(
         "SELECT COUNT(*) AS cnt FROM compute_instances WHERE profile_id = ? AND status IN ('running', 'starting', 'stopped')",
       ).get(profile.profileId)?.cnt || 0;
@@ -919,7 +924,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       ).get(profile.profileId)?.total || 0;
 
       if (activeForProfile >= maxActive || (spentUsd + cost) > budgetLimitUsd) {
-        quotaBlocked = {
+        return { blocked: {
           status: 'steering-required',
           tier,
           reason: activeForProfile >= maxActive ? 'quota-exhausted' : 'budget-exhausted',
@@ -932,9 +937,12 @@ export function openComputePoolStore(dbPath = ':memory:', {
             budgetLimitUsd,
             summary: `Refusing billable Tier ${tier} creation: active=${activeForProfile}/${maxActive}, spend=$${spentUsd + cost}/$${budgetLimitUsd}.`,
           },
-        };
-      } else {
-        preIntent = reserveIntent({
+        } };
+      }
+      const expiresAt = new Date(nowMs() + Math.max(60, Number(ttlSec || 3600)) * 1000).toISOString();
+      return {
+        selectedDriver,
+        preIntent: reserveIntent({
           schemaVersion: COMPUTE_POOL_SCHEMA_VERSION,
           intentId,
           idempotencyKey: scopedIdemKey,
@@ -949,18 +957,14 @@ export function openComputePoolStore(dbPath = ':memory:', {
           ...getBinding(selectedDriver),
           instanceId: null,
           ...scopes,
-          cleanupPreauthorized: profile.cleanupPreauthorized === true,
+          cleanupPreauthorized: currentProfile.cleanupPreauthorized === true,
           createdAt,
-        });
-      }
-      assertWritable();
-      db.exec('COMMIT');
-    } catch (err) {
-      try { db.exec('ROLLBACK'); } catch {}
-      throw err;
-    }
+        }),
+      };
+    }, assertWritable);
 
-    if (quotaBlocked) return quotaBlocked;
+    if (reservation.blocked) return reservation.blocked;
+    const { preIntent, selectedDriver } = reservation;
     emit('compute.intent.recorded', { intentId, correlationId, tier, profileId: profile.profileId });
 
     // Invoke billable cloud provider AFTER intent is durably persisted (excluding live create from reconciliation)!
@@ -971,8 +975,8 @@ export function openComputePoolStore(dbPath = ':memory:', {
         intentId,
         correlationId,
         profile: structuredClone(creatingProfile),
-        budgetUsd: cost,
-        expiresAt,
+        budgetUsd: preIntent.budgetUsd,
+        expiresAt: preIntent.expiresAt,
         ...scopes,
       }));
     } finally {
@@ -985,13 +989,13 @@ export function openComputePoolStore(dbPath = ':memory:', {
     }
 
     if (createRes.status === 'awaiting-interactive') {
-      const waiting = saveIntent({
-        ...preIntent,
+      const waiting = saveIntentIfStatusIn(preIntent, 'pending-create', {
         status: 'awaiting-interactive',
         providerHandle: createRes.providerHandle || null,
         interactivePrompt: createRes.interactivePrompt || 'Complete interactive browser sign-in / MFA to finish VM enrollment',
         resumeToken: createRes.resumeToken || `rt-${randomUUID().slice(0, 10)}`,
-      });
+      }, assertWritable);
+      if (!waiting) throw makeError('conflict', `Compute intent "${intentId}" changed during creation`);
       return {
         status: 'awaiting-interactive',
         tier,
@@ -1006,11 +1010,11 @@ export function openComputePoolStore(dbPath = ':memory:', {
       throw makeError('driver-failed', createRes.message || `Compute driver reported "${explicitCreateStatus}" for "${profile.profileId}"; provisional intent "${intentId}" remains reconcilable`);
     }
     if (explicitCreateStatus === 'starting' || explicitCreateStatus === 'pending' || explicitCreateStatus === 'provisioning' || explicitCreateStatus === 'pending-create') {
-      const pending = saveIntent({
-        ...preIntent,
+      const pending = saveIntentIfStatusIn(preIntent, 'pending-create', {
         status: 'pending-create',
         providerHandle: createRes.providerHandle || createRes.instanceId || null,
-      });
+      }, assertWritable);
+      if (!pending) throw makeError('conflict', `Compute intent "${intentId}" changed during creation`);
       return { status: 'pending-create', tier, intent: pending };
     }
     if (explicitCreateStatus !== null && explicitCreateStatus !== 'ready' && explicitCreateStatus !== 'running') {
@@ -1079,7 +1083,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
         if (intent.status === 'awaiting-interactive' && !expired) {
           continue;
         }
-        const absent = saveIntentIfStatusIn(intent, reconcilableStatuses, { status: 'confirmed-absent' });
+        const absent = saveIntentIfStatusIn(intent, reconcilableStatuses, { status: 'confirmed-absent' }, assertWritable);
         if (absent) confirmedAbsent.push(absent);
         continue;
       }
@@ -1109,7 +1113,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       if (intent.status !== 'billing-exception' && !expired && (found.state === 'starting' || found.state === 'pending' || found.state === 'provisioning')) {
         saveIntentIfStatusIn(intent, ['pending-create', 'awaiting-interactive'], {
           providerHandle,
-        });
+        }, assertWritable);
         continue;
       }
 
@@ -1117,7 +1121,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       if (intent.status === 'awaiting-interactive' && !expired && found.state === 'stopped' && found.unused !== true) {
         saveIntentIfStatusIn(intent, 'awaiting-interactive', {
           providerHandle,
-        });
+        }, assertWritable);
         continue;
       }
 
@@ -1128,7 +1132,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
         const claimedForDelete = saveIntentIfStatusIn(intent, reconcilableStatuses, {
           status: 'cleaning-up',
           providerHandle,
-        });
+        }, assertWritable);
         if (!claimedForDelete) continue;
         assertWritable();
         try {
@@ -1138,7 +1142,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
           const cleaned = saveIntentIfStatusIn(claimedForDelete, 'cleaning-up', {
             status: 'cleaned-up',
             cleanedAt: currentIso(),
-          });
+          }, assertWritable);
           if (cleaned) cleanedUp.push(cleaned);
           continue;
         } catch (delErr) {
@@ -1151,7 +1155,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
               stoppedIsNotZeroCost: true,
               actionRequired: 'Verify and delete provisional cloud VM manually to halt ongoing disk/IP/compute billing.',
             },
-          });
+          }, assertWritable);
           if (ex) billingExceptions.push(ex);
           continue;
         }
@@ -1173,7 +1177,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
           stoppedIsNotZeroCost: true,
           actionRequired: 'Delete or adopt provisional cloud VM; note that a stopped VM is not necessarily zero-cost.',
         },
-      });
+      }, assertWritable);
       if (ex) billingExceptions.push(ex);
     }
 

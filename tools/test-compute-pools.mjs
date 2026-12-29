@@ -523,6 +523,36 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     assert.equal(create.mock.callCount(), 1);
   });
 
+  test('compute profile upsert rejects credentials in arbitrary fields without persisting or echoing them', async t => {
+    const pools = openComputePoolStore();
+    const stateStore = createGatewayStateStore({ statePath: null });
+    t.after(() => { stateStore.close(); pools.close(); });
+    const control = createControlPlane({ stateStore, getComputePoolStore: () => pools });
+    const admin = { principal: 'operator@example.org', roles: ['admin'] };
+    const profileId = 'credential-safe';
+    pools.upsertProfile({
+      profileId,
+      accountBinding: 'vault:github/team',
+      providerOptions: { endpoints: ['https://example.org/compute?region=test'], authToken: 'vault:provider/team' },
+    });
+    const original = pools.getProfile(profileId);
+    const marker = 'do-not-persist';
+    for (const invalid of [
+      { env: [{ API_TOKEN: marker }] },
+      { nested: { credentials: { value: marker } } },
+      { metadata: { ['bearer ' + marker]: true } },
+      { endpoint: `https://user:${marker}@example.org/compute` },
+      { endpoint: `https://example.org/?accessToken=${marker}` },
+      { endpoint: `https://example.org/#/signin?client_secret=${marker}` },
+      { customValue: ['basic ' + marker] },
+    ]) {
+      const reply = await control.dispatch({ op: 'compute.profiles.upsert', params: { profileId, ...invalid } }, admin);
+      assert.equal(reply.code, 'invalid-input');
+      assert.doesNotMatch(reply.message, new RegExp(marker, 'u'));
+      assert.deepEqual(pools.getProfile(profileId), original);
+    }
+  });
+
   test('instance updates cannot change or clear provider identity', async t => {
     const store = openComputePoolStore();
     t.after(() => store.close());
@@ -666,6 +696,47 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     assert.equal(sawUncommittedInstance, true);
     assert.equal(pools.getInstance('provisioned'), null);
     assert.equal(pools.listIntents({ profileId })[0].status, 'pending-create');
+
+    const cloud = 'fenced-cloud';
+    pools.upsertProfile({ profileId: cloud, tier: 'C', estimatedCostUsd: 1, cleanupPreauthorized: true });
+    const fixture = (idempotencyKey, driver) => ({ profileId: cloud, idempotencyKey, driver });
+    const observeIntent = key => pools.listIntents({ profileId: cloud }).find(intent => intent.idempotencyKey?.endsWith(`\0${key}`));
+    function revokeBeforeCommit(key, changed) {
+      return () => {
+        if (!changed(observeIntent(key))) return;
+        assert.equal(transactionLocked(), true);
+        revoked();
+      };
+    }
+    for (const [status, providerHandle] of [['pending-create', 'starting-handle'], ['awaiting-interactive', 'interactive-handle']]) {
+      await assert.rejects(pools.provisionCompute({
+        ...fixture(status, { create: async () => ({ status, providerHandle }) }),
+        assertWritable: revokeBeforeCommit(status, intent => intent?.providerHandle === providerHandle),
+      }), { code: 'concurrent-writer' });
+      assert.equal(observeIntent(status).status, 'pending-create');
+      assert.equal(observeIntent(status).providerHandle, null);
+    }
+
+    const waiting = await pools.provisionCompute(fixture('rotate', {
+      create: async () => ({ status: 'awaiting-interactive', resumeToken: 'original-token', providerHandle: 'recorded-handle' }),
+    }));
+    await assert.rejects(pools.provisionCompute({
+      profileId: cloud,
+      resumeToken: waiting.resumeToken,
+      driver: { resumeInteractive: async () => ({ status: 'awaiting-interactive', resumeToken: 'rotated-token' }) },
+      assertWritable: revokeBeforeCommit('rotate', intent => intent?.resumeToken === 'rotated-token'),
+    }), { code: 'concurrent-writer' });
+    assert.equal(observeIntent('rotate').resumeToken, waiting.resumeToken);
+
+    const deleteProvisional = t.mock.fn(async () => {});
+    await assert.rejects(pools.reconcileProvisionalIntents({
+      profileId: cloud,
+      lookupByCorrelation: async ({ intent }) => intent.resumeToken === waiting.resumeToken ? { state: 'stopped', unused: true } : null,
+      deleteProvisional,
+      assertWritable: revokeBeforeCommit('rotate', intent => intent?.status === 'cleaning-up'),
+    }), { code: 'concurrent-writer' });
+    assert.equal(observeIntent('rotate').status, 'awaiting-interactive');
+    assert.equal(deleteProvisional.mock.callCount(), 0);
   });
 
   test('a keyed retry cannot adopt or recreate compute during token-only continuation', async t => {
@@ -1137,6 +1208,31 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     assert.equal(result.reconciledCount, 2);
     assert.equal(result.resumed[0].instance.providerHandle, 'recorded-running');
     assert.equal(result.billingExceptions[0].providerHandle, 'recorded-manual');
+  });
+
+  test('retry checks current permission, spending and capacity after the provider lookup', async t => {
+    const pools = openComputePoolStore();
+    t.after(() => pools.close());
+    const outcomes = [
+      ['grant', { permissionGrant: false }, 'permission-grant-required'],
+      ['budget', { quota: { budgetLimitUsd: 1 } }, 'budget-exhausted'],
+      ['capacity', { quota: { maxActive: 0 } }, 'quota-exhausted'],
+    ];
+    for (const [profileId, policyPatch, reason] of outcomes) {
+      pools.upsertProfile({ profileId, tier: 'B', permissionGrant: true, estimatedCostUsd: 2 });
+      const lookup = Promise.withResolvers();
+      const create = t.mock.fn(async () => { throw new Error('lost initial create reply'); });
+      const request = { profileId, idempotencyKey: `${profileId}-retry`, driver: { create, lookupByCorrelation: () => lookup.promise } };
+      await assert.rejects(pools.provisionCompute(request), /lost initial create reply/u);
+      const retry = pools.provisionCompute(request);
+      pools.upsertProfile({ profileId, ...policyPatch });
+      lookup.resolve({ exists: false });
+      const blocked = await retry;
+      assert.equal(blocked.status, 'steering-required');
+      assert.equal(blocked.reason, reason);
+      assert.equal(create.mock.callCount(), 1);
+      assert.equal(pools.listIntents({ profileId })[0].status, 'confirmed-absent');
+    }
   });
 
   test('only explicit absence permits a replacement, which uses the original provisioning inputs', async t => {
