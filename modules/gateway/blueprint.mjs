@@ -291,8 +291,10 @@ export function normalizeRepoKey(input, { defaultForgeKind = 'github', defaultHo
   if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(raw)) {
     let parsed;
     try { parsed = new URL(raw); } catch {
-      throw new Error(`Invalid repository URL: "${raw}"`);
+      throw new Error('Invalid repository URL');
     }
+    // Strip embedded userinfo, query parameters, and fragments before including URL in any diagnostic!
+    const safeUrlDesc = `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
     const host = parsed.hostname.toLowerCase();
     const rawPort = parsed.port ? Number(parsed.port) : null;
     const port = (parsed.protocol === 'ssh:' && rawPort === 22) ? null : rawPort;
@@ -310,10 +312,10 @@ export function normalizeRepoKey(input, { defaultForgeKind = 'github', defaultHo
         const org = host.slice(0, -'.visualstudio.com'.length);
         return normalizeRepoKey({ forgeKind: 'ado', host: 'dev.azure.com', port, org, project: segs[0], repo: segs[gitIdx + 1] });
       }
-      throw new Error(`Unsupported Azure DevOps repository URL shape: "${raw}"`);
+      throw new Error(`Unsupported Azure DevOps repository URL shape: "${safeUrlDesc}"`);
     }
     const inferredForge = host === 'github.com' || host.endsWith('.github.com') ? 'github' : (defaultForgeKind === 'ado' ? 'gitea' : defaultForgeKind);
-    if (segs.length < 2) throw new Error(`Repository URL missing owner/repo path: "${raw}"`);
+    if (segs.length < 2) throw new Error(`Repository URL missing owner/repo path: "${safeUrlDesc}"`);
     const repo = segs[segs.length - 1];
     const owner = segs[segs.length - 2];
     const basePath = segs.length > 2 ? segs.slice(0, -2).join('/') : null;
