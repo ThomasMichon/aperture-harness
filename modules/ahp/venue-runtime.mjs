@@ -1,9 +1,9 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir, hostname, tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openPipeStream } from '../gateway/ssh-bridge.mjs';
 
@@ -121,6 +121,86 @@ export async function loadAhpSdkPackages({ sdkDir = null } = {}) {
   };
 }
 
+export async function drainVenueAttachments(attachments, waitIdleMs = 30_000) {
+  const pending = [];
+  for (const attachment of attachments) {
+    attachment.admitting = false;
+    for (const execution of attachment.inFlightExecutions) pending.push(execution);
+  }
+  const inFlightAtStart = pending.length;
+  if (!inFlightAtStart) return { drained: true, inFlightAtStart, timedOut: false };
+  const requestedMs = Number(waitIdleMs);
+  const remainingMs = Number.isFinite(requestedMs) && requestedMs >= 0 ? requestedMs : 30_000;
+  if (remainingMs === 0) return { drained: false, inFlightAtStart, timedOut: true };
+
+  let timeout;
+  try {
+    const drained = await Promise.race([
+      Promise.allSettled(pending).then(() => true),
+      new Promise(resolveWait => {
+        timeout = setTimeout(() => resolveWait(false), remainingMs);
+        timeout.unref();
+      }),
+    ]);
+    return { drained, inFlightAtStart, timedOut: !drained };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+const SHELL_TOOLS = new Set(['bash', 'powershell', 'read_bash', 'read_powershell']);
+
+function defaultVenueShellStateDir() {
+  const root = process.platform === 'win32'
+    ? (process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'))
+    : (process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'));
+  return join(root, 'aperture-harness', 'venue-shell-activity');
+}
+
+export function createVenueShellActivityFence(workspace, { stateDir = defaultVenueShellStateDir() } = {}) {
+  const canonical = realpathSync(workspace);
+  const identity = process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+  const directory = resolve(stateDir);
+  const rel = relative(canonical, directory);
+  if (!rel || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`))) {
+    // Keep the Venue usable without treating an untracked workspace as safe to reuse.
+    return {
+      beforeToolCall() {},
+      verifyQuiescent: () => false,
+    };
+  }
+  const key = createHash('sha256').update(identity).digest('hex');
+  const marker = join(directory, key);
+  const legacyDirectory = join(dirname(canonical), '.aperture-venue-shell-activity');
+  const hasUnverifiedShell = dir => {
+    const parent = lstatSync(dir, { throwIfNoEntry: false });
+    return parent && (!parent.isDirectory() || lstatSync(join(dir, key), { throwIfNoEntry: false }));
+  };
+  let recorded = false;
+  return {
+    beforeToolCall(nativeName) {
+      if (!SHELL_TOOLS.has(nativeName) || recorded) return;
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      if (!lstatSync(directory).isDirectory()) throw new Error('Venue shell activity directory must not be a symbolic link');
+      try {
+        writeFileSync(marker, 'Shell process termination is unverified.\n', { flag: 'wx', mode: 0o600, flush: true });
+      } catch (err) {
+        if (err.code !== 'EEXIST' || !lstatSync(marker).isFile()) throw err;
+      }
+      recorded = true;
+    },
+    verifyQuiescent() {
+      if (recorded) return false;
+      try {
+        // Honor old markers without writing beside the workspace.
+        return !hasUnverifiedShell(directory) && !hasUnverifiedShell(legacyDirectory);
+      } catch {
+        return false;
+      }
+    },
+  };
+}
+
 /**
  * Starts a zero-inference tools-only `@microsoft/copilot-sdk` Venue adapter bound to `workspace`.
  * - Enforces `venueModelRequests === 0` via a counting loopback 503 dummy provider (zero Copilot auth!).
@@ -147,6 +227,7 @@ export async function startVenueRuntime({
   const stateDir = resolve(baseDir || join(tmpdir(), `aperture-venue-state-${venueId}-${process.pid}`));
   mkdirSync(workspace, { recursive: true });
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const shellActivity = createVenueShellActivityFence(workspace);
 
   // Restore standard developer tool dirs (`git`, `gh`, `node`) onto PATH before spawning the Venue SDK
   // so `*_powershell` / `*_bash` inherit them even when launched under Switchframe's sanitized `suite-cmd` PATH.
@@ -238,6 +319,7 @@ export async function startVenueRuntime({
   const desiredAttachments = new Map(); // sessionId -> { req, leaseId, health, reconnectCount, consecutiveFailures, lastConnectedAt, lastError, retryTimer, renewTimer }
   const sessionAttachGen = new Map(); // sessionId -> monotonic generation counter (cancels stale/concurrent attaches on detach!)
   const inFlightToolCalls = new Map(); // `${sessionId}:${leaseId || ''}:${toolCallId}` -> Promise<result> (NEVER evicted!)
+  let inFlightAttachments = 0;
   const completedToolCalls = new Map(); // `${sessionId}:${leaseId || ''}:${toolCallId}` -> result (LRU bounded)
   const MAX_COMPLETED_TOOL_CACHE = 500;
   const RECONNECT_BACKOFF_MS = [1000, 2000, 4000, 8000, 15_000, 30_000];
@@ -393,7 +475,16 @@ export async function startVenueRuntime({
     }
   }
 
-  async function attach(req, { isReconnect = false } = {}) {
+  async function attach(req, options) {
+    inFlightAttachments += 1;
+    try {
+      return await attachInternal(req, options);
+    } finally {
+      inFlightAttachments -= 1;
+    }
+  }
+
+  async function attachInternal(req, { isReconnect = false } = {}) {
     const sessionId = String(req.sessionId || '').trim();
     if (!sessionId) throw new Error('venue.attach requires sessionId');
     const leaseId = typeof req.leaseId === 'string' && req.leaseId.trim() ? req.leaseId.trim() : null;
@@ -666,6 +757,7 @@ export async function startVenueRuntime({
           log({ event: 'venue-tool-executing', venueId, toolName, nativeName: mapped.nativeName, venueModelRequests });
           let finalResult;
           try {
+            shellActivity.beforeToolCall(mapped.nativeName);
             const execRes = await venueSession.rpc.tools.execute({
               name: mapped.nativeName,
               arguments: parsedArgs,
@@ -860,21 +952,7 @@ export async function startVenueRuntime({
    * up to `waitIdleMs` for already-admitted in-flight tool executions to reach a quiet boundary.
    */
   async function drainInFlight({ waitIdleMs = 30_000 } = {}) {
-    const pending = [];
-    for (const att of activeAttachments.values()) {
-      att.admitting = false;
-      for (const p of att.inFlightExecutions) pending.push(p);
-    }
-    if (pending.length === 0) return { ok: true, venueId, drained: true, inFlightAtStart: 0, timedOut: false };
-    let timedOut = false;
-    await Promise.race([
-      Promise.allSettled(pending),
-      new Promise(r => {
-        const t = setTimeout(() => { timedOut = true; r(); }, Math.max(100, Number(waitIdleMs) || 30_000));
-        t.unref();
-      }),
-    ]);
-    return { ok: true, venueId, drained: !timedOut, inFlightAtStart: pending.length, timedOut };
+    return { ok: true, venueId, ...await drainVenueAttachments(activeAttachments.values(), waitIdleMs) };
   }
 
   function resumeAdmission() {
@@ -893,6 +971,10 @@ export async function startVenueRuntime({
     detach,
     drainInFlight,
     resumeAdmission,
+    verifyQuiescent() {
+      return !inFlightAttachments && !activeAttachments.size && !desiredAttachments.size && !inFlightToolCalls.size
+        && shellActivity.verifyQuiescent();
+    },
     async status() {
       const connectivity = {};
       for (const [sid, d] of desiredAttachments.entries()) {

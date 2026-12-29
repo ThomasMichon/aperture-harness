@@ -86,7 +86,7 @@ describe('Phase 6.3 incremental compressed session logging (Zstd + SQLite/FTS5)'
     assert.throws(() => decompressPayload(packed.compressed, { codec: packed.codec, maxOutputBytes: 64 }), /larger than|maxOutputLength|exceeds bound|length/iu);
   });
 
-  test('incremental cursor waits for partial lines, detects truncation/rotation, and tracks terminal retirement boundary', () => {
+  test('[os-boundary] incremental cursor waits for partial lines, detects truncation/rotation, and tracks terminal retirement boundary', () => {
     const dir = makeTmp('sl-ingest-');
     const spoolDir = join(dir, 'spool');
     const srcPath = join(dir, 'events.jsonl');
@@ -117,7 +117,7 @@ describe('Phase 6.3 incremental compressed session logging (Zstd + SQLite/FTS5)'
     assert.ok(d3.batch.gaps.some(g => g.reason === 'source-truncated-or-rotated'));
   });
 
-  test('SQLite/FTS5 catalog enforces replay dedup, scope-bound blob dedup, FTS search, honest analytics, retention, and tombstones', () => {
+  test('[os-boundary] SQLite/FTS5 catalog enforces replay dedup, scope-bound blob dedup, FTS search, honest analytics, retention, and tombstones', () => {
     const dir = makeTmp('sl-cat-');
     const spoolDir = join(dir, 'spool');
     const srcPath = join(dir, 'events.jsonl');
