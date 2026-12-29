@@ -1025,7 +1025,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
     }
   });
 
-  test('browserAuth edgeJwt and OIDC PKCE gate /ui, authenticate /api/v1/* without Bearer prompt, and enforce CSRF/Origin', async () => {
+  test('[os-boundary] browserAuth edgeJwt and OIDC PKCE gate /ui, authenticate /api/v1/* without Bearer prompt, and enforce CSRF/Origin', async () => {
     const { createServer: createHttpServer } = await import('node:http');
     const { createHash } = await import('node:crypto');
     const verify = createStaticTokenVerifier({ 'api-tok': { principal: 'cli@example.org', roles: ['user', 'admin'] } });

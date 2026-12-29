@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -10,7 +10,9 @@ import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { CONTROL_OPERATIONS, createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { openForumStore, sanitizeExecutionAttachment } from '../modules/gateway/forum-store.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
-import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
+import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
+import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
+import { createGatewayStateStore, restoreGatewayStateBackup } from '../modules/gateway/state-store.mjs';
 
 const tempDirs = [];
 const cardDetails = {
@@ -274,7 +276,7 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
     const readmitted = forum.admitExecutionContract({ threadId });
     assert.equal(readmitted.executionRevision, 2);
     assert.equal(readmitted.deliverableVerified, false);
-    assert.equal(readmitted.custodyUnresolved, false);
+    assert.equal(readmitted.custodyUnresolved, true);
     assert.throws(() => forum.attachSanitizedExecutionArtifact({ ...attach, artifactRevision: 2, idempotencyKey: 'old-worker' }), { code: 'stale-revision' });
   });
 
@@ -297,16 +299,28 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
       assert.ok(CONTROL_OPERATIONS.some(o => o.op === 'forum.steeringCards.emit' && o.mcpName === 'forum_emit_steering_card'));
       await ctrl.call('hosts.upsert', { hostId: 'worker-host', machineId: 'worker-host', service: 'ahp-host', harnessMode: 'checkout-free' });
       for (const sessionId of ['worker-card', 'worker-mode']) {
-        stateStore.upsertSession({ sessionId, machineId: 'worker-host', provider: 'ahp', status: 'active', owner: 'operator', metadata: { hostId: 'worker-host' } });
+        stateStore.upsertSession({
+          sessionId, machineId: 'worker-host', provider: 'ahp', status: 'active', owner: 'operator',
+          metadata: { hostId: 'worker-host', suspendedHostConfirmed: true },
+        });
       }
       const { threadId } = await ctrl.call('forum.threads.create', { title: 'Run with steering', mode: 'Autopilot' });
-      const cardRequest = { threadId, ...cardDetails, idempotencyKey: 'emit-1' };
+      const cardRequest = { threadId, ...cardDetails };
       await assert.rejects(() => ctrl.call('forum.steeringCards.emit', cardRequest), { code: 'conflict' });
       await ctrl.call('forum.threads.admitContract', { threadId, activeSessionId: 'worker-card' });
       await assert.rejects(() => ctrl.call('forum.steeringCards.emit', { ...cardRequest, sessionId: 'worker-mode' }), { code: 'conflict' });
       const emitted = await ctrl.call('forum.steeringCards.emit', cardRequest);
       cardId = emitted.card.cardId;
       assert.equal(emitted.workerSuspended, false);
+      const worker = { principal: 'operator', machineId: 'worker-host', roles: ['user'] };
+      const reportedStatus = dispatchStateRpc(stateStore, {
+        op: 'sessions.updateStatus',
+        params: { sessionId: 'worker-card', status: 'suspended', metadata: { suspendedHostConfirmed: true } },
+      }, worker);
+      assert.equal(reportedStatus.ok, true);
+      const withoutHost = await ctrl.call('forum.steeringCards.emit', cardRequest);
+      assert.equal(withoutHost.workerSuspended, false);
+      assert.equal(withoutHost.card.cardId, cardId);
       const answer = { cardId, answers: { confirm: true }, idempotencyKey: 'answer-1' };
       await assert.rejects(() => ctrl.call('forum.steeringCards.answer', answer), { code: 'suspend-unconfirmed' });
 
@@ -342,12 +356,35 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
       assert.equal(stoppedAgain.deduplicated, true);
       assert.equal(stoppedAgain.hostSuspended, true);
       assert.deepEqual(stopped, ['worker-card', 'worker-mode']);
+      stateStore.upsertSession({
+        sessionId: 'worker-mode', machineId: 'worker-host', status: 'suspended', generation: 2,
+      });
+      assert.equal((await ctrl.call('sessions.stop', { sessionId: 'worker-mode' })).hostSuspended, false);
 
       const ans = await ctrl.call('forum.steeringCards.answer', answer);
       assert.equal(ans.applied, true);
       assert.equal(ans.resumed, true);
       assert.equal((await ctrl.call('forum.steeringCards.answer', answer)).deduplicated, true);
       assert.equal(hub.forumStore.listInputs(threadId).length, 1);
+
+      const backup = await createGatewayStateClient({ connector }).createBackup('forum');
+      assert.equal(backup.forumBackupPath, `${backup.backupPath}.forum.sqlite`);
+      const incomplete = join(makeTmp('forum-incomplete-'), 'backup.json');
+      copyFileSync(backup.backupPath, incomplete);
+      const restoredStatePath = join(makeTmp('forum-restored-'), 'state.json');
+      assert.throws(() => restoreGatewayStateBackup({ backupPath: incomplete, statePath: restoredStatePath }), { code: 'incomplete-backup' });
+      const restored = restoreGatewayStateBackup({ backupPath: backup.backupPath, statePath: restoredStatePath });
+      assert.throws(() => restoreGatewayStateBackup({ backupPath: backup.backupPath, statePath: restoredStatePath }), { code: 'conflict' });
+      const restoredState = createGatewayStateStore({ statePath: restoredStatePath });
+      const restoredForum = openForumStore(restored.forumStorePath);
+      try {
+        assert.equal(restoredState.getSession('worker-card').status, 'suspended');
+        assert.equal(restoredForum.getSteeringCard(cardId).answer.applied, true);
+        assert.equal(restoredForum.listSteeringResumes()[0].cardId, cardId);
+      } finally {
+        restoredForum.close();
+        restoredState.close();
+      }
     } finally {
       await connector.close();
       await hub.close();
@@ -405,6 +442,94 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
     assert.equal(forum.listInputs(next.threadId).length, 1);
   });
 
+  test('Approval inputs require both current revisions; admission rejects non-runnable sessions', async t => {
+    const stateStore = createGatewayStateStore();
+    const forum = openForumStore(':memory:');
+    t.after(() => { forum.close(); stateStore.close(); });
+    const cp = createControlPlane({ stateStore, listLiveProviders: () => [], getForumStore: () => forum });
+    const actor = { principal: 'operator', roles: ['admin'] };
+    const { threadId } = await callOp(cp, 'forum.threads.create', { title: 'Current approval', mode: 'Plan' }, actor);
+    const statusChange = (op, params) => cp.dispatch({ op, params }, actor);
+    const approval = { threadId, inputType: 'approval', body: 'Proceed' };
+    for (const [bindings, code] of [
+      [{}, 'invalid-input'],
+      [{ expectedExecutionRevision: 1 }, 'invalid-input'],
+      [{ expectedExecutionRevision: 1, expectedArtifactRevision: 2 }, 'stale-revision'],
+    ]) {
+      assert.equal((await statusChange('forum.threads.postInput', { ...approval, ...bindings })).code, code);
+    }
+    const accepted = await callOp(cp, 'forum.threads.postInput', { ...approval, expectedExecutionRevision: 1, expectedArtifactRevision: 1 }, actor);
+    assert.equal(accepted.input.executionRevision, 1);
+    assert.equal(forum.listInputs(threadId).length, 1);
+    for (const status of ['closed', 'suspended', 'draining', 'starting']) {
+      stateStore.upsertSession({ sessionId: 'worker', machineId: 'worker-host', owner: 'operator', status });
+      assert.equal((await statusChange('forum.threads.admitContract', { threadId, activeSessionId: 'worker' })).code, 'conflict');
+    }
+    stateStore.updateSessionStatus('worker', { status: 'idle' });
+    assert.equal((await callOp(cp, 'forum.threads.admitContract', { threadId, activeSessionId: 'worker' }, actor)).executionStatus, 'running');
+  });
+
+  test('Required Steering Card answers must remain non-empty after normalization', async t => {
+    const forum = openForumStore(':memory:');
+    t.after(() => forum.close());
+    const { threadId } = forum.createThread({ title: 'Required decisions', mode: 'Plan' });
+    forum.admitExecutionContract({ threadId, activeSessionId: 'worker' });
+    const { card: { cardId } } = await forum.emitSteeringCard({
+      threadId, ...cardDetails, suspendWorkerFn: () => true,
+      questions: [
+        { id: 'text', type: 'text', prompt: 'Describe the change' },
+        { id: 'choices', type: 'multi-select', prompt: 'Choose the environments', options: ['test'] },
+      ],
+    });
+    for (const answers of [{ text: ' ', choices: ['test'] }, { text: 'Ready', choices: [] }, { text: 'Ready', choices: [' '] }]) {
+      await assert.rejects(() => forum.answerSteeringCard({
+        cardId, answers, queueResumeFn: () => assert.fail('Empty answers must not resume workers'),
+      }), { code: 'invalid-input' });
+    }
+    assert.equal(forum.getSteeringCard(cardId).answer, null);
+    const accepted = await forum.answerSteeringCard({ cardId, answers: { text: ' Ready ', choices: [' test '] }, queueResumeFn: () => true });
+    assert.equal(accepted.applied, true);
+  });
+
+  test('[os-boundary] Thread history is bounded and only its owner or an admin can retrieve Tier 2 attachment bytes', async t => {
+    const stateStore = createGatewayStateStore();
+    const forum = openForumStore(':memory:');
+    const artifactStore = openArtifactStore(makeTmp('forum-cas-'));
+    t.after(() => { artifactStore.close(); forum.close(); stateStore.close(); });
+    const cp = createControlPlane({
+      stateStore, listLiveProviders: () => [], getForumStore: () => forum, getArtifactStore: () => artifactStore,
+    });
+    const owner = { principal: 'owner', roles: ['user'] };
+    const guest = { principal: 'guest', roles: ['readonly'] };
+    const admin = { principal: 'operator', roles: ['admin'] };
+    const { threadId } = forum.createThread({ title: 'History pages', owner: owner.principal });
+    const otherThread = forum.createThread({ title: 'Other thread', owner: owner.principal });
+    const { attachment } = forum.attachSanitizedExecutionArtifact({
+      threadId, executionRevision: 1, artifactRevision: 1, artifactStore, payload: { summary: 'Sanitized evidence' },
+    });
+    for (let i = 0; i < 3; i++) {
+      await forum.postInput({ threadId, body: `Input ${i}` });
+      await forum.emitSteeringCard({ threadId, ...cardDetails, kind: 'standalone' });
+    }
+    const first = await callOp(cp, 'forum.threads.get', { threadId, historyLimit: 2 }, owner);
+    assert.deepEqual(first.inputs.map(i => i.seq), [1, 2]);
+    assert.equal(first.steeringCards.length, 2);
+    assert.equal(first.attachments[0].sanitized, undefined);
+    const second = await callOp(cp, 'forum.threads.get', { threadId, historyLimit: 2, historyCursors: first.nextCursors }, owner);
+    assert.deepEqual(second.inputs.map(i => i.seq), [3]);
+    assert.equal(second.steeringCards.length, 1);
+    assert.equal(second.attachments.length, 0);
+    assert.deepEqual(second.nextCursors, { inputs: null, attachments: null, steeringCards: null });
+
+    const request = { op: 'forum.threads.getAttachment', params: { threadId, attachmentId: attachment.attachmentId } };
+    assert.equal((await cp.dispatch(request, guest)).code, 'forbidden');
+    assert.equal((await cp.dispatch({ ...request, params: { ...request.params, threadId: otherThread.threadId } }, owner)).code, 'not-found');
+    for (const reader of [owner, admin]) {
+      const result = await callOp(cp, request.op, request.params, reader);
+      assert.equal(result.source, 'tier2');
+      assert.equal(result.sanitized.summary, 'Sanitized evidence');
+    }
+  });
   test('Only a trusted standalone handler with current Gateway revisions can apply an answer', async t => {
     const stateStore = createGatewayStateStore();
     const forum = openForumStore(':memory:');

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { isSafeMetadataIdentifier, scrubSessionExcerpt } from '../excerpt-scrubber.mjs';
 
 let cachedDatabaseSync = null;
@@ -33,6 +33,7 @@ export const QUESTION_TYPES = Object.freeze(new Set(['single-select', 'multi-sel
 
 const MODE_RANK = Object.freeze({ Discuss: 0, Plan: 1, Autopilot: 2 });
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:-]{0,127}$/iu;
+const MAX_HISTORY_BYTES_PER_KIND = 2 * 1024 * 1024;
 
 // Excluded raw fields that MUST NEVER enter Gateway storage, search indexes, or backups
 // (matching Session Logging content exclusions in visions/session-logging.md & visions/forum-and-agenda.md).
@@ -93,6 +94,31 @@ function tightenPrivateFile(filePath) {
   try { chmodSync(filePath, 0o600); } catch {}
 }
 
+function writeDatabaseSnapshot(db, destination) {
+  const path = resolve(destination);
+  const dir = dirname(path);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const temporary = join(dir, `.forum-${randomUUID().slice(0, 12)}.part`);
+  try {
+    db.prepare('VACUUM INTO ?').run(temporary);
+    tightenPrivateFile(temporary);
+    linkSync(temporary, path);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+  return path;
+}
+
+export function snapshotForumDatabase(source, destination) {
+  const DatabaseSync = loadDatabaseSync();
+  const db = new DatabaseSync(source, { readOnly: true });
+  try {
+    return writeDatabaseSnapshot(db, destination);
+  } finally {
+    db.close();
+  }
+}
+
 /**
  * Source-side policy-authorized sanitization for Execution Attachments BEFORE entering Tier 2 CAS
  * or Tier 1 metadata. Strips raw tool arguments/output, env/credentials, raw transcripts, and
@@ -113,10 +139,9 @@ export function sanitizeExecutionAttachment(raw = {}) {
 
   const scrubText = (s, maxLen = 4000) => {
     if (typeof s !== 'string') return '';
-    const res = scrubSessionExcerpt(s, 65_536);
-    const text = (res.text || '').replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/gu, '[REDACTED]');
-    redacted ||= res.redacted || text !== (res.text || '') || text.length > maxLen;
-    return text.trim().slice(0, maxLen);
+    const res = scrubSessionExcerpt(s, maxLen, { redactEmail: true });
+    redacted ||= res.redacted;
+    return res.text?.trim() || '';
   };
 
   const summary = scrubText(raw.summary || '', 2000);
@@ -199,8 +224,11 @@ function validateCardAnswers(questions, answers) {
   for (const q of questions) {
     const val = answers[q.id];
     const freeText = typeof answers[`${q.id}_note`] === 'string' ? answers[`${q.id}_note`].trim().slice(0, 2000) : null;
-    if (val === undefined || val === null || val === '') {
-      if (q.required && !freeText) {
+    const value = typeof val === 'string' ? val.trim()
+      : q.type === 'multi-select' && Array.isArray(val) && val.every(v => typeof v === 'string') ? val.map(v => v.trim()).filter(Boolean)
+      : val;
+    if (value === undefined || value === null || value === '' || (q.type === 'multi-select' && Array.isArray(value) && !value.length)) {
+      if (q.required) {
         throw makeError('invalid-input', `Missing required answer for question "${q.id}"`);
       }
       normalized[q.id] = { value: null, ...(freeText ? { note: freeText } : {}) };
@@ -211,22 +239,21 @@ function validateCardAnswers(questions, answers) {
       normalized[q.id] = { value: val, ...(freeText ? { note: freeText } : {}) };
     } else if (q.type === 'text') {
       if (typeof val !== 'string') throw makeError('invalid-input', `Answer for "${q.id}" must be string`);
-      normalized[q.id] = { value: val.trim().slice(0, 4000) };
+      normalized[q.id] = { value: value.slice(0, 4000) };
     } else if (q.type === 'single-select') {
       if (typeof val !== 'string' || !val.trim()) throw makeError('invalid-input', `Answer for "${q.id}" must be a string`);
       const allowed = new Set(q.options.map(o => o.value));
-      if (!allowed.has(val.trim()) && !q.allowFreeText) {
+      if (!allowed.has(value) && !q.allowFreeText) {
         throw makeError('invalid-input', `Answer "${val}" is not an allowed option for "${q.id}"`);
       }
-      normalized[q.id] = { value: val.trim(), ...(freeText ? { note: freeText } : {}) };
+      normalized[q.id] = { value, ...(freeText ? { note: freeText } : {}) };
     } else if (q.type === 'multi-select') {
-      if (!Array.isArray(val)) throw makeError('invalid-input', `Answer for "${q.id}" must be an array`);
+      if (!Array.isArray(value) || value.some(v => typeof v !== 'string')) throw makeError('invalid-input', `Answer for "${q.id}" must be an array of strings`);
       const allowed = new Set(q.options.map(o => o.value));
-      const clean = val.map(v => String(v).trim()).filter(Boolean);
-      if (!q.allowFreeText && clean.some(v => !allowed.has(v))) {
+      if (!q.allowFreeText && value.some(v => !allowed.has(v))) {
         throw makeError('invalid-input', `Answer for "${q.id}" contains an unsupported option`);
       }
-      normalized[q.id] = { value: clean, ...(freeText ? { note: freeText } : {}) };
+      normalized[q.id] = { value, ...(freeText ? { note: freeText } : {}) };
     }
   }
   const cardNote = typeof answers._note === 'string' ? answers._note.trim().slice(0, 4000) : null;
@@ -301,6 +328,7 @@ export function openForumStore(dbPath, {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_forum_attachments_thread ON forum_attachments(thread_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_forum_attachment_history ON forum_attachments(thread_id);
     CREATE TABLE IF NOT EXISTS forum_steering_cards (
       card_id TEXT PRIMARY KEY,
       thread_id TEXT NOT NULL,
@@ -315,6 +343,7 @@ export function openForumStore(dbPath, {
       updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_forum_cards_thread ON forum_steering_cards(thread_id, status);
+    CREATE INDEX IF NOT EXISTS idx_forum_card_history ON forum_steering_cards(thread_id);
     CREATE TABLE IF NOT EXISTS forum_idempotency (
       operation TEXT NOT NULL,
       actor TEXT NOT NULL,
@@ -533,6 +562,50 @@ export function openForumStore(dbPath, {
       .map(r => JSON.parse(String(r.doc_json)));
   }
 
+  function getAttachment(threadId, attachmentId) {
+    const row = db.prepare('SELECT doc_json FROM forum_attachments WHERE thread_id = ? AND attachment_id = ?')
+      .get(assertSafeId(threadId, 'threadId'), assertSafeId(attachmentId, 'attachmentId'));
+    return row ? JSON.parse(row.doc_json) : null;
+  }
+
+  function pageThreadHistory(threadId, { limit = 20, cursors = {} } = {}) {
+    threadId = assertSafeId(threadId, 'threadId');
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !isPlainObject(cursors)) {
+      throw makeError('invalid-input', 'History limit must be an integer from 1 to 100; cursors must be an object');
+    }
+    const nextCursors = {};
+    const page = { nextCursors };
+    for (const [kind, table, column] of [
+      ['inputs', 'forum_inputs', 'seq'],
+      ['attachments', 'forum_attachments', 'rowid'],
+      ['steeringCards', 'forum_steering_cards', 'rowid'],
+    ]) {
+      const after = Object.hasOwn(cursors, kind) ? cursors[kind] : 0;
+      const entries = page[kind] = [];
+      nextCursors[kind] = null;
+      if (after === null) continue;
+      if (!Number.isSafeInteger(after) || after < 0) throw makeError('invalid-input', `Invalid ${kind} cursor`);
+      const rows = db.prepare(`SELECT ${column} AS cursor, doc_json FROM ${table}
+        WHERE thread_id = ? AND ${column} > ? ORDER BY ${column} LIMIT ?`).iterate(threadId, after, limit + 1);
+      let used = 0;
+      let cursor = after;
+      for (const row of rows) {
+        const bytes = Buffer.byteLength(row.doc_json) + 1;
+        if (entries.length >= limit || (entries.length && used + bytes > MAX_HISTORY_BYTES_PER_KIND)) {
+          nextCursors[kind] = cursor;
+          break;
+        }
+        if (bytes > MAX_HISTORY_BYTES_PER_KIND) throw makeError('history-entry-too-large', `Stored ${kind} entry exceeds the history response budget`);
+        const record = JSON.parse(row.doc_json);
+        if (kind === 'attachments') delete record.sanitized;
+        entries.push(record);
+        used += bytes;
+        cursor = row.cursor;
+      }
+    }
+    return page;
+  }
+
   function listSteeringCards({ threadId = null, status = null } = {}) {
     const clauses = [];
     const params = [];
@@ -585,11 +658,15 @@ export function openForumStore(dbPath, {
       if (!thr) throw makeError('not-found', `Forum thread not found: ${threadId}`);
       const nowIso = currentIso();
 
-      if (expectedExecutionRevision !== undefined && Number(expectedExecutionRevision) !== thr.executionRevision) {
-        throw makeError('stale-revision', `Input targets executionRevision ${expectedExecutionRevision}, but thread "${thr.threadId}" is at ${thr.executionRevision}`);
-      }
-      if (expectedArtifactRevision !== undefined && Number(expectedArtifactRevision) !== thr.artifactRevision) {
-        throw makeError('stale-revision', `Input targets artifactRevision ${expectedArtifactRevision}, but thread "${thr.threadId}" is at ${thr.artifactRevision}`);
+      if (inputType === 'approval') {
+        assertCurrentRevisions(thr, expectedExecutionRevision, expectedArtifactRevision);
+      } else {
+        if (expectedExecutionRevision !== undefined && Number(expectedExecutionRevision) !== thr.executionRevision) {
+          throw makeError('stale-revision', `Input targets executionRevision ${expectedExecutionRevision}, but thread "${thr.threadId}" is at ${thr.executionRevision}`);
+        }
+        if (expectedArtifactRevision !== undefined && Number(expectedArtifactRevision) !== thr.artifactRevision) {
+          throw makeError('stale-revision', `Input targets artifactRevision ${expectedArtifactRevision}, but thread "${thr.threadId}" is at ${thr.artifactRevision}`);
+        }
       }
 
       let nextExecRev = thr.executionRevision;
@@ -676,6 +753,7 @@ export function openForumStore(dbPath, {
     activeSessionId = null,
     actor = 'moderator',
     idempotencyKey,
+    validateActiveSessionFn = null,
   } = {}) {
     const { result, replayed } = mutate('admitContract', actor, idempotencyKey, {
       threadId, exitCriteria, venuePolicy, dependsOn, childSuccessPredicate, budgetUsd, activeSessionId,
@@ -692,6 +770,7 @@ export function openForumStore(dbPath, {
       if (thr.quiescenceState === 'pending-quiescence' || thr.activeSessionId) {
         throw makeError('conflict', 'Cannot admit a new contract while an existing worker is bound; fence it first');
       }
+      if (activeSessionId) validateActiveSessionFn?.(activeSessionId);
       const nextExecRev = thr.executionStatus === 'unadmitted' ? thr.executionRevision : thr.executionRevision + 1;
       supersedeWorkerBlockingCards(thr.threadId, thr.executionRevision, 'superseded-by-contract', nowIso);
       const contract = {
@@ -715,7 +794,7 @@ export function openForumStore(dbPath, {
         contract,
         quiescenceState: activeSessionId ? 'active' : 'quiescent',
         deliverableVerified: false,
-        custodyUnresolved: Boolean(thr.custodyRetained),
+        custodyUnresolved: Boolean(thr.custodyRetained || thr.custodyUnresolved),
         updatedAt: nowIso,
       });
     });
@@ -880,7 +959,7 @@ export function openForumStore(dbPath, {
     idempotencyKey,
   } = {}) {
     const sanitized = sanitizeExecutionAttachment(payload);
-    const cleanStatus = scrubSessionExcerpt(statusChip, 160).text?.trim();
+    const cleanStatus = scrubSessionExcerpt(statusChip, 160, { redactEmail: true }).text?.trim();
     const { result, replayed } = mutate('attachArtifact', actor, idempotencyKey, {
       threadId, sanitized, executionRevision, artifactRevision, bumpArtifactRevision, statusChip: cleanStatus,
     }, () => {
@@ -988,6 +1067,15 @@ export function openForumStore(dbPath, {
       let updatedThread;
       if (kind === 'worker-blocking') {
         const effSession = sessionId ? assertSafeId(sessionId, 'sessionId') : thr.activeSessionId;
+        if (effSession && thr.executionStatus === 'blocked-on-steer') {
+          const existing = db.prepare(`
+            SELECT doc_json FROM forum_steering_cards
+            WHERE thread_id = ? AND kind = 'worker-blocking' AND status = 'pending' AND execution_revision = ? AND session_id = ?
+            ORDER BY rowid DESC LIMIT 1
+          `).get(thr.threadId, thr.executionRevision, effSession);
+          const card = existing && JSON.parse(existing.doc_json);
+          if (card && !workerCardStaleReason(card, thr)) return { card, thread: thr, recovered: true };
+        }
         if (thr.mode === 'Discuss' || !thr.contract || thr.executionStatus !== 'running'
           || thr.quiescenceState !== 'active' || !effSession || effSession !== thr.activeSessionId
           || (isActiveWorkerFn && !isActiveWorkerFn(effSession))) {
@@ -1065,7 +1153,7 @@ export function openForumStore(dbPath, {
       saveThread(updatedThread);
       return { card: cardDoc, thread: updatedThread, workerSuspended: false };
     });
-    if (!replayed) emit('forum.steering_card.emitted', { cardId: result.card.cardId, threadId, kind });
+    if (!replayed && !result.recovered) emit('forum.steering_card.emitted', { cardId: result.card.cardId, threadId, kind });
     return kind === 'worker-blocking' ? finishCardSuspension(result.card.cardId, suspendWorkerFn) : result;
   }
 
@@ -1335,6 +1423,8 @@ export function openForumStore(dbPath, {
     listThreads,
     listInputs,
     listAttachments,
+    getAttachment,
+    pageThreadHistory,
     postInput,
     admitExecutionContract,
     setThreadMode,
@@ -1347,6 +1437,7 @@ export function openForumStore(dbPath, {
     queueSteeringResume,
     listSteeringResumes,
     acknowledgeSteeringResume,
+    snapshot: destination => writeDatabaseSnapshot(db, destination),
     close,
   };
 }

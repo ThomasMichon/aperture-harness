@@ -186,6 +186,18 @@ podman run -d --name aperture-gateway \
 
 If you host Gateway inside an appliance platform (such as a Home Assistant Add-on or Kubernetes pod), bind `/data` to the platform's backed-up storage and wire its health watchdog to `http://127.0.0.1:8765/healthz`.
 
+### Back up and restore Gateway state
+
+`aperture gateway state backup` returns a JSON `backupPath` and, when Forum is configured, a `forumBackupPath` ending in `.forum.sqlite`. Keep both files together with their original names. The SQLite snapshot includes committed Forum updates, including answers and pending resume requests. You do not need the live database's WAL files.
+
+Restore offline to unused state paths:
+
+```bash
+aperture gateway state restore <backup.json> --state-file <new-state.json>
+```
+
+If using a non-default Forum database path, pass `--forum-store-path <new-forum.sqlite>` to restore and to offline backups. Configure the Hub to use the restored state paths before starting it. This command restores Gateway state and Forum records; it does not copy the separate Tier 2 object store.
+
 ---
 
 ## 4. BYO Authelia OIDC Provider (`auth.example.com`)

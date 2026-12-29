@@ -89,7 +89,7 @@ export function assertSafeMetadataId(val, label) {
   return val;
 }
 
-export function scrubSessionExcerpt(rawText, maxChars = MAX_EXCERPT_CHARS) {
+export function scrubSessionExcerpt(rawText, maxChars = MAX_EXCERPT_CHARS, { redactEmail = false } = {}) {
   if (typeof rawText !== 'string' || rawText.length === 0) return { text: null, redacted: false };
   // Omit inputs exceeding the safe inspection bound rather than truncating before scrubbing.
   if (rawText.length > MAX_INSPECTABLE_EXCERPT_CHARS) {
@@ -201,6 +201,12 @@ export function scrubSessionExcerpt(rawText, maxChars = MAX_EXCERPT_CHARS) {
     out = next;
   }
 
+  if (redactEmail) {
+    out = out.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/gu, () => {
+      redacted = true;
+      return '[REDACTED]';
+    });
+  }
   if (out.length > maxChars) {
     out = out.slice(0, maxChars);
     redacted = true;

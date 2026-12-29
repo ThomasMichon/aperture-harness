@@ -1022,12 +1022,18 @@ export async function startProductionAhpHost({
         if (!sid) return { ok: false, code: 'invalid-input', message: 'session.suspend requires sessionId' };
         const rec = sessionCache.get(sid);
         if (rec) {
-          sessionCache.delete(sid);
           // Disconnect live in-memory session handle while preserving durable transcripts under /state for resume.
           try {
             if (typeof rec.session?.disconnect === 'function') await rec.session.disconnect();
             else if (typeof rec.session?.abort === 'function') await rec.session.abort();
-          } catch {}
+            else return { ok: false, code: 'host-suspend-failed', message: 'Session has no suspension method' };
+          } catch {
+            return { ok: false, code: 'host-suspend-failed', message: 'Session did not confirm suspension' };
+          }
+          if (sessionCache.get(sid) !== rec) {
+            return { ok: false, code: 'host-suspend-failed', message: 'Session changed during suspension' };
+          }
+          sessionCache.delete(sid);
         }
         log({ event: 'host-session-suspended', hostId, sessionId: sid });
         return { ok: true, sessionId: sid, suspended: true, resumable: true };

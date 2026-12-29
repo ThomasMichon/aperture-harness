@@ -194,9 +194,9 @@ export function createGatewayHub({
 
   // Opens a Hub-initiated multiplexed stream to a live registered provider (used for
   // active connection probing, Host acknowledgement, and direct Hub AHP WebSocket proxying).
-  function openHubStream({ service, role = null, machineId = null, actor = null, timeoutMs = 5000 }) {
+  function openHubStream({ service, role = null, machineId = null, registrationId = null, actor = null, timeoutMs = 5000 }) {
     const providerReg = findProvider({ service, role, machineId });
-    if (!providerReg || providerReg.builtin) {
+    if (!providerReg || providerReg.builtin || (registrationId && providerReg.registrationId !== registrationId)) {
       return Promise.resolve({
         ok: false,
         code: 'provider-not-found',
@@ -789,6 +789,7 @@ export function createGatewayHub({
                   stateStore: activeStateStore,
                   actor,
                   policy: statePolicy,
+                  backupOptions: { forumStore: activeForumStore, forumStorePath: resolvedForumPath },
                   sendData: sendStreamData,
                   closeStream: closeBuiltInStream,
                 });

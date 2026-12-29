@@ -14,6 +14,7 @@ import {
 } from './state-assets.mjs';
 import { createAhpControlOps } from './state-ahp.mjs';
 import { createWorkRoutingOps } from './state-work.mjs';
+import { snapshotForumDatabase } from './forum-store.mjs';
 
 export const GATEWAY_STATE_SCHEMA_VERSION = SUPPORTED_STATE_SCHEMA_VERSION;
 export const COLLECTIONS = Object.freeze([
@@ -35,6 +36,44 @@ export class StateStoreError extends Error {
     this.name = 'StateStoreError';
     this.code = code;
     if (detail !== null) this.detail = detail;
+  }
+}
+
+export function restoreGatewayStateBackup({ backupPath, statePath, forumStorePath }) {
+  backupPath = resolve(backupPath);
+  statePath = resolve(statePath);
+  forumStorePath = forumStorePath ? resolve(forumStorePath) : `${statePath}.forum.sqlite`;
+  assertNotSymlink(backupPath, 'backup file');
+  const saved = JSON.parse(readFileSync(backupPath, 'utf8').replace(/^\uFEFF/u, ''));
+  if (!isPlainObject(saved) || !Number.isInteger(saved.schemaVersion)
+    || saved.schemaVersion < 1 || saved.schemaVersion > GATEWAY_STATE_SCHEMA_VERSION) {
+    throw new StateStoreError('invalid-backup', 'Backup does not contain a supported Gateway state document');
+  }
+  const { gatewayBackup, ...state } = saved;
+  const forumBackupPath = `${backupPath}.forum.sqlite`;
+  assertNotSymlink(forumBackupPath, 'Forum backup file');
+  const hasForum = existsSync(forumBackupPath);
+  if (gatewayBackup?.forumSnapshot === true && !hasForum) {
+    throw new StateStoreError('incomplete-backup', 'The Forum SQLite snapshot must accompany this Gateway state backup');
+  }
+  const lockOwnerId = randomUUID();
+  const lockPath = acquireExclusiveStoreLock(statePath, lockOwnerId);
+  let restoredForum = false;
+  try {
+    for (const path of [statePath, forumStorePath, `${forumStorePath}-wal`, `${forumStorePath}-shm`]) {
+      if (lstatSync(path, { throwIfNoEntry: false })) throw new StateStoreError('conflict', 'Restore requires fresh Gateway state and Forum paths');
+    }
+    if (hasForum) {
+      snapshotForumDatabase(forumBackupPath, forumStorePath);
+      restoredForum = true;
+    }
+    writeExclusiveFileAtomic(statePath, state, 0o600);
+    return { statePath, ...(restoredForum ? { forumStorePath } : {}), revision: state.revision };
+  } catch (err) {
+    if (restoredForum) rmSync(forumStorePath, { force: true });
+    throw err;
+  } finally {
+    releaseExclusiveStoreLock(statePath, lockPath, lockOwnerId);
   }
 }
 
@@ -599,13 +638,24 @@ export function createGatewayStateStore({
     }
   }
 
-  function writeBackupSnapshot(sourceDoc, tag) {
+  function writeBackupSnapshot(sourceDoc, tag, forumSnapshot = null) {
     if (!resolvedBackupDir) return null;
     const base = resolvedPath ? basename(resolvedPath, '.json') : 'gateway-state';
     const stamp = new Date(nowMs()).toISOString().replaceAll(/[:.]/gu, '-');
     const safeTag = String(tag || 'snapshot').replaceAll(/[^a-zA-Z0-9._-]/gu, '-');
     const outPath = join(resolvedBackupDir, `${base}.${safeTag}-${stamp}-${randomBytes(3).toString('hex')}.json`);
-    writeFileFn(outPath, sourceDoc, 0o600);
+    if (!forumSnapshot) {
+      writeFileFn(outPath, sourceDoc, 0o600);
+      return outPath;
+    }
+    const forumBackupPath = `${outPath}.forum.sqlite`;
+    forumSnapshot(forumBackupPath);
+    try {
+      writeFileFn(outPath, { ...sourceDoc, gatewayBackup: { forumSnapshot: true } }, 0o600);
+    } catch (err) {
+      rmSync(forumBackupPath, { force: true });
+      throw err;
+    }
     return outPath;
   }
 
@@ -882,13 +932,21 @@ export function createGatewayStateStore({
     };
   }
 
-  function createBackup(reason = 'manual') {
+  function createBackup(reason = 'manual', { forumStore = null, forumStorePath = null } = {}) {
     assertOpen();
     if (!resolvedBackupDir) {
       throw new StateStoreError('invalid-input', 'Backup requires a persistent statePath or backupDir');
     }
-    const backupPath = writeBackupSnapshot(doc, `backup-${reason}`);
-    return { backupPath, schemaVersion: doc.schemaVersion, revision: doc.revision, createdAt: currentIso() };
+    const source = forumStorePath || (resolvedPath ? `${resolvedPath}.forum.sqlite` : null);
+    if (source) assertNotSymlink(source, 'Forum state file');
+    const snapshot = forumStore ? path => forumStore.snapshot(path)
+      : source && existsSync(source) ? path => snapshotForumDatabase(source, path) : null;
+    const backupPath = writeBackupSnapshot(doc, `backup-${reason}`, snapshot);
+    return {
+      backupPath,
+      ...(snapshot ? { forumBackupPath: `${backupPath}.forum.sqlite` } : {}),
+      schemaVersion: doc.schemaVersion, revision: doc.revision, createdAt: currentIso(),
+    };
   }
 
   function flush() {

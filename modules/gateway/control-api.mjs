@@ -532,12 +532,28 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'forum.threads.get',
     mcpName: 'forum_get_thread',
     mutating: false,
-    description: 'Get a Forum Thread with its typed inputs, sanitized execution attachments, and Steering Cards.',
+    description: 'Get a Forum Thread and bounded pages of its input, attachment, and Steering Card history.',
     inputSchema: {
       type: 'object',
       required: ['threadId'],
       properties: {
         threadId: { type: 'string' },
+        historyLimit: { type: 'integer', minimum: 1, maximum: 100 },
+        historyCursors: { type: 'object', description: 'Use nextCursors from the previous response; null skips a completed history.' },
+      },
+    },
+  },
+  {
+    op: 'forum.threads.getAttachment',
+    mcpName: 'forum_get_thread_attachment',
+    mutating: false,
+    description: 'Read one sanitized Forum attachment by Thread and attachment ID. Requires Thread ownership or admin.',
+    inputSchema: {
+      type: 'object',
+      required: ['threadId', 'attachmentId'],
+      properties: {
+        threadId: { type: 'string' },
+        attachmentId: { type: 'string' },
       },
     },
   },
@@ -968,11 +984,11 @@ export function createControlPlane({
   // Application-level JSON-RPC exchange over a Hub-initiated provider stream.
   // Used for Vault (`{ op: "status" }`), Host session creation (`{ op: "session.create", ... }`),
   // Host readiness (`{ op: "ping" }`), and Venue readiness/attachment (`{ op: "status" | "venue.attach" }`).
-  async function requestProviderJsonRpc({ service, role = null, machineId = null, actor, request, timeoutMs = 3000, maxReplyBytes = 128 * 1024 }) {
+  async function requestProviderJsonRpc({ service, role = null, machineId = null, registrationId = null, actor, request, timeoutMs = 3000, maxReplyBytes = 128 * 1024 }) {
     if (typeof openHubStream !== 'function') {
       return { ok: false, code: 'probe-unavailable', message: 'Hub stream probing is unavailable' };
     }
-    const opened = await openHubStream({ service, role, machineId, actor, timeoutMs });
+    const opened = await openHubStream({ service, role, machineId, registrationId, actor, timeoutMs });
     if (!opened?.ok) {
       return { ok: false, code: opened?.code || 'stream-rejected', message: opened?.message || 'Provider rejected stream' };
     }
@@ -1067,6 +1083,26 @@ export function createControlPlane({
     const response = await dispatch({ op: 'sessions.stop', params: { sessionId, reason, confirmHostSuspension: true } }, actor);
     const stopped = response.ok === true && response.result?.hostSuspended === true;
     return { stopped, detail: stopped ? null : (response.message || 'Worker suspension not confirmed by its Host') };
+  }
+
+  // Confirmation is Hub-owned. A restart or a change to the session or Host invalidates it.
+  const confirmedHostStops = new Map();
+  function suspensionHost(store, session) {
+    const metadata = session.metadata ?? {};
+    const hostId = Object.hasOwn(metadata, 'hostId') && typeof metadata.hostId === 'string' ? metadata.hostId.trim() : '';
+    const host = hostId ? store.getHost(hostId) : null;
+    if (!host || host.machineId !== session.machineId) return null;
+    const service = typeof host.metadata?.controlService === 'string' && host.metadata.controlService.trim()
+      ? host.metadata.controlService.trim() : host.service;
+    const route = { service, machineId: host.machineId, role: host.role };
+    const provider = listLiveProviders(route).sort((a, b) => b.generation - a.generation
+      || String(b.registeredAt).localeCompare(String(a.registeredAt)))[0];
+    if (!provider?.registrationId) return null;
+    return {
+      ...route,
+      registrationId: provider.registrationId,
+      identity: JSON.stringify([hostId, host.revision, provider.registrationId, provider.generation, session.generation]),
+    };
   }
 
   async function dispatch(request, actor) {
@@ -1618,10 +1654,13 @@ export function createControlPlane({
             if (sess.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" is already closed and cannot be suspended`);
             }
-            if (sess.status === 'suspended' && (!params.confirmHostSuspension || sess.metadata?.suspendedHostConfirmed === true)) {
+            const confirmed = confirmedHostStops.get(sid);
+            const hostConfirmed = Boolean(confirmed && confirmed.revision === sess.revision
+              && confirmed.identity === suspensionHost(store, sess)?.identity);
+            if (sess.status === 'suspended' && (!params.confirmHostSuspension || hostConfirmed)) {
               return {
                 session: sess,
-                hostSuspended: sess.metadata?.suspendedHostConfirmed === true,
+                hostSuspended: hostConfirmed,
                 detachedVenueIds: [],
                 preservedClaims: store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement'),
                 resumable: true,
@@ -1678,12 +1717,12 @@ export function createControlPlane({
             const savedVenueIds = savedVenues.map(x => x.venueId);
 
             // Persist detached venue specs before contacting Host so retries remember them even if Host suspend fails.
-            const latestBeforeHost = store.getSession(sid);
+            let latestBeforeHost = store.getSession(sid);
             if (!latestBeforeHost || latestBeforeHost.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" became closed before suspension completed`);
             }
             if (detachedSpecs.length > 0) {
-              store.updateSessionStatus(sid, {
+              latestBeforeHost = store.updateSessionStatus(sid, {
                 status: latestBeforeHost.status,
                 metadata: {
                   ...(latestBeforeHost.metadata || {}),
@@ -1693,48 +1732,45 @@ export function createControlPlane({
               });
             }
 
-            const hostId = typeof latestBeforeHost.metadata?.hostId === 'string' ? latestBeforeHost.metadata.hostId.trim() : null;
-            const hostRec = hostId ? store.getHost(hostId) : null;
+            const targetHost = suspensionHost(store, latestBeforeHost);
             let hostSuspended = false;
-            if (hostRec) {
-              const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
-                ? hostRec.metadata.controlService.trim()
-                : hostRec.service;
-              const liveHostProv = listLiveProviders({ service: hostControlService, role: hostRec.role, machineId: hostRec.machineId })[0];
-              if (liveHostProv) {
-                const suspAck = await requestProviderJsonRpc({
-                  service: hostControlService,
-                  role: hostRec.role,
-                  machineId: hostRec.machineId,
-                  actor,
-                  request: { op: 'session.suspend', sessionId: sid },
-                  timeoutMs: 5000,
-                });
-                if (suspAck.ok !== true) {
-                  throw new StateStoreError(
-                    'host-suspend-failed',
-                    `AHP Host "${hostRec.hostId}" did not confirm suspension of session "${sid}": ${suspAck.message || 'no reply'}`,
-                  );
-                }
-                hostSuspended = suspAck.suspended === true && suspAck.sessionId === sid;
+            if (targetHost) {
+              const suspAck = await requestProviderJsonRpc({
+                ...targetHost,
+                actor,
+                request: { op: 'session.suspend', sessionId: sid },
+                timeoutMs: 5000,
+              });
+              if (suspAck.ok !== true) {
+                throw new StateStoreError(
+                  'host-suspend-failed',
+                  `AHP Host did not confirm suspension of session "${sid}": ${suspAck.message || 'no reply'}`,
+                );
               }
+              hostSuspended = suspAck.suspended === true && suspAck.sessionId === sid;
             }
 
             const latestBeforeWrite = store.getSession(sid);
-            if (!latestBeforeWrite || latestBeforeWrite.status === 'closed') {
-              throw new StateStoreError('conflict', `Session "${sid}" was closed concurrently and cannot transition to suspended`);
+            if (latestBeforeWrite?.revision !== latestBeforeHost.revision
+              || (hostSuspended && suspensionHost(store, latestBeforeWrite)?.identity !== targetHost.identity)) {
+              throw new StateStoreError('conflict', `Session "${sid}" or its Host changed during suspension; retry to confirm`);
             }
             const updatedSess = store.updateSessionStatus(sid, {
               status: 'suspended',
+              expectedRevision: latestBeforeHost.revision,
               metadata: {
                 ...(latestBeforeWrite.metadata || {}),
                 suspendedAt: new Date().toISOString(),
-                suspendedHostConfirmed: hostSuspended,
                 suspendReason: typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : 'operator-stop',
                 suspendedVenues: savedVenues,
                 suspendedVenueIds: savedVenueIds,
               },
             });
+            confirmedHostStops.delete(sid);
+            if (hostSuspended) {
+              if (confirmedHostStops.size >= 1024) confirmedHostStops.delete(confirmedHostStops.keys().next().value);
+              confirmedHostStops.set(sid, { revision: updatedSess.revision, identity: targetHost.identity });
+            }
             const preservedClaims = typeof store.listClaims === 'function'
               ? store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement')
               : [];
@@ -1797,7 +1833,6 @@ export function createControlPlane({
               metadata: {
                 ...(latestBeforeWrite.metadata || {}),
                 resumedAt: new Date().toISOString(),
-                suspendedHostConfirmed: false,
                 sessionUri: typeof resumeAck.sessionUri === 'string' ? resumeAck.sessionUri : (latestBeforeWrite.metadata?.sessionUri || `ahp-session:/${sid}`),
               },
             });
@@ -3227,12 +3262,21 @@ export function createControlPlane({
           const forum = requireForumStore();
           const thr = forum.getThread(params.threadId);
           if (!thr) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
-          result = {
-            ...thr,
-            inputs: forum.listInputs(thr.threadId),
-            attachments: forum.listAttachments(thr.threadId),
-            steeringCards: forum.listSteeringCards({ threadId: thr.threadId }),
-          };
+          result = { ...thr, ...forum.pageThreadHistory(thr.threadId, { limit: params.historyLimit, cursors: params.historyCursors }) };
+          break;
+        }
+        case 'forum.threads.getAttachment': {
+          const forum = requireForumStore();
+          const thread = forum.getThread(params.threadId);
+          if (!thread) throw new StateStoreError('not-found', 'Forum thread not found');
+          assertOwnedOrAdmin(thread, actor, admin, `forum thread "${thread.threadId}"`);
+          const attachment = forum.getAttachment(thread.threadId, params.attachmentId);
+          if (!attachment) throw new StateStoreError('not-found', 'Forum thread attachment not found');
+          const item = attachment.storedInTier2 && getArtifactStore?.()?.get(attachment.sha256, { scopeKey: `forum/${thread.threadId}` });
+          // SQLite retains the sanitized document for restores without the Tier 2 store.
+          result = item
+            ? { ...attachment, sanitized: JSON.parse(item.data.toString('utf8')), source: 'tier2' }
+            : { ...attachment, source: 'forum' };
           break;
         }
         case 'forum.threads.list': {
@@ -3287,7 +3331,15 @@ export function createControlPlane({
             assertMachineAuthorized(sess.machineId, actor, admin);
             assertOwnedOrAdmin(sess, actor, admin, `session "${params.activeSessionId}"`);
           }
-          result = forum.admitExecutionContract({ ...params, actor: actor.principal });
+          result = forum.admitExecutionContract({
+            ...params,
+            actor: actor.principal,
+            validateActiveSessionFn: sessionId => {
+              if (!['active', 'idle'].includes(store.getSession(sessionId)?.status)) {
+                throw new StateStoreError('conflict', 'Admitting an active Forum worker requires an active or idle Session');
+              }
+            },
+          });
           emitChange('forum.contract.admitted', { threadId: result.threadId, executionRevision: result.executionRevision });
           break;
         }
