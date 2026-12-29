@@ -946,7 +946,7 @@ export function openSessionLogCatalog(dbPath, {
         }
         // Recompute physical allocation demand AFTER deduplication & retention selection so replaying
         // already-indexed events under a fresh batchId is charged only a tiny receipt (~4 KiB), not 2x raw payload!
-        const admittedPhysicalDelta = admittedStaged.length === 0
+        let admittedPhysicalDelta = admittedStaged.length === 0
           ? 4096
           : Math.max(exactIncomingBytes * 2, 16_384);
         // Apply allocation-aware physical disk ceiling across ALL batch types (including gap-only & receipt-only):
@@ -955,31 +955,71 @@ export function openSessionLogCatalog(dbPath, {
         if (safeMaxPhysicalBytes !== null) {
           let currentDisk = measureCatalogDiskBytes();
           let freelistBytes = measureReusableFreelistBytes();
-          // If eviction is still needed for actual SQLite page allocation headroom, evict older events
-          // until freelist/reclamation brings effectivePhysical within ceiling or no older events remain!
-          const newestStagedTs = admittedStaged.length > 0 ? admittedStaged[admittedStaged.length - 1].ev.ts : null;
+          // Use joint oldest-first selection across existing catalog rows and staged incoming events so
+          // physical pressure never deletes newer retained history while admitting older staged events!
           let physicalMaxCutoffTs = null;
           let physicalEvicted = 0;
+          let physicalDroppedStaged = 0;
           while (
             admittedStaged.length > 0
             && (currentDisk + Math.max(0, admittedPhysicalDelta - freelistBytes)) > safeMaxPhysicalBytes
           ) {
             const oldestExisting = stmtOldestExisting.get(scopeKey);
-            if (!oldestExisting || (newestStagedTs && oldestExisting.ts >= newestStagedTs)) break;
-            if (oldestExisting.blob_hash) {
-              stmtDeleteFtsById.run(oldestExisting.id);
-              decrementAndReclaimBlob(oldestExisting.blob_hash, scopeKey);
+            const oldestStaged = admittedStaged[0] || null;
+            if (!oldestExisting && !oldestStaged) break;
+            const dropStaged = oldestStaged && (!oldestExisting || oldestStaged.ev.ts <= oldestExisting.ts);
+            if (dropStaged) {
+              const dropped = admittedStaged.shift();
+              skippedExpired++;
+              budgetDroppedStaged++;
+              physicalDroppedStaged++;
+              if (!physicalMaxCutoffTs || dropped.ev.ts > physicalMaxCutoffTs) physicalMaxCutoffTs = dropped.ev.ts;
+              exactIncomingBytes = Math.max(0, exactIncomingBytes - (dropped.accountedBytes || 0));
+              admittedPhysicalDelta = admittedStaged.length === 0 ? 4096 : Math.max(exactIncomingBytes * 2, 16_384);
+            } else {
+              if (oldestExisting.blob_hash) {
+                stmtDeleteFtsById.run(oldestExisting.id);
+                decrementAndReclaimBlob(oldestExisting.blob_hash, scopeKey);
+              }
+              stmtDelEventById.run(oldestExisting.id);
+              budgetEvicted++;
+              physicalEvicted++;
+              if (!physicalMaxCutoffTs || oldestExisting.ts > physicalMaxCutoffTs) physicalMaxCutoffTs = oldestExisting.ts;
+              freelistBytes = measureReusableFreelistBytes();
+              currentDisk = measureCatalogDiskBytes();
             }
-            stmtDelEventById.run(oldestExisting.id);
-            budgetEvicted++;
-            physicalEvicted++;
-            if (!physicalMaxCutoffTs || oldestExisting.ts > physicalMaxCutoffTs) physicalMaxCutoffTs = oldestExisting.ts;
-            freelistBytes = measureReusableFreelistBytes();
-            currentDisk = measureCatalogDiskBytes();
           }
-          if (physicalEvicted > 0) {
-            stmtDelOrphanSessions.run(scopeKey);
-            if (physicalMaxCutoffTs) stmtUpsertBudgetWatermark.run(scopeKey, physicalMaxCutoffTs, nowIso);
+          if (physicalMaxCutoffTs) {
+            // Reapply the persisted cutoff to admittedStaged so no event at or below physicalMaxCutoffTs is inserted.
+            const filtered = [];
+            for (const item of admittedStaged) {
+              if (item.ev.ts <= physicalMaxCutoffTs) {
+                skippedExpired++;
+                budgetDroppedStaged++;
+                physicalDroppedStaged++;
+                exactIncomingBytes = Math.max(0, exactIncomingBytes - (item.accountedBytes || 0));
+              } else {
+                filtered.push(item);
+              }
+            }
+            admittedStaged.length = 0;
+            admittedStaged.push(...filtered);
+            admittedPhysicalDelta = admittedStaged.length === 0 ? 4096 : Math.max(exactIncomingBytes * 2, 16_384);
+            stmtUpsertBudgetWatermark.run(scopeKey, physicalMaxCutoffTs, nowIso);
+          }
+          if (physicalEvicted > 0 || physicalDroppedStaged > 0) {
+            if (physicalEvicted > 0) stmtDelOrphanSessions.run(scopeKey);
+            stmtInsertGap.run(
+              scopeKey,
+              'catalog',
+              null,
+              'budget-evicted-events',
+              null,
+              null,
+              null,
+              `physical_evicted=${physicalEvicted},dropped_staged=${physicalDroppedStaged}`,
+              nowIso,
+            );
             finalTrackedScopeBytes = measureLogicalScopeBytes(scopeKey) + exactIncomingBytes;
           }
           const effectivePhysical = currentDisk + Math.max(0, admittedPhysicalDelta - freelistBytes);
