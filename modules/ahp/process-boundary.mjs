@@ -304,15 +304,15 @@ export function createVenueProcessBoundary({
     if (requireEnforcedContainment && entries.size > 0 && !enforcedBoundary) {
       throw new Error(`Cannot certify stop proof for "${id}": verifiable enforced containment (cgroupProcsPath or verifyContainmentEmptyFn) is required to rule out detached descendants`);
     }
+    const live = getLivePids();
+    if (live.length > 0) {
+      throw new Error(`Cannot certify stop proof for "${id}": live PIDs still running (${live.join(', ')})`);
+    }
     if (typeof verifyContainmentEmptyFn === 'function') {
       const empty = verifyContainmentEmptyFn();
       if (empty !== true) {
         throw new Error(`Cannot certify stop proof for "${id}": enforced containment boundary is not verified empty`);
       }
-    }
-    const live = getLivePids();
-    if (live.length > 0) {
-      throw new Error(`Cannot certify stop proof for "${id}": live PIDs still running (${live.join(', ')})`);
     }
     return {
       stopped: true,
