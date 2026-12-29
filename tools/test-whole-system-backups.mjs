@@ -11,6 +11,8 @@ import { openArtifactStore } from '../modules/gateway/artifact-store.mjs';
 import { openWorkingWiki } from '../modules/gateway/working-wiki.mjs';
 import { openForumStore } from '../modules/gateway/forum-store.mjs';
 import { openForgeStore } from '../modules/gateway/forge-store.mjs';
+import { getForgeRequestContext } from '../modules/gateway/forge-adapters.mjs';
+import { normalizePrId } from '../modules/gateway/forge-normalize.mjs';
 import { openRoutinesAndInboxStore } from '../modules/gateway/routines-and-inbox.mjs';
 import { openAgendaScheduler } from '../modules/gateway/agenda-scheduler.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
@@ -640,6 +642,74 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       assert.equal(events[0].cursor, opened.cursor);
       assert.equal(events[0].eventType, 'pr.opened');
     } finally { await hub.close(); }
+  });
+
+  test('[os-boundary] Safe-Start inventories unfinished PR creates and requires replay or explicit triage', async () => {
+    const dir = makeTmp('restore-forge-create-');
+    const statePath = join(dir, 'state.json');
+    const forgePath = `${statePath}.forges.sqlite`;
+    const state = createGatewayStateStore({ statePath });
+    const repo = 'github:github.com/example/app';
+    const args = { repo, title: 'Feature', headRef: 'feature', idempotencyKey: 'retry-open' };
+    let accepted = 0;
+    const adapterRegistry = { getAdapter: () => ({
+      async openPr(desc, { headRef }) {
+        const tracker = getForgeRequestContext().writeTracker;
+        if (!tracker.uncertain) {
+          tracker.begin();
+          accepted++;
+          if (headRef === 'feature') throw new Error('Create response lost');
+        }
+        return { ...normalizePrId(desc, headRef === 'feature' ? 1 : 2), state: 'open' };
+      },
+    }) };
+    const forge = openForgeStore(forgePath, { adapterRegistry });
+    const probe = new DatabaseSync(forgePath);
+    try {
+      state.upsertSession({ sessionId: 'worker', machineId: 'example-machine' });
+      forge.upsertRepo({ repoKey: repo });
+      await assert.rejects(forge.openPr(args), /Create response lost/u);
+      probe.exec(`CREATE TRIGGER fail_snapshot BEFORE INSERT ON prs
+        BEGIN SELECT RAISE(ABORT, 'Snapshot write failed'); END;`);
+      await assert.rejects(forge.openPr({ ...args, idempotencyKey: 'retry-record', headRef: 'other' }), /Snapshot write failed/u);
+      probe.exec('DROP TRIGGER fail_snapshot');
+      assert.deepEqual(forge.listPrs(), []);
+    } finally {
+      probe.close();
+      forge.close();
+      state.close();
+    }
+    const backupKey = randomBytes(32);
+    const archivePath = join(dir, 'forge.apbk');
+    await createWholeSystemBackup({ backupKey, tier1: { statePath }, outputPath: archivePath });
+    const { paths, recoveryState } = await restoreWholeSystemBackup({ backupKey, archivePath, targetDir: join(dir, 'restored') });
+    const options = { recoveryStatePath: paths.recoveryStatePath };
+    assert.equal(recoveryState.forgeReconciliationCompleted, false);
+    assert.deepEqual(recoveryState.externalRefs.map(ref => ref.kind), ['pr-create', 'pr-create']);
+    assert.equal(JSON.stringify(recoveryState).includes(args.idempotencyKey), false);
+    const initial = await reconcileRestoredGateway({
+      ...options,
+      verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true, grantsRevoked: true }),
+      probeForgeState: async () => assert.fail('Unfinished creates must not be probed as numbered PRs'),
+    });
+    assert.equal(initial.unresolvedDeltas.length, 2);
+    assert.equal(initial.recoveryState.forgeReconciliationCompleted, false);
+    await assert.rejects(resumeRestoredAutonomy({
+      ...options, operatorOverrides: [initial.unresolvedDeltas[0].deltaId],
+    }), /reconciliation has not completed/u);
+
+    const restoredForge = openForgeStore(paths.forgeStorePath, { adapterRegistry });
+    try {
+      assert.equal((await restoredForge.openPr(args)).pr.number, 1);
+    } finally { restoredForge.close(); }
+    assert.equal(accepted, 2, 'Replay must not resend the accepted create');
+    const replayed = await reconcileRestoredGateway(options);
+    assert.equal(replayed.recoveryState.forgeReconciliationCompleted, false);
+    assert.deepEqual(replayed.unresolvedDeltas.map(delta => delta.kind), ['forge-pr-create-unconfirmed']);
+    const resumed = await resumeRestoredAutonomy({ ...options, operatorOverrides: [replayed.unresolvedDeltas[0].deltaId] });
+    assert.equal(resumed.resumed, true);
+    assert.equal(resumed.recoveryState.forgeReconciliationCompleted, true);
+    assert.deepEqual(resumed.recoveryState.externalRefs.map(ref => ref.status).sort(), ['operator-overridden', 'reconciled-clean']);
   });
 
   test('[os-boundary] a Forge-only backup rejects a Forge write during snapshot capture', async t => {

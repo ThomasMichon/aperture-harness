@@ -1855,7 +1855,7 @@ async function validateArchivedForge(path) {
     if (version !== String(FORGE_SCHEMA_VERSION)) throw new Error('Unsupported archived Forge SQLite schema version');
     const checks = db.prepare('PRAGMA quick_check').all();
     if (checks.length !== 1 || checks[0].quick_check !== 'ok') throw new Error('Archived Forge SQLite integrity check failed');
-    return db.prepare("SELECT pr_id, repo_key, number, doc_json FROM prs WHERE state = 'open' ORDER BY pr_id").all()
+    const openPrs = db.prepare("SELECT pr_id, repo_key, number, doc_json FROM prs WHERE state = 'open' ORDER BY pr_id").all()
       .map(row => ({
         itemId: row.pr_id,
         kind: 'pr',
@@ -1864,7 +1864,63 @@ async function validateArchivedForge(path) {
         expectedHeadSha: JSON.parse(row.doc_json).headSha || null,
         status: 'pending-reconciliation',
       }));
+    const pendingCreates = db.prepare(`
+      SELECT principal, idempotency_key, request_hash FROM pr_idempotency
+      WHERE op = 'prs.open' AND (json_type(response_json, '$._pending.open') IS NOT NULL
+        OR json_type(response_json, '$._progress.open') IS NOT NULL)
+      ORDER BY principal, idempotency_key
+    `);
+    return [...openPrs, ...Array.from(pendingCreates.iterate(), row => ({
+      itemId: forgeCreateItemId(row), kind: 'pr-create', status: 'pending-reconciliation',
+    }))];
   } finally { db.close(); }
+}
+
+function forgeCreateItemId(row) {
+  return `pr-create:${sha256Hex(JSON.stringify([row.principal, row.idempotency_key, row.request_hash]))}`;
+}
+
+function pendingForgeCreateDelta(ref) {
+  return {
+    deltaId: `forge:${ref.itemId}`, scope: 'forge', kind: 'forge-pr-create-unconfirmed', itemId: ref.itemId,
+    detail: 'An archived PR create has no confirmed local result. Reconcile it using the original request and idempotency key, or explicitly triage it.',
+  };
+}
+
+async function reconcileForgeCreates(state, recoveryDir) {
+  const pending = new Map((state.externalRefs || []).filter(ref =>
+    ref.kind === 'pr-create' && ref.status === 'pending-reconciliation').map(ref => [ref.itemId, ref]));
+  if (!pending.size || !JSON_TIER1_NAMES.some(name => state.forgeStoreFile === `${name}.forges.sqlite`)) return;
+  const path = join(recoveryDir, state.forgeStoreFile);
+  assertSafeDatabasePaths(path);
+  if (!existsSync(path)) return;
+  const DatabaseSync = await getDatabaseSync();
+  assertSafeDatabasePaths(path);
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const completed = db.prepare(`
+      SELECT idem.principal, idem.idempotency_key, idem.request_hash
+      FROM pr_idempotency AS idem
+      JOIN prs ON prs.pr_id = json_extract(idem.response_json, '$.pr.prId')
+      WHERE idem.op = 'prs.open' AND json_type(idem.response_json, '$._pending') IS NULL
+        AND json_type(idem.response_json, '$._progress') IS NULL
+    `);
+    for (const row of completed.iterate()) {
+      const itemId = forgeCreateItemId(row);
+      const ref = pending.get(itemId);
+      if (ref) {
+        ref.status = 'reconciled-clean';
+        pending.delete(itemId);
+        if (!pending.size) break;
+      }
+    }
+  } finally { db.close(); }
+}
+
+function forgeRefsReconciled(state) {
+  return (state.externalRefs || []).every(ref => ref.kind === 'pr-create'
+    ? ['reconciled-clean', 'operator-overridden'].includes(ref.status)
+    : ['reconciled-clean', 'ambiguous-delta', 'skipped-closed', 'skipped-already-merged'].includes(ref.status));
 }
 
 function verifyRestoredBundleChecksums(bundle) {
@@ -3153,6 +3209,7 @@ async function restoreVerifiedWholeSystemBackup({
     tier1Path: manifest.tier1?.backendKind === 'json' ? basename(jsonTier1Path)
       : (manifest.tier1?.backendKind === 'sqlite' ? 'gateway-state.sqlite' : restoredPaths.tier1Path),
     tier1BackendKind: restoredPaths.tier1BackendKind,
+    ...(restoredPaths.forgeStorePath && { forgeStoreFile: basename(restoredPaths.forgeStorePath) }),
     filesRestored: true,
     gatewayStarted: false,
     interactiveReady: false,
@@ -3169,7 +3226,7 @@ async function restoreVerifiedWholeSystemBackup({
     externalRefs: openExternalRefs,
     diskAssets: trackedDiskAssets,
     incompatibleRecords,
-    triageDeltas: initialSchemaDeltas,
+    triageDeltas: [...initialSchemaDeltas, ...openExternalRefs.filter(ref => ref.kind === 'pr-create').map(pendingForgeCreateDelta)],
     operatorOverrides: [],
     tier2RestoredCount,
     tier3RestoredHead,
@@ -3326,6 +3383,7 @@ export async function reconcileRestoredGateway({
   if (typeof probeForgeState === 'function') {
     forgeProbed = true;
     for (const ref of (state.externalRefs || [])) {
+      if (ref.kind === 'pr-create') continue;
       const live = await probeForgeState({ repo: ref.repo, prNumber: ref.prNumber });
       if (!live) {
         ref.status = 'ambiguous-delta';
@@ -3386,8 +3444,11 @@ export async function reconcileRestoredGateway({
         ref.liveState = 'open';
       }
     }
-    state.forgeReconciliationCompleted = true;
   }
+  await reconcileForgeCreates(state, dirname(absPath));
+  const createDeltas = (state.externalRefs || [])
+    .filter(ref => ref.kind === 'pr-create' && ref.status === 'pending-reconciliation').map(pendingForgeCreateDelta);
+  state.forgeReconciliationCompleted = forgeRefsReconciled(state);
 
   // 3. Reconcile restored machine disk worktrees/assets using case-preserving POSIX canonical keys.
   let diskProbed = false;
@@ -3499,11 +3560,12 @@ export async function reconcileRestoredGateway({
   );
   const keptForgeDeltas = forgeProbed
     ? nextForgeDeltas
-    : existingDeltas.filter(d => d.scope === 'forge' || String(d.deltaId).startsWith('forge:'));
+    : existingDeltas.filter(d => d.kind !== 'forge-pr-create-unconfirmed'
+      && (d.scope === 'forge' || String(d.deltaId).startsWith('forge:')));
   const keptDiskDeltas = diskProbed
     ? nextDiskDeltas
     : existingDeltas.filter(d => d.scope === 'disk' || String(d.deltaId).startsWith('disk-'));
-  const deltas = [...keptOtherDeltas, ...keptForgeDeltas, ...keptDiskDeltas];
+  const deltas = [...keptOtherDeltas, ...keptForgeDeltas, ...createDeltas, ...keptDiskDeltas];
 
   const forgeComplete = (state.externalRefs || []).length === 0 || state.forgeReconciliationCompleted === true;
   const diskComplete = (state.diskAssets || []).length === 0 || state.diskReconciliationCompleted === true;
@@ -3604,7 +3666,17 @@ export async function resumeRestoredAutonomy({
       'Cannot resume unattended autonomy: prior Gateway instance is not confirmed stopped/fenced with prior-incarnation grants revoked',
     );
   }
-  if (!state.reconciliationCompleted) {
+  let triagedCreate = false;
+  const externalRefs = (state.externalRefs || []).map(ref => {
+    if (ref.kind !== 'pr-create' || ref.status !== 'pending-reconciliation'
+      || !overrideSet.has(pendingForgeCreateDelta(ref).deltaId)) return ref;
+    triagedCreate = true;
+    return { ...ref, status: 'operator-overridden' };
+  });
+  const triagedForgeComplete = triagedCreate && forgeRefsReconciled({ externalRefs });
+  const triagedReconciliationComplete = triagedForgeComplete
+    && (!(state.diskAssets || []).length || state.diskReconciliationCompleted === true);
+  if (!state.reconciliationCompleted && !triagedReconciliationComplete) {
     throw new Error('Cannot resume unattended autonomy: host disk and forge PR reconciliation has not completed');
   }
 
@@ -3620,6 +3692,7 @@ export async function resumeRestoredAutonomy({
   const resumedAtIso = new Date(nowMs).toISOString();
   const nextRecoveryState = {
     ...state,
+    ...(triagedReconciliationComplete && { externalRefs, forgeReconciliationCompleted: true, reconciliationCompleted: true }),
     unattendedAutonomyPaused: false,
     mode: 'active',
     recoveryRevision: startRevision + 1,

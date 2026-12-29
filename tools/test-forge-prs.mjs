@@ -318,6 +318,29 @@ test('public PR writes match private repository URLs after normalizing dot segme
   } finally { store.close(); }
 });
 
+test('public PRs cannot publish a private GitHub repository through its SSH alias', async () => {
+  const store = openForgeStore(':memory:', { allowOfflineSimulation: true });
+  try {
+    store.upsertRepo({ ...github, visibility: 'public' });
+    store.upsertRepo({ repoKey: 'github:github.com/example/private', visibility: 'private' });
+    const open = body => store.openPr({ repo: github.repoKey, title: 'Feature', headRef: 'feature', body });
+    const { pr: { prId } } = await open('https://ssh.github.com.example.org/example/private.git');
+    const sshHost = 'ssh.github.com';
+    const scpLink = ['git', `@${sshHost}:example/private.git`].join('');
+    const userLink = `ssh://git${'@'}${sshHost}:443/example/private.git`;
+    const denied = { code: 'visibility-violation' };
+    await assert.rejects(open(`[repository](ssh://${sshHost}:443/example/private.git)`), denied);
+    await assert.rejects(open(userLink), { code: 'credential-in-content' });
+    await assert.rejects(open(`${sshHost}:443/example/private`), denied);
+    await assert.rejects(store.replyToPrThread({ prId, body: scpLink }), denied);
+    await assert.rejects(store.submitPrReview({
+      prId, reviewer: 'other', verdict: 'comment', comments: [{
+        path: 'x.mjs', line: 1, body: `ssh://${sshHost}:443/unused/../example/private.git`,
+      }],
+    }), denied);
+  } finally { store.close(); }
+});
+
 test('signed object-storage URLs never reach forge writes', async () => {
   let writes = 0;
   const adapterRegistry = registry(github, async () => {
@@ -560,7 +583,7 @@ test('empty or malformed forge merge acknowledgments do not settle claims', asyn
   }
 });
 
-test('lost create acknowledgments recover PRs, comments and reviews without resending', async () => {
+test('[os-boundary] lost create acknowledgments recover PRs, comments and reviews without resending', async () => {
   const resources = new Map();
   let posts = 0;
   let visible = false;
@@ -604,7 +627,7 @@ test('lost create acknowledgments recover PRs, comments and reviews without rese
   }
 });
 
-test('a standby Hub creates no writable forge DB until the Gateway writer is promoted', async () => {
+test('[os-boundary] a standby Hub creates no writable forge DB until the Gateway writer is promoted', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'forge-writer-'));
   const file = join(dir, 'forge.sqlite');
   const state = createGatewayStateStore({ statePath: join(dir, 'state.json'), standby: true });
@@ -693,7 +716,7 @@ test('Gitea local resolution requires both the current Thread owner and authoriz
   }
 });
 
-test('ADO resumes at the first unacknowledged write after reopening the store', async () => {
+test('[os-boundary] ADO resumes at the first unacknowledged write after reopening the store', async () => {
   const calls = [];
   const basic = Buffer.from('example:fixture').toString('base64');
   let failLast = true;
@@ -1037,7 +1060,7 @@ test('[os-boundary] a Gateway backup restores the configured forge database and 
   }
 });
 
-test('terminal snapshots and cursor rows commit or roll back together before claim reconciliation', async () => {
+test('[os-boundary] terminal snapshots and cursor rows commit or roll back together before claim reconciliation', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'forge-atomic-'));
   const file = join(dir, 'forges.sqlite');
   const state = createGatewayStateStore({ statePath: null });
@@ -1288,7 +1311,7 @@ test('[os-boundary] Forge refuses linked SQLite paths without touching the targe
   }
 });
 
-test('a corrupt forge database fails closed without disabling the Gateway Hub', async () => {
+test('[os-boundary] a corrupt forge database fails closed without disabling the Gateway Hub', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'forge-corrupt-'));
   const file = join(dir, 'forges.sqlite');
   writeFileSync(file, 'not a SQLite database');

@@ -1160,7 +1160,7 @@ export function openForgeStore(dbPath = ':memory:', {
       if (resolveRepo(ref).descriptor.visibility !== 'public') fail();
     }
     const canonicalizeUrls = value => value.replace(
-      /(?:\bhttps?:\/\/|(?<![A-Za-z0-9_./:-])\/\/)(?:[^\s<>"'`()[\]]|\([^\s<>"'`()[\]]*\))+/giu,
+      /(?:\b(?:https?|ssh):\/\/|(?<![A-Za-z0-9_./:-])\/\/)(?:[^\s<>"'`()[\]]|\([^\s<>"'`()[\]]*\))+/giu,
       reference => {
         try {
           const url = new URL(reference.startsWith('//') ? `${source.scheme === 'http' ? 'http' : 'https'}:${reference}` : reference);
@@ -1210,6 +1210,10 @@ export function openForgeStore(dbPath = ':memory:', {
           : [
               `${scheme}${instance}/${slugPattern}`,
               `${foldPattern(hostPort)}:${escapePattern(basePath?.slice(1) || '')}${basePath ? '/' : ''}${slugPattern}`,
+              ...(forgeKind === 'github' && host === 'github.com' && !port && !basePath ? [
+                `(?:[sS][sS][hH]://)?(?:[gG][iI][tT]@)?${foldPattern('ssh.github.com:443/')}${slugPattern}`,
+                `${foldPattern('git')}@${foldPattern('ssh.github.com:')}${slugPattern}`,
+              ] : []),
             ]),
       ];
       for (const alias of aliases) {
