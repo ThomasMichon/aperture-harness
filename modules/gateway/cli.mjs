@@ -794,6 +794,11 @@ export async function main(argv) {
               throw new Error('gateway-hub artifactStoreDir must be a non-empty string');
             }
           }
+          if (c.computePoolStorePath !== undefined && c.computePoolStorePath !== null) {
+            if (typeof c.computePoolStorePath !== 'string' || !c.computePoolStorePath.trim()) {
+              throw new Error('gateway-hub computePoolStorePath must be a non-empty string');
+            }
+          }
           buildVerifierFromConfig(c.auth);
         },
       });
@@ -872,6 +877,11 @@ export async function main(argv) {
       const artifactStoreDir = flags['artifact-store-dir']
         ? resolve(flags['artifact-store-dir'])
         : (cfg.artifactStoreDir ? resolve(cfg.artifactStoreDir) : null);
+      const computePoolStorePath = flags['compute-pool-db']
+        ? resolve(flags['compute-pool-db'])
+        : (cfg.computePoolStorePath
+          ? resolve(cfg.computePoolStorePath)
+          : (statePath ? join(dirname(resolve(statePath)), 'compute-pools.sqlite') : null));
 
       const hub = createGatewayHub({
         verifyAuth: buildVerifierFromConfig(cfg.auth),
@@ -881,6 +891,7 @@ export async function main(argv) {
         healthzMode,
         stateStore,
         artifactStoreDir,
+        computePoolStorePath,
         statePolicy: stateCfg?.policy || {},
         providerPolicy: cfg.providerPolicy || {},
         hubMachineId: stateCfg?.machineId || 'gateway-hub',

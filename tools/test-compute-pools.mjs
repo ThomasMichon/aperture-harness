@@ -19,10 +19,24 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
         dataScope: 'repo-public',
         credentialScope: 'github-public',
       });
-      const tierA = await store.provisionCompute({ profileId: 'oci-node-dev' });
+      const tierA = await store.provisionCompute({
+        profileId: 'oci-node-dev',
+        idempotencyKey: 'idem-a-1',
+        driver: { create: async () => ({ instanceId: 'tierA-pod-1', imageDigest: 'sha256:aaa111' }) },
+      });
       assert.equal(tierA.status, 'ready');
       assert.equal(tierA.tier, 'A');
       assert.equal(tierA.instance.engine, 'podman');
+      // Tier A idempotency replay returns existing instance without re-calling driver
+      const tierAReplay = await store.provisionCompute({
+        profileId: 'oci-node-dev',
+        idempotencyKey: 'idem-a-1',
+        driver: { create: async () => { throw new Error('Driver must not be called on Tier A idempotency replay'); } },
+      });
+      assert.equal(tierAReplay.deduplicated, true);
+      assert.equal(tierAReplay.instance.instanceId, 'tierA-pod-1');
+      // Tier A without driver fails closed
+      await assert.rejects(() => store.provisionCompute({ profileId: 'oci-node-dev' }), /No compute driver/iu);
 
       // 2. Tier B: refuses spend and surfaces Steering Card when operator permission grant or quota is exhausted
       store.upsertProfile({

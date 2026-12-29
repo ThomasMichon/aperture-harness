@@ -2951,6 +2951,9 @@ export function createControlPlane({
         }
         // --- Phase 8.3: Tiered Compute Provisioning & Managed Container/Codespace Reuse Pools ---
         case 'compute.profiles.upsert': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing compute mutation');
+          }
           const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
           if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
           if (!admin) throw new StateStoreError('forbidden', 'compute.profiles.upsert requires admin role');
@@ -2969,6 +2972,9 @@ export function createControlPlane({
           break;
         }
         case 'compute.provision': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing compute mutation');
+          }
           const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
           if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
           const driver = typeof getComputeDriver === 'function' ? getComputeDriver(params.profileId) : null;
@@ -2982,13 +2988,25 @@ export function createControlPlane({
           break;
         }
         case 'compute.lease.exclusive': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing compute mutation');
+          }
           const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
           if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
-          result = await pools.acquireExclusiveLease({ ...params, ownerId: actor.principal });
+          const inst = params.instanceId ? pools.getInstance(params.instanceId) : null;
+          const driver = inst?.profileId && typeof getComputeDriver === 'function' ? getComputeDriver(inst.profileId) : null;
+          result = await pools.acquireExclusiveLease({
+            ...params,
+            ownerId: actor.principal,
+            ...(typeof driver?.stopPriorProcesses === 'function' ? { stopPriorProcesses: driver.stopPriorProcesses } : {}),
+          });
           emitChange('compute.lease.exclusive', { instanceId: params.instanceId, leaseId: result.lease.leaseId });
           break;
         }
         case 'compute.lease.subvenue': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing compute mutation');
+          }
           const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
           if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
           result = pools.acquireSubVenueLease({ ...params, ownerId: actor.principal });
@@ -2996,15 +3014,37 @@ export function createControlPlane({
           break;
         }
         case 'compute.lease.release': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing compute mutation');
+          }
           const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
           if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
-          result = await pools.releaseLease(params);
+          const targetLease = pools.getLease(params.leaseId);
+          if (!targetLease) throw new StateStoreError('not-found', `Compute lease not found: ${params.leaseId}`);
+          if (!admin && targetLease.ownerId !== actor.principal) {
+            throw new StateStoreError('forbidden', `Compute lease "${params.leaseId}" belongs to "${targetLease.ownerId}", not "${actor.principal}"`);
+          }
+          const inst = pools.getInstance(targetLease.instanceId);
+          const driver = inst?.profileId && typeof getComputeDriver === 'function' ? getComputeDriver(inst.profileId) : null;
+          result = await pools.releaseLease({
+            ...params,
+            ...(typeof driver?.stopAttributablePids === 'function' ? { stopAttributablePids: driver.stopAttributablePids } : {}),
+          });
           emitChange('compute.lease.released', { leaseId: params.leaseId, disposable: result.disposable });
           break;
         }
         case 'compute.custody.settle': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing compute mutation');
+          }
           const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
           if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
+          const custody = pools.getCustody(params.custodyId);
+          if (!custody) throw new StateStoreError('not-found', `Sub-venue custody not found: ${params.custodyId}`);
+          const owningLease = custody.leaseId ? pools.getLease(custody.leaseId) : null;
+          if (!admin && (!owningLease || owningLease.ownerId !== actor.principal)) {
+            throw new StateStoreError('forbidden', `Sub-venue custody "${params.custodyId}" belongs to another principal; admin or lease owner required`);
+          }
           result = pools.settleSubVenueCustody(params.custodyId, { reason: params.reason });
           emitChange('compute.custody.settled', { custodyId: params.custodyId });
           break;
