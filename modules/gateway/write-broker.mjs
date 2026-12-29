@@ -68,9 +68,15 @@ function readProviderReceipt(json) {
   catch { return { redacted: true }; }
 }
 
-function hasCredentialUrl(text) {
+function hasCredentialUrl(text, { checkUserinfo = false } = {}) {
   if (EMBEDDED_HTTP_CREDENTIAL.test(text)) return true;
   for (const match of text.replace(/&amp;/giu, '&').matchAll(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/giu)) {
+    if (checkUserinfo) {
+      const [scheme, authority] = match[0].split(/:\/\/|[/?#]/u, 2);
+      const at = authority.lastIndexOf('@');
+      // Git's shared SSH account name identifies the transport, not a credential.
+      if (at > 0 && !(scheme.toLowerCase() === 'ssh' && authority.slice(0, at) === 'git')) return true;
+    }
     let url;
     try { url = new URL(match[0]); } catch { continue; }
     if (url.password) return true;
@@ -102,6 +108,9 @@ const FORBIDDEN_WORKER_EXTRA_ENV_RE = /(?:^GIT_CONFIG|^GIT_ASKPASS$|^GIT_SSH|^SS
 function assertSafeId(val, label) {
   if (typeof val !== 'string' || !SAFE_ID_RE.test(val)) {
     throw new Error(`Invalid ${label}: expected safe identifier`);
+  }
+  if (hasCredentialLiteral(val) || hasCredentialUrl(val, { checkUserinfo: true })) {
+    throw new Error(`Invalid ${label}: identifier must not contain authentication material`);
   }
   return val;
 }

@@ -505,6 +505,8 @@ Operator custody stays held on restart or an authority change. After the operato
 
 The Gateway reports forge-write execution as unavailable when no provider executor is configured. It does not record an intent in that case. Send a unique `idempotencyKey` with each `broker.grant` request and reuse it when retrying the same request. For accepted writes the broker stores the payload for recovery. When retrying a write with the same key, JSON object field order does not matter, but array order does. Older intents without a stored payload can match only the original fingerprint. The broker rejects recognizable credentials in operation text and strips them from provider receipts without changing the confirmed outcome. Supply only non-secret operation data; provider credentials must stay with the executor.
 
+Use a repository identifier such as `owner/repo` or a URL without embedded credentials. The broker accepts the conventional `ssh://git@…` Git remote form but rejects passwords and other embedded login values in grant and write identifiers.
+
 Keep the broker database and its `.executors.sqlite` companion file on the same shared volume. During startup, the Gateway recovers a pending write only after it obtains the executor lock. It marks the write `outcome-unknown` and does not send it again. An administrator can run `aperture gateway api broker.recover` on the Gateway that holds the writer lease, even when normal writes are blocked. Inspect the provider before using `broker.reconcile` to record the outcome. Intents created by older builds without an executor lock require offline stop verification; the Gateway does not guess whether those writes stopped.
 
 ### 8.3 Run Automated Routines

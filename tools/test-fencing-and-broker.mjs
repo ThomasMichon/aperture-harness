@@ -497,6 +497,49 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     } finally { broker.close(); }
   });
 
+  test('broker rejects credentials in grant and write identifiers before storing them', async () => {
+    const dbPath = join(makeTmp('broker-id-credentials-'), 'broker.sqlite');
+    const broker = openWriteBroker(dbPath);
+    const grantRequest = { actor: 'worker-a', allowedOperations: ['git.push'] };
+    const cleanRepo = 'https://example.org/team/repo';
+    const target = { repo: cleanRepo, ref: 'refs/heads/main', expectedRevision: 'abc1234' };
+    const credentialIds = [
+      'https://example-user:example-value@example.org/team/repo',
+      'https://example-token@example.org/team/repo',
+      'ftp://example-token@example.org/file',
+      'ssh://git:example-value@example.org/team/repo',
+      'https://example-user:example%2Dvalue@example.org/team/repo',
+      ' https://example-token@example.org/team/repo ',
+      `refs/heads/${'ghp'}_${'A9'.repeat(18)}`,
+    ];
+    try {
+      const { grantId } = broker.issueGrant({ ...grantRequest, repo: cleanRepo });
+      for (const repo of ['ssh://git@example.org/team/repo', 'git@example.org:team/repo']) {
+        assert.equal(broker.issueGrant({ ...grantRequest, repo }).repo, repo);
+      }
+      const request = {
+        grantId, actor: grantRequest.actor, operation: 'git.push', idempotencyKey: 'credential-in-id',
+        executeFn: () => assert.fail('Credential-bearing identifiers must not reach the executor'),
+      };
+      for (const value of credentialIds) {
+        assert.throws(() => broker.issueGrant({ ...grantRequest, repo: value }), /^Error: Invalid repo:/u);
+        for (const key of Object.keys(target)) {
+          await assert.rejects(broker.submitExternalWrite({ ...request, target: { ...target, [key]: value } }),
+            { message: new RegExp(`^Invalid target\\.${key}:`, 'u') });
+        }
+      }
+      assert.deepEqual(broker.listIntents(), []);
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try { assert.equal(db.prepare('SELECT COUNT(*) AS count FROM grants').get().count, 3); }
+      finally { db.close(); }
+      const accepted = await broker.submitExternalWrite({
+        ...request, target, executeFn: async () => ({ ok: true }),
+      });
+      assert.equal(accepted.intent.status, 'committed');
+      assert.equal(accepted.intent.repo, cleanRepo);
+    } finally { broker.close(); }
+  });
+
   test('broker actors retain the complete authenticated principal without relaxing request IDs', async () => {
     const broker = openWriteBroker();
     const actor = 'https://issuer.example.org/tenant#subject';
