@@ -760,6 +760,10 @@ export async function main(argv) {
             throw new Error(`Invalid gateway-hub healthzMode: ${c.healthzMode} (expected "full" or "minimal")`);
           }
           if (c.browserAuth !== undefined && c.browserAuth !== null) {
+            const hasState = Boolean(flags['state-file'] || (typeof c.state === 'string' && c.state.trim()) || (c.state && typeof c.state === 'object' && typeof c.state.path === 'string' && c.state.path.trim()));
+            if (!hasState) {
+              throw new Error('gateway-hub browserAuth requires state (or --state-file) to enable /ui and /api/v1/*');
+            }
             createBrowserAuthHandler(c.browserAuth);
           }
           if (c.state !== undefined && c.state !== null) {
@@ -869,7 +873,12 @@ export async function main(argv) {
           resolveReload();
         };
         activeClose = closeHub;
-        const stopConfigWatch = watchConfigFiles([cfgPath], changedPath => {
+        const hubWatchFiles = [
+          cfgPath,
+          cfg.browserAuth?.oidc?.clientSecretFile,
+          cfg.browserAuth?.oidc?.sessionSecretFile,
+        ].filter(p => typeof p === 'string' && p.trim().length > 0);
+        const stopConfigWatch = watchConfigFiles(hubWatchFiles, changedPath => {
           console.log(JSON.stringify({ event: 'gateway-hub-config-changed', path: changedPath }));
           closeHub();
         });

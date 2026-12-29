@@ -19,6 +19,9 @@ function assertHttpsUrl(rawUrl, label, { allowInsecureHttp = false } = {}) {
   let parsed;
   try { parsed = new URL(trimmed); }
   catch { throw new Error(`${label} is not a valid URL`); }
+  if (parsed.username || parsed.password) {
+    throw new Error(`${label} must not contain embedded userinfo`);
+  }
   if (parsed.protocol === 'https:') return trimmed;
   if (parsed.protocol === 'http:' && allowInsecureHttp && LOOPBACK_HOSTS.has(parsed.hostname)) {
     return trimmed;
@@ -79,26 +82,84 @@ function isLoopbackRequest(req) {
   }
 }
 
-function isRequestHttps(req, trustProxy = false) {
+function normalizeIpAddr(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s.startsWith('::ffff:')) return s.slice(7);
+  return s;
+}
+
+function parseIpv4Int(ip) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u.exec(ip);
+  if (!m) return null;
+  let n = 0;
+  for (let i = 1; i <= 4; i++) {
+    const oct = Number(m[i]);
+    if (!Number.isInteger(oct) || oct < 0 || oct > 255) return null;
+    n = ((n << 8) | oct) >>> 0;
+  }
+  return n;
+}
+
+function buildTrustedProxyMatcher(trustedProxyIps) {
+  if (trustedProxyIps === undefined || trustedProxyIps === null) return null;
+  if (!Array.isArray(trustedProxyIps) || trustedProxyIps.length === 0) {
+    throw new Error('browserAuth.trustedProxyIps must be a non-empty array of IP addresses or IPv4 CIDRs');
+  }
+  const exact = new Set();
+  const ipv4Cidrs = [];
+  for (const entry of trustedProxyIps) {
+    if (typeof entry !== 'string' || !entry.trim()) {
+      throw new Error('browserAuth.trustedProxyIps entries must be non-empty strings');
+    }
+    const raw = entry.trim().toLowerCase();
+    const slash = raw.indexOf('/');
+    if (slash !== -1) {
+      const baseInt = parseIpv4Int(raw.slice(0, slash));
+      const prefix = Number(raw.slice(slash + 1));
+      if (baseInt === null || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) {
+        throw new Error(`Invalid IPv4 CIDR in browserAuth.trustedProxyIps: "${entry}"`);
+      }
+      const mask = prefix === 0 ? 0 : (0xFFFFFFFF << (32 - prefix)) >>> 0;
+      ipv4Cidrs.push({ net: (baseInt & mask) >>> 0, mask });
+    } else {
+      exact.add(normalizeIpAddr(raw));
+    }
+  }
+  return remoteAddr => {
+    const norm = normalizeIpAddr(remoteAddr);
+    if (!norm) return false;
+    if (exact.has(norm)) return true;
+    const v4 = parseIpv4Int(norm);
+    if (v4 !== null) {
+      for (const c of ipv4Cidrs) {
+        if (((v4 & c.mask) >>> 0) === c.net) return true;
+      }
+    }
+    return false;
+  };
+}
+
+function isRequestHttps(req, isTrustedProxy = null) {
   if (req?.socket?.encrypted) return true;
-  if (!trustProxy) return false;
+  if (!isTrustedProxy || !isTrustedProxy(req?.socket?.remoteAddress)) return false;
   const xfProto = String(req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
   return xfProto === 'https';
 }
 
-function expectedOriginForRequest(req, publicOriginUrl = null, trustProxy = false) {
+function expectedOriginForRequest(req, publicOriginUrl = null, isTrustedProxy = null) {
   if (publicOriginUrl) return publicOriginUrl.origin;
   const host = String(req?.headers?.host || '').trim();
   if (!host) return null;
-  const proto = isRequestHttps(req, trustProxy) ? 'https' : 'http';
+  const proto = isRequestHttps(req, isTrustedProxy) ? 'https' : 'http';
   try { return new URL(`${proto}://${host}`).origin; }
   catch { return null; }
 }
 
-function isSameOriginRequest(req, publicOriginUrl = null, trustProxy = false) {
+function isSameOriginRequest(req, publicOriginUrl = null, isTrustedProxy = null) {
   const originHeader = typeof req?.headers?.origin === 'string' ? req.headers.origin.trim() : '';
   if (!originHeader || originHeader === 'null') return false;
-  const expected = expectedOriginForRequest(req, publicOriginUrl, trustProxy);
+  const expected = expectedOriginForRequest(req, publicOriginUrl, isTrustedProxy);
   if (!expected) return false;
   try {
     return new URL(originHeader).origin === expected;
@@ -152,10 +213,18 @@ function loadSecretString({ inlineValue = null, filePath = null, label = 'secret
   return null;
 }
 
-function normalizeAllowedPrincipals(list, { caseInsensitive = false } = {}) {
-  if (!Array.isArray(list) || list.length === 0) return null;
-  const cleaned = list.map(v => String(v || '').trim()).filter(Boolean);
-  if (cleaned.length === 0) return null;
+function normalizeAllowedPrincipals(list, { caseInsensitive = false, label = 'allowedPrincipals' } = {}) {
+  if (list === undefined || list === null) return null;
+  if (!Array.isArray(list) || list.length === 0) {
+    throw new Error(`${label} must be a non-empty array of strings when provided`);
+  }
+  const cleaned = [];
+  for (const item of list) {
+    if (typeof item !== 'string' || !item.trim()) {
+      throw new Error(`${label} entries must be non-empty strings`);
+    }
+    cleaned.push(item.trim());
+  }
   return {
     caseInsensitive,
     sorted: [...new Set(caseInsensitive ? cleaned.map(v => v.toLowerCase()) : cleaned)].sort(),
@@ -230,7 +299,10 @@ export function createBrowserAuthHandler(config = null) {
     throw new Error('browserAuth config must be an object');
   }
   const allowInsecureHttp = Boolean(config.allowInsecureHttp);
-  const trustProxy = Boolean(config.trustProxy);
+  if (config.trustProxy !== undefined) {
+    throw new Error('browserAuth.trustProxy is not supported; configure browserAuth.trustedProxyIps with explicit proxy IP/CIDR entries');
+  }
+  const isTrustedProxy = buildTrustedProxyMatcher(config.trustedProxyIps);
   const publicOriginUrl = typeof config.publicOrigin === 'string' && config.publicOrigin.trim()
     ? new URL(assertHttpsUrl(config.publicOrigin, 'browserAuth.publicOrigin', { allowInsecureHttp }))
     : null;
@@ -250,7 +322,10 @@ export function createBrowserAuthHandler(config = null) {
     }
     const edgeAllowInsecure = Boolean(e.allowInsecureHttp ?? allowInsecureHttp);
     const subjectClaim = typeof e.subjectClaim === 'string' && e.subjectClaim.trim() ? e.subjectClaim.trim() : 'email';
-    const allowRule = normalizeAllowedPrincipals(e.allowedPrincipals, { caseInsensitive: subjectClaim === 'email' });
+    const allowRule = normalizeAllowedPrincipals(e.allowedPrincipals, {
+      caseInsensitive: subjectClaim === 'email',
+      label: 'browserAuth.edgeJwt.allowedPrincipals',
+    });
     const requiredGroup = typeof e.requiredGroup === 'string' && e.requiredGroup.trim() ? e.requiredGroup.trim() : null;
     if (!allowRule && !requiredGroup) {
       throw new Error('browserAuth.edgeJwt requires non-empty allowedPrincipals or requiredGroup');
@@ -290,8 +365,11 @@ export function createBrowserAuthHandler(config = null) {
     const clientId = typeof o.clientId === 'string' && o.clientId.trim() ? o.clientId.trim() : '';
     if (!clientId) throw new Error('browserAuth.oidc requires a non-empty clientId');
     const redirectUri = assertHttpsUrl(o.redirectUri, 'browserAuth.oidc.redirectUri', { allowInsecureHttp: oidcAllowInsecure });
-    const subjectClaim = typeof o.subjectClaim === 'string' && o.subjectClaim.trim() ? o.subjectClaim.trim() : 'preferred_username';
-    const allowRule = normalizeAllowedPrincipals(o.allowedPrincipals, { caseInsensitive: subjectClaim === 'email' });
+    const subjectClaim = typeof o.subjectClaim === 'string' && o.subjectClaim.trim() ? o.subjectClaim.trim() : 'sub';
+    const allowRule = normalizeAllowedPrincipals(o.allowedPrincipals, {
+      caseInsensitive: subjectClaim === 'email',
+      label: 'browserAuth.oidc.allowedPrincipals',
+    });
     const requiredGroup = typeof o.requiredGroup === 'string' && o.requiredGroup.trim() ? o.requiredGroup.trim() : null;
     if (!allowRule && !requiredGroup) {
       throw new Error('browserAuth.oidc requires non-empty allowedPrincipals or requiredGroup');
@@ -336,6 +414,7 @@ export function createBrowserAuthHandler(config = null) {
     const policyHash = createHash('sha256').update(JSON.stringify({
       issuer: exactIssuer,
       clientId,
+      trustedAudiences: [...trustedAudiences].sort(),
       requiredGroup,
       groupsClaim,
       subjectClaim,
@@ -439,7 +518,7 @@ export function createBrowserAuthHandler(config = null) {
   }
 
   function resolveTransportSecurity(req) {
-    const https = isRequestHttps(req, trustProxy);
+    const https = isRequestHttps(req, isTrustedProxy);
     if (https) return { ok: true, secure: true };
     if (allowInsecureHttp && isLoopbackRequest(req)) return { ok: true, secure: false };
     return { ok: false, secure: false };
@@ -520,7 +599,7 @@ export function createBrowserAuthHandler(config = null) {
       return { ok: false, status: 401, message: 'Browser authentication required' };
     }
 
-    if (requireSameOrigin && !isSameOriginRequest(req, publicOriginUrl, trustProxy)) {
+    if (requireSameOrigin && !isSameOriginRequest(req, publicOriginUrl, isTrustedProxy)) {
       return { ok: false, status: 403, message: 'Cross-origin browser request denied' };
     }
     if (requireCsrf && req?.headers?.['x-aperture-csrf'] !== '1') {
@@ -586,20 +665,27 @@ export function createBrowserAuthHandler(config = null) {
     const secure = transport.secure;
     const clearTx = formatSetCookie(txCookieName(secure), '', { maxAge: 0, secure, sameSite: 'Lax' });
     const reqUrl = new URL(req.url || '/auth/callback', 'http://localhost');
-    const oauthErr = reqUrl.searchParams.get('error');
-    if (oauthErr) {
-      const safeErr = /^[A-Za-z0-9._-]{1,64}$/u.test(oauthErr) ? oauthErr : 'access_denied';
-      res.writeHead(401, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Set-Cookie': clearTx });
-      res.end(JSON.stringify({ ok: false, code: 'oidc-denied', message: `OIDC login failed: ${safeErr}` }));
-      return;
-    }
-    const code = reqUrl.searchParams.get('code') || '';
     const state = reqUrl.searchParams.get('state') || '';
     const cookies = parseCookies(req?.headers?.cookie || '');
     const txRaw = cookies[txCookieName(secure)];
     const tx = verifyCookiePayload(txRaw, oidcCfg.sessionSecret);
-    if (!code || !state || !tx || !safeEqualText(state, tx.state)) {
-      res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Set-Cookie': clearTx });
+    const stateMatchesTx = Boolean(tx && state && safeEqualText(state, tx.state));
+    const oauthErr = reqUrl.searchParams.get('error');
+    if (oauthErr) {
+      const safeErr = /^[A-Za-z0-9._-]{1,64}$/u.test(oauthErr) ? oauthErr : 'access_denied';
+      // Only clear the active transaction cookie when the error callback matches this tab's state.
+      res.writeHead(401, {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+        ...(stateMatchesTx ? { 'Set-Cookie': clearTx } : {}),
+      });
+      res.end(JSON.stringify({ ok: false, code: 'oidc-denied', message: `OIDC login failed: ${safeErr}` }));
+      return;
+    }
+    const code = reqUrl.searchParams.get('code') || '';
+    if (!code || !stateMatchesTx) {
+      // Preserve active transaction cookie on mismatched/stale callbacks from other tabs.
+      res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({ ok: false, code: 'oidc-state-invalid', message: 'Invalid or expired OIDC login state' }));
       return;
     }
@@ -683,6 +769,11 @@ export function createBrowserAuthHandler(config = null) {
       res.end(JSON.stringify({ ok: false, code: 'oidc-nonce-mismatch', message: 'OIDC ID token nonce mismatch' }));
       return;
     }
+    if (oidcCfg.subjectClaim === 'email' && idClaims.email_verified !== true) {
+      res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Set-Cookie': clearTx });
+      res.end(JSON.stringify({ ok: false, code: 'oidc-email-unverified', message: 'OIDC email claim must be verified (email_verified: true)' }));
+      return;
+    }
     const exactPrincipal = typeof idClaims[oidcCfg.subjectClaim] === 'string'
       ? idClaims[oidcCfg.subjectClaim].trim()
       : '';
@@ -720,7 +811,7 @@ export function createBrowserAuthHandler(config = null) {
       res.end(JSON.stringify({ ok: false, code: 'https-required', message: 'HTTPS is required for browser authentication' }));
       return;
     }
-    if (!isSameOriginRequest(req, publicOriginUrl, trustProxy) || req?.headers?.['x-aperture-csrf'] !== '1') {
+    if (!isSameOriginRequest(req, publicOriginUrl, isTrustedProxy) || req?.headers?.['x-aperture-csrf'] !== '1') {
       res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Invalid logout CSRF/Origin' }));
       return;

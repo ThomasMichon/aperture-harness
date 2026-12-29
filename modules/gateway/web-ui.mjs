@@ -462,8 +462,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       const res = await fetch('/api/v1/rpc', { method: 'POST', credentials: 'same-origin', headers, body: JSON.stringify({ op, params }) });
       if (res.status === 401 && !launchToken && !directBearer) {
         if (uiAuthMode === 'sso') {
-          window.location.reload();
-          throw new Error('SSO session expired; reloading to re-authenticate');
+          throw new Error('Browser SSO authentication failed or expired (HTTP 401); reload the page to sign in again.');
         }
         const entered = window.prompt('Enter Gateway Bearer token (kept in memory only):') || '';
         if (entered.trim()) {

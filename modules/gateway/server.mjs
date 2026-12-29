@@ -55,6 +55,9 @@ export function createGatewayHub({
     ? createGatewayStateStore({ statePath, backupDir: stateBackupDir })
     : null);
   const shouldCloseStore = closeStateStore ?? ownsStateStore;
+  if (browserAuthHandler && !activeStateStore) {
+    throw new Error('browserAuth requires a Gateway stateStore (statePath or stateStore) to serve /ui and /api/v1/*');
+  }
 
   const builtinStateProvider = activeStateStore ? {
     registrationId: 'builtin-gateway-state',

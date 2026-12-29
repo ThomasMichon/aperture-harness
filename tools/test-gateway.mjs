@@ -1030,15 +1030,43 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
     const { createHash } = await import('node:crypto');
     const verify = createStaticTokenVerifier({ 'api-tok': { principal: 'cli@example.org', roles: ['user', 'admin'] } });
 
-    // Fail closed when browserAuth is invalid/falsy (non-null) or lacks allowedPrincipals/requiredGroup.
+    // Fail closed when browserAuth is invalid/falsy (non-null), lacks stateStore, has malformed allowedPrincipals, or embeds URL userinfo.
     assert.throws(() => createGatewayHub({ verifyAuth: verify, browserAuth: '' }), /browserAuth config must be an object/u);
     assert.throws(() => createGatewayHub({ verifyAuth: verify, browserAuth: 0 }), /browserAuth config must be an object/u);
+    assert.throws(
+      () => createGatewayHub({
+        verifyAuth: verify,
+        browserAuth: { edgeJwt: { issuer: 'https://edge.example.org', audience: 'aud-1', jwksUri: 'https://edge.example.org/certs', allowedPrincipals: ['a@example.org'] } },
+      }),
+      /requires a Gateway stateStore/u,
+    );
     assert.throws(
       () => createGatewayHub({
         verifyAuth: verify,
         browserAuth: { edgeJwt: { issuer: 'https://edge.example.org', audience: 'aud-1', jwksUri: 'https://edge.example.org/certs' } },
       }),
       /allowedPrincipals or requiredGroup/u,
+    );
+    assert.throws(
+      () => createGatewayHub({
+        verifyAuth: verify,
+        browserAuth: { edgeJwt: { issuer: 'https://edge.example.org', audience: 'aud-1', jwksUri: 'https://edge.example.org/certs', requiredGroup: 'admins', allowedPrincipals: 'not-an-array' } },
+      }),
+      /must be a non-empty array/u,
+    );
+    assert.throws(
+      () => createGatewayHub({
+        verifyAuth: verify,
+        browserAuth: { trustProxy: true, edgeJwt: { issuer: 'https://edge.example.org', audience: 'aud-1', jwksUri: 'https://edge.example.org/certs', allowedPrincipals: ['a@example.org'] } },
+      }),
+      /trustedProxyIps/u,
+    );
+    assert.throws(
+      () => createGatewayHub({
+        verifyAuth: verify,
+        browserAuth: { oidc: { issuer: 'https://user:pass@idp.example.org', clientId: 'c1', redirectUri: 'https://gw.example.org/auth/callback', requiredGroup: 'admins' } },
+      }),
+      /userinfo/u,
     );
 
     const idpKeys = generateKeyPairSync('ed25519');
@@ -1050,81 +1078,84 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
     let forceExtraUntrustedAud = false;
     let lastTokenAuthHeader = null;
     let oidcIssuer = '';
-    const oidcIdp = createHttpServer((req, res) => {
-      const url = new URL(req.url, oidcIssuer);
-      if (url.pathname === '/.well-known/openid-configuration') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-          issuer: forceBadDiscoveryIssuer ? 'https://rogue.example.org' : oidcIssuer,
-          authorization_endpoint: `${oidcIssuer}/authorize`,
-          token_endpoint: `${oidcIssuer}/token`,
-          jwks_uri: `${oidcIssuer}/jwks.json`,
-        }));
-        return;
-      }
-      if (url.pathname === '/jwks.json') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ keys: [idpJwk] }));
-        return;
-      }
-      if (url.pathname === '/token' && req.method === 'POST') {
-        lastTokenAuthHeader = req.headers.authorization || null;
-        const chunks = [];
-        req.on('data', c => chunks.push(c));
-        req.on('end', () => {
-          const params = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
-          const verifier = params.get('code_verifier') || '';
-          const computed = createHash('sha256').update(verifier, 'ascii').digest('base64url');
-          if (!expectedChallenge || computed !== expectedChallenge) {
-            res.writeHead(400, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'invalid_grant' }));
-            return;
-          }
-          const nowSec = Math.floor(Date.now() / 1000);
-          const hdr = Buffer.from(JSON.stringify({ alg: 'EdDSA', typ: 'JWT', kid: 'idp-k1' })).toString('base64url');
-          const pay = Buffer.from(JSON.stringify({
-            iss: oidcIssuer,
-            aud: forceExtraUntrustedAud ? ['gw:client+1', 'untrusted-aud'] : 'gw:client+1',
-            sub: 'alice',
-            preferred_username: 'alice',
-            groups: ['admins'],
-            nonce: forceBadNonce ? 'wrong-nonce' : issuedNonce,
-            iat: nowSec - 5,
-            exp: nowSec + 300,
-          })).toString('base64url');
-          const sig = cryptoSign(null, Buffer.from(`${hdr}.${pay}`, 'utf8'), idpKeys.privateKey).toString('base64url');
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ id_token: `${hdr}.${pay}.${sig}`, token_type: 'Bearer' }));
-        });
-        return;
-      }
-      res.writeHead(404);
-      res.end();
-    });
-    await new Promise(r => oidcIdp.listen(0, '127.0.0.1', r));
-    oidcIssuer = `http://127.0.0.1:${oidcIdp.address().port}`;
+    let oidcIdp = null;
+    let tmpState = null;
+    let edgeHub = null;
+    let oidcHub = null;
 
-    const tmpState = mkdtempSync(join(tmpdir(), 'gw-sso-'));
-    const edgeHub = createGatewayHub({
-      verifyAuth: verify,
-      statePath: join(tmpState, 'edge-state.json'),
-      browserAuth: {
-        allowInsecureHttp: true,
-        edgeJwt: {
-          issuer: oidcIssuer,
-          audience: 'edge-aud',
-          jwksUri: `${oidcIssuer}/jwks.json`,
-          subjectClaim: 'email',
-          allowedPrincipals: ['operator@example.org'],
-          allowInsecureHttp: true,
-        },
-      },
-    });
-    const edgeAddr = await edgeHub.listen(0, '127.0.0.1');
-    const edgeBase = `http://127.0.0.1:${edgeAddr.port}`;
-
-    let oidcHub;
     try {
+      oidcIdp = createHttpServer((req, res) => {
+        const url = new URL(req.url, oidcIssuer);
+        if (url.pathname === '/.well-known/openid-configuration') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            issuer: forceBadDiscoveryIssuer ? 'https://rogue.example.org' : oidcIssuer,
+            authorization_endpoint: `${oidcIssuer}/authorize`,
+            token_endpoint: `${oidcIssuer}/token`,
+            jwks_uri: `${oidcIssuer}/jwks.json`,
+          }));
+          return;
+        }
+        if (url.pathname === '/jwks.json') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ keys: [idpJwk] }));
+          return;
+        }
+        if (url.pathname === '/token' && req.method === 'POST') {
+          lastTokenAuthHeader = req.headers.authorization || null;
+          const chunks = [];
+          req.on('data', c => chunks.push(c));
+          req.on('end', () => {
+            const params = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
+            const verifier = params.get('code_verifier') || '';
+            const computed = createHash('sha256').update(verifier, 'ascii').digest('base64url');
+            if (!expectedChallenge || computed !== expectedChallenge) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'invalid_grant' }));
+              return;
+            }
+            const nowSec = Math.floor(Date.now() / 1000);
+            const hdr = Buffer.from(JSON.stringify({ alg: 'EdDSA', typ: 'JWT', kid: 'idp-k1' })).toString('base64url');
+            const pay = Buffer.from(JSON.stringify({
+              iss: oidcIssuer,
+              aud: forceExtraUntrustedAud ? ['gw:client+1', 'untrusted-aud'] : 'gw:client+1',
+              sub: 'alice-sub',
+              preferred_username: 'alice',
+              groups: ['admins'],
+              nonce: forceBadNonce ? 'wrong-nonce' : issuedNonce,
+              iat: nowSec - 5,
+              exp: nowSec + 300,
+            })).toString('base64url');
+            const sig = cryptoSign(null, Buffer.from(`${hdr}.${pay}`, 'utf8'), idpKeys.privateKey).toString('base64url');
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ id_token: `${hdr}.${pay}.${sig}`, token_type: 'Bearer' }));
+          });
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise(r => oidcIdp.listen(0, '127.0.0.1', r));
+      oidcIssuer = `http://127.0.0.1:${oidcIdp.address().port}`;
+
+      tmpState = mkdtempSync(join(tmpdir(), 'gw-sso-'));
+      edgeHub = createGatewayHub({
+        verifyAuth: verify,
+        statePath: join(tmpState, 'edge-state.json'),
+        browserAuth: {
+          allowInsecureHttp: true,
+          edgeJwt: {
+            issuer: oidcIssuer,
+            audience: 'edge-aud',
+            jwksUri: `${oidcIssuer}/jwks.json`,
+            subjectClaim: 'email',
+            allowedPrincipals: ['operator@example.org'],
+            allowInsecureHttp: true,
+          },
+        },
+      });
+      const edgeAddr = await edgeHub.listen(0, '127.0.0.1');
+      const edgeBase = `http://127.0.0.1:${edgeAddr.port}`;
       // 1. Edge JWT mode: unauthenticated /ui returns 401 (never leaks SPA HTML!).
       const unauthUi = await fetch(`${edgeBase}/ui/`);
       assert.equal(unauthUi.status, 401);
@@ -1239,12 +1270,13 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       issuedNonce = authLoc.searchParams.get('nonce');
       const stateVal = authLoc.searchParams.get('state');
 
-      // Wrong state rejected.
+      // Wrong state rejected WITHOUT clearing the active tab's transaction cookie.
       const badStateRes = await fetch(`${oidcBase}/auth/callback?code=c1&state=wrong`, {
         headers: { Cookie: txCookie },
         redirect: 'manual',
       });
       assert.equal(badStateRes.status, 400);
+      assert.equal(badStateRes.headers.get('set-cookie'), null);
 
       // Wrong nonce rejected.
       forceBadNonce = true;
@@ -1324,9 +1356,9 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       assert.equal(logoutRes.status, 200);
     } finally {
       if (oidcHub) await oidcHub.close();
-      await edgeHub.close();
-      oidcIdp.close();
-      rmSync(tmpState, { recursive: true, force: true });
+      if (edgeHub) await edgeHub.close();
+      if (oidcIdp) await new Promise(r => oidcIdp.close(r));
+      if (tmpState) rmSync(tmpState, { recursive: true, force: true });
     }
   });
 });
