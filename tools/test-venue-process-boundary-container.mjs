@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { chmodSync, chownSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createVenueProcessBoundary } from '../modules/ahp/process-boundary.mjs';
 import { createWorktreeAllocator } from '../modules/ahp/worktree-allocator.mjs';
+import { createWorkspaceFileTools } from '../modules/ahp/workspace-file-tools.mjs';
 
 test('[os-boundary] container process-group termination', async () => {
   const boundary = createVenueProcessBoundary({ venueId: 'venue-proc-container-test' });
@@ -15,6 +16,35 @@ test('[os-boundary] container process-group termination', async () => {
     assert.deepEqual(boundary.getLivePids(), []);
   } finally {
     await boundary.terminateAll({ graceMs: 1000 });
+  }
+});
+
+test('[os-boundary] projected file operations use inherited descriptors and reject symlink components', async () => {
+  const root = mkdtempSync(join(process.env.APERTURE_CONTAINER_FIXTURE_ROOT, 'venue-files-'));
+  const workerIdentity = { uid: 65534, gid: 65534 };
+  let files;
+  try {
+    chownSync(root, workerIdentity.uid, workerIdentity.gid);
+    const normal = join(root, 'regular');
+    mkdirSync(normal);
+    chownSync(normal, workerIdentity.uid, workerIdentity.gid);
+    symlinkSync('regular', join(root, 'linked'));
+    files = createWorkspaceFileTools(root, {
+      workerIdentity,
+      spawnContained(executable, args, options) { return spawn(executable, args, { ...options, ...workerIdentity }); },
+    });
+    await files.execute('create', { path: 'regular/note.txt', file_text: 'one\ntwo' });
+    assert.equal(await files.execute('view', { path: 'regular/note.txt', view_range: [2, -1] }), 'two');
+    await assert.rejects(files.execute('edit', { path: 'linked/note.txt', old_str: 'one', new_str: 'changed' }), /operation failed/u);
+    await assert.rejects(files.execute('create', { path: 'linked/new.txt', file_text: 'example' }), /operation failed/u);
+    symlinkSync('note.txt', join(normal, 'link.txt'));
+    await assert.rejects(files.execute('view', { path: 'regular/link.txt' }), /operation failed/u);
+    await files.execute('edit', { path: 'regular/note.txt', old_str: 'one', new_str: 'updated' });
+    assert.equal(readFileSync(join(normal, 'note.txt'), 'utf8'), 'updated\ntwo');
+    assert.equal(existsSync(join(normal, 'new.txt')), false);
+  } finally {
+    files?.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

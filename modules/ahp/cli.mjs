@@ -274,15 +274,23 @@ export async function main(argv) {
       },
     });
 
-    const performCustodySync = () => allocator.syncWithHubAuthority({
-      syncFn: payload => controlClient.call('fence.sync', {
-        ...payload,
-        releasedKeys: attestCustodyReleases(payload.releasedKeys, custodyOptions.attestationKey),
-      }),
-    });
+    let lastCustodySync = Promise.resolve();
+    let backgroundSyncEnabled = true;
+    const performCustodySync = () => {
+      lastCustodySync = lastCustodySync.catch(() => {}).then(() => allocator.syncWithHubAuthority({
+        syncFn: payload => controlClient.call('fence.sync', {
+          ...payload,
+          releasedKeys: attestCustodyReleases(payload.releasedKeys, custodyOptions.attestationKey),
+        }),
+      }));
+      return lastCustodySync;
+    };
     const runCustodySync = () => performCustodySync().catch(err => {
       log({ event: 'venue-allocator-fence-sync-error', machineId: connOpts.machineId, error: err?.message || String(err) });
     });
+    const syncInBackground = () => {
+      if (backgroundSyncEnabled) return runCustodySync();
+    };
 
     // Establish initial authority fence with Gateway Hub BEFORE registering or rehydrating Venues:
     // fail closed if initial fence.sync is rejected or Hub is unreachable!
@@ -305,22 +313,25 @@ export async function main(argv) {
     // Reconcile existing active worktree Venues from Gateway state across Switchframe version updates / restarts,
     // then publish newly acquired custody entries to the Gateway Hub.
     allocator.reconcileActiveAttachments({ controlClient, onLog: log })
-      .then(() => runCustodySync())
+      .then(syncInBackground)
       .catch(err => {
         log({ event: 'venue-allocator-reconcile-error', machineId: connOpts.machineId, error: err?.message || String(err) });
       });
 
-    const fenceSyncTimer = setInterval(runCustodySync, 15_000);
+    const fenceSyncTimer = setInterval(syncInBackground, 15_000);
     fenceSyncTimer.unref();
 
     waitForShutdown(async () => {
+      allocator.stopAdmissions();
+      backgroundSyncEnabled = false;
       clearInterval(fenceSyncTimer);
-      // Dispose Venues and deliver verified stop-proof releases BEFORE closing the local fence DB!
-      await allocator.disposeVenues();
-      await runCustodySync();
-      allocator.closeFence();
-      controlClient.close();
-      await connector.close();
+      try {
+        await lastCustodySync.catch(() => {});
+        await allocator.disposeAll({ beforeClose: runCustodySync });
+      } finally {
+        controlClient.close();
+        await connector.close();
+      }
     });
     return;
   }

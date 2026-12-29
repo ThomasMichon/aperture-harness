@@ -1,0 +1,185 @@
+import {
+  closeSync, constants, fstatSync, ftruncateSync, openSync, readSync, readdirSync, writeSync,
+} from 'node:fs';
+import { isAbsolute, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const MAX_BYTES = 512 * 1024;
+const SENSITIVE = new Set(['.git', '.ssh', '.gnupg', '.aws', '.azure', '.kube', '.git-credentials', '.netrc', '.npmrc', '.pypirc']);
+const FILE_FLAGS = constants.O_NOFOLLOW | constants.O_NONBLOCK;
+const DIR_FLAGS = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+const fdPath = fd => `/proc/self/fd/${fd}`;
+
+function checkSegments(segments) {
+  if (!segments.length || segments.some(p => typeof p !== 'string' || !p || p === '.' || p === '..' || /[/\\\0]/u.test(p))) {
+    throw new Error('Expected a workspace-relative file path');
+  }
+  const lower = segments.map(p => p.toLowerCase());
+  if (lower.some((p, i) => SENSITIVE.has(p) || (p === 'gh' && lower[i - 1] === '.config')
+      || (p === 'github cli' && lower[i - 1] === 'roaming'))) {
+    throw new Error('File operation is blocked by the Venue credential boundary');
+  }
+}
+
+function openDirectory(rootFd, names) {
+  let fd = rootFd;
+  try {
+    for (const name of names) {
+      const next = openSync(`${fdPath(fd)}/${name}`, DIR_FLAGS);
+      if (fd !== rootFd) closeSync(fd);
+      fd = next;
+    }
+    return fd;
+  } catch (err) {
+    if (fd !== rootFd) closeSync(fd);
+    throw err;
+  }
+}
+
+function listDirectory(fd, segments) {
+  return readdirSync(fdPath(fd)).filter(entry => {
+    try { checkSegments([...segments, entry]); return true; } catch { return false; }
+  }).slice(0, 1000).join('\n');
+}
+
+export function executeWorkspaceFileTool(rootFd, name, segments, args) {
+  if (name === 'view' && Array.isArray(segments) && segments.length === 0) return listDirectory(rootFd, segments);
+  checkSegments(segments);
+  const parent = openDirectory(rootFd, segments.slice(0, -1));
+  let fd;
+  try {
+    const leaf = `${fdPath(parent)}/${segments.at(-1)}`;
+    if (name === 'create') {
+      const content = boundedText(args.file_text);
+      fd = openSync(leaf, FILE_FLAGS | constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o666);
+      writeFileBytes(fd, content);
+      return 'Created file';
+    }
+    if (name !== 'view' && name !== 'edit') throw new Error('Unsupported workspace file tool');
+    fd = openSync(leaf, FILE_FLAGS | (name === 'view' ? constants.O_RDONLY : constants.O_RDWR));
+    const st = fstatSync(fd);
+    if (name === 'view' && st.isDirectory()) return listDirectory(fd, segments);
+    if (!st.isFile() || st.nlink !== 1 || st.size > MAX_BYTES) throw new Error('Expected a regular, singly linked text file no larger than 512 KiB');
+    const bytes = Buffer.alloc(MAX_BYTES + 1);
+    let count = 0;
+    while (count < bytes.length) {
+      const read = readSync(fd, bytes, count, bytes.length - count, count);
+      if (!read) break;
+      count += read;
+    }
+    if (count > MAX_BYTES) throw new Error('Workspace file exceeds 512 KiB');
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, count));
+    if (name === 'view') {
+      const range = args.view_range;
+      if (range === undefined) return text;
+      if (!Array.isArray(range) || range.length !== 2 || !range.every(Number.isSafeInteger)
+          || range[0] < 1 || (range[1] !== -1 && range[1] < range[0])) throw new Error('Invalid view_range');
+      return text.split('\n').slice(range[0] - 1, range[1] === -1 ? undefined : range[1]).join('\n');
+    }
+    const old = args.old_str;
+    const replacement = args.new_str;
+    if (typeof old !== 'string' || !old || typeof replacement !== 'string') throw new Error('edit requires old_str and new_str');
+    const i = text.indexOf(old);
+    if (i < 0 || text.indexOf(old, i + 1) !== -1) throw new Error('old_str must match exactly once');
+    const content = boundedText(text.slice(0, i) + replacement + text.slice(i + old.length));
+    writeFileBytes(fd, content);
+    ftruncateSync(fd, content.length);
+    return 'Edited file';
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+    if (parent !== rootFd) closeSync(parent);
+  }
+}
+
+function boundedText(value) {
+  if (typeof value !== 'string' || Buffer.byteLength(value) > MAX_BYTES) throw new Error('Expected text no larger than 512 KiB');
+  return Buffer.from(value);
+}
+
+function writeFileBytes(fd, content) {
+  let offset = 0;
+  while (offset < content.length) {
+    const written = writeSync(fd, content, offset, content.length - offset, offset);
+    if (!written) throw new Error('Could not write the complete workspace file');
+    offset += written;
+  }
+}
+
+export const WORKSPACE_FILE_TOOLS = [
+  { name: 'view', description: 'Read a text file or list one directory', properties: { view_range: { type: 'array', items: { type: 'integer' } } }, required: [] },
+  { name: 'edit', description: 'Replace a unique text match in an existing file', properties: { old_str: { type: 'string' }, new_str: { type: 'string' } }, required: ['old_str', 'new_str'] },
+  { name: 'create', description: 'Create a new text file without overwriting an existing file', properties: { file_text: { type: 'string' } }, required: ['file_text'] },
+].map(({ name, description, properties, required }) => ({
+  name, description, parameters: { type: 'object', properties: { path: { type: 'string' }, ...properties }, required: ['path', ...required] },
+}));
+
+const helperPath = fileURLToPath(import.meta.url);
+
+export function createWorkspaceFileTools(workspace, boundary) {
+  if (process.platform !== 'linux' || !boundary.workerIdentity || typeof boundary.spawnContained !== 'function') {
+    throw new Error('Venue file tools require Linux descriptor traversal under the contained worker account');
+  }
+  const root = resolve(workspace);
+  const systemRoot = openSync('/', DIR_FLAGS);
+  let rootFd;
+  try {
+    rootFd = openDirectory(systemRoot, root.split('/').filter(Boolean));
+    if (rootFd === systemRoot) throw new Error('Venue workspace cannot be the filesystem root');
+  } finally { closeSync(systemRoot); }
+
+  return {
+    execute(name, args) {
+      if (rootFd === null || typeof args?.path !== 'string' || !args.path.trim()) throw new Error('A workspace file path is required');
+      const absolute = resolve(root, args.path);
+      const path = relative(root, absolute);
+      if (isAbsolute(path) || path === '..' || path.startsWith('../')) throw new Error('File path escapes the Venue workspace');
+      const segments = path ? path.split('/') : [];
+      if (segments.length || name !== 'view') checkSegments(segments);
+      const input = JSON.stringify({ name, segments, args });
+      if (Buffer.byteLength(input) > 4 * MAX_BYTES) throw new Error('Workspace file request is too large');
+      return new Promise((resolveTool, reject) => {
+        const child = boundary.spawnContained(process.execPath, [helperPath, '--workspace-file-tool'], {
+          env: {},
+          stdio: ['pipe', 'pipe', 'ignore', rootFd],
+        });
+        const chunks = [];
+        let size = 0;
+        child.stdout.on('data', chunk => {
+          size += chunk.length;
+          if (size <= 4 * MAX_BYTES) chunks.push(chunk);
+        });
+        child.stdin.on('error', reject);
+        child.once('error', reject);
+        child.once('close', code => {
+          if (code !== 0 || size > 4 * MAX_BYTES) { reject(new Error('Contained workspace file tool did not complete')); return; }
+          try {
+            const result = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            if (result.error) reject(new Error(result.error));
+            else resolveTool(result.text);
+          } catch (err) { reject(err); }
+        });
+        child.stdin.end(input);
+      });
+    },
+    close() {
+      if (rootFd !== null) closeSync(rootFd);
+      rootFd = null;
+    },
+  };
+}
+
+if (process.argv[1] === helperPath && process.argv[2] === '--workspace-file-tool') {
+  try {
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of process.stdin) {
+      size += chunk.length;
+      if (size > 4 * MAX_BYTES) throw new Error('Workspace file request is too large');
+      chunks.push(chunk);
+    }
+    const { name, segments, args } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    process.stdout.write(JSON.stringify({ text: executeWorkspaceFileTool(3, name, segments, args) }));
+  } catch (err) {
+    process.stdout.write(JSON.stringify({ error: err.code ? `Workspace file operation failed (${err.code})` : err.message }));
+  }
+}

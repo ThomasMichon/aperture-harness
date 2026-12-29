@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { openPipeStream } from '../gateway/ssh-bridge.mjs';
 import { buildWorkerCredentialEnv } from '../gateway/write-broker.mjs';
 import { createLinuxVenueProcessBoundary, linuxVenueContainmentOptions } from './process-boundary.mjs';
+import { createWorkspaceFileTools, WORKSPACE_FILE_TOOLS } from './workspace-file-tools.mjs';
 
 const CREDENTIAL_SENSITIVE_SEGMENTS = new Set([
   '.git', '.ssh', '.gnupg', '.aws', '.azure', '.kube',
@@ -55,8 +56,8 @@ function resolveNearestRealPath(absTarget, depth = 0) {
 }
 
 /**
- * Enforces a strict filesystem boundary confining Venue file tools inside `workspaceRoot` and
- * denying access to host credential directories (`~/.ssh`, `~/.config/gh`, `.git-credentials`, etc.).
+ * Checks a path for diagnostics. The worker opens actual files through descriptor-bound traversal;
+ * a path returned here is not proof that a later pathname lookup is safe.
  */
 export function assertWorkspacePathSafe(rawPath, workspaceRoot, { realHomeDir = homedir() } = {}) {
   if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
@@ -284,6 +285,7 @@ export async function startVenueRuntime({
   dedicatedOsAccount = false,
   runtimeExecutable = process.env.COPILOT_CLI_PATH,
   loadSdk = loadAhpSdkPackages,
+  openWorkspaceFiles = createWorkspaceFileTools,
   onLog = null,
 } = {}) {
   if (!venueId || !prefix || !workspace) {
@@ -327,7 +329,7 @@ export async function startVenueRuntime({
 
   const approveAll = async () => ({ kind: 'approved' });
   let venueSdk = null;
-  let venueSession = null;
+  let workspaceFiles = null;
   const nativeMap = new Map();
   const projectedTools = [];
   try {
@@ -343,12 +345,12 @@ export async function startVenueRuntime({
     await venueSdk.start();
     boundary.assertSdkEnrolled();
     if (!isCustodyValid()) throw new Error('Workspace custody was lost during SDK startup');
+    workspaceFiles = openWorkspaceFiles(workspace, boundary);
 
     const listedTools = await venueSdk.rpc.tools.list({});
-    const nativeCandidates = toolPolicy.nativeCandidates;
-
-    for (const tool of listedTools.tools || []) {
-      if (!nativeCandidates.includes(tool.name)) continue;
+    const available = new Set((listedTools.tools ?? []).map(tool => tool.name));
+    for (const tool of WORKSPACE_FILE_TOOLS) {
+      if (!available.has(tool.name)) continue;
       const prefixed = `${prefix}_${tool.name}`;
       nativeMap.set(prefixed, { nativeName: tool.name, tool });
       const repoTag = repo ? ` repo=${repo}` : '';
@@ -360,7 +362,7 @@ export async function startVenueRuntime({
       });
     }
 
-    venueSession = await venueSdk.createSession({
+    const venueSession = await venueSdk.createSession({
       workingDirectory: workspace,
       filesystem: { workingDirectory: workspace },
       model: 'zero/dummy',
@@ -379,6 +381,7 @@ export async function startVenueRuntime({
     });
     await venueSession.rpc.tools.initializeAndValidate();
   } catch (initErr) {
+    workspaceFiles?.close();
     try { await boundary.terminateAll(); } catch {}
     if (venueSdk) { try { await venueSdk.stop(); } catch {} }
     try { await new Promise(r => dummyServer.close(() => r())); } catch {}
@@ -847,59 +850,18 @@ export async function startVenueRuntime({
           }
         }
 
-        // Enforce workspace filesystem & credential-path confinement on file/search tools,
-        // forwarding the validated canonical paths (never the raw unverified spelling) to tools.execute!
-        let safeToolArgs = parsedArgs;
-        if (['view', 'grep', 'glob', 'edit', 'create'].includes(mapped.nativeName)) {
-          try {
-            safeToolArgs = { ...parsedArgs };
-            const pathFields = ['path', 'file_path', 'directory'];
-            for (const key of pathFields) {
-              if (typeof parsedArgs[key] === 'string' && parsedArgs[key].trim().length > 0) {
-                safeToolArgs[key] = assertWorkspacePathSafe(parsedArgs[key], workspace);
-              }
-            }
-            if (typeof parsedArgs.paths === 'string' && parsedArgs.paths.trim().length > 0) {
-              safeToolArgs.paths = assertWorkspacePathSafe(parsedArgs.paths, workspace);
-            } else if (Array.isArray(parsedArgs.paths)) {
-              safeToolArgs.paths = parsedArgs.paths.map(p => (
-                typeof p === 'string' && p.trim().length > 0 ? assertWorkspacePathSafe(p, workspace) : p
-              ));
-            }
-          } catch (pathErr) {
-            ahp.dispatch(execReq.chat, {
-              type: 'chat/toolCallComplete',
-              turnId: execReq.turnId,
-              toolCallId: callId,
-              result: {
-                success: false,
-                pastTenseMessage: `Blocked ${toolName} outside workspace credential boundary`,
-                error: { message: pathErr.message },
-              },
-            });
-            return;
-          }
-        }
-
-        const execPromise = (async () => {
+        const execPromise = Promise.resolve().then(async () => {
           log({ event: 'venue-tool-executing', venueId, toolName, nativeName: mapped.nativeName, venueModelRequests });
           let finalResult;
           try {
-            const execRes = await venueSession.rpc.tools.execute({
-              name: mapped.nativeName,
-              arguments: safeToolArgs,
-              toolCallId: callId,
-            });
-            const text = typeof execRes?.textResultForLlm === 'string'
-              ? execRes.textResultForLlm
-              : JSON.stringify(execRes);
-            const isSuccess = execRes?.resultType !== 'failure' && execRes?.resultType !== 'rejected';
+            if (!isCurrent() || !attRecord.admitting || !isCustodyValid()) throw new Error('Venue tool admissions are closed');
+            const text = await workspaceFiles.execute(mapped.nativeName, parsedArgs);
             finalResult = {
-              success: isSuccess,
+              success: true,
               pastTenseMessage: `Executed ${toolName} on venue ${effectivePrefix} (${hostname()})`,
               content: [{ type: 'text', text }],
             };
-            log({ event: 'venue-tool-completed', venueId, toolName, success: isSuccess, venueModelRequests });
+            log({ event: 'venue-tool-completed', venueId, toolName, success: true, venueModelRequests });
           } catch (err) {
             finalResult = {
               success: false,
@@ -910,7 +872,7 @@ export async function startVenueRuntime({
           }
           recordCompletedToolCall(cacheKey, finalResult);
           return finalResult;
-        })();
+        });
 
         inFlightToolCalls.set(cacheKey, execPromise);
         attRecord.inFlightExecutions.add(execPromise);
@@ -1162,6 +1124,7 @@ export async function startVenueRuntime({
       // Close all admissions synchronously BEFORE the first await so no concurrent tool call or
       // attach() can enter while the SDK and process boundary are shutting down!
       runtimeDisposing = true;
+      workspaceFiles.close();
       for (const att of activeAttachments.values()) {
         att.admitting = false;
       }

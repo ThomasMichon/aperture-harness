@@ -806,6 +806,27 @@ export function createWorktreeAllocator({
   const completedIdempotency = new Map(); // `${owner}\0${key}` -> { fingerprint, response }
   const inFlightIdempotency = new Map(); // `${owner}\0${key}` -> { fingerprint, promise }
   let allocatorDraining = false;
+  let shuttingDown = false;
+  let disposing = null;
+  let closing = null;
+  const pendingWork = new Set();
+
+  function trackWork(work) {
+    if (shuttingDown) return Promise.reject(new StateStoreError('allocator-shutting-down', 'Allocator admissions are closed for shutdown'));
+    const pending = Promise.resolve().then(work);
+    pendingWork.add(pending);
+    const settled = () => pendingWork.delete(pending);
+    pending.then(settled, settled);
+    return pending;
+  }
+
+  function stopAdmissions() {
+    shuttingDown = true;
+  }
+
+  const rehydrateVenue = req => trackWork(() => rehydrateVenueImpl(req));
+  const provision = req => trackWork(() => provisionImpl(req));
+  const reconcileActiveAttachments = opts => trackWork(() => reconcileActiveAttachmentsImpl(opts));
 
   function bumpVenueDetachGen(venueId) {
     const next = (venueDetachGen.get(venueId) || 0) + 1;
@@ -838,7 +859,7 @@ export function createWorktreeAllocator({
     return null;
   }
 
-  async function rehydrateVenue(req) {
+  async function rehydrateVenueImpl(req) {
     const venueId = typeof req?.venueId === 'string' ? req.venueId.trim() : '';
     if (!venueId) return null;
     if (managedVenues.has(venueId)) return managedVenues.get(venueId);
@@ -964,7 +985,7 @@ export function createWorktreeAllocator({
     return gitRunner([...trust, '-c', `core.hooksPath=${nullDevice}`, '-c', 'core.fsmonitor=false', '-C', trustedAnchor, ...args], { workerIdentity, processBoundary });
   }
 
-  async function provision(req) {
+  async function provisionImpl(req) {
     const reqRepoKey = typeof req.repoKey === 'string' && req.repoKey.trim()
       ? req.repoKey.trim()
       : (typeof req.sourceMetadata?.repoKey === 'string' && req.sourceMetadata.repoKey.trim() ? req.sourceMetadata.repoKey.trim() : null);
@@ -1199,6 +1220,11 @@ export function createWorktreeAllocator({
 
   async function handleAllocatorRpc(req) {
     if (!req || typeof req !== 'object') return { ok: false, message: 'Request must be a JSON object' };
+    try { return await trackWork(() => dispatchAllocatorRpc(req)); }
+    catch (err) { return { ok: false, code: err.code || 'allocator-error', message: err.message }; }
+  }
+
+  async function dispatchAllocatorRpc(req) {
     try {
       if (req.op === 'status') {
         return {
@@ -1357,6 +1383,11 @@ export function createWorktreeAllocator({
 
   async function handleVenueRpc(req) {
     if (!req || typeof req !== 'object') return { ok: false, message: 'Request must be a JSON object' };
+    try { return await trackWork(() => dispatchVenueRpc(req)); }
+    catch (err) { return { ok: false, code: err.code || 'venue-error', message: err.message }; }
+  }
+
+  async function dispatchVenueRpc(req) {
     try {
       if (req.op === 'venue.detach' && req.venueId) {
         // Invalidate any stale in-flight startup reconciliation before awaiting any concurrent rehydration.
@@ -1413,7 +1444,7 @@ export function createWorktreeAllocator({
    * state store across Switchframe version updates or allocator restarts: rehydrates on-disk
    * worktree Venues and reconnects them to their live Host sessions automatically.
    */
-  async function reconcileActiveAttachments({ controlClient, onLog = null } = {}) {
+  async function reconcileActiveAttachmentsImpl({ controlClient, onLog = null } = {}) {
     if (!controlClient || typeof controlClient.call !== 'function') {
       return { attempted: 0, connected: 0, reconnecting: 0, skipped: 0 };
     }
@@ -1592,7 +1623,13 @@ export function createWorktreeAllocator({
     };
   }
 
-  async function disposeVenues() {
+  function disposeVenues() {
+    stopAdmissions();
+    return disposing ??= disposeAdmittedVenues();
+  }
+
+  async function disposeAdmittedVenues() {
+    await Promise.allSettled([...pendingWork]);
     for (const entry of [...managedVenues.values()]) {
       let stopped = false;
       try {
@@ -1612,15 +1649,21 @@ export function createWorktreeAllocator({
   }
 
   function closeFence() {
+    stopAdmissions();
+    if (pendingWork.size) throw new Error('Cannot close custody while allocator work is pending');
     hostLockManager.close();
     if (ownsResourceFence) {
       try { activeFence.close(); } catch {}
     }
   }
 
-  async function disposeAll() {
-    await disposeVenues();
-    closeFence();
+  function disposeAll({ beforeClose = null } = {}) {
+    stopAdmissions();
+    return closing ??= (async () => {
+      await disposeVenues();
+      try { if (beforeClose) await beforeClose(); }
+      finally { closeFence(); }
+    })();
   }
 
   return {
@@ -1636,6 +1679,7 @@ export function createWorktreeAllocator({
     setVenueRouting,
     handleAllocatorRpc,
     handleVenueRpc,
+    stopAdmissions,
     disposeVenues,
     closeFence,
     disposeAll,

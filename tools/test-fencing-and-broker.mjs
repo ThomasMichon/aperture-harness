@@ -13,6 +13,7 @@ import {
   assertWorkspacePathSafe, buildVenueWorkerEnv, selectBoundarySafeNativeTools, startVenueRuntime,
 } from '../modules/ahp/venue-runtime.mjs';
 import { createLinuxVenueProcessBoundary, createVenueProcessBoundary } from '../modules/ahp/process-boundary.mjs';
+import { executeWorkspaceFileTool } from '../modules/ahp/workspace-file-tools.mjs';
 import { createHostWorkspaceLockManager, createWorktreeAllocator, defaultGitRunner, defaultVenueCustodyPath, resolveHostFenceDir, workspaceMountRoots } from '../modules/ahp/worktree-allocator.mjs';
 import { reserveStandaloneWorkspace } from '../modules/ahp/cli.mjs';
 import { attestCustodyReleases, createCustodyReleaseVerifier } from '../modules/gateway/custody-attestation.mjs';
@@ -367,7 +368,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.equal(reconciled.status, 'not-applied');
       assert.deepEqual(reconciled.payload, comment);
 
-      for (const key of ['access_token', 'client_secret', 'clientSecret']) {
+      for (const key of ['access_token', 'client_secret', 'clientSecret', 'auth_token', 'authToken', 'oauth_token', 'oauthToken', 'providerToken']) {
         await assert.rejects(broker.submitExternalWrite({
           grantId: grant.grantId, actor: 'worker-1', idempotencyKey: 'reject-secret',
           target: { repo: 'example/repo' }, operation: 'pr.comment',
@@ -380,6 +381,8 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         'https://forge.example.org/api?format=json&%61ccess_token=example-value',
         'https://forge.example.org/#token=example-value',
         'https://forge.example.org/#/callback?client_secret=example-value',
+        'https://forge.example.org/api?auth_token=example-value',
+        'https://forge.example.org/#oauthToken=example-value',
       ]) {
         await assert.rejects(broker.submitExternalWrite({
           grantId: grant.grantId, actor: 'worker-1', idempotencyKey: 'reject-url',
@@ -863,6 +866,12 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     } finally { fence.close(); }
   });
 
+  test('descriptor file tools reject traversal and credential paths before touching the filesystem', () => {
+    assert.throws(() => executeWorkspaceFileTool(-1, 'view', ['..', 'readme.txt'], {}), /relative file path/u);
+    assert.throws(() => executeWorkspaceFileTool(-1, 'view', ['.git', 'config'], {}), /credential boundary/u);
+    assert.throws(() => executeWorkspaceFileTool(-1, 'create', ['safe', 'folder/name.txt'], {}), /relative file path/u);
+  });
+
   test('worker Git configuration rejects credentials in remote URL parameters and rewrite bases', () => {
     const workspace = makeTmp('fence-git-url-');
     mkdirSync(join(workspace, '.git'));
@@ -872,6 +881,8 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       '[remote "origin"]\n pushurl = https://forge.example.org/repo.git#token=example-value\n',
       '[url "https://forge.example.org/repo.git?sig=example-value"]\n insteadOf = repo:\n',
       '[url "https://forge.example.org/repo.git#callback?client_secret=example-value"]\n pushInsteadOf = repo:\n',
+      '[remote "origin"]\n url = "https://forge.example.org/repo.git?auth_token=example-value"\n',
+      '[url "https://forge.example.org/repo.git#oauthToken=example-value"]\n insteadOf = repo:\n',
     ]) {
       writeFileSync(config, text);
       assert.throws(() => buildWorkerCredentialEnv({}, { workspaceDir: workspace }), /embedded remote credentials/u);
@@ -998,6 +1009,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       venueId: 'shared-worker', prefix: 'unit', workspace: join(dir, 'workspace'), baseDir: join(dir, 'state'),
       containerIsolated: true, processBoundary: boundary, isCustodyValid: () => held,
       loadSdk: async () => ({ CopilotClient: FakeSdk }),
+      openWorkspaceFiles: () => ({ close() {} }),
     });
     try {
       assert.deepEqual(runtime.tools, ['unit_view']);
@@ -1405,6 +1417,56 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       await hub.close();
       fence.close();
     }
+  });
+
+  test('[os-boundary] allocator closes admissions and disposes pending provision and rehydration before closing custody', async () => {
+    const dir = makeTmp('allocator-shutdown-');
+    const worktreesRoot = join(dir, 'worktrees');
+    const rehydratedPath = join(worktreesRoot, 'previous');
+    const sourcePath = join(dir, 'source');
+    mkdirSync(rehydratedPath, { recursive: true });
+    mkdirSync(sourcePath);
+    const releases = new Map();
+    const disposed = [];
+    let admitted;
+    const admittedBoth = new Promise(resolve => { admitted = resolve; });
+    const allocator = createWorktreeAllocator({
+      worktreesRoot, hostFenceDir: join(dir, 'locks'),
+      sources: [{ sourceId: 'source', repo: 'example/repo', kind: 'static-dir', path: sourcePath }],
+      async launchVenue({ venueId }) {
+        await new Promise(resolve => {
+          releases.set(venueId, resolve);
+          if (releases.size === 2) admitted();
+        });
+        return { async dispose() { disposed.push(venueId); } };
+      },
+    });
+    const provision = allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'source' });
+    const rehydration = allocator.rehydrateVenue({ venueId: 'old-venue', workspace: rehydratedPath });
+    const rehydrationOutcome = rehydration.catch(err => err);
+    let close;
+    try {
+      await Promise.race([admittedBoth, Promise.race([provision, rehydrationOutcome]).then(result => {
+        if (releases.size !== 2) assert.fail(`Provision or rehydration did not reach launch: ${result?.message}`);
+      })]);
+      close = allocator.disposeAll({
+        beforeClose() {
+          assert.equal(disposed.length, 2);
+          assert.equal(allocator.resourceFence.listCustody({ state: 'active' }).length, 0);
+        },
+      });
+      assert.equal((await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'source' })).code, 'allocator-shutting-down');
+      await assert.rejects(allocator.rehydrateVenue({ venueId: 'late', workspace: rehydratedPath }), /admissions are closed/u);
+      assert.equal(allocator.resourceFence.listCustody({ state: 'active' }).length, 2);
+      assert.equal(disposed.length, 0);
+    } finally {
+      for (const release of releases.values()) release();
+      await (close ?? allocator.disposeAll());
+    }
+    assert.equal((await provision).ok, true);
+    assert.equal((await rehydration).venueId, 'old-venue');
+    assert.equal(allocator.managedVenues.size, 0);
+    assert.throws(() => allocator.resourceFence.listCustody(), /not open/u);
   });
 
   test('[os-boundary] OS process boundary, credential isolation, standby promotion refresh, Hub-host custody sync, and authenticated broker HTTP routes', async () => {
