@@ -521,23 +521,136 @@ export function createSendDeduplicator({ maxEntries = AHP_SEND_DEDUPE_MAX } = {}
     }
   };
   return {
-    async run(sessionId, key, fn) {
+    async run(sessionId, key, fn, retry) {
       const mapKey = `${sessionId}\0${key}`;
       const existing = entries.get(mapKey);
-      if (existing) return { result: await existing.promise, deduplicated: true };
+      if (existing) {
+        const result = await existing.promise;
+        const current = entries.get(mapKey);
+        if (current && current !== existing) return { result: await current.promise, deduplicated: true };
+        const retryFn = retry?.(result);
+        if (!retryFn) return { result, deduplicated: true };
+        fn = retryFn;
+      }
       const entry = { promise: Promise.resolve().then(fn), settled: false };
       entries.set(mapKey, entry);
       evict();
       try {
         const result = await entry.promise;
         entry.settled = true;
-        return { result, deduplicated: false };
+        return { result, deduplicated: Boolean(existing) };
       } catch (err) {
-        if (entries.get(mapKey) === entry) entries.delete(mapKey);
+        if (entries.get(mapKey) === entry) {
+          if (existing) entries.set(mapKey, existing);
+          else entries.delete(mapKey);
+        }
         throw err;
       }
     },
   };
+}
+
+export function runHostSessionSend(deduper, sessionId, key, wait, sendTurn) {
+  if (!key) return sendTurn().then(result => ({ result, deduplicated: false }));
+  return deduper.run(sessionId, key, sendTurn, result => {
+    if (!wait) return null;
+    if (result.status === 'dispatched') return () => sendTurn(false);
+    if (result.status === 'started' || result.code === 'turn-timeout') return () => sendTurn(true);
+    return null;
+  });
+}
+
+export async function lookupHostSession(connector, sessionId) {
+  // A rollout can be waiting for this Host on the shared control stream.
+  const lookup = createGatewayControlClient({ connector });
+  try {
+    return await lookup.call('sessions.get', { sessionId });
+  } catch (err) {
+    if (err?.code !== 'not-found') throw err;
+    return null;
+  } finally {
+    lookup.close();
+  }
+}
+
+export function createHostSessionCloseGate(sessions, onClosed, { maxClosedIds = 512, lookupSession = null } = {}) {
+  const closing = new Map();
+  const closed = new Set();
+  const operations = new Map();
+  function run(id, work) {
+    const next = (operations.get(id) ?? Promise.resolve()).then(work);
+    const tail = next.catch(() => {});
+    operations.set(id, tail);
+    void tail.then(() => {
+      if (operations.get(id) === tail) operations.delete(id);
+    });
+    return next;
+  }
+  function assertCanPublish(id) {
+    const code = closing.has(id) ? 'session-closing' : closed.has(id) ? 'session-closed' : null;
+    if (code) throw Object.assign(new Error(`Session "${id}" is ${code === 'session-closing' ? 'closing' : 'closed'} on this Host`), { code });
+  }
+  async function verifyPublication(id, { allowCompensatedCreate = false } = {}) {
+    assertCanPublish(id);
+    const central = lookupSession ? await lookupSession(id) : null;
+    assertCanPublish(id);
+    if (central?.metadata?.hostClosePending === true
+      || (central?.status === 'draining' && central.metadata?.hostCloseAcknowledged === true)
+      || (central?.status === 'closed' && !(allowCompensatedCreate && central.metadata?.instantiationFailed === true))) {
+      throw Object.assign(new Error(`Gateway session "${id}" is closed or closing`), { code: 'session-closed' });
+    }
+    return central;
+  }
+  return {
+    run,
+    pendingSessionIds: () => [...operations.keys()],
+    assertCanPublish,
+    verifyPublication,
+    async publish(id, work, options) {
+      assertCanPublish(id);
+      return run(id, async () => work(await verifyPublication(id, options)));
+    },
+    isClosing: id => closing.has(id),
+    forSend(id, expected) {
+      const session = sessions.get(id);
+      const code = closing.has(id) ? 'session-closing' : !session || (expected && expected !== session) ? 'session-not-active' : null;
+      if (code) throw Object.assign(new Error(`Session "${id}" is ${code === 'session-closing' ? 'closing' : 'not active'} on this Host`), { code });
+      return session;
+    },
+    close(id, { terminal = true } = {}) {
+      const existing = closing.get(id);
+      if (existing) {
+        existing.terminal ||= terminal;
+        return existing.pending;
+      }
+      if (closed.has(id)) return Promise.resolve();
+      const request = { terminal };
+      request.pending = run(id, async () => {
+        // Resolve the live handle after any in-flight create, resume, or publication finishes.
+        const record = sessions.get(id);
+        if (record) {
+          if (typeof record.session?.destroy === 'function') await record.session.destroy();
+          else if (typeof record.session?.disconnect === 'function') await record.session.disconnect();
+          if (sessions.get(id) === record) sessions.delete(id);
+        }
+        onClosed?.(record, id);
+        if (request.terminal) {
+          closed.add(id);
+          if (closed.size > maxClosedIds) closed.delete(closed.values().next().value);
+        }
+      }).finally(() => { closing.delete(id); });
+      closing.set(id, request);
+      return request.pending;
+    },
+  };
+}
+
+export function assertDirectSessionResumable(session, sessionId, hostId) {
+  const stopped = session.status === 'draining' && session.metadata?.hostCloseAcknowledged === true;
+  if (session.status === 'closed' || session.status === 'suspended' || stopped || session.metadata?.hostClosePending === true) {
+    const status = stopped ? 'stopped pending custody settlement' : session.metadata?.hostClosePending === true ? 'closing' : session.status;
+    throw new Error(`Session "${sessionId}" is ${status} and cannot be resumed directly on "${hostId}"`);
+  }
 }
 
 function waitFor(promise, ms) {
@@ -589,11 +702,15 @@ export async function sendAhpChatTurn({
   AhpClient,
   WebSocketTransport,
   clientId = null,
+  idempotencyKey = null,
+  requireAcknowledgement = Boolean(idempotencyKey),
+  replayOnly = false,
+  beforeDispatch = null,
 } = {}) {
   if (!hostUrl || !sessionId || typeof text !== 'string' || !text.trim() || !AhpClient || !WebSocketTransport) {
     throw new Error('sendAhpChatTurn requires hostUrl, sessionId, non-empty text, AhpClient, and WebSocketTransport');
   }
-  const turnId = `host-send-${Date.now()}-${randomBytes(3).toString('hex')}`;
+  const turnId = idempotencyKey ? `host-send-${idempotencyKey}` : `host-send-${Date.now()}-${randomBytes(3).toString('hex')}`;
   const replyParts = [];
   const partsById = new Map();
   const toolCalls = [];
@@ -675,8 +792,30 @@ export async function sendAhpChatTurn({
     AhpClient,
     WebSocketTransport,
     clientId,
-    onChatSubscribed: async ({ ahp, defaultChat, chatSub }) => {
-      if (chatSub) {
+    onChatSubscribed: async ({ ahp, defaultChat, chatSub, chatSnapshot }) => {
+      const turns = chatSnapshot?.state?.turns;
+      const existing = idempotencyKey && Array.isArray(turns) ? turns.find(t => (t?.turnId || t?.id) === turnId) : null;
+      if (replayOnly && !existing) {
+        return { ok: false, code: 'turn-not-found', sessionId, turnId, message: 'The acknowledged turn is not present in the session snapshot' };
+      }
+      if (existing && !wait) return { ok: true, sessionId, turnId, status: 'started', reply: null, toolCalls: [] };
+      if (existing) {
+        for (const part of Array.isArray(existing.responseParts) ? existing.responseParts : []) {
+          if (part?.kind === 'markdown' && !partsById.has(part.id)) appendReply(part.id, part.content || '');
+          if (part?.kind === 'toolCall') {
+            upsertToolCall(part.toolCallId || part.id, {
+              toolName: part.toolName || part.name || 'tool', status: part.status ?? null,
+              message: boundText(part.pastTenseMessage || part.invocationMessage || '', 500) || null,
+            });
+          }
+        }
+        const state = existing.state ?? existing.status;
+        if (existing.error || ['error', 'failed', 'cancelled', 'canceled'].includes(state)) {
+          outcome = { status: 'error', error: boundText(existing.error?.message || existing.error || 'Turn failed', 500) };
+        } else if (state === 'complete' || state === 'completed') outcome = { status: 'completed' };
+        if (outcome) resolveDone();
+      }
+      if (!outcome && chatSub) {
         (async () => {
           try {
             for await (const ev of chatSub) {
@@ -687,15 +826,19 @@ export async function sendAhpChatTurn({
           resolveDone();
         })().catch(() => {});
       }
-      ahp.dispatch(defaultChat, {
-        type: 'chat/turnStarted',
-        turnId,
-        startedAt: new Date().toISOString(),
-        message: { text, origin: { kind: 'user' } },
-      });
-      const confirmed = (await waitFor(started, 3000)) === true;
-      if (!wait) {
-        return { ok: true, sessionId, turnId, status: confirmed ? 'started' : 'dispatched', reply: null, toolCalls: [] };
+      if (!existing) {
+        beforeDispatch?.();
+        ahp.dispatch(defaultChat, {
+          type: 'chat/turnStarted',
+          turnId,
+          startedAt: new Date().toISOString(),
+          message: { text, origin: { kind: 'user' } },
+        });
+        const confirmed = (await waitFor(started, 3000)) === true;
+        if (!wait) {
+          if (requireAcknowledgement && !confirmed) throw new Error(`AHP did not acknowledge turn "${turnId}"`);
+          return { ok: true, sessionId, turnId, status: confirmed ? 'started' : 'dispatched', reply: null, toolCalls: [] };
+        }
       }
       await waitFor(done, timeoutMs);
       if (!outcome) {
@@ -889,12 +1032,13 @@ function buildControlToolsForSession({
   }));
 }
 
-export function createHostSessionLifecycle({ maxTerminalEntries = 1024 } = {}) {
+export function createHostSessionLifecycle({ maxTerminalEntries = 1024, serialize = null } = {}) {
   const locks = new Map();
   const suspended = new Set();
   const terminal = new Set();
 
   async function withSessionLifecycleLock(sessionId, fn) {
+    if (serialize) return serialize(sessionId, fn);
     const previous = locks.get(sessionId) || Promise.resolve();
     const next = previous.catch(() => {}).then(fn);
     locks.set(sessionId, next);
@@ -908,6 +1052,7 @@ export function createHostSessionLifecycle({ maxTerminalEntries = 1024 } = {}) {
   return {
     run: withSessionLifecycleLock,
     pendingSessionIds: () => [...locks.keys()],
+    forgetSuspended: sessionId => suspended.delete(sessionId),
     restore: (sessionId, fn, explicit = false, freshCreate = false) => withSessionLifecycleLock(sessionId, async () => {
       if ((!explicit && suspended.has(sessionId)) || (!freshCreate && terminal.has(sessionId))) return null;
       const result = await fn();
@@ -991,8 +1136,14 @@ export async function startProductionAhpHost({
   const approveAll = async () => ({ kind: 'approved' });
   const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session, published }
   const idempotencyMap = new Map(); // idempotencyKey -> sessionId
-  const sessionLifecycle = createHostSessionLifecycle();
-  const withSessionOpLock = sessionLifecycle.run;
+  const sessionClose = createHostSessionCloseGate(sessionCache, (record, sessionId) => {
+    if (record?.idempotencyKey) idempotencyMap.delete(record.idempotencyKey);
+    sessionLifecycle.forgetSuspended(sessionId);
+  }, {
+    lookupSession: sessionId => lookupHostSession(connector, sessionId),
+  });
+  const withSessionOpLock = sessionClose.run;
+  const sessionLifecycle = createHostSessionLifecycle({ serialize: withSessionOpLock });
   const activeDecisions = new Set();
   const sendDeduper = createSendDeduplicator();
   let hostDraining = false;
@@ -1066,6 +1217,10 @@ export async function startProductionAhpHost({
       },
       permissions: { onRequest: approveAll },
     });
+    if (sessionId && session.sessionId !== sessionId) {
+      await session.destroy?.();
+      throw new Error('SDK returned a different session ID than the Host reserved');
+    }
     boundSession = session;
     boundSessionId = session.sessionId;
     if (!sessionCache.has(session.sessionId)) {
@@ -1074,24 +1229,41 @@ export async function startProductionAhpHost({
     return session;
   }
 
-  async function resumeManagedSession(targetSessionId, { config = {}, publish = false, checkCentralOwnership = false, authorize = null } = {}) {
-    const restored = await sessionLifecycle.restore(targetSessionId, async () => {
-      if (hostDraining) {
-        throw new Error(`AHP Host "${hostId}" is briefly paused for upgrade; retry shortly`);
+  async function resumeManagedSession(targetSessionId, options = {}) {
+    const result = await sessionLifecycle.restore(targetSessionId, async () => {
+      if (options.authorize) await options.authorize();
+      if (options.checkCentralOwnership) await assertRawRestoreAuthority(targetSessionId);
+      const central = await sessionClose.verifyPublication(targetSessionId);
+      return resumeManagedSessionUnderLock(targetSessionId, options, central);
+    }, !options.checkCentralOwnership);
+    if (!result) throw new Error('Session is suspended; resume it through Gateway');
+    return result;
+  }
+
+  async function resumeManagedSessionUnderLock(targetSessionId, { config = {}, publish = false, checkCentralOwnership = false } = {}, central = null) {
+    if (hostDraining) {
+      throw new Error(`AHP Host "${hostId}" is briefly paused for upgrade; retry shortly`);
+    }
+    await ensureHostReady();
+    // Direct reconnects and boot rehydration must still be authorized by the central session record.
+    if (checkCentralOwnership && central) {
+      assertDirectSessionResumable(central, targetSessionId, hostId);
+      const pendingTarget = typeof central.metadata?.pendingMigrationTargetHostId === 'string'
+        ? central.metadata.pendingMigrationTargetHostId.trim() : null;
+      if (pendingTarget && pendingTarget !== hostId) {
+        throw new Error(`Session "${targetSessionId}" is migrating to "${pendingTarget}"; refusing resume on "${hostId}"`);
       }
-      await ensureHostReady();
-      if (authorize) await authorize();
-      // Check Gateway ownership and the Forum fence before returning even a cached native session.
-      if (checkCentralOwnership) await assertRawRestoreAuthority(targetSessionId);
-      const cached = sessionCache.get(targetSessionId);
-      if (cached) {
-        if (publish && !cached.published) {
-          const pub = await host.publishSession(targetSessionId);
-          cached.sessionUri = pub?.resource || pub?.sessionUri || cached.sessionUri;
-          cached.published = true;
-        }
-        return cached;
+      if (pendingTarget === hostId && central.metadata?.migrationStateTransferred !== true) {
+        throw new Error(`Session "${targetSessionId}" state transfer to "${hostId}" has not completed yet; refusing premature resume`);
       }
+      const ownerHost = typeof central.metadata?.hostId === 'string' ? central.metadata.hostId.trim() : null;
+      if (ownerHost && ownerHost !== hostId && pendingTarget !== hostId) {
+        throw new Error(`Session "${targetSessionId}" is owned by Host "${ownerHost}"; refusing resume on "${hostId}"`);
+      }
+    }
+    sessionClose.assertCanPublish(targetSessionId);
+    let entry = sessionCache.get(targetSessionId);
+    if (!entry) {
       let resumedRef = null;
       const tools = buildControlToolsForSession({
         defineTool: sdkPackages.defineTool,
@@ -1110,17 +1282,17 @@ export async function startProductionAhpHost({
         systemMessage: { mode: 'append', content: HOST_SYSTEM_GUIDANCE },
         permissions: { onRequest: approveAll },
       });
-      const entry = { sessionId: targetSessionId, sessionUri: `ahp-session:/${targetSessionId}`, session: resumedRef, published: false };
+      entry = { sessionId: targetSessionId, sessionUri: `ahp-session:/${targetSessionId}`, session: resumedRef, published: false };
       sessionCache.set(targetSessionId, entry);
-      if (publish) {
-        const pub = await host.publishSession(targetSessionId);
-        entry.sessionUri = pub?.resource || pub?.sessionUri || entry.sessionUri;
-        entry.published = true;
-      }
-      return entry;
-    }, !checkCentralOwnership);
-    if (!restored) throw new Error('Session is suspended; resume it through Gateway');
-    return restored;
+    }
+    if (publish && !entry.published) {
+      sessionClose.assertCanPublish(targetSessionId);
+      const pub = await host.publishSession(targetSessionId);
+      entry.sessionUri = pub?.resource || pub?.sessionUri || entry.sessionUri;
+      entry.published = true;
+    }
+    sessionClose.assertCanPublish(targetSessionId);
+    return entry;
   }
 
   async function reconcileActiveSessions() {
@@ -1136,6 +1308,7 @@ export async function startProductionAhpHost({
       s
       && s.provider === 'ahp'
       && (s.status === 'active' || s.status === 'idle' || s.status === 'starting')
+      && s.metadata?.hostClosePending !== true
       && (!s.metadata?.pendingMigrationTargetHostId || s.metadata.pendingMigrationTargetHostId === hostId)
       && ((s.metadata?.hostId || s.machineId) === hostId || (!s.metadata?.hostId && s.machineId === machineId)),
     );
@@ -1153,6 +1326,7 @@ export async function startProductionAhpHost({
       s
       && s.provider === 'ahp'
       && s.status === 'suspended'
+      && s.metadata?.hostClosePending !== true
       && s.metadata?.pauseKind === 'upgrade'
       && ((s.metadata?.hostId || s.machineId) === hostId || (!s.metadata?.hostId && s.machineId === machineId)),
     );
@@ -1170,7 +1344,7 @@ export async function startProductionAhpHost({
   }
 
   async function assertRawRestoreAuthority(sessionId) {
-    const authority = await controlClient.call('sessions.checkRestoreAuthority', { sessionId, hostId });
+    const authority = await lifecycleAuthorityClient.call('sessions.checkRestoreAuthority', { sessionId, hostId });
     if (authority?.allowed !== true) throw new Error('Gateway did not authorize the Session restore');
   }
 
@@ -1242,7 +1416,6 @@ export async function startProductionAhpHost({
         ahpHost = null;
         ahpPort = null;
         sessionCache.clear();
-        idempotencyMap.clear();
       }
 
       const nextClient = new sdkPackages.CopilotClient({
@@ -1268,6 +1441,7 @@ export async function startProductionAhpHost({
             const session = await createManagedSession({ sessionId, config });
             try {
               await controlClient.call('sessions.registerNative', { hostId, sessionId });
+              sessionClose.assertCanPublish(sessionId);
               return session;
             } catch (err) {
               try {
@@ -1393,7 +1567,7 @@ export async function startProductionAhpHost({
         }
         const pausedSessionIds = [];
         const failedSessionIds = [];
-        for (const sid of new Set([...sessionCache.keys(), ...sessionLifecycle.pendingSessionIds()])) {
+        for (const sid of new Set([...sessionCache.keys(), ...sessionClose.pendingSessionIds()])) {
           const result = await suspendManagedSession(sid);
           if (result.ok) pausedSessionIds.push(sid);
           else failedSessionIds.push(sid);
@@ -1433,53 +1607,52 @@ export async function startProductionAhpHost({
         if (hostDraining) {
           return { ok: false, code: 'host-draining', message: `AHP Host "${hostId}" is briefly paused for upgrade; retry shortly` };
         }
-        const runCreate = async () => {
+        const idemKey = typeof req.idempotencyKey === 'string' && req.idempotencyKey.trim() ? req.idempotencyKey.trim() : null;
+        const explicitSid = typeof req.sessionId === 'string' && req.sessionId.trim() ? req.sessionId.trim() : null;
+        const priorSid = idemKey ? idempotencyMap.get(idemKey) : null;
+        if (priorSid && explicitSid && priorSid !== explicitSid) {
+          return { ok: false, code: 'conflict', message: 'Session creation key already belongs to a different session' };
+        }
+        const sid = priorSid ?? explicitSid ?? randomUUID();
+        sessionClose.assertCanPublish(sid);
+        if (idemKey) idempotencyMap.set(idemKey, sid);
+        const result = await sessionLifecycle.restore(sid, async () => {
+          await sessionClose.verifyPublication(sid, { allowCompensatedCreate: req.recreateCompensated === true });
           if (hostDraining) {
             return { ok: false, code: 'host-draining', message: `AHP Host "${hostId}" is briefly paused for upgrade; retry shortly` };
           }
           await ensureHostReady();
-          const idemKey = typeof req.idempotencyKey === 'string' && req.idempotencyKey.trim() ? req.idempotencyKey.trim() : null;
-          if (idemKey && idempotencyMap.has(idemKey)) {
-            const existingId = idempotencyMap.get(idemKey);
-            const rec = sessionCache.get(existingId);
-            if (rec) {
-              if (!rec.published) {
-                const pub = await host.publishSession(rec.sessionId);
-                rec.sessionUri = pub?.resource || pub?.sessionUri || rec.sessionUri;
-                rec.published = true;
-              }
-              return { ok: true, sessionId: rec.sessionId, sessionUri: rec.sessionUri, deduplicated: true };
-            }
+          sessionClose.assertCanPublish(sid);
+          let rec = sessionCache.get(sid);
+          const persisted = !rec && req.recoverSession === true && (await client.listSessions()).some(s => s.sessionId === sid);
+          const deduplicated = Boolean(rec || persisted);
+          if (persisted) {
+            rec = await resumeManagedSessionUnderLock(sid);
+          } else if (!rec) {
+            await createManagedSession({
+              sessionId: sid,
+              title: typeof req.title === 'string' && req.title.trim() ? req.title.trim() : 'Aperture Session',
+              modelOverride: typeof req.model === 'string' && req.model.trim() ? req.model.trim() : null,
+            });
+            rec = sessionCache.get(sid);
           }
-          if (req.sessionId && sessionCache.has(req.sessionId)) {
-            const rec = sessionCache.get(req.sessionId);
-            if (!rec.published) {
-              const pub = await host.publishSession(rec.sessionId);
-              rec.sessionUri = pub?.resource || pub?.sessionUri || rec.sessionUri;
-              rec.published = true;
-            }
-            return { ok: true, sessionId: rec.sessionId, sessionUri: rec.sessionUri, deduplicated: true };
+          rec.idempotencyKey ??= idemKey;
+          sessionClose.assertCanPublish(sid);
+          if (!rec.published) {
+            const pub = await host.publishSession(sid);
+            rec.sessionUri = pub?.resource || pub?.sessionUri || rec.sessionUri;
+            rec.published = true;
           }
-          const sess = await createManagedSession({
-            sessionId: typeof req.sessionId === 'string' && req.sessionId.trim() ? req.sessionId.trim() : null,
-            title: typeof req.title === 'string' && req.title.trim() ? req.title.trim() : 'Aperture Session',
-            modelOverride: typeof req.model === 'string' && req.model.trim() ? req.model.trim() : null,
-          });
-          const pub = await host.publishSession(sess.sessionId);
-          const sessionUri = pub?.resource || pub?.sessionUri || `ahp-session:/${sess.sessionId}`;
-          sessionCache.set(sess.sessionId, { sessionId: sess.sessionId, sessionUri, session: sess, published: true });
-          if (idemKey) idempotencyMap.set(idemKey, sess.sessionId);
-          log({ event: 'host-session-created', hostId, sessionId: sess.sessionId, sessionUri });
-          return { ok: true, sessionId: sess.sessionId, sessionUri };
-        };
-        const explicitSid = typeof req.sessionId === 'string' && req.sessionId.trim() ? req.sessionId.trim() : null;
-        const result = explicitSid
-          ? await sessionLifecycle.restore(explicitSid, runCreate, false, req.recreateCompensated === true) : await runCreate();
+          sessionClose.assertCanPublish(sid);
+          log({ event: 'host-session-created', hostId, sessionId: sid, sessionUri: rec.sessionUri });
+          return { ok: true, sessionId: sid, sessionUri: rec.sessionUri, deduplicated };
+        }, false, req.recreateCompensated === true);
         return result || { ok: false, code: 'session-suspended', message: 'Session is suspended; resume it through Gateway' };
       }
       if (req.op === 'session.suspend') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: 'session.suspend requires sessionId' };
+        if (sessionClose.isClosing(sid)) return { ok: false, code: 'session-closing', message: `Session "${sid}" is closing` };
         const suspended = await suspendManagedSession(sid, () => assertLifecycleAuthority(req.op, sid, req.authorityToken));
         if (suspended.ok) log({ event: 'host-session-suspended', hostId, sessionId: sid });
         return suspended;
@@ -1552,24 +1725,19 @@ export async function startProductionAhpHost({
       }
       if (req.op === 'session.close') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
-        const targetSid = sid || req.sessionId;
-        return await sessionLifecycle.suspend(targetSid, async () => {
-          const rec = sessionCache.get(targetSid);
-          if (rec) {
-            try { await rec.session.destroy(); }
-            catch (err) {
-              return { ok: false, code: 'close-failed', message: `Failed to close session "${targetSid}": ${err?.message || String(err)}` };
-            }
-            sessionCache.delete(targetSid);
-          }
-          log({ event: 'host-session-closed', hostId, sessionId: targetSid });
-          return { ok: true, sessionId: targetSid, closed: true };
-        }, true);
+        if (!sid) return { ok: false, code: 'invalid-input', message: 'session.close requires sessionId' };
+        try {
+          await sessionClose.close(sid, { terminal: req.terminal !== false });
+        } catch (err) {
+          return { ok: false, code: 'close-failed', message: `Failed to close session "${sid}": ${err?.message || String(err)}` };
+        }
+        log({ event: 'host-session-closed', hostId, sessionId: sid });
+        return { ok: true, sessionId: sid, closed: true };
       }
       if (req.op === 'session.send' || req.op === 'session.transcript') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: `${req.op} requires sessionId` };
-        const rec = sessionCache.get(sid);
+        const rec = req.op === 'session.send' ? sessionClose.forSend(sid) : sessionCache.get(sid);
         if (!rec) return { ok: false, code: 'session-not-active', message: `Session "${sid}" is not active on this Host` };
         await ensureHostReady();
         if (!host?.url) return { ok: false, code: 'host-unavailable', message: 'AHP Host loopback URL is unavailable' };
@@ -1581,6 +1749,7 @@ export async function startProductionAhpHost({
           WebSocketTransport: sdkPackages.WebSocketTransport,
         };
         if (req.op === 'session.send') {
+          sessionClose.forSend(sid, rec);
           if (hostDraining) {
             return { ok: false, code: 'host-draining', message: `AHP Host "${hostId}" is briefly paused for upgrade; retry shortly` };
           }
@@ -1589,10 +1758,15 @@ export async function startProductionAhpHost({
           }
           const timeoutMs = Number.isInteger(req.timeoutMs) ? req.timeoutMs : 60000;
           const idemKey = typeof req.idempotencyKey === 'string' && req.idempotencyKey.trim() ? req.idempotencyKey.trim() : null;
-          const sendTurn = () => sendAhpChatTurn({ ...ahpArgs, text: req.text, wait: req.wait === true, timeoutMs });
-          const runPromise = idemKey
-            ? sendDeduper.run(sid, idemKey, sendTurn)
-            : sendTurn().then(result => ({ result, deduplicated: false }));
+          if (req.requireAcknowledgement === true && !idemKey) {
+            return { ok: false, code: 'invalid-input', message: 'An acknowledged send requires an idempotency key' };
+          }
+          const sendTurn = (replayOnly = false) => sendAhpChatTurn({
+            ...ahpArgs, text: req.text, wait: req.wait === true, timeoutMs,
+            idempotencyKey: idemKey, requireAcknowledgement: req.requireAcknowledgement === true, replayOnly,
+            beforeDispatch: () => sessionClose.forSend(sid, rec),
+          });
+          const runPromise = runHostSessionSend(sendDeduper, sid, idemKey, req.wait === true, sendTurn);
           activeSendPromises.add(runPromise);
           try {
             const { result: reply, deduplicated } = await runPromise;
@@ -1607,7 +1781,8 @@ export async function startProductionAhpHost({
       }
       return { ok: false, code: 'unknown-op', message: `Unsupported host control op: ${req.op}` };
     } catch (err) {
-      return { ok: false, code: 'host-error', message: err.message || String(err) };
+      const code = ['session-closing', 'session-closed', 'session-not-active'].includes(err?.code) ? err.code : 'host-error';
+      return { ok: false, code, message: err.message || String(err) };
     }
   }
 
