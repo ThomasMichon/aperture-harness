@@ -1,6 +1,6 @@
 {
   "node": {
     "kind": "node",
-    "version": "22+"
+    "version": "22.15+"
   }
 }

@@ -41,6 +41,13 @@
         "class": "cache",
         "scope": "suite-runtime",
         "description": "Local-first rolling operational telemetry journal and writer cursor outside immutable slots"
+      },
+      {
+        "id": "session-logging-spool",
+        "path": "session-logging",
+        "class": "cache",
+        "scope": "suite-runtime",
+        "description": "Local crash-safe session-logging cursors and bounded Zstd delta spool outside immutable slots"
       }
     ],
     "systemDeps": [
@@ -172,6 +179,15 @@
       "entrypoint": "modules/telemetry/cli.mjs",
       "commands": [
         "telemetry"
+      ]
+    },
+    {
+      "id": "session-log",
+      "kind": "command",
+      "runtime": "node",
+      "entrypoint": "modules/session-logging/cli.mjs",
+      "commands": [
+        "session-log"
       ]
     },
     {
