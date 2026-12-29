@@ -473,12 +473,16 @@ export function createGatewayHub({
   function syncMachinePresence(targetMachineId) {
     if (!targetMachineId) return;
     const liveConns = [];
+    const canonicalLower = String(targetMachineId).trim().toLowerCase();
+    let canonicalLiveCount = 0;
     for (const c of connections.values()) {
-      if (c.authenticated && c.machineId === targetMachineId) liveConns.push(c);
+      if (!c.authenticated || !c.machineId) continue;
+      if (c.machineId === targetMachineId) liveConns.push(c);
+      if (String(c.machineId).trim().toLowerCase() === canonicalLower) canonicalLiveCount += 1;
     }
-    // Only the selected active writable authority reports global machine disconnects; a standby or
-    // read-only Hub must never place a healthy machine's resources into disconnect-grace.
-    if (liveConns.length === 0 && activeResourceFence && !isStateRestricted()) {
+    // Only the selected active writable authority reports global machine disconnects, counting by the
+    // fence's canonical (case-insensitive) machine identity so mixed-case siblings do not prematurely disconnect!
+    if (canonicalLiveCount === 0 && activeResourceFence && !isStateRestricted()) {
       try { activeResourceFence.reportMachineDisconnect(targetMachineId); } catch {}
     }
     if (!activeStateStore || activeStateStore.closed || activeStateStore.readOnly) return;

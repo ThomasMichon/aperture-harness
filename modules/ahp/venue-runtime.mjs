@@ -1159,16 +1159,28 @@ export async function startVenueRuntime({
         connectivity,
       };
     },
-    async dispose() {
+    async dispose({ drainTimeoutMs = 3000 } = {}) {
       if (custodyWatchdog) {
         clearInterval(custodyWatchdog);
         custodyWatchdog = null;
       }
       const errors = [];
-      try { await detach({ force: true }); } catch (err) { errors.push(`detach: ${err?.message || err}`); }
-      // Never suppress SDK stop or process-boundary termination failures: callers must retain custody!
-      try { await venueSdk.stop(); } catch (err) { errors.push(`venueSdk.stop: ${err?.message || err}`); }
+      // Stop admissions, terminate contained processes, and stop SDK BEFORE awaiting in-flight tool drain
+      // so a hanging foreground shell never deadlocks venue.destroy, operator takeover, or allocator shutdown!
       try { await boundary.terminateAll(); } catch (err) { errors.push(`processBoundary.terminateAll: ${err?.message || err}`); }
+      try { await venueSdk.stop(); } catch (err) { errors.push(`venueSdk.stop: ${err?.message || err}`); }
+      try {
+        let timer = null;
+        await Promise.race([
+          detach({ force: true }),
+          new Promise((_, rejectTimeout) => {
+            timer = setTimeout(() => rejectTimeout(new Error(`detach drain timed out after ${drainTimeoutMs}ms`)), Math.max(100, Number(drainTimeoutMs || 3000)));
+            timer.unref();
+          }),
+        ]).finally(() => { if (timer) clearTimeout(timer); });
+      } catch (err) {
+        errors.push(`detach: ${err?.message || err}`);
+      }
       try { await new Promise(r => dummyServer.close(() => r())); } catch {}
       if (errors.length > 0) {
         throw new Error(`Venue "${venueId}" shutdown failed (custody must remain held): ${errors.join('; ')}`);

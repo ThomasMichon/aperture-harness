@@ -542,6 +542,9 @@ export function openWriteBroker(dbPath = ':memory:', {
       throw new Error(`Operation "${operation}" requires target.expectedRevision precondition`);
     }
     if (typeof executeFn !== 'function') throw new Error('executeFn is required');
+    if (brokerClosed || dbClosed) {
+      throw new Error('Write broker is closed/shutting down; refusing new external write submission');
+    }
 
     const payloadDigest = sha256Json(payload);
     const nowIso = currentIso();
@@ -737,16 +740,17 @@ export function openWriteBroker(dbPath = ':memory:', {
   let dbClosed = false;
 
   function shutdown({ reason = 'broker-shutdown' } = {}) {
+    const wasClosed = brokerClosed;
+    brokerClosed = true;
     for (const ctrl of activeInFlightControllers.values()) {
       try { ctrl.abort(new Error(reason)); } catch {}
     }
     activeInFlightControllers.clear();
-    if (!brokerClosed && !dbClosed) {
+    if (!wasClosed && !dbClosed) {
       try {
         recoverAbandonedIntents({ stoppedExecutorIds: [safeExecutorId], reason });
       } catch {}
     }
-    brokerClosed = true;
   }
 
   function close() {
