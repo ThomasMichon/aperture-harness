@@ -48,7 +48,12 @@ It combines:
 Store generated secrets inside the host directory you will bind-mount into the container at `/data` (for example `/srv/aperture-gateway/data/keys`, mode `0700` dir / `0600` files) so backups preserve state without committing credentials to Git. Keep `fleet-jwt.key.pem` strictly on the signing/operator host—never mount the private signing key inside the Gateway container.
 
 ```bash
-install -d -m 0700 /srv/aperture-gateway/signing /srv/aperture-gateway/data/keys /srv/aperture-gateway/data/state/backups /var/lib/aperture/my-fleet
+# Create host directories owned by the non-root user running rootless Podman
+sudo install -d -o "$USER" -g "$(id -gn)" -m 0700 \
+  /srv/aperture-gateway/signing \
+  /srv/aperture-gateway/data/keys \
+  /srv/aperture-gateway/data/state/backups \
+  /var/lib/aperture/my-fleet
 
 # 1. Ed25519 keypair for local machine-connector JWTs
 #    Keep fleet-jwt.key.pem off the Gateway container (e.g. in an operator key directory)
@@ -447,9 +452,9 @@ A fresh Gateway Hub starts with `Machines` online but `AHP Hosts: 0`, `Repo Sour
   ```
 
 - **Launch a containerized AHP Host & Worktree Venue Allocator** (see [`visions/ahp-hosts-and-venues.md`](../visions/ahp-hosts-and-venues.md)):
-  - Note: `modules/ahp/cli.mjs` does **not** forward `wsHeaders` from a connector config. Point AHP containers at a container-reachable private/LAN Gateway route (such as your split-horizon LAN reverse proxy or internal Gateway endpoint, bypassing Cloudflare Access while retaining Gateway JWT authentication), and pass `--machine <machineId>` matching your canonical host ID so registered `venueSources` align cleanly:
-  - `aperture ahp host --host-id ahp-host-1 --machine server-1 --workspace <dir> --base-dir <dir> --gateway-ws wss://gateway.lan.example.com/gw --gateway-token-file /var/lib/aperture/my-fleet/gateway-token.jwt`
-  - `aperture ahp allocator --machine server-1 --sources-file <json> --worktrees-root <dir> --gateway-ws wss://gateway.lan.example.com/gw --gateway-token-file /var/lib/aperture/my-fleet/gateway-token.jwt`
+  - Note: `modules/ahp/cli.mjs` does **not** forward `wsHeaders` from a connector config, and direct `--gateway-ws` flags always send `scheme: "bearer"` rather than `scheme: "jwt"`. Pass `--connector-config` pointing to a private-route connector JSON (`endpoints: ["wss://gateway.lan.example.com/gw"]`, `auth: { "scheme": "jwt", "tokenFile": "/var/lib/aperture/my-fleet/gateway-token.jwt" }`, bypassing Cloudflare Access over your LAN/internal route while retaining Gateway JWT authentication), and pass `--machine <machineId>` matching your canonical host ID so registered `venueSources` align cleanly:
+  - `aperture ahp host --host-id ahp-host-1 --machine server-1 --workspace <dir> --base-dir <dir> --connector-config /var/lib/aperture/my-fleet/ahp-lan-connector.json`
+  - `aperture ahp allocator --machine server-1 --sources-file <json> --worktrees-root <dir> --connector-config /var/lib/aperture/my-fleet/ahp-lan-connector.json`
 
 ---
 
