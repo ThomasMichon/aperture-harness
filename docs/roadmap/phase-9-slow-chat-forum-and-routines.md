@@ -60,9 +60,14 @@ Stop running Agenda work through preemption or Agenda completion, not
 Use `agenda.complete` rather than `sessions.close` for a live assignment.
 During a rollout, the scheduler keeps the suspended item's reservation and
 checks eligibility before the worker resumes.
+The Web Workbench uses Agenda for Stop, Resume, and Close on assigned sessions.
+Stop pauses the assignment without settling its reservation. Resume checks
+current eligibility and reacquires the Venue locks. Close cancels the assignment.
 If retirement stops a worker but a dirty claim blocks closure, send
 `recoverForSettlement: true` to `sessions.resume` to settle the claim. This
 requires the original assignment to still hold its slot and Venue locks.
+Deadline retirement waits while that recovery is active and claims still
+need settlement.
 
 Only `outcome: "confirmed"` can refund unused spend. Other outcomes retain at
 least the reservation, including any known spend above it.

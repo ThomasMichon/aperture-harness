@@ -477,7 +477,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
       stateStore: store, getAgendaScheduler: () => sched,
       ...agendaProviders(req => {
         hostOps.push(req.op);
-        return { ok: true, suspended: true, resumed: true };
+        return { ok: true, suspended: true, resumed: true, closed: true };
       }),
     });
     admit(sched, 'zero', { estimatedCostUsd: 0, requiredVenueLocks: ['shared'] });
@@ -489,7 +489,60 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(sched.getItem('zero').activeReservationId, original.reservationId);
     const recovered = await api.dispatch({ op: 'sessions.resume', params: { sessionId: 'worker', recoverForSettlement: true } }, actor);
     assert.equal(recovered.result.session.status, 'active');
+    assert.equal(recovered.result.session.settlementRecoveryActive, true);
+    assert.deepEqual(await sched.expireNonLlmWork(api.stopExpiredAgendaWorker), []);
     assert.deepEqual(hostOps, ['session.suspend', 'session.resume']);
+    assert.equal(store.getSession('worker').status, 'active');
+    assert.equal(sched.getItem('zero').activeReservationId, original.reservationId);
+    store.upsertClaim({ sessionId: 'worker', resourceId: 'worktree', dirtyState: 'clean' });
+    assert.deepEqual(await sched.expireNonLlmWork(api.stopExpiredAgendaWorker), ['zero']);
+    assert.deepEqual(hostOps, ['session.suspend', 'session.resume', 'session.suspend', 'session.close']);
+  });
+
+  test('Operator session controls pause, resume, and close through Agenda without bypassing its slot', async t => {
+    const store = createGatewayStateStore();
+    const sched = openAgendaScheduler(':memory:', { maxPoolWorkers: 1 });
+    t.after(() => { sched.close(); store.close(); });
+    const actor = { principal: 'operator', machineId: 'host', roles: ['admin'] };
+    store.upsertHost({ hostId: 'host', machineId: 'host', service: 'ahp-host', owner: actor.principal });
+    store.upsertSession({ sessionId: 'worker', machineId: 'host', owner: actor.principal, metadata: { hostId: 'host' } });
+    const generations = [];
+    const api = createControlPlane({
+      stateStore: store, getAgendaScheduler: () => sched,
+      ...agendaProviders(req => {
+        assert.equal(req.lifecycleGeneration, store.getSession('worker').lifecycleGeneration);
+        generations.push([req.op, req.lifecycleGeneration]);
+        return { ok: true, suspended: true, resumed: true, closed: true };
+      }),
+    });
+    const contract = { requiredVenueLocks: ['shared'] };
+    const call = (op, params) => api.dispatch({ op, params }, actor);
+    const action = op => call(op, { sessionId: 'worker', agendaAction: true });
+    const next = () => call('agenda.dispatchNext', { availableWorkerIds: ['worker'] });
+    admit(sched, 'work', contract);
+    const entry = (await next()).result.dispatched;
+    assert.equal((await action('sessions.stop')).result.session.status, 'suspended');
+    assert.equal((await next()).result.skipped[0].reason, 'operator-paused');
+    assert.equal(sched.getItem('work').activeReservationId, entry.reservationId);
+    for (const op of ['sessions.upsert', 'sessions.updateStatus']) {
+      const denied = dispatchStateRpc(store, { op, params: {
+        sessionId: 'worker', ...(op === 'sessions.upsert' && { machineId: 'host' }), status: 'active',
+      } }, actor);
+      assert.equal(denied.code, 'agenda-lifecycle-required');
+    }
+    const title = dispatchStateRpc(store, { op: 'sessions.upsert', params: {
+      sessionId: 'worker', machineId: 'host', title: 'Paused worker',
+    } }, actor);
+    assert.equal(title.result.status, 'suspended');
+    admit(sched, 'competing', contract);
+    sched.dispatchNext(asWorker('other'));
+    assert.equal((await action('sessions.resume')).ok, false);
+    assert.equal(generations.length, 1);
+    sched.completeItem(resultFor(sched, 'competing'));
+    assert.equal((await action('sessions.resume')).result.session.status, 'active');
+    assert.equal(sched.getItem('work').activeReservationId, entry.reservationId);
+    assert.equal((await action('sessions.close')).result.agendaItem.status, 'canceled');
+    assert.deepEqual(generations, [['session.suspend', 1], ['session.resume', 2], ['session.suspend', 3], ['session.close', 4]]);
   });
 
   test('The same dispatch key cannot start new work while a continuation is pending', async t => {

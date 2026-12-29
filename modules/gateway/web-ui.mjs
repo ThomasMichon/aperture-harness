@@ -905,7 +905,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       stopSessionBtn.disabled = true;
       showAlert('chat-error', '');
       try {
-        await rpc('sessions.stop', { sessionId: chatSessionId, reason: 'operator-stop' });
+        await rpc('sessions.stop', { sessionId: chatSessionId, reason: 'operator-stop', agendaAction: true });
         if (activeWsCleanup) { activeWsCleanup('Session suspended'); activeWsCleanup = null; }
         await refresh();
         const updated = activeSnap?.sessions?.find(s => s.sessionId === chatSessionId);
@@ -922,7 +922,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       resumeSessionBtn.disabled = true;
       showAlert('chat-error', '');
       try {
-        const res = await rpc('sessions.resume', { sessionId: chatSessionId, reattachVenues: true, ttlSec: INTERACTIVE_LEASE_TTL_SEC });
+        const res = await rpc('sessions.resume', { sessionId: chatSessionId, reattachVenues: true, ttlSec: INTERACTIVE_LEASE_TTL_SEC, agendaAction: true });
         if (res.reattachErrors?.length) {
           showAlert('chat-error', 'Session resumed, but some Venues need manual reattach: ' + res.reattachErrors.map(e => e.venueId + ' (' + e.message + ')').join('; '));
         }
@@ -942,7 +942,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       closeSessionBtn.disabled = true;
       showAlert('chat-error', '');
       try {
-        await rpc('sessions.close', { sessionId: chatSessionId, releaseCleanClaims: true, reason: 'operator-close' });
+        await rpc('sessions.close', { sessionId: chatSessionId, releaseCleanClaims: true, reason: 'operator-close', agendaAction: true });
         if (activeWsCleanup) { activeWsCleanup('Session closed'); activeWsCleanup = null; }
         await refresh();
         const updated = activeSnap?.sessions?.find(s => s.sessionId === chatSessionId);

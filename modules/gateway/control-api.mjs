@@ -269,6 +269,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
       required: ['sessionId'],
       properties: {
         sessionId: { type: 'string' },
+        agendaAction: { type: 'boolean', description: 'Use the Agenda operator pause path for assigned sessions.' },
         reason: { type: 'string' },
       },
     },
@@ -284,6 +285,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
       properties: {
         sessionId: { type: 'string' },
         targetHostId: { type: 'string', description: 'Optional target online AHP Host ID to migrate a suspended session to (exports durable session state from source Host, imports onto target Host, resumes, and reattaches Venues).' },
+        agendaAction: { type: 'boolean', description: 'Resume assigned work through Agenda eligibility and Venue lock checks.' },
         recoverForSettlement: { type: 'boolean', description: 'Resume an Agenda worker only to settle a blocking claim after interrupted retirement while its assignment still holds its Venue locks.' },
         skipStateTransfer: { type: 'boolean', description: 'When migrating with targetHostId, skip host-to-host state export/import if the target Host already shares or received /state out-of-band.' },
         reattachVenues: { type: 'boolean', description: 'Reattach previously attached Venues (default true).' },
@@ -302,6 +304,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
       required: ['sessionId'],
       properties: {
         sessionId: { type: 'string' },
+        agendaAction: { type: 'boolean', description: 'Cancel the Agenda assignment before closing its session.' },
         releaseCleanClaims: { type: 'boolean', description: 'Automatically release clean/active claims on close (default true).' },
         force: { type: 'boolean', description: 'Force-release dirty/ahead claims on close (requires reason).' },
         reason: { type: 'string' },
@@ -1239,6 +1242,51 @@ export function createControlPlane({
     return claim.status === 'requires-settlement' || (claim.status === 'active' && ['dirty', 'ahead'].includes(claim.dirtyState));
   }
 
+  function isSettlingClaims(store, session) {
+    return session?.status === 'active' && session.settlementRecoveryActive === true
+      && store.listClaims({ sessionId: session.sessionId }).some(needsClaimSettlement);
+  }
+
+  async function routeOperatorAgendaAction(op, store, sid, actor, admin, params) {
+    if (params.agendaAction !== true) return null;
+    const session = store.getSession(sid);
+    if (!session) return null;
+    assertMachineAuthorized(session.machineId, actor, admin);
+    assertOwnedOrAdmin(session, actor, admin, `session "${sid}"`);
+    const assignment = findAgendaAssignment(session);
+    if (!assignment) return null;
+    if (!admin) throw new StateStoreError('forbidden', 'Agenda lifecycle controls require operator/admin authority');
+    const sched = requireAgendaScheduler(store, true);
+    if (op === 'sessions.stop') {
+      await sched.pauseWorker(sid, worker => stopAgendaWorker(store, actor, worker));
+      return { session: store.getSession(sid), resumable: true };
+    }
+    if (op === 'sessions.resume') {
+      if (params.targetHostId !== undefined || params.venueIds !== undefined || params.reattachVenues === false) {
+        throw new StateStoreError('invalid-input', 'Agenda resume must use the assigned session and its original Venues');
+      }
+      if (assignment.status === 'running' && session.status === 'suspended' && session.retirementNeedsSettlement) {
+        const reply = await dispatch({ op, params: {
+          sessionId: sid, recoverForSettlement: true, ...(params.ttlSec ? { ttlSec: params.ttlSec } : {}),
+        } }, actor);
+        if (!reply.ok) throw new StateStoreError(reply.code, reply.message, reply.detail);
+        return reply.result;
+      }
+      await sched.resumeWorker(sid, agendaDispatchOptions(store, actor, admin, {
+        availableWorkerIds: [sid], ttlSec: params.ttlSec,
+      }));
+      return { session: store.getSession(sid), reattachErrors: [] };
+    }
+    if (params.force === true || params.releaseCleanClaims === false) {
+      throw new StateStoreError('invalid-input', 'Agenda closure releases clean claims only');
+    }
+    const completion = await sched.completeItem({
+      itemId: assignment.itemId, status: 'canceled', operatorOverride: true,
+      retireWorkerFn: worker => retireAgendaWorker(actor, worker, agendaRetirementAuthority),
+    });
+    return { session: store.getSession(sid), closed: true, agendaItem: completion.item };
+  }
+
   function agendaWorker(store, sessionId) {
     if (typeof sessionId !== 'string' || !sessionId.trim()) return null;
     const session = store.getSession(sessionId.trim());
@@ -1328,7 +1376,9 @@ export function createControlPlane({
       resolveAuthor: item => agendaAuthor(store, item),
       suspendWorkerFn: worker => stopAgendaWorker(store, actor, worker),
       resumeWorkerFn: async ({ workerId, assertWriter }) => {
-        const reply = await dispatch({ op: 'sessions.resume', params: { sessionId: workerId } }, actor, agendaContinuationAuthority, assertWriter);
+        const reply = await dispatch({
+          op: 'sessions.resume', params: { sessionId: workerId, ...(params.ttlSec ? { ttlSec: params.ttlSec } : {}) },
+        }, actor, agendaContinuationAuthority, assertWriter);
         if (!reply.ok || reply.result?.session?.status !== 'active' || reply.result.reattachErrors?.length
           || !Array.isArray(reply.result.attachments) || reply.result.attachments.some(att => att?.status !== 'attached')) {
           throw new StateStoreError(reply.code || 'resume-unconfirmed', reply.message || `Agenda worker "${workerId}" did not resume with its Venues`);
@@ -1864,12 +1914,14 @@ export function createControlPlane({
                 });
               }
               if (createdHostSession) {
+                const known = store.getSession(sessionId);
+                const lifecycleGeneration = known ? advanceSessionLifecycle(store, known) : undefined;
                 const hostCloseAck = await requestProviderJsonRpc({
                   service: hostControlService,
                   role: host.role,
                   machineId: host.machineId,
                   actor,
-                  request: { op: 'session.close', sessionId },
+                  request: { op: 'session.close', sessionId, lifecycleGeneration, discardUnregistered: !known },
                   timeoutMs: 2000,
                 });
                 if (!hostCloseAck.ok) cleanupPending = true;
@@ -1932,6 +1984,8 @@ export function createControlPlane({
             throw new StateStoreError('invalid-input', 'sessions.stop requires sessionId');
           }
           const sid = params.sessionId.trim();
+          result = await routeOperatorAgendaAction(op, store, sid, actor, admin, params);
+          if (result) break;
           const requireHostConfirmation = params.requireHostConfirmation === true;
           result = await withSessionLifecycleLock(sid, async () => {
             assertAgendaWriter?.();
@@ -1941,6 +1995,9 @@ export function createControlPlane({
             assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
             if (sess.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" is already closed and cannot be suspended`);
+            }
+            if (authority === agendaLifecycleAuthority && params.reason === 'non-llm-wall-clock-cap-reached' && isSettlingClaims(store, sess)) {
+              throw new StateStoreError('settlement-recovery-active', 'Deadline retirement is deferred during claim settlement');
             }
             if (![agendaSuspensionAuthority, agendaLifecycleAuthority, agendaRolloutAuthority].includes(authority)
               && findAgendaAssignment(sess)?.status === 'running') {
@@ -2131,6 +2188,8 @@ export function createControlPlane({
             throw new StateStoreError('invalid-input', 'sessions.resume requires sessionId');
           }
           const sid = params.sessionId.trim();
+          result = await routeOperatorAgendaAction(op, store, sid, actor, admin, params);
+          if (result) break;
           result = await withSessionLifecycleLock(sid, async () => {
             assertAgendaWriter?.();
             const sess = store.getSession(sid);
@@ -2140,9 +2199,10 @@ export function createControlPlane({
             if (sess.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" is closed (terminal) and cannot be resumed; start a new session instead`);
             }
+            let settlementRecovery = false;
             if (authority !== agendaContinuationAuthority) {
               const assignment = findAgendaAssignment(sess);
-              const settlementRecovery = params.recoverForSettlement === true && sess.status === 'suspended'
+              settlementRecovery = params.recoverForSettlement === true && sess.status === 'suspended'
                 && sess.retirementNeedsSettlement === true && assignment?.status === 'running'
                 && !assignment.resumePending && !assignment.transitioning
                 && params.targetHostId === undefined && params.venueIds === undefined
@@ -2342,7 +2402,9 @@ export function createControlPlane({
             };
             const updatedSess = migrating
               ? store.migrateSessionHost(sid, { status: 'active', machineId: hostRec.machineId, metadata: resumedMeta })
-              : store.updateSessionStatus(sid, { status: 'active', retirementNeedsSettlement: false, metadata: resumedMeta });
+              : store.updateSessionStatus(sid, {
+                  status: 'active', retirementNeedsSettlement: false, settlementRecoveryActive: settlementRecovery, metadata: resumedMeta,
+                });
 
             const shouldReattach = params.reattachVenues !== false;
             const savedSpecsMap = new Map();
@@ -2450,6 +2512,8 @@ export function createControlPlane({
             throw new StateStoreError('invalid-input', 'sessions.close force parameter must be a boolean');
           }
           const sid = params.sessionId.trim();
+          result = await routeOperatorAgendaAction(op, store, sid, actor, admin, params);
+          if (result) break;
           const requireHostConfirmation = params.requireHostConfirmation === true;
           const force = params.force === true;
           const reason = typeof params.reason === 'string' && params.reason.trim()
@@ -2561,6 +2625,7 @@ export function createControlPlane({
             const pendingCloseTarget = typeof sess.metadata?.pendingMigrationTargetHostId === 'string' && sess.metadata.pendingMigrationTargetHostId.trim()
               ? sess.metadata.pendingMigrationTargetHostId.trim()
               : null;
+            const lifecycleGeneration = advanceSessionLifecycle(store, store.getSession(sid), assertAgendaWriter);
             let hostClosed = false;
             for (const targetId of [...new Set([hostId, pendingCloseTarget].filter(Boolean))]) {
               const hostRec = store.getHost(targetId);
@@ -2586,7 +2651,7 @@ export function createControlPlane({
                 role: hostRec.role,
                 machineId: hostRec.machineId,
                 actor,
-                request: { op: 'session.close', sessionId: sid, preserveState: targetId === hostId },
+                request: { op: 'session.close', sessionId: sid, lifecycleGeneration, preserveState: targetId === hostId },
                 timeoutMs: 4000,
               }).catch(err => ({ ok: false, message: err?.message || String(err) }));
               if (targetId === hostId && closeAck.ok === true && closeAck.closed === true) hostClosed = true;
@@ -2625,6 +2690,7 @@ export function createControlPlane({
               status: 'closed',
               hostCloseConfirmed: requireHostConfirmation,
               retirementNeedsSettlement: false,
+              settlementRecoveryActive: false,
               metadata: {
                 ...(latestSess.metadata || {}),
                 pendingMigrationTargetHostId: null,
@@ -2806,8 +2872,8 @@ export function createControlPlane({
               const assignment = findAgendaAssignment(s);
               if (assignment) {
                 if (assignment.status === 'running') {
-                  await requireAgendaScheduler(store, true).pauseWorkerForRollout(s.sessionId,
-                    worker => stopAgendaWorker(store, actor, worker, agendaRolloutAuthority));
+                  await requireAgendaScheduler(store, true).pauseWorker(s.sessionId,
+                    worker => stopAgendaWorker(store, actor, worker, agendaRolloutAuthority), { rollout: true });
                   pausedSessionIds.push(s.sessionId);
                 }
                 continue;
@@ -2955,8 +3021,8 @@ export function createControlPlane({
           for (const s of pausedCandidates) {
             try {
               if (findAgendaAssignment(s)) {
-                await requireAgendaScheduler(store, true).resumeWorkerForRollout(s.sessionId,
-                  agendaDispatchOptions(store, actor, admin, { availableWorkerIds: [s.sessionId] }));
+                await requireAgendaScheduler(store, true).resumeWorker(s.sessionId,
+                  agendaDispatchOptions(store, actor, admin, { availableWorkerIds: [s.sessionId], ttlSec: params.ttlSec }), { rollout: true });
               } else {
                 const out = await dispatch({
                   op: 'sessions.resume',
@@ -4369,7 +4435,11 @@ export function createControlPlane({
     stopExpiredAgendaWorker: async worker => {
       const store = requireStore();
       const actor = { principal: 'gateway-agenda' };
-      if (store.getSession(worker.workerId)?.status !== 'closed') {
+      const session = store.getSession(worker.workerId);
+      if (isSettlingClaims(store, session)) {
+        throw new StateStoreError('settlement-recovery-active', 'Deadline retirement is deferred during claim settlement');
+      }
+      if (session?.status !== 'closed') {
         await stopAgendaWorker(store, actor, worker, agendaLifecycleAuthority);
       }
       return retireAgendaWorker(actor, worker, agendaLifecycleAuthority);

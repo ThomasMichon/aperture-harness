@@ -77,3 +77,18 @@ test('Late suspension cannot disconnect a newer resumed handle', async t => {
   assert.equal(sessionCache.get('worker'), handle);
   assert.equal(disconnected, 1);
 });
+
+test('Late close cannot disconnect a session recovered after retirement', async t => {
+  let record = { status: 'active', lifecycleGeneration: 1 };
+  let disconnected = 0;
+  const handle = { sessionUri: 'worker', session: { disconnect: async () => { disconnected += 1; } } };
+  const cache = new Map([['worker', handle]]);
+  const lifecycle = createHostSessionLifecycle({ sessionCache: cache, getSessionRecord: () => record, resumeSession: async () => handle });
+  t.after(() => lifecycle.dispose());
+  assert.equal((await lifecycle.close('worker', { preserveState: true, generation: 1 })).closed, true);
+  record = { status: 'suspended', lifecycleGeneration: 2 };
+  assert.equal((await lifecycle.resume('worker', { generation: 2, recoverPendingClose: true })).resumed, true);
+  assert.equal((await lifecycle.close('worker', { preserveState: true, generation: 1 })).code, 'stale-lifecycle-generation');
+  assert.equal(cache.get('worker'), handle);
+  assert.equal(disconnected, 1);
+});

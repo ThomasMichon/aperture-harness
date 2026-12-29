@@ -909,11 +909,14 @@ export function createHostSessionLifecycle({ sessionCache, resumeSession, getSes
     });
   }
 
-  async function checkLifecycle(sessionId, generation) {
+  async function checkLifecycle(sessionId, generation, { discardUnregistered = false } = {}) {
     if (!getSessionRecord) return null;
     const lastGeneration = lifecycleGenerations.get(sessionId) ?? 0;
     const session = await getSessionRecord(sessionId);
-    if (!session) return { ok: false, code: 'not-found', message: 'Gateway has no record for this session' };
+    if (!session) {
+      if (discardUnregistered && generation === undefined && lastGeneration === 0) return null;
+      return { ok: false, code: 'not-found', message: 'Gateway has no record for this session' };
+    }
     if (!Number.isSafeInteger(generation) || generation < lastGeneration || generation !== session.lifecycleGeneration) {
       return { ok: false, code: 'stale-lifecycle-generation', message: 'Gateway has superseded this session lifecycle request' };
     }
@@ -1015,8 +1018,10 @@ export function createHostSessionLifecycle({ sessionCache, resumeSession, getSes
     });
   }
 
-  function close(sessionId, { preserveState = false } = {}) {
+  function close(sessionId, { preserveState = false, generation, discardUnregistered = false } = {}) {
     return withSessionLifecycleLock(sessionId, async () => {
+      const central = await checkLifecycle(sessionId, generation, { discardUnregistered });
+      if (central?.ok === false) return central;
       const record = sessionCache.get(sessionId);
       if (record) {
         try {
@@ -1602,7 +1607,9 @@ export async function startProductionAhpHost({
         const generation = req.lifecycleGeneration;
         if (req.op === 'session.suspend') return await sessionLifecycle.suspend(sid, { generation });
         if (req.op === 'session.resume') return await sessionLifecycle.resume(sid, { generation, recoverPendingClose: req.recoverPendingClose === true });
-        return await sessionLifecycle.close(sid, { preserveState: req.preserveState === true });
+        return await sessionLifecycle.close(sid, {
+          preserveState: req.preserveState === true, generation, discardUnregistered: req.discardUnregistered === true,
+        });
       }
       if (req.op === 'session.state.export') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';

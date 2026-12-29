@@ -1266,6 +1266,7 @@ export function createGatewayStateStore({
     agendaProvenance = undefined,
     hostCloseConfirmed = false,
     retirementNeedsSettlement = undefined,
+    settlementRecoveryActive = undefined,
     lifecycleGeneration = undefined,
     agendaAssignmentId = undefined,
     expectedRevision = undefined,
@@ -1289,6 +1290,7 @@ export function createGatewayStateStore({
     };
     const nextSession = deepMergePreservingUnknown(existing, patch);
     if (retirementNeedsSettlement !== undefined) nextSession.retirementNeedsSettlement = retirementNeedsSettlement === true;
+    if (settlementRecoveryActive !== undefined) nextSession.settlementRecoveryActive = settlementRecoveryActive === true;
     if (lifecycleGeneration !== undefined) nextSession.lifecycleGeneration = lifecycleGeneration;
     if (agendaAssignmentId !== undefined) nextSession.agendaAssignmentId = agendaAssignmentId;
     if (existing.hostCloseConfirmed === true || hostCloseConfirmed) {

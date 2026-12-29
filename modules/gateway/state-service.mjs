@@ -211,8 +211,12 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, create
         if (existing && !admin && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
           throw new StateStoreError('forbidden', `Refusing overwrite of session "${params.sessionId}" owned by another machine/principal`);
         }
+        if (existing?.agendaAssignmentId && params.status !== undefined && params.status !== existing.status) {
+          throw new StateStoreError('agenda-lifecycle-required', 'Use Agenda to change the status of an assigned session');
+        }
         result = stateStore.upsertSession({
           ...params,
+          ...(existing?.agendaAssignmentId && { status: existing.status }),
           machineId,
           owner: resolvePrincipalField(params.owner, actor, admin),
         });
@@ -235,9 +239,12 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, create
             `sessions.updateStatus cannot reassign session "${params.sessionId}" machineId; use sessions.resume with targetHostId`,
           );
         }
+        if (existing?.agendaAssignmentId && params.status !== undefined && params.status !== existing.status) {
+          throw new StateStoreError('agenda-lifecycle-required', 'Use Agenda to change the status of an assigned session');
+        }
         result = stateStore.updateSessionStatus(params.sessionId, {
           ...params, hostCloseConfirmed: false, retirementNeedsSettlement: undefined,
-          lifecycleGeneration: undefined, agendaAssignmentId: undefined,
+          lifecycleGeneration: undefined, agendaAssignmentId: undefined, settlementRecoveryActive: undefined,
         });
         break;
       }
