@@ -102,22 +102,22 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       --warn: #d29922;
     }
     * { box-sizing: border-box; }
-    html, body { height: 100%; margin: 0; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
+    html, body { height: 100%; margin: 0; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); overflow-x: hidden; }
     body { display: flex; flex-direction: column; }
-    header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 18px; border-bottom: 1px solid var(--border); background: var(--panel); flex-shrink: 0; }
-    .brand { display: flex; align-items: center; gap: 14px; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 10px 16px; flex-wrap: wrap; padding: 10px 18px; border-bottom: 1px solid var(--border); background: var(--panel); flex-shrink: 0; min-width: 0; }
+    .brand { display: flex; align-items: center; gap: 10px 14px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
     .brand h1 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: 0.01em; }
-    .tabs { display: flex; gap: 4px; background: var(--bg); padding: 3px; border-radius: 8px; border: 1px solid var(--border); }
+    .tabs { display: flex; gap: 4px; background: var(--bg); padding: 3px; border-radius: 8px; border: 1px solid var(--border); flex-wrap: wrap; max-width: 100%; }
     .tab { background: transparent; border: none; color: var(--muted); padding: 5px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; font-weight: 500; }
     .tab.active { background: var(--panel2); color: var(--fg); }
-    .toolbar { display: flex; align-items: center; gap: 8px; }
-    button { background: #21262d; color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 13px; font-family: inherit; }
+    .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+    button { background: #21262d; color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 13px; font-family: inherit; max-width: 100%; min-width: 0; }
     button.primary { background: #1f6feb; border-color: #388bfd; font-weight: 500; }
     button.small { padding: 4px 9px; font-size: 12px; }
     button:hover:not(:disabled) { filter: brightness(1.12); }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
-    input, select, textarea { background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; font-size: 13px; font-family: inherit; }
-    .pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 11px; border: 1px solid var(--border); color: var(--muted); }
+    input, select, textarea { background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; font-size: 13px; font-family: inherit; max-width: 100%; min-width: 0; }
+    .pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 11px; border: 1px solid var(--border); color: var(--muted); max-width: 100%; }
     .pill.ok { color: var(--ok); border-color: rgba(63,185,80,0.5); background: rgba(63,185,80,0.08); }
     .pill.bad { color: var(--bad); border-color: rgba(248,81,73,0.5); background: rgba(248,81,73,0.08); }
     .pill.warn { color: var(--warn); border-color: rgba(210,153,34,0.5); background: rgba(210,153,34,0.08); }
@@ -134,54 +134,64 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     .lifecycle-banner.closed { background: rgba(139,148,158,0.1); border-color: var(--border); color: var(--muted); }
 
     /* Tab 1: Clean Workspace & Chat two-pane layout */
-    #view-workbench { flex: 1; min-height: 0; display: grid; grid-template-columns: 330px 1fr; }
-    @media (max-width: 900px) { #view-workbench { grid-template-columns: 1fr; } }
-    aside.sidebar { border-right: 1px solid var(--border); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
-    .sidebar-top { padding: 14px; border-bottom: 1px solid var(--border); display: grid; gap: 10px; }
-    .create-drawer { background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 12px; display: none; gap: 10px; }
+    #view-workbench { flex: 1; min-height: 0; min-width: 0; display: none; grid-template-columns: minmax(0, 330px) minmax(0, 1fr); }
+    #view-workbench.active { display: grid; }
+    aside.sidebar { border-right: 1px solid var(--border); background: var(--panel); display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow-x: hidden; }
+    .sidebar-top { padding: 14px; border-bottom: 1px solid var(--border); display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; overflow-y: auto; max-height: 75vh; flex-shrink: 0; }
+    .create-drawer { background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 12px; display: none; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; max-width: 100%; overflow: hidden; }
     .create-drawer.open { display: grid; }
-    label.field { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
-    details.adv { font-size: 12px; color: var(--muted); }
+    .create-drawer-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; min-width: 0; }
+    label.field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; font-size: 12px; color: var(--muted); min-width: 0; }
+    label.field > input, label.field > select, label.field > textarea { width: 100%; min-width: 0; max-width: 100%; text-overflow: ellipsis; }
+    details.adv { font-size: 12px; color: var(--muted); min-width: 0; }
     details.adv summary { cursor: pointer; user-select: none; margin-bottom: 6px; }
-    .adv-grid { display: grid; gap: 8px; padding-top: 6px; }
-    .alert { border-radius: 6px; padding: 8px 10px; font-size: 12px; display: none; }
+    .adv-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding-top: 6px; min-width: 0; }
+    .alert { border-radius: 6px; padding: 8px 10px; font-size: 12px; display: none; overflow-wrap: anywhere; }
     .alert.show { display: block; }
     .alert.err { background: rgba(248,81,73,0.12); border: 1px solid var(--bad); color: #ffb4ae; }
     .alert.info { background: rgba(88,166,255,0.12); border: 1px solid var(--accent); color: #c9e1ff; }
-    .steps { display: none; gap: 4px; font-size: 12px; color: var(--muted); padding: 8px 10px; background: var(--bg); border-radius: 6px; border: 1px solid var(--border); }
+    .steps { display: none; gap: 4px; font-size: 12px; color: var(--muted); padding: 8px 10px; background: var(--bg); border-radius: 6px; border: 1px solid var(--border); min-width: 0; }
     .steps.show { display: grid; }
     .step.active { color: var(--accent); font-weight: 500; }
     .step.done { color: var(--ok); }
     .step.fail { color: var(--bad); }
 
-    .session-list { flex: 1; overflow: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
-    .session-card { text-align: left; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; cursor: pointer; display: grid; gap: 6px; transition: border-color 0.12s; }
+    .session-list { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 10px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+    .session-card { text-align: left; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; cursor: pointer; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; transition: border-color 0.12s; min-width: 0; max-width: 100%; }
     .session-card:hover { border-color: #58a6ff88; }
     .session-card.selected { border-color: var(--accent); background: #131d2b; }
-    .session-card .title { font-weight: 600; font-size: 13px; color: var(--fg); display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .session-card .title { font-weight: 600; font-size: 13px; color: var(--fg); display: flex; justify-content: space-between; align-items: center; gap: 6px; min-width: 0; }
     .session-card .meta { font-size: 11px; color: var(--muted); display: flex; gap: 8px; flex-wrap: wrap; }
     .session-card .repos { display: flex; flex-wrap: wrap; gap: 4px; }
-    .sidebar-foot { padding: 8px 14px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); display: flex; align-items: center; justify-content: space-between; }
+    .sidebar-foot { padding: 8px 14px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); display: flex; align-items: center; justify-content: space-between; min-width: 0; }
 
     /* Main chat workspace */
-    .workspace { display: flex; flex-direction: column; min-height: 0; background: var(--bg); }
-    .empty-state { flex: 1; display: grid; place-items: center; padding: 32px; }
-    .empty-card { max-width: 560px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 24px 28px; display: grid; gap: 14px; }
+    .workspace { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--bg); }
+    @media (max-width: 900px) {
+      #view-workbench.active { display: flex; flex-direction: column; overflow-y: auto; }
+      aside.sidebar { flex: 0 0 auto; border-right: none; border-bottom: 1px solid var(--border); overflow: visible; }
+      .sidebar-top { max-height: none; overflow: visible; }
+      .session-list { flex: 0 0 auto; overflow: visible; }
+      .workspace { flex: 1 0 auto; min-height: 360px; }
+    }
+    .empty-state { flex: 1; display: grid; place-items: center; padding: 24px; min-width: 0; }
+    .empty-card { width: 100%; max-width: 560px; min-width: 0; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 24px 28px; display: grid; gap: 14px; }
     .empty-card h2 { margin: 0; font-size: 18px; }
     .empty-card ol { margin: 0; padding-left: 20px; display: grid; gap: 8px; color: var(--muted); }
     .empty-card ol strong { color: var(--fg); }
 
-    .chat-shell { flex: 1; display: none; flex-direction: column; min-height: 0; }
+    .chat-shell { flex: 1; display: none; flex-direction: column; min-height: 0; min-width: 0; }
     .chat-shell.active { display: flex; }
-    .session-header { padding: 12px 18px; border-bottom: 1px solid var(--border); background: var(--panel); display: grid; gap: 10px; flex-shrink: 0; }
-    .session-header-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-    .session-title-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    .session-title-group h2 { margin: 0; font-size: 16px; }
-    .worktree-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .wt-chip { display: inline-flex; flex-direction: column; gap: 2px; padding: 5px 10px; border-radius: 8px; border: 1px solid rgba(63,185,80,0.45); background: rgba(63,185,80,0.07); font-size: 12px; }
-    .wt-chip .wt-name { font-weight: 600; color: var(--fg); }
-    .wt-chip .wt-path { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--muted); }
-    .connect-repo-inline { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+    .session-header { padding: 12px 18px; border-bottom: 1px solid var(--border); background: var(--panel); display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; flex-shrink: 0; min-width: 0; }
+    .session-header-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; min-width: 0; }
+    .session-title-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+    .session-title-group h2 { margin: 0; font-size: 16px; overflow-wrap: anywhere; }
+    .worktree-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+    .wt-chip { display: inline-flex; flex-direction: column; gap: 2px; padding: 5px 10px; border-radius: 8px; border: 1px solid rgba(63,185,80,0.45); background: rgba(63,185,80,0.07); font-size: 12px; max-width: 100%; min-width: 0; }
+    .wt-chip .wt-name { font-weight: 600; color: var(--fg); overflow-wrap: anywhere; }
+    .wt-chip .wt-path { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--muted); word-break: break-all; }
+    .connect-repo-inline { display: flex; align-items: center; gap: 6px; margin-left: auto; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+    .connect-repo-inline select { min-width: 0; max-width: 100%; flex: 1 1 180px; text-overflow: ellipsis; }
 
     .chat-transcript { flex: 1; overflow: auto; padding: 18px 22px; display: flex; flex-direction: column; gap: 12px; }
     .msg { padding: 10px 14px; border-radius: 10px; border: 1px solid var(--border); white-space: pre-wrap; word-break: break-word; max-width: 860px; line-height: 1.5; }
@@ -197,9 +207,10 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     /* Tab 2: Interactive Fleet Topology (Designs A, B, C) */
     #view-topology { flex: 1; min-height: 0; display: none; flex-direction: column; overflow: hidden; }
     #view-topology.active { display: flex; }
-    .topo-bar { padding: 10px 18px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; flex-shrink: 0; }
-    .topo-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    .seg { display: inline-flex; background: var(--bg); padding: 3px; border-radius: 8px; border: 1px solid var(--border); gap: 2px; }
+    .topo-bar { padding: 10px 18px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; flex-shrink: 0; min-width: 0; }
+    .topo-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+    #topo-focus-session { max-width: 100%; min-width: 0; width: min(320px, 100%); text-overflow: ellipsis; }
+    .seg { display: inline-flex; flex-wrap: wrap; max-width: 100%; background: var(--bg); padding: 3px; border-radius: 8px; border: 1px solid var(--border); gap: 2px; }
     .seg button { background: transparent; border: none; color: var(--muted); padding: 4px 10px; border-radius: 6px; font-size: 12px; cursor: pointer; }
     .seg button.active { background: var(--panel2); color: var(--fg); font-weight: 500; }
     .topo-legend { display: flex; align-items: center; gap: 12px; font-size: 11px; color: var(--muted); flex-wrap: wrap; }
@@ -207,7 +218,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     .leg-line { width: 22px; height: 0; border-top: 2px solid var(--ok); }
     .leg-line.dashed { border-top-style: dashed; border-top-color: var(--warn); }
     .leg-line.dotted { border-top-style: dotted; border-top-color: #f778ba; }
-    .topo-stage { flex: 1; overflow: auto; position: relative; padding: 18px 22px; }
+    .topo-stage { flex: 1; overflow: auto; position: relative; padding: 18px 22px; min-width: 0; }
     .topo-svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; overflow: visible; }
     .topo-edge { fill: none; stroke-width: 2.2; opacity: 0.78; transition: opacity 0.14s, stroke-width 0.14s; }
     .topo-edge.dim { opacity: 0.1; }
@@ -217,18 +228,18 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     .topo-node.lit { border-color: var(--accent) !important; box-shadow: 0 0 0 1px var(--accent); }
 
     /* Design B: Split Machine Tree + Center Tendril Rail */
-    .topo-split { position: relative; z-index: 3; display: grid; grid-template-columns: minmax(290px, 1fr) 150px minmax(310px, 1fr); gap: 0; align-items: start; min-height: 460px; }
-    @media (max-width: 960px) { .topo-split { grid-template-columns: 1fr; gap: 16px; } }
-    .topo-col { display: grid; gap: 12px; }
+    .topo-split { position: relative; z-index: 3; display: grid; grid-template-columns: minmax(0, 1fr) 150px minmax(0, 1fr); gap: 0; align-items: start; min-height: 460px; }
+    @media (max-width: 960px) { .topo-split { grid-template-columns: minmax(0, 1fr); gap: 16px; } }
+    .topo-col { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; }
     .topo-col-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); padding: 0 4px; font-weight: 600; }
-    .machine-box { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; display: grid; gap: 8px; }
+    .machine-box { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; }
     .machine-box.external { border-style: dashed; background: #121721; }
-    .machine-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 600; color: var(--fg); }
-    .container-box { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; display: grid; gap: 6px; }
-    .container-hdr { font-size: 11px; color: var(--muted); display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-    .entity-pill { background: var(--panel2); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 7px; padding: 7px 10px; display: grid; gap: 3px; cursor: pointer; font-size: 12px; }
+    .machine-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12px; font-weight: 600; color: var(--fg); }
+    .container-box { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; }
+    .container-hdr { font-size: 11px; color: var(--muted); display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+    .entity-pill { background: var(--panel2); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 7px; padding: 7px 10px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; cursor: pointer; font-size: 12px; min-width: 0; }
     .entity-pill:hover { border-color: #58a6ffaa; }
-    .entity-pill .ep-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-weight: 600; }
+    .entity-pill .ep-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; font-weight: 600; }
     .entity-pill .ep-sub { font-size: 11px; color: var(--muted); font-family: ui-monospace, Consolas, monospace; word-break: break-all; }
 
     /* Design A: Spatial Machine Swimlanes */
@@ -236,21 +247,22 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     .lane-card { min-width: 300px; max-width: 360px; flex: 1 0 300px; }
 
     /* Design C: Session Focus Orbit */
-    .topo-orbit-wrap { position: relative; z-index: 3; display: grid; gap: 18px; max-width: 1160px; margin: 0 auto; }
+    .topo-orbit-wrap { position: relative; z-index: 3; display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; max-width: 1160px; margin: 0 auto; }
     .orbit-grid { display: grid; grid-template-columns: minmax(220px, 0.9fr) minmax(240px, 1fr) minmax(300px, 1.3fr); gap: 36px; align-items: center; min-height: 260px; }
-    @media (max-width: 900px) { .orbit-grid { grid-template-columns: 1fr; gap: 16px; } }
-    .orbit-hub { background: #132036; border: 2px solid var(--accent); border-radius: 12px; padding: 16px; display: grid; gap: 8px; }
-    .orbit-obligations { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; display: grid; gap: 10px; }
+    @media (max-width: 900px) { .orbit-grid { grid-template-columns: minmax(0, 1fr); gap: 16px; } }
+    .orbit-hub { background: #132036; border: 2px solid var(--accent); border-radius: 12px; padding: 16px; display: grid; gap: 8px; min-width: 0; }
+    .orbit-obligations { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; display: grid; gap: 10px; min-width: 0; }
 
     /* Tab 3: Fleet Observatory */
-    #view-observatory { flex: 1; overflow: auto; padding: 16px 20px; display: none; gap: 16px; max-width: 1480px; width: 100%; margin: 0 auto; }
+    #view-observatory { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 16px 20px; display: none; grid-template-columns: minmax(0, 1fr); gap: 16px; max-width: 1480px; width: 100%; margin: 0 auto; min-width: 0; }
     #view-observatory.active { display: grid; align-content: start; }
-    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; }
-    .stat { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+    .obs-header { display: flex; justify-content: space-between; align-items: center; gap: 10px 14px; flex-wrap: wrap; min-width: 0; }
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr)); gap: 10px; min-width: 0; }
+    .stat { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; min-width: 0; }
     .stat .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
     .stat .val { font-size: 22px; font-weight: 600; margin-top: 4px; }
-    .obs-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
-    section.card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; overflow: auto; }
+    .obs-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: 16px; min-width: 0; }
+    section.card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; overflow-x: auto; min-width: 0; max-width: 100%; }
     section.card h2 { margin: 0 0 10px; font-size: 14px; color: var(--accent); display: flex; justify-content: space-between; align-items: center; }
     table { width: 100%; border-collapse: collapse; font-size: 12px; }
     th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
@@ -274,7 +286,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     </div>
   </header>
 
-  <div id="view-workbench">
+  <div id="view-workbench" class="active">
     <aside class="sidebar">
       <div class="sidebar-top">
         <button type="button" class="primary" id="btn-toggle-create">+ New Worktree Session</button>
@@ -283,7 +295,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
             <select id="sel-source" required></select>
           </label>
           <label class="field">Session Title
-            <input id="inp-wt-title" placeholder="e.g. Fix login in citadel-harness" />
+            <input id="inp-wt-title" placeholder="e.g. Fix login in my-service" />
           </label>
           <details class="adv">
             <summary>Advanced options (Host, branch, tool prefix)</summary>
@@ -305,7 +317,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
             <div class="step" id="step-3">3. Connect live AHP chat</div>
           </div>
           <div class="alert err" id="create-error"></div>
-          <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <div class="create-drawer-actions">
             <button type="button" class="small" id="btn-cancel-create">Cancel</button>
             <button type="submit" class="primary small" id="btn-create-wt">Create &amp; Open Chat</button>
           </div>
@@ -378,7 +390,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         <div class="chat-transcript" id="chat-transcript"></div>
 
         <form class="composer" id="form-chat-send">
-          <textarea id="inp-chat-msg" rows="2" placeholder="Message the agent (Enter to send, Shift+Enter for newline) — e.g. Connect odsp-web-harness and inspect its README..." disabled></textarea>
+          <textarea id="inp-chat-msg" rows="2" placeholder="Message the agent (Enter to send, Shift+Enter for newline) — e.g. Connect my-repo and inspect its README..." disabled></textarea>
           <button type="submit" class="primary" id="btn-chat-send" disabled>Send</button>
         </form>
       </div>
@@ -412,7 +424,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
   </div>
 
   <div id="view-observatory">
-    <div style="display:flex;justify-content:space-between;align-items:center;">
+    <div class="obs-header">
       <div style="color:var(--muted);font-size:13px;">Infrastructure diagnostics for Aperture Gateway, AHP Hosts, Venues, and durable Git worktrees.</div>
       <button type="button" id="btn-validate" class="primary small">Validate All Connections</button>
     </div>
@@ -613,7 +625,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       tabWb.classList.toggle('active', which === 'workbench');
       tabTopo.classList.toggle('active', which === 'topology');
       tabObs.classList.toggle('active', which === 'observatory');
-      viewWb.style.display = which === 'workbench' ? 'grid' : 'none';
+      viewWb.classList.toggle('active', which === 'workbench');
       viewTopo.classList.toggle('active', which === 'topology');
       viewObs.classList.toggle('active', which === 'observatory');
       if (which === 'topology') renderTopology();
@@ -1037,7 +1049,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           if (chatWs !== ws) return;
           const turns = chatSub?.snapshot?.state?.turns || [];
           if (turns.length === 0) {
-            appendChatMsg('system', 'Session Ready', 'Your workspace is live. Ask the agent to inspect or edit files in the attached worktree(s), or ask it to connect another repository (for example: "Connect odsp-web-harness to this session") to dynamically create and attach a second worktree.');
+            appendChatMsg('system', 'Session Ready', 'Your workspace is live. Ask the agent to inspect or edit files in the attached worktree(s), or ask it to connect another repository (for example: "Connect my-repo to this session") to dynamically create and attach a second worktree.');
           } else {
             for (const t of turns) {
               if (t.id) seenTurnIds.add(t.id);
