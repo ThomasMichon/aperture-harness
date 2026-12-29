@@ -1228,8 +1228,20 @@ export function createGatewayStateStore({
       t.revision = (Number.isInteger(t.revision) ? t.revision : 0) + 1;
       t.updatedAt = resumeIso;
     }
+    const prevDirty = dirty;
     doc.recoveryAutonomyPaused = false;
     commitMutation(() => { doc = prevDoc; });
+    if (resolvedPath) {
+      try {
+        // Always flush recovery resume durably even under flushMode='manual' before caller clears transition markers!
+        writePersistedStateFenced();
+        dirty = false;
+      } catch (err) {
+        doc = prevDoc;
+        dirty = prevDirty;
+        throw err;
+      }
+    }
     return { unpausedRoutines, unpausedTasks, skippedMergedTasks, revision: doc.revision };
   }
 

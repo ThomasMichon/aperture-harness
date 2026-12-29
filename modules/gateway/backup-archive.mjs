@@ -750,6 +750,19 @@ export async function createWholeSystemBackup({
 
   // Pin Tier 2 non-regenerable CAS objects BEFORE reading Tier 1 (preventing GC deletion) AND re-pin
   // AFTER reading Tier 1 so any artifact added right before Tier 1 was snapshotted is also captured!
+  const hasOtherTiers = Boolean(artifactStoreDir || wikiRepoDir || sessionLogDbPath);
+  if (
+    tier1
+    && (tier1.backendKind === 'sqlite' || tier1.backendKind === 'postgres')
+    && hasOtherTiers
+    && typeof withConsistentCut !== 'function'
+    && tier1.quiesced !== true
+  ) {
+    throw new Error(
+      `Consistent multi-tier backup with Tier 1 backend "${tier1.backendKind}" requires withConsistentCut(fn) coordinator or verified quiescence (tier1.quiesced: true)`,
+    );
+  }
+
   let artStore = null;
   let artCutPre = null;
   let artCutPost = null;
@@ -1478,11 +1491,31 @@ export async function restoreWholeSystemBackup({
   }
 
   const absTarget = assertCleanTargetDir(targetDir, { allowOverwrite });
-  // Refuse overwrite restore while an active Gateway Hub holds the target JSON state lock!
+  // Acquire and hold Gateway's exclusive JSON writer lock THROUGHOUT restore (staging + publication)
+  // so no Gateway Hub can start on this target mid-restore or overwrite restored state!
   const targetStateLock = join(absTarget, 'gateway-state.json.lock');
-  if (existsSync(targetStateLock)) {
-    throw new Error(`Refusing restore into "${absTarget}": active Gateway Hub holds writer lock "${targetStateLock}"`);
+  let restoreLockFd = null;
+  try {
+    restoreLockFd = openSync(targetStateLock, 'wx', 0o600);
+    writeFileSync(restoreLockFd, JSON.stringify({
+      ownerId: `restore-${randomUUID()}`,
+      pid: process.pid,
+      purpose: 'whole-system-restore',
+      acquiredAt: new Date(nowMs).toISOString(),
+    }), 'utf8');
+    closeSync(restoreLockFd);
+    restoreLockFd = null;
+  } catch (lockErr) {
+    if (restoreLockFd !== null) { try { closeSync(restoreLockFd); } catch {} }
+    if (lockErr?.code === 'EEXIST') {
+      throw new Error(`Refusing restore into "${absTarget}": active Gateway Hub or restore holds writer lock "${targetStateLock}"`);
+    }
+    throw lockErr;
   }
+  const releaseRestoreLock = () => {
+    try { if (existsSync(targetStateLock)) rmSync(targetStateLock, { force: true }); } catch {}
+  };
+  try {
   // With allowOverwrite, refuse partial-tier archives OR backend-mismatched Tier 1 restores over
   // existing managed tiers (preventing mixed-authority / unreplaced-backend state)!
   if (allowOverwrite) {
@@ -2177,23 +2210,27 @@ export async function restoreWholeSystemBackup({
       try { rmSync(m.backupPath, { recursive: true, force: true }); } catch {}
     }
   } catch (commitErr) {
-    // Roll back PostgreSQL AND every published filesystem target so an overwrite failure never leaves half-restored state!
+    // Roll back PostgreSQL AND every published filesystem target; keep .restore-transition.json if ANY
+    // rollback step fails so Gateway startup stays blocked instead of opening mixed-tier state!
+    let rollbackClean = true;
     if (typeof pgRollbackFn === 'function') {
       const rb = pgRollbackFn;
       pgRollbackFn = null;
-      try { await rb(); } catch {}
+      try { await rb(); } catch { rollbackClean = false; }
     }
     for (let i = publishedTargets.length - 1; i >= 0; i--) {
-      try { rmSync(publishedTargets[i].targetPath, { recursive: true, force: true }); } catch {}
+      try { rmSync(publishedTargets[i].targetPath, { recursive: true, force: true }); } catch { rollbackClean = false; }
     }
     for (let i = movedBackups.length - 1; i >= 0; i--) {
       try {
         if (existsSync(movedBackups[i].backupPath)) {
           renameSync(movedBackups[i].backupPath, movedBackups[i].targetPath);
         }
-      } catch {}
+      } catch { rollbackClean = false; }
     }
-    try { rmSync(transitionJournalPath, { force: true }); } catch {}
+    if (rollbackClean) {
+      try { rmSync(transitionJournalPath, { force: true }); } catch {}
+    }
     throw commitErr;
   }
 
@@ -2211,6 +2248,9 @@ export async function restoreWholeSystemBackup({
     cleanupStaged();
     throw err;
   }
+  } finally {
+    releaseRestoreLock();
+  }
 }
 
 export async function reconcileRestoredGateway({
@@ -2222,6 +2262,10 @@ export async function reconcileRestoredGateway({
 } = {}) {
   return withRecoveryStateLock(recoveryStatePath, async (absPath) => {
   const state = JSON.parse(readFileSync(absPath, 'utf8'));
+  const recVer = Number(state?.schemaVersion ?? 1);
+  if (!Number.isInteger(recVer) || recVer < 1 || recVer > RECOVERY_STATE_SCHEMA_VERSION) {
+    throw new Error(`Unsupported recovery-state schemaVersion ${String(state?.schemaVersion)} (supported <= ${RECOVERY_STATE_SCHEMA_VERSION})`);
+  }
   const startRevision = Number.isInteger(state.recoveryRevision) ? state.recoveryRevision : 1;
   const reconciledAt = new Date(nowMs).toISOString();
 
@@ -2405,6 +2449,10 @@ export async function resumeRestoredAutonomy({
 } = {}) {
   return withRecoveryStateLock(recoveryStatePath, async (absPath) => {
   const state = JSON.parse(readFileSync(absPath, 'utf8'));
+  const recVer = Number(state?.schemaVersion ?? 1);
+  if (!Number.isInteger(recVer) || recVer < 1 || recVer > RECOVERY_STATE_SCHEMA_VERSION) {
+    throw new Error(`Unsupported recovery-state schemaVersion ${String(state?.schemaVersion)} (supported <= ${RECOVERY_STATE_SCHEMA_VERSION})`);
+  }
   const startRevision = Number.isInteger(state.recoveryRevision) ? state.recoveryRevision : 1;
   // Always check restore/resume transition journals BEFORE treating `mode: 'active'` as completed!
   const transitionMarker = join(dirname(absPath), '.restore-transition.json');

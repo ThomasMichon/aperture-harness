@@ -245,7 +245,9 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, { isAu
       case 'tasks.claim': {
         const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
         const repairAuthorized = Boolean(admin && params.operatorDirectedRepair === true);
-        if (typeof isAutonomyPaused === 'function' && isAutonomyPaused() && !repairAuthorized) {
+        const targetTask = stateStore.getTask(params.taskId);
+        const interactiveAskAllowed = Boolean(targetTask && targetTask.kind === 'ask' && targetTask.autopilot !== true);
+        if (typeof isAutonomyPaused === 'function' && isAutonomyPaused() && !repairAuthorized && !interactiveAskAllowed) {
           throw new StateStoreError(
             'recovery-paused',
             `Unattended task claim for ${params.taskId} is blocked while Gateway is in safe-start recovery or interrupted resume transition`,

@@ -126,7 +126,9 @@ export function createWorkRoutingOps({
     assertCompatibleTaskSchema(existing, taskId);
     const autonomyPaused = doc.recoveryAutonomyPaused === true
       || (typeof isAutonomyPaused === 'function' && Boolean(isAutonomyPaused()));
-    if (autonomyPaused && operatorDirectedRepair !== true) {
+    // Interactive operator questions (`kind === 'ask'` without autopilot) remain available during safe-start recovery!
+    const interactiveAskAllowed = existing.kind === 'ask' && existing.autopilot !== true;
+    if (autonomyPaused && operatorDirectedRepair !== true && !interactiveAskAllowed) {
       throw new StateStoreError(
         'recovery-paused',
         `Unattended task claim for ${taskId} is blocked while Gateway is in safe-start recovery or interrupted resume transition`,

@@ -462,6 +462,18 @@ export function createAhpControlOps({
     );
   }
 
+  function assertCompatibleAhpSchema(rec, label) {
+    if (rec && rec.schemaVersion !== undefined) {
+      const ver = Number(rec.schemaVersion);
+      if (!Number.isInteger(ver) || ver > 1) {
+        throw new StateStoreError(
+          'incompatible-schema',
+          `${label} uses unsupported schemaVersion=${String(rec.schemaVersion)} and is write-blocked pending version-aware repair`,
+        );
+      }
+    }
+  }
+
   function transitionVenueState(venueId, {
     state,
     leaseOwner = null,
@@ -475,6 +487,7 @@ export function createAhpControlOps({
     const venues = ensureCollection('venues');
     const existing = venues[venueId];
     if (!existing) throw new StateStoreError('not-found', `Venue not found: ${venueId}`);
+    assertCompatibleAhpSchema(existing, `Venue ${venueId}`);
     checkExpectedRevision(existing, expectedRevision, `venues/${venueId}`);
 
     const now = nowMs();
@@ -1037,6 +1050,7 @@ export function createAhpControlOps({
     }
 
     const id = existing?.claimId || claimId || `claim-${randomUUID().slice(0, 12)}`;
+    if (existing) assertCompatibleAhpSchema(existing, `Claim ${id}`);
     const nowIso = currentIso();
     const computedStatus = status !== undefined
       ? (assertValidEnum(status, CLAIM_STATUSES, 'claim status'), status)
@@ -1116,6 +1130,7 @@ export function createAhpControlOps({
     const claims = ensureCollection('claims');
     const existing = claims[claimId];
     if (!existing) throw new StateStoreError('not-found', `Claim not found: ${claimId}`);
+    assertCompatibleAhpSchema(existing, `Claim ${claimId}`);
     if (existing.status === 'released' || existing.status === 'transferred') {
       return structuredClone(existing);
     }
@@ -1146,6 +1161,7 @@ export function createAhpControlOps({
     const sessions = ensureCollection('sessions');
     const existing = claims[claimId];
     if (!existing) throw new StateStoreError('not-found', `Claim not found: ${claimId}`);
+    assertCompatibleAhpSchema(existing, `Claim ${claimId}`);
     if (existing.status === 'released' || existing.status === 'transferred') {
       throw new StateStoreError('conflict', `Claim "${claimId}" is already "${existing.status}" and cannot be transferred`);
     }
