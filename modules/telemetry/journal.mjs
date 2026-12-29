@@ -286,10 +286,17 @@ function saveJournalState(stateDir, patch) {
   ensurePrivateDir(stateDir);
   const stPath = journalStatePath(stateDir);
   const existing = loadJournalState(stateDir);
-  const merged = mergeVersionedState(existing, patch, {
+  const hasWholesaleFinalSizes = Object.prototype.hasOwnProperty.call(patch, 'closedSegmentFinalSizes');
+  const patchWithoutMap = hasWholesaleFinalSizes ? { ...patch } : patch;
+  if (hasWholesaleFinalSizes) delete patchWithoutMap.closedSegmentFinalSizes;
+  const merged = mergeVersionedState(existing, patchWithoutMap, {
     supportedVersion: TELEMETRY_SCHEMA_VERSION,
     label: 'journal-state',
   });
+  if (hasWholesaleFinalSizes) {
+    // Replace bounded eviction-size map wholesale so recursive state merging never defeats the 512-entry cap.
+    merged.closedSegmentFinalSizes = patch.closedSegmentFinalSizes;
+  }
   writeVersionedStateAtomic(stPath, merged, {
     supportedVersion: TELEMETRY_SCHEMA_VERSION,
     label: 'journal-state',

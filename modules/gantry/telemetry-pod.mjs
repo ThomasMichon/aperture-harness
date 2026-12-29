@@ -224,6 +224,9 @@ export function buildTelemetryPodRunArgs(spec, {
   engine = 'podman',
 } = {}) {
   const isPodman = String(engine || 'podman').toLowerCase() === 'podman';
+  if (!isPodman && spec.podName) {
+    throw new Error('Docker engine does not support Podman --pod mode; omit podName and configure a private bridge network for Docker');
+  }
   const netArgs = spec.podName ? ['--pod', spec.podName] : ['--network', spec.network];
   const baseLabels = (role) => [
     '--label', 'aperture.managed=true',

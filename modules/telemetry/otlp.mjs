@@ -318,7 +318,11 @@ function assertSafeTelemetryEndpointUrl(rawUrl, label) {
       throw new Error(`${label} must not pass secret query parameter "${key}"; use authHeader instead`);
     }
   }
-  return `${parsed.origin}${parsed.pathname}`;
+  const sortedParams = [...parsed.searchParams.entries()].sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+  const canonicalQuery = sortedParams.length > 0
+    ? `?${sortedParams.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&')}`
+    : '';
+  return `${parsed.origin}${parsed.pathname}${canonicalQuery}`;
 }
 
 async function inspectOtlpPartialSuccess(res, kind) {
