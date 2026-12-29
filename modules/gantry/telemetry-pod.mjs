@@ -1,15 +1,18 @@
 import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { assertContainerName } from '../containers/manager.mjs';
 
 // Phase 6.2: Gantry Gateway Telemetry Pod Specification (`VictoriaMetrics` + `VictoriaLogs` + `Grafana`).
 // - Single-node VictoriaMetrics (90-day retention, private internal network/pod only).
-// - Single-node VictoriaLogs (30-day retention, 10 GiB fleet disk budget, OTLP ingest).
+// - Single-node VictoriaLogs (30-day retention, 10 GiB fleet disk budget, native JSONL + OTLP protobuf).
 // - Authenticated Grafana (anonymous access disabled, password via secret file, loopback/proxy only,
-//   pre-provisioned read-only VictoriaMetrics + VictoriaLogs datasources).
+//   pre-provisioned read-only VictoriaMetrics + VictoriaLogs datasources with plugin 0.13.0).
 
 export const DEFAULT_VICTORIA_METRICS_IMAGE = 'docker.io/victoriametrics/victoria-metrics:v1.106.1';
 export const DEFAULT_VICTORIA_LOGS_IMAGE = 'docker.io/victoriametrics/victoria-logs:v1.0.0-victorialogs';
 export const DEFAULT_GRAFANA_IMAGE = 'docker.io/grafana/grafana-oss:11.4.0';
+export const DEFAULT_VICTORIA_LOGS_PLUGIN = 'victoriametrics-logs-datasource 0.13.0';
 
 const SAFE_NETWORK_RE = /^[a-zA-Z0-9._:-]{1,64}$/u;
 const SAFE_IMAGE_RE = /^[a-zA-Z0-9._:/@-]{1,256}$/u;
@@ -84,6 +87,7 @@ export function buildTelemetryPodSpec({
 
   const vmHost = podName ? '127.0.0.1' : vmName;
   const vlHost = podName ? '127.0.0.1' : vlName;
+  const bindHostFormatted = grafanaBindHost.includes(':') ? `[${grafanaBindHost}]` : grafanaBindHost;
 
   const datasourcesYaml = [
     'apiVersion: 1',
@@ -107,15 +111,17 @@ export function buildTelemetryPodSpec({
     namespace,
     podName: podName || null,
     // In pod mode, Podman requires loopback port publishing on the pod creation call, not on sibling containers.
-    podPublishPort: podName ? `${grafanaBindHost}:${grafanaPort}:3000` : null,
+    podPublishPort: podName ? `${bindHostFormatted}:${grafanaPort}:3000` : null,
     network: podName ? null : effectiveNetwork,
     restart,
     endpoints: Object.freeze({
-      // VictoriaMetrics native JSONL import endpoint (zero-protobuf compatibility) + OTLP protobuf endpoint.
+      // Native JSONL ingestion endpoints for zero-protobuf VictoriaMetrics & VictoriaLogs ingest,
+      // alongside OTLP protobuf endpoints for external OpenTelemetry collectors.
       metricsImport: `http://${vmHost}:8428/api/v1/import`,
+      logsImport: `http://${vlHost}:9428/insert/jsonline`,
       otlpMetricsProtobuf: `http://${vmHost}:8428/opentelemetry/v1/metrics`,
-      otlpLogs: `http://${vlHost}:9428/insert/opentelemetry/v1/logs`,
-      grafanaUi: `http://${grafanaBindHost}:${grafanaPort}`,
+      otlpLogsProtobuf: `http://${vlHost}:9428/insert/opentelemetry/v1/logs`,
+      grafanaUi: `http://${bindHostFormatted}:${grafanaPort}`,
     }),
     datasourcesYaml,
     containers: Object.freeze({
@@ -150,6 +156,7 @@ export function buildTelemetryPodSpec({
         role: 'telemetry-grafana',
         image: grafanaImage,
         bindHost: grafanaBindHost,
+        bindHostFormatted,
         port: grafanaPort,
         dataDir: `${effectiveDataRoot}/grafana`,
         passwordFile: effectivePasswordFile,
@@ -159,13 +166,42 @@ export function buildTelemetryPodSpec({
           GF_USERS_ALLOW_SIGN_UP: 'false',
           GF_SECURITY_ADMIN_USER: 'aperture-admin',
           GF_SECURITY_ADMIN_PASSWORD__FILE: '/run/secrets/grafana_admin_password',
-          GF_INSTALL_PLUGINS: 'victoriametrics-logs-datasource 0.12.0',
+          GF_INSTALL_PLUGINS: DEFAULT_VICTORIA_LOGS_PLUGIN,
           GF_ANALYTICS_REPORTING_ENABLED: 'false',
           GF_ANALYTICS_CHECK_FOR_UPDATES: 'false',
         }),
       }),
     }),
   });
+}
+
+/**
+ * Materializes Grafana's read-only datasource provisioning file on disk and verifies the
+ * admin password secret file is owner-only before launching the Telemetry Pod containers.
+ */
+export function writeTelemetryPodProvisioningFiles(spec, { verifyPasswordFile = false } = {}) {
+  const gf = spec?.containers?.grafana;
+  if (!gf?.datasourcesFile || typeof spec?.datasourcesYaml !== 'string') {
+    throw new Error('Invalid telemetry pod spec: missing grafana.datasourcesFile or datasourcesYaml');
+  }
+  if (verifyPasswordFile) {
+    if (!existsSync(gf.passwordFile)) {
+      throw new Error(`Grafana admin password file not found: ${gf.passwordFile}`);
+    }
+    if (process.platform !== 'win32') {
+      const mode = statSync(gf.passwordFile).mode & 0o777;
+      if ((mode & 0o077) !== 0) {
+        throw new Error(`Refusing group/world-readable Grafana password file (${mode.toString(8)}): ${gf.passwordFile}`);
+      }
+    }
+  }
+  const dir = dirname(gf.datasourcesFile);
+  mkdirSync(dir, { recursive: true, mode: 0o755 });
+  writeFileSync(gf.datasourcesFile, spec.datasourcesYaml, { encoding: 'utf8', mode: 0o644 });
+  if (process.platform !== 'win32') {
+    try { chmodSync(gf.datasourcesFile, 0o644); } catch { /* Best-effort POSIX permissions. */ }
+  }
+  return { datasourcesFile: gf.datasourcesFile, bytes: Buffer.byteLength(spec.datasourcesYaml, 'utf8') };
 }
 
 export function computeTelemetryPodConfigHash(spec) {
@@ -219,7 +255,7 @@ export function buildTelemetryPodRunArgs(spec, { configHash = computeTelemetryPo
       ...baseLabels(gf.role),
       ...netArgs,
       // Omit container-level `-p` when joining a Podman pod (port mapping is declared on the pod).
-      ...(spec.podName ? [] : ['-p', `${gf.bindHost}:${gf.port}:3000`]),
+      ...(spec.podName ? [] : ['-p', `${gf.bindHostFormatted || gf.bindHost}:${gf.port}:3000`]),
       '-v', `${gf.dataDir}:/var/lib/grafana`,
       '-v', `${gf.passwordFile}:/run/secrets/grafana_admin_password:ro`,
       '-v', `${gf.datasourcesFile}:/etc/grafana/provisioning/datasources/aperture.yaml:ro`,

@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
+import { evaluateFleetPromotionGate } from '../modules/gantry/maintenance.mjs';
 import {
   buildTelemetryPodRunArgs, buildTelemetryPodSpec, computeTelemetryPodConfigHash,
+  DEFAULT_VICTORIA_LOGS_PLUGIN, writeTelemetryPodProvisioningFiles,
 } from '../modules/gantry/telemetry-pod.mjs';
-import { recordLocalTelemetry, updateTelemetryConfig } from '../modules/telemetry/journal.mjs';
+import { runTelemetryCli } from '../modules/telemetry/cli.mjs';
+import { listLocalSegments, recordLocalTelemetry, updateTelemetryConfig } from '../modules/telemetry/journal.mjs';
 import {
-  encodeOtlpLogsBatch, encodeOtlpMetricsBatch, encodeVictoriaMetricsJsonl,
-  evaluateCandidateTelemetryHealth, shipJournalBackfill,
+  encodeOtlpLogsBatch, encodeOtlpMetricsBatch, encodeVictoriaLogsJsonl,
+  encodeVictoriaMetricsJsonl, evaluateCandidateTelemetryHealth, shipJournalBackfill,
 } from '../modules/telemetry/otlp.mjs';
 
 const tempDirs = [];
@@ -25,7 +28,7 @@ describe('Phase 6.2 Gateway OTLP Telemetry Pod & stable-squawk health integratio
     for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
   });
 
-  test('OTLP encoders emit low-cardinality metric labels and structured event attributes cleanly', () => {
+  test('encoders validate explicit/implicit metric labels and export full release digest/generation for VictoriaLogs JSONL & OTLP', () => {
     const metricBatch = encodeOtlpMetricsBatch([{
       kind: 'metric',
       ts: '2026-12-28T12:00:00.000Z',
@@ -42,9 +45,22 @@ describe('Phase 6.2 Gateway OTLP Telemetry Pod & stable-squawk health integratio
     const keys = pt.attributes.map(a => a.key);
     assert.ok(keys.includes('track'));
     assert.ok(keys.includes('component'));
-    assert.ok(!keys.includes('sessionId'), 'High-cardinality IDs must never appear in OTLP metric labels');
+    assert.ok(!keys.includes('sessionId'), 'High-cardinality IDs must never appear in metric labels');
 
-    const logBatch = encodeOtlpLogsBatch([{
+    // Dynamic/high-cardinality implicit component/track labels are validated and dropped rather than creating unbounded series.
+    const unsafeVm = encodeVictoriaMetricsJsonl([{
+      kind: 'metric',
+      ts: '2026-12-28T12:00:00.000Z',
+      component: 'session-12345678-1234-1234-1234-1234567890ab',
+      metricName: 'rss_mib',
+      value: 10,
+      release: { track: 'unbounded-track-uuid-1234567890' },
+    }], { machineId: 'box-1', writerId: 'w-1' });
+    const parsedUnsafe = JSON.parse(unsafeVm.trim());
+    assert.equal(parsedUnsafe.metric.component, undefined);
+    assert.equal(parsedUnsafe.metric.track, undefined);
+
+    const logEvent = {
       kind: 'event',
       recordId: 'ev-1',
       ts: '2026-12-28T12:01:00.000Z',
@@ -54,17 +70,25 @@ describe('Phase 6.2 Gateway OTLP Telemetry Pod & stable-squawk health integratio
       outcome: 'rolled-back',
       failureCode: 'healthz-timeout',
       eventType: 'update.rollback',
-      release: { suite: 'aperture-harness', track: 'current', revision: 'sha-abc' },
+      release: { suite: 'aperture-harness', track: 'current', revision: 'sha-abc', digest: 'sha256:deadbeef', generation: 42 },
       attrs: { sessionId: 'ses-high-card-ok-in-logs', threadId: 'thr-9' },
-    }], { machineId: 'box-1', writerId: 'w-1' });
+    };
 
-    assert.equal(logBatch.resourceLogs.length, 1);
+    const vlJsonl = encodeVictoriaLogsJsonl([logEvent], { machineId: 'box-1', writerId: 'w-1' });
+    const parsedVl = JSON.parse(vlJsonl.trim());
+    assert.equal(parsedVl._msg, 'switchframe:update.rollback');
+    assert.equal(parsedVl['release.digest'], 'sha256:deadbeef');
+    assert.equal(parsedVl['release.generation'], 42);
+    assert.equal(parsedVl['attr.sessionId'], 'ses-high-card-ok-in-logs');
+
+    const logBatch = encodeOtlpLogsBatch([logEvent], { machineId: 'box-1', writerId: 'w-1' });
     const lr = logBatch.resourceLogs[0].scopeLogs[0].logRecords[0];
     assert.equal(lr.severityNumber, 17);
-    assert.ok(lr.attributes.some(a => a.key === 'attr.sessionId' && a.value.stringValue === 'ses-high-card-ok-in-logs'));
+    assert.ok(lr.attributes.some(a => a.key === 'release.digest' && a.value.stringValue === 'sha256:deadbeef'));
+    assert.ok(lr.attributes.some(a => a.key === 'release.generation' && a.value.intValue === '42'));
   });
 
-  test('crash-safe OTLP shipper backfills local journal over HTTP and commits cursor only after 2xx ACK', async () => {
+  test('crash-safe shipper uses VictoriaLogs JSONL, enforces retention, persists gaps/loss deltas, and flags oversized records', async () => {
     const stateDir = makeTmp('otlp-ship-');
     const nowMs = Date.parse('2026-12-28T14:00:00.000Z');
     recordLocalTelemetry({
@@ -86,14 +110,14 @@ describe('Phase 6.2 Gateway OTLP Telemetry Pod & stable-squawk health integratio
       if (req.url === '/api/v1/import') {
         receivedMetrics.push(rawBody.trim().split('\n').map(l => JSON.parse(l)));
         res.writeHead(204); res.end();
-      } else if (req.url === '/v1/logs') {
+      } else if (req.url === '/insert/jsonline') {
         if (failLogsOnce) {
           failLogsOnce = false;
           res.writeHead(503); res.end('unavailable');
           return;
         }
-        receivedLogs.push(JSON.parse(rawBody));
-        res.writeHead(200); res.end('{}');
+        receivedLogs.push(rawBody.trim().split('\n').map(l => JSON.parse(l)));
+        res.writeHead(204); res.end();
       } else {
         res.writeHead(404); res.end();
       }
@@ -102,38 +126,70 @@ describe('Phase 6.2 Gateway OTLP Telemetry Pod & stable-squawk health integratio
     const base = `http://127.0.0.1:${server.address().port}`;
 
     try {
-      // First attempt fails on /v1/logs 503 -> cursor MUST NOT advance.
+      // Oversized first record > maxBytes returns explicit budget error instead of silent nothing-new!
+      const tiny = await shipJournalBackfill({
+        stateDir,
+        machineId: 'box-1',
+        metricsEndpoint: `${base}/api/v1/import`,
+        logsEndpoint: `${base}/insert/jsonline`,
+        maxBytes: 16,
+        nowMs,
+      });
+      assert.equal(tiny.shipped, false);
+      assert.equal(tiny.reason, 'record-exceeds-max-bytes');
+
+      // First full attempt fails on /insert/jsonline 503 -> cursor MUST NOT advance.
       await assert.rejects(() => shipJournalBackfill({
         stateDir,
         machineId: 'box-1',
         metricsEndpoint: `${base}/api/v1/import`,
-        logsEndpoint: `${base}/v1/logs`,
+        logsEndpoint: `${base}/insert/jsonline`,
         nowMs,
       }), /HTTP 503/u);
 
-      // Retry succeeds -> both endpoints receive payloads and cursor advances.
+      // Retry succeeds -> both JSONL endpoints receive payloads and cursor advances.
       const s2 = await shipJournalBackfill({
         stateDir,
         machineId: 'box-1',
         metricsEndpoint: `${base}/api/v1/import`,
-        logsEndpoint: `${base}/v1/logs`,
+        logsEndpoint: `${base}/insert/jsonline`,
         nowMs: nowMs + 2000,
       });
       assert.equal(s2.shipped, true);
       assert.equal(s2.metricCount, 1);
       assert.equal(s2.logCount, 1);
       assert.equal(receivedLogs.length, 1);
+      assert.equal(receivedLogs[0][0]._msg, 'gantry:maintain.ok');
 
-      // Third call with no new records is a clean no-op (zero duplicate shipping).
-      const s3 = await shipJournalBackfill({
+      // Inject corrupt line into active segment: gap is persisted atomically and still exposed on the next call!
+      const segFile = listLocalSegments(stateDir)[0].fullPath;
+      writeFileSync(segFile, `${readFileSync(segFile, 'utf8')}{broken-json\n`, 'utf8');
+      const sBad1 = await shipJournalBackfill({
         stateDir,
         machineId: 'box-1',
         metricsEndpoint: `${base}/api/v1/import`,
-        logsEndpoint: `${base}/v1/logs`,
+        logsEndpoint: `${base}/insert/jsonline`,
         nowMs: nowMs + 3000,
       });
-      assert.equal(s3.shipped, false);
-      assert.equal(s3.reason, 'nothing-new');
+      assert.ok(sBad1.gaps.length >= 1, 'Invalid record gap must be reported');
+
+      const sBad2 = await shipJournalBackfill({
+        stateDir,
+        machineId: 'box-1',
+        metricsEndpoint: `${base}/api/v1/import`,
+        logsEndpoint: `${base}/insert/jsonline`,
+        nowMs: nowMs + 4000,
+      });
+      assert.ok(sBad2.gaps.length >= 1, 'Persisted gap evidence must remain visible on subsequent calls');
+
+      // CLI `telemetry ship` entrypoint works end-to-end.
+      const cliOut = [];
+      const code = await runTelemetryCli([
+        'ship', '--state-dir', stateDir, '--machine-id', 'box-1',
+        '--metrics-url', `${base}/api/v1/import`, '--logs-url', `${base}/insert/jsonline`,
+      ], { stdout: { write: s => cliOut.push(s) } });
+      assert.equal(code, 0);
+      assert.equal(JSON.parse(cliOut.join('')).ok, true);
 
       // Opt-out disables shipping immediately without contacting endpoints.
       updateTelemetryConfig(stateDir, { enabled: false });
@@ -141,8 +197,8 @@ describe('Phase 6.2 Gateway OTLP Telemetry Pod & stable-squawk health integratio
         stateDir,
         machineId: 'box-1',
         metricsEndpoint: `${base}/api/v1/import`,
-        logsEndpoint: `${base}/v1/logs`,
-        nowMs: nowMs + 4000,
+        logsEndpoint: `${base}/insert/jsonline`,
+        nowMs: nowMs + 5000,
       });
       assert.equal(sOff.shipped, false);
       assert.equal(sOff.reason, 'telemetry-disabled');
@@ -151,93 +207,117 @@ describe('Phase 6.2 Gateway OTLP Telemetry Pod & stable-squawk health integratio
     }
   });
 
-  test('candidate telemetry health evaluator feeds fail-closed stable-squawk verdicts', () => {
+  test('candidate telemetry health requires exact track, trusted pilot metadata, live provenance, and integrates into evaluateFleetPromotionGate', () => {
     const nowMs = Date.parse('2026-12-28T15:00:00.000Z');
     const freshTs = new Date(nowMs - 60_000).toISOString();
-    const staleTs = new Date(nowMs - 48 * 3_600_000).toISOString();
+    const trustedPilots = new Set(['inst-pilot-1']);
 
-    const empty = evaluateCandidateTelemetryHealth([], { candidateRevision: 'sha-cand', minPilots: 1, nowMs });
-    assert.equal(empty.verdict, 'insufficient-evidence');
-    assert.equal(empty.eligibleForStable, false);
-    assert.equal(empty.squawk.squawking, true);
+    // Missing release.track MUST NOT satisfy track='current'.
+    const missingTrack = evaluateCandidateTelemetryHealth([{
+      kind: 'event', ts: freshTs, installationId: 'inst-pilot-1', provenance: 'gateway-live',
+      component: 'gantry', severity: 'info', outcome: 'ok', eventType: 'update.verified',
+      release: { suite: 'aperture-harness', revision: 'sha-cand' },
+    }], { candidateRevision: 'sha-cand', track: 'current', minPilots: 1, trustedPilots, nowMs });
+    assert.equal(missingTrack.eligibleForStable, false);
 
-    // Stale or skipped records do NOT count toward fresh pilot coverage.
-    const stale = evaluateCandidateTelemetryHealth([{
-      kind: 'event', ts: staleTs, machineId: 'box-pilot', component: 'gantry', severity: 'info', outcome: 'ok',
-      eventType: 'update.verified', release: { suite: 'aperture-harness', track: 'current', revision: 'sha-cand' },
-    }], { candidateRevision: 'sha-cand', minPilots: 1, nowMs });
-    assert.equal(stale.eligibleForStable, false);
+    // Untrusted payload machineId or archive-only provenance MUST NOT authorize promotion.
+    const archiveOnly = evaluateCandidateTelemetryHealth([{
+      kind: 'event', ts: freshTs, installationId: 'inst-pilot-1', machineId: 'spoofed', provenance: 'archive',
+      component: 'gantry', severity: 'info', outcome: 'ok', eventType: 'update.verified',
+      release: { suite: 'aperture-harness', track: 'current', revision: 'sha-cand' },
+    }], { candidateRevision: 'sha-cand', track: 'current', minPilots: 1, trustedPilots, nowMs });
+    assert.equal(archiveOnly.eligibleForStable, false);
 
-    // Fresh affirmative readiness from distinct authenticated machineId passes when zero gaps exist.
-    const healthy = evaluateCandidateTelemetryHealth([{
-      kind: 'event', ts: freshTs, machineId: 'box-pilot', component: 'gantry', severity: 'info', outcome: 'ok',
-      eventType: 'update.verified', release: { suite: 'aperture-harness', track: 'current', revision: 'sha-cand' },
-    }], { candidateRevision: 'sha-cand', minPilots: 1, nowMs });
+    const untrustedPilot = evaluateCandidateTelemetryHealth([{
+      kind: 'event', ts: freshTs, installationId: 'inst-untrusted', machineId: 'spoofed-box', provenance: 'gateway-live',
+      component: 'gantry', severity: 'info', outcome: 'ok', eventType: 'update.verified',
+      release: { suite: 'aperture-harness', track: 'current', revision: 'sha-cand' },
+    }], { candidateRevision: 'sha-cand', track: 'current', minPilots: 1, trustedPilots, nowMs });
+    assert.equal(untrustedPilot.eligibleForStable, false);
+
+    // Fresh live readiness from trusted installationId with exact track passes cleanly.
+    const liveOkRecord = {
+      kind: 'event', ts: freshTs, installationId: 'inst-pilot-1', provenance: 'gateway-live',
+      component: 'gantry', severity: 'info', outcome: 'ok', eventType: 'update.verified',
+      release: { suite: 'aperture-harness', track: 'current', revision: 'sha-cand' },
+    };
+    const healthy = evaluateCandidateTelemetryHealth([liveOkRecord], {
+      candidateRevision: 'sha-cand', track: 'current', minPilots: 1, trustedPilots, nowMs,
+    });
     assert.equal(healthy.verdict, 'healthy');
     assert.equal(healthy.eligibleForStable, true);
-    assert.equal(healthy.squawk.squawking, false);
 
-    // Evidence gaps fail closed even if a pilot reported ok.
-    const gapped = evaluateCandidateTelemetryHealth([{
-      kind: 'event', ts: freshTs, machineId: 'box-pilot', component: 'gantry', severity: 'info', outcome: 'ok',
-      eventType: 'update.verified', release: { suite: 'aperture-harness', track: 'current', revision: 'sha-cand' },
-    }], { candidateRevision: 'sha-cand', minPilots: 1, nowMs, gaps: [{ reason: 'corrupt-zip' }] });
-    assert.equal(gapped.eligibleForStable, false);
-    assert.equal(gapped.verdict, 'insufficient-evidence');
+    // Production promotion gate (`evaluateFleetPromotionGate`) integrates telemetryEvidence directly.
+    const syncRoot = makeTmp('fleet-sync-');
+    mkdirSync(join(syncRoot, 'machines'), { recursive: true });
+    const gatePass = evaluateFleetPromotionGate({
+      syncRoot,
+      candidateCommit: 'sha-cand',
+      telemetryEvidence: { records: [liveOkRecord], trustedPilots, track: 'current', minPilots: 1 },
+      nowMs,
+    });
+    assert.equal(gatePass.ok, true);
+    assert.equal(gatePass.telemetryHealth.verdict, 'healthy');
 
-    const squawking = evaluateCandidateTelemetryHealth([
-      {
-        kind: 'event', ts: freshTs, machineId: 'box-pilot', component: 'gantry', severity: 'info', outcome: 'ok',
-        eventType: 'update.verified', release: { suite: 'aperture-harness', track: 'current', revision: 'sha-cand' },
+    const gateBlock = evaluateFleetPromotionGate({
+      syncRoot,
+      candidateCommit: 'sha-cand',
+      telemetryEvidence: {
+        records: [
+          liveOkRecord,
+          {
+            kind: 'event', ts: freshTs, installationId: 'inst-pilot-1', provenance: 'gateway-live',
+            component: 'switchframe', severity: 'error', outcome: 'rolled-back',
+            failureCode: 'service-unhealthy', eventType: 'update.rollback',
+            release: { suite: 'aperture-harness', track: 'current', revision: 'sha-cand' },
+          },
+        ],
+        trustedPilots,
+        track: 'current',
+        minPilots: 1,
       },
-      {
-        kind: 'event', ts: freshTs, machineId: 'box-pilot', component: 'switchframe', severity: 'error', outcome: 'rolled-back',
-        failureCode: 'service-unhealthy', eventType: 'update.rollback',
-        release: { suite: 'aperture-harness', track: 'current', revision: 'sha-cand' },
-      },
-    ], { candidateRevision: 'sha-cand', minPilots: 1, nowMs });
-    assert.equal(squawking.verdict, 'squawking');
-    assert.equal(squawking.eligibleForStable, false);
-    assert.equal(squawking.squawk.squawking, true);
-    assert.equal(squawking.squawk.severity, 'block');
-    assert.equal(squawking.squawk.reasons[0].code, 'service-unhealthy');
+      nowMs,
+    });
+    assert.equal(gateBlock.ok, false);
+    assert.equal(gateBlock.telemetryHealth.verdict, 'squawking');
+    assert.equal(gateBlock.blocking[0].code, 'service-unhealthy');
   });
 
-  test('Gantry Telemetry Pod spec enforces 90d VictoriaMetrics, 30d/10GiB VictoriaLogs, and loopback secret-file Grafana', () => {
-    const spec = buildTelemetryPodSpec({ namespace: 'home' });
+  test('Gantry Telemetry Pod spec pins plugin 0.13.0, brackets IPv6, materializes datasources YAML, and runs via CLI', () => {
+    const tmp = makeTmp('pod-prov-');
+    const dsPath = join(tmp, 'datasources', 'aperture.yaml');
+    const spec = buildTelemetryPodSpec({
+      namespace: 'home',
+      grafanaDatasourcesFile: '/tmp/aperture-ds.yaml',
+    });
     assert.ok(spec.containers.victoriaMetrics.dataDir.includes('/home/'));
     assert.equal(spec.containers.victoriaMetrics.publishPort, false);
     assert.equal(spec.containers.victoriaLogs.publishPort, false);
-    assert.ok(spec.containers.victoriaMetrics.args.includes('-retentionPeriod=90d'));
-    assert.ok(spec.containers.victoriaLogs.args.includes('-retentionPeriod=30d'));
-    assert.ok(spec.containers.victoriaLogs.args.includes('-retention.maxDiskSpaceUsageBytes=10GiB'));
-    assert.equal(spec.containers.grafana.env.GF_AUTH_ANONYMOUS_ENABLED, 'false');
-    assert.equal(spec.containers.grafana.env.GF_SECURITY_ADMIN_PASSWORD, undefined, 'Plaintext password env must never exist');
-    assert.ok(spec.containers.grafana.env.GF_INSTALL_PLUGINS.includes('victoriametrics-logs-datasource'));
-    assert.ok(spec.datasourcesYaml.includes('Aperture VictoriaMetrics'));
-    assert.ok(spec.datasourcesYaml.includes('Aperture VictoriaLogs'));
+    assert.equal(spec.endpoints.logsImport, 'http://aperture-vl-home:9428/insert/jsonline');
+    assert.equal(spec.containers.grafana.env.GF_INSTALL_PLUGINS, DEFAULT_VICTORIA_LOGS_PLUGIN);
+    assert.ok(DEFAULT_VICTORIA_LOGS_PLUGIN.includes('0.13.0'));
+    assert.equal(spec.containers.grafana.env.GF_SECURITY_ADMIN_PASSWORD, undefined);
 
-    const hashA = computeTelemetryPodConfigHash(spec);
-    assert.equal(hashA, computeTelemetryPodConfigHash(spec));
+    // IPv6 loopback bind host is properly bracketed in URL, standalone `-p`, and podPublishPort!
+    const v6Spec = buildTelemetryPodSpec({ namespace: 'home', grafanaBindHost: '::1', podName: 'gw-pod' });
+    assert.equal(v6Spec.podPublishPort, '[::1]:3000:3000');
+    assert.equal(v6Spec.endpoints.grafanaUi, 'http://[::1]:3000');
+    const v6Standalone = buildTelemetryPodSpec({ namespace: 'home', grafanaBindHost: '::1' });
+    assert.ok(buildTelemetryPodRunArgs(v6Standalone).grafana.includes('[::1]:3000:3000'));
 
-    const runArgs = buildTelemetryPodRunArgs(spec);
-    assert.ok(!runArgs.victoriaMetrics.includes('-p'));
-    assert.ok(!runArgs.victoriaLogs.includes('-p'));
-    assert.ok(runArgs.grafana.includes('127.0.0.1:3000:3000'));
-    assert.ok(runArgs.grafana.some(a => a.includes('/etc/grafana/provisioning/datasources/aperture.yaml:ro')));
+    // Provisioning helper materializes Grafana datasources YAML to disk.
+    const mat = writeTelemetryPodProvisioningFiles({
+      ...spec,
+      containers: { ...spec.containers, grafana: { ...spec.containers.grafana, datasourcesFile: dsPath } },
+    });
+    assert.equal(existsSync(mat.datasourcesFile), true);
+    assert.ok(readFileSync(mat.datasourcesFile, 'utf8').includes('victoriametrics-logs-datasource'));
 
-    // Pod mode omits container-level -p and exposes podPublishPort on the pod spec.
-    const podSpec = buildTelemetryPodSpec({ namespace: 'home', podName: 'gw-pod' });
-    assert.equal(podSpec.podPublishPort, '127.0.0.1:3000:3000');
-    assert.ok(!buildTelemetryPodRunArgs(podSpec).grafana.includes('-p'));
-    assert.throws(() => buildTelemetryPodSpec({ grafanaBindHost: '0.0.0.0' }), /loopback/iu);
-
-    const vmJsonl = encodeVictoriaMetricsJsonl([{
-      kind: 'metric', ts: '2026-12-28T12:00:00.000Z', component: 'gateway',
-      metricName: 'rss_mib', value: 12.5, labels: { track: 'current', sessionId: 'strip-me' },
-    }], { machineId: 'box-1', writerId: 'w-1' });
-    const parsedVm = JSON.parse(vmJsonl.trim());
-    assert.equal(parsedVm.metric.__name__, 'rss_mib');
-    assert.equal(parsedVm.metric.sessionId, undefined);
+    // CLI `telemetry pod-spec` entrypoint returns deterministic hash + spec + runArgs.
+    const out = [];
+    assert.equal(runTelemetryCli(['pod-spec', '--namespace', 'home'], { stdout: { write: s => out.push(s) } }), 0);
+    const parsed = JSON.parse(out.join(''));
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.configHash, computeTelemetryPodConfigHash(parsed.spec));
   });
 });

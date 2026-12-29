@@ -2,11 +2,16 @@
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { resolveLocalMachineId, resolveSyncRoot } from '../gantry/maintenance.mjs';
+import {
+  buildTelemetryPodRunArgs, buildTelemetryPodSpec, computeTelemetryPodConfigHash,
+  writeTelemetryPodProvisioningFiles,
+} from '../gantry/telemetry-pod.mjs';
 import { loadArchiveState, queryArchiveTelemetry, sealTelemetryArchive } from './archive.mjs';
 import {
   defaultTelemetryStateDir, ensureWriterIdentity, listLocalSegments, loadJournalState, loadTelemetryConfig,
   normalizeQueryFilter, pruneLocalJournal, queryLocalTelemetry, recordLocalTelemetry, updateTelemetryConfig,
 } from './journal.mjs';
+import { shipJournalBackfill } from './otlp.mjs';
 
 export function parseArgs(argv) {
   const positional = [];
@@ -270,15 +275,59 @@ export function runTelemetryCli(argv, { stdout = process.stdout, stderr = proces
     return 2;
   }
 
+  if (cmd === 'pod-spec') {
+    const spec = buildTelemetryPodSpec({
+      namespace: typeof flags.namespace === 'string' ? flags.namespace : 'default',
+      podName: typeof flags['pod-name'] === 'string' ? flags['pod-name'] : null,
+      network: typeof flags.network === 'string' ? flags.network : null,
+      dataRoot: typeof flags['data-root'] === 'string' ? flags['data-root'] : null,
+      grafanaPasswordFile: typeof flags['grafana-password-file'] === 'string' ? flags['grafana-password-file'] : null,
+      grafanaDatasourcesFile: typeof flags['grafana-datasources-file'] === 'string' ? flags['grafana-datasources-file'] : null,
+      grafanaBindHost: typeof flags['grafana-bind-host'] === 'string' ? flags['grafana-bind-host'] : '127.0.0.1',
+      grafanaPort: flags['grafana-port'] !== undefined ? Number(flags['grafana-port']) : 3000,
+    });
+    const materialized = flags['write-provisioning'] === true
+      ? writeTelemetryPodProvisioningFiles(spec, { verifyPasswordFile: flags['verify-password-file'] === true })
+      : null;
+    const configHash = computeTelemetryPodConfigHash(spec);
+    const runArgs = buildTelemetryPodRunArgs(spec, { configHash });
+    emit({ ok: true, configHash, spec, runArgs, ...(materialized ? { materialized } : {}) });
+    return 0;
+  }
+
+  if (cmd === 'ship') {
+    const machineId = typeof flags['machine-id'] === 'string'
+      ? flags['machine-id']
+      : resolveLocalMachineId({});
+    const metricsEndpoint = typeof flags['metrics-url'] === 'string' ? flags['metrics-url'] : '';
+    const logsEndpoint = typeof flags['logs-url'] === 'string' ? flags['logs-url'] : '';
+    const authToken = typeof flags['auth-token-env'] === 'string' ? (process.env[flags['auth-token-env']] || '') : '';
+    return shipJournalBackfill({
+      stateDir,
+      machineId,
+      metricsEndpoint,
+      logsEndpoint,
+      metricsFormat: typeof flags['metrics-format'] === 'string' ? flags['metrics-format'] : 'vm-jsonl',
+      logsFormat: typeof flags['logs-format'] === 'string' ? flags['logs-format'] : 'vl-jsonl',
+      authHeader: authToken ? `Bearer ${authToken}` : null,
+      maxRecords: flags['max-records'] !== undefined ? Number(flags['max-records']) : undefined,
+      maxBytes: flags['max-bytes'] !== undefined ? Number(flags['max-bytes']) : undefined,
+    }).then(res => {
+      emit({ ok: true, ...res });
+      return 0;
+    });
+  }
+
   stderr.write(`Unknown telemetry command: ${cmd}\n`);
   return 2;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  try {
-    process.exitCode = runTelemetryCli(process.argv.slice(2));
-  } catch (err) {
-    process.stderr.write(`${err.message}\n`);
-    process.exitCode = 1;
-  }
+  Promise.resolve()
+    .then(() => runTelemetryCli(process.argv.slice(2)))
+    .then(code => { process.exitCode = code; })
+    .catch(err => {
+      process.stderr.write(`${err.message}\n`);
+      process.exitCode = 1;
+    });
 }

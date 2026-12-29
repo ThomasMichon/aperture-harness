@@ -126,7 +126,7 @@ function normalizeRelease(raw) {
   return Object.keys(out).length ? out : undefined;
 }
 
-function normalizeMetricLabels(raw) {
+export function normalizeMetricLabels(raw) {
   if (raw === undefined || raw === null) return {};
   if (typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('Invalid metric labels: expected plain object');

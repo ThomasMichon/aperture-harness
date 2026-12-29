@@ -2,15 +2,17 @@ import { closeSync, existsSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { readVersionedState, writeVersionedStateAtomic } from '../state-contract.mjs';
 import {
-  defaultTelemetryStateDir, ensureWriterIdentity, listLocalSegments, loadTelemetryConfig,
+  defaultTelemetryStateDir, ensureWriterIdentity, listLocalSegments, loadJournalState,
+  loadTelemetryConfig, pruneLocalJournal,
 } from './journal.mjs';
 import {
   ALLOWED_EVENT_ATTR_KEYS, ALLOWED_METRIC_LABEL_KEYS, isPriorityFailureRecord,
-  parseStoredTelemetryRecord, TELEMETRY_SCHEMA_VERSION,
+  normalizeMetricLabels, parseStoredTelemetryRecord, TELEMETRY_SCHEMA_VERSION,
 } from './schema.mjs';
 
-// Phase 6.2: VictoriaMetrics JSONL + OTLP/HTTP JSON encoders, crash-safe Gateway Connector
-// backfill shipping, and candidate-bound `stable-squawk` telemetry health verdicts.
+// Phase 6.2: VictoriaMetrics JSONL + VictoriaLogs JSONL + OTLP/HTTP JSON encoders,
+// crash-safe Gateway Connector backfill shipping with persisted loss/gap accounting,
+// and candidate-bound `stable-squawk` telemetry health verdicts.
 
 export const DEFAULT_SHIP_MAX_RECORDS = 500;
 export const DEFAULT_SHIP_MAX_BYTES = 256 * 1024;
@@ -52,10 +54,35 @@ const SEVERITY_NUMBERS = Object.freeze({
   fatal: 21,
 });
 
+function buildValidatedMetricLabels(rec) {
+  const raw = {};
+  if (rec.labels && typeof rec.labels === 'object') {
+    for (const [k, v] of Object.entries(rec.labels)) {
+      if (ALLOWED_METRIC_LABEL_KEYS.has(k) && v !== undefined && v !== null) {
+        raw[k] = v;
+      }
+    }
+  }
+  // Validate explicit labels first via the schema's strict low-cardinality normalizer.
+  const safeLabels = normalizeMetricLabels(raw);
+  // Validate implicit `component` and `release.track` through the exact same normalizer without overwriting explicit labels.
+  if (rec.component && safeLabels.component === undefined) {
+    try {
+      Object.assign(safeLabels, normalizeMetricLabels({ component: rec.component }));
+    } catch { /* Drop invalid implicit component label rather than creating unbounded series. */ }
+  }
+  if (rec.release?.track && safeLabels.track === undefined) {
+    try {
+      Object.assign(safeLabels, normalizeMetricLabels({ track: rec.release.track }));
+    } catch { /* Drop invalid implicit track label rather than creating unbounded series. */ }
+  }
+  return safeLabels;
+}
+
 /**
  * Encodes allowlisted Phase 6.1 `metric` records into an OTLP/HTTP JSON ExportMetricsServiceRequest.
- * Strictly strips any key outside `ALLOWED_METRIC_LABEL_KEYS` so high-cardinality IDs can never
- * enter VictoriaMetrics label series.
+ * Strictly validates explicit and implicit labels through `normalizeMetricLabels` so high-cardinality
+ * IDs can never enter VictoriaMetrics label series.
  */
 export function encodeOtlpMetricsBatch(records, {
   machineId = 'unknown',
@@ -65,16 +92,7 @@ export function encodeOtlpMetricsBatch(records, {
   const metrics = [];
   for (const rec of records) {
     if (!rec || rec.kind !== 'metric') continue;
-    const safeLabels = {};
-    if (rec.labels && typeof rec.labels === 'object') {
-      for (const [k, v] of Object.entries(rec.labels)) {
-        if (ALLOWED_METRIC_LABEL_KEYS.has(k) && v !== undefined && v !== null) {
-          safeLabels[k] = String(v);
-        }
-      }
-    }
-    if (rec.component) safeLabels.component = rec.component;
-    if (rec.release?.track) safeLabels.track = rec.release.track;
+    const safeLabels = buildValidatedMetricLabels(rec);
 
     const point = {
       timeUnixNano: toUnixNanoString(rec.ts),
@@ -132,30 +150,76 @@ export function encodeVictoriaMetricsJsonl(records, {
     if (!rec || rec.kind !== 'metric') continue;
     const tsMs = Date.parse(rec.ts);
     if (!Number.isFinite(tsMs)) continue;
+    const safeLabels = buildValidatedMetricLabels(rec);
     const metric = {
       __name__: rec.metricName,
       service: serviceName,
       host_id: machineId,
       writer_id: writerId,
+      ...safeLabels,
     };
-    if (rec.labels && typeof rec.labels === 'object') {
-      for (const [k, v] of Object.entries(rec.labels)) {
-        if (ALLOWED_METRIC_LABEL_KEYS.has(k) && v !== undefined && v !== null) {
-          metric[k] = String(v);
-        }
+    lines.push(JSON.stringify({ metric, values: [Number(rec.value)], timestamps: [Math.trunc(tsMs)] }));
+  }
+  return lines.length > 0 ? `${lines.join('\n')}\n` : '';
+}
+
+function buildFlatLogAttrs(rec) {
+  const flatAttrs = {
+    recordId: rec.recordId,
+    component: rec.component,
+    producer: rec.producer,
+    eventType: rec.eventType,
+    ...(rec.installationId ? { installationId: rec.installationId } : {}),
+    ...(rec.outcome ? { outcome: rec.outcome } : {}),
+    ...(rec.failureCode ? { failureCode: rec.failureCode } : {}),
+    ...(rec.durationMs !== undefined ? { durationMs: rec.durationMs } : {}),
+    ...(rec.release?.suite ? { 'release.suite': rec.release.suite } : {}),
+    ...(rec.release?.track ? { 'release.track': rec.release.track } : {}),
+    ...(rec.release?.revision ? { 'release.revision': rec.release.revision } : {}),
+    ...(rec.release?.digest ? { 'release.digest': rec.release.digest } : {}),
+    ...(rec.release?.generation !== undefined ? { 'release.generation': rec.release.generation } : {}),
+  };
+  if (rec.attrs && typeof rec.attrs === 'object') {
+    for (const [k, v] of Object.entries(rec.attrs)) {
+      if (ALLOWED_EVENT_ATTR_KEYS.has(k) && v !== undefined && v !== null) {
+        flatAttrs[`attr.${k}`] = v;
       }
     }
-    if (rec.component) metric.component = rec.component;
-    if (rec.release?.track) metric.track = rec.release.track;
-    lines.push(JSON.stringify({ metric, values: [Number(rec.value)], timestamps: [Math.trunc(tsMs)] }));
+  }
+  return flatAttrs;
+}
+
+/**
+ * Encodes allowlisted Phase 6.1 `event` records into VictoriaLogs native JSON-line format
+ * (`/insert/jsonline`), avoiding protobuf requirements on VictoriaLogs v1.0.0 while retaining
+ * full release identity (`suite`, `track`, `revision`, `digest`, `generation`) and structured attrs.
+ */
+export function encodeVictoriaLogsJsonl(records, {
+  machineId = 'unknown',
+  writerId = 'unknown',
+  serviceName = 'aperture-harness',
+} = {}) {
+  const lines = [];
+  for (const rec of records) {
+    if (!rec || rec.kind !== 'event') continue;
+    const flatAttrs = buildFlatLogAttrs(rec);
+    lines.push(JSON.stringify({
+      _time: rec.ts,
+      _msg: `${rec.component}:${rec.eventType}`,
+      severity: String(rec.severity || 'info'),
+      'service.name': serviceName,
+      'host.id': machineId,
+      'aperture.writer.id': writerId,
+      ...flatAttrs,
+    }));
   }
   return lines.length > 0 ? `${lines.join('\n')}\n` : '';
 }
 
 /**
  * Encodes allowlisted Phase 6.1 `event` records into an OTLP/HTTP JSON ExportLogsServiceRequest
- * for VictoriaLogs. Strictly filters attributes through `ALLOWED_EVENT_ATTR_KEYS` so preserved
- * unknown N+1 local fields never leak into live ingest.
+ * for an OTLP-JSON-capable collector. Strictly filters attributes through `ALLOWED_EVENT_ATTR_KEYS`
+ * and exports full release identity (`suite`, `track`, `revision`, `digest`, `generation`).
  */
 export function encodeOtlpLogsBatch(records, {
   machineId = 'unknown',
@@ -165,25 +229,7 @@ export function encodeOtlpLogsBatch(records, {
   const logRecords = [];
   for (const rec of records) {
     if (!rec || rec.kind !== 'event') continue;
-    const flatAttrs = {
-      recordId: rec.recordId,
-      component: rec.component,
-      producer: rec.producer,
-      eventType: rec.eventType,
-      ...(rec.outcome ? { outcome: rec.outcome } : {}),
-      ...(rec.failureCode ? { failureCode: rec.failureCode } : {}),
-      ...(rec.durationMs !== undefined ? { durationMs: rec.durationMs } : {}),
-      ...(rec.release?.suite ? { 'release.suite': rec.release.suite } : {}),
-      ...(rec.release?.track ? { 'release.track': rec.release.track } : {}),
-      ...(rec.release?.revision ? { 'release.revision': rec.release.revision } : {}),
-    };
-    if (rec.attrs && typeof rec.attrs === 'object') {
-      for (const [k, v] of Object.entries(rec.attrs)) {
-        if (ALLOWED_EVENT_ATTR_KEYS.has(k) && v !== undefined && v !== null) {
-          flatAttrs[`attr.${k}`] = v;
-        }
-      }
-    }
+    const flatAttrs = buildFlatLogAttrs(rec);
     logRecords.push({
       timeUnixNano: toUnixNanoString(rec.ts),
       severityNumber: SEVERITY_NUMBERS[rec.severity] || 9,
@@ -246,16 +292,28 @@ async function inspectOtlpPartialSuccess(res, kind) {
         errorMessage: typeof ps.errorMessage === 'string' ? ps.errorMessage.slice(0, 128) : null,
       };
     }
-  } catch { /* Non-JSON 2xx responses (e.g., VictoriaMetrics /api/v1/import 204) carry no partialSuccess object. */ }
+  } catch { /* Non-JSON 2xx responses (e.g., VictoriaMetrics/VictoriaLogs JSONL 204) carry no partialSuccess object. */ }
   return null;
 }
 
+function mergeBoundedGaps(existing, added) {
+  const out = Array.isArray(existing) ? [...existing] : [];
+  for (const g of (added || [])) {
+    if (out.length >= MAX_SHIP_GAPS) break;
+    out.push(g);
+  }
+  return out;
+}
+
 /**
- * Ships bounded local NDJSON journal batches + backfill over the authenticated Gateway Connector
- * HTTP endpoints (`metricsFormat: 'vm-jsonl'` -> VictoriaMetrics `/api/v1/import`, or `'otlp-json'`
- * for an OTLP-translating collector; logs -> VictoriaLogs `/insert/opentelemetry/v1/logs`).
- * Honors telemetry opt-out, bounds segment reads in memory, inspects OTLP `partialSuccess` gaps,
- * preserves unknown N+1 destination state fields, and commits the cursor ONLY after 2xx ACK.
+ * Ships bounded local NDJSON journal batches + backfill over authenticated Gateway Connector
+ * HTTP endpoints (`metricsFormat: 'vm-jsonl'` -> VictoriaMetrics `/api/v1/import`,
+ * `logsFormat: 'vl-jsonl'` -> VictoriaLogs `/insert/jsonline`; OTLP JSON optional for collectors).
+ * - Honors telemetry opt-out and enforces `cfg.localRetentionDays` before exporting.
+ * - Captures checkpointed journal loss counters (`droppedCount`, `evictedSegments`, `unreadGapCount`)
+ *   and missing unshipped segments, persisting bounded gaps atomically alongside the shipper cursor.
+ * - Reads strictly bounded byte windows from `startOff`, charging every scanned byte to `maxBytes`,
+ *   and reports an explicit error if the first complete record exceeds `maxBytes`.
  */
 export async function shipJournalBackfill({
   stateDir = defaultTelemetryStateDir(),
@@ -263,9 +321,11 @@ export async function shipJournalBackfill({
   metricsEndpoint,
   logsEndpoint,
   metricsFormat = 'vm-jsonl',
+  logsFormat = 'vl-jsonl',
   authHeader = null,
   maxRecords = DEFAULT_SHIP_MAX_RECORDS,
   maxBytes = DEFAULT_SHIP_MAX_BYTES,
+  clearObservationGaps = false,
   fetchImpl = globalThis.fetch,
   nowMs = Date.now(),
 } = {}) {
@@ -281,27 +341,67 @@ export async function shipJournalBackfill({
     };
   }
   if (!metricsEndpoint || !logsEndpoint) {
-    throw new Error('Both metricsEndpoint and logsEndpoint are required for OTLP shipping');
+    throw new Error('Both metricsEndpoint and logsEndpoint are required for telemetry shipping');
   }
   if (typeof fetchImpl !== 'function') {
-    throw new Error('fetch implementation is required for OTLP shipping');
+    throw new Error('fetch implementation is required for telemetry shipping');
   }
 
+  // Enforce local age retention policy (`localRetentionDays`) before scanning segments so expired records are never exported.
+  pruneLocalJournal(stateDir, { nowMs, ageOnly: true });
+
   const identity = ensureWriterIdentity(stateDir);
+  const journalState = loadJournalState(stateDir);
   const destKey = `${metricsEndpoint}|${logsEndpoint}`;
   const state = loadShipperState(stateDir);
-  const destState = state.destinations?.[destKey] || { shippedOffsets: {}, shippedRecords: 0, lastShippedAt: null };
+  const destState = state.destinations?.[destKey] || {
+    shippedOffsets: {},
+    knownSegmentSizes: {},
+    shippedRecords: 0,
+    lastShippedAt: null,
+    checkpointedLoss: { droppedCount: 0, evictedSegments: 0, unreadGapCount: 0 },
+    pendingGaps: [],
+  };
   const prevOffsets = { ...(destState.shippedOffsets || {}) };
+  const prevKnownSizes = { ...(destState.knownSegmentSizes || {}) };
+  const prevLoss = destState.checkpointedLoss || { droppedCount: 0, evictedSegments: 0, unreadGapCount: 0 };
 
   const segments = listLocalSegments(stateDir);
+  const survivingNames = new Set(segments.map(s => s.name));
+
+  const newGaps = [];
+  const curDropped = journalState.droppedCount || 0;
+  const curEvicted = journalState.evictedSegments || 0;
+  const curUnread = journalState.unreadGapCount || 0;
+
+  if (curDropped > (prevLoss.droppedCount || 0)) {
+    newGaps.push({ reason: 'journal-dropped-records', delta: curDropped - (prevLoss.droppedCount || 0) });
+  }
+  if (curEvicted > (prevLoss.evictedSegments || 0)) {
+    newGaps.push({ reason: 'journal-evicted-segments', delta: curEvicted - (prevLoss.evictedSegments || 0) });
+  }
+  if (curUnread > (prevLoss.unreadGapCount || 0)) {
+    newGaps.push({ reason: 'journal-unread-gaps', delta: curUnread - (prevLoss.unreadGapCount || 0) });
+  }
+  for (const [prevName, prevOff] of Object.entries(prevOffsets)) {
+    if (!survivingNames.has(prevName)) {
+      const knownSz = prevKnownSizes[prevName];
+      if (!Number.isInteger(knownSz) || prevOff < knownSz) {
+        newGaps.push({ segment: prevName, reason: 'missing-unshipped-segment' });
+      }
+    }
+  }
+
   const metricRecords = [];
   const logRecords = [];
   const nextOffsets = {};
-  const gaps = [];
+  const nextKnownSizes = {};
   let totalScannedBytes = 0;
   let totalRecords = 0;
+  let oversizedSegment = null;
 
   for (const seg of segments) {
+    nextKnownSizes[seg.name] = seg.size;
     const startOff = Number.isInteger(prevOffsets[seg.name]) && prevOffsets[seg.name] >= 0 ? prevOffsets[seg.name] : 0;
     if (startOff >= seg.size) {
       nextOffsets[seg.name] = seg.size;
@@ -323,7 +423,7 @@ export async function shipJournalBackfill({
       const n = readSync(fd, buf, 0, toRead, startOff);
       slice = buf.subarray(0, n);
     } catch {
-      if (gaps.length < MAX_SHIP_GAPS) gaps.push({ segment: seg.name, reason: 'read-error' });
+      newGaps.push({ segment: seg.name, reason: 'read-error' });
       nextOffsets[seg.name] = startOff;
       continue;
     } finally {
@@ -334,7 +434,17 @@ export async function shipJournalBackfill({
     let consumed = 0;
     while (pos < slice.length && totalRecords < maxRecords && totalScannedBytes < maxBytes) {
       const nl = slice.indexOf(0x0a, pos);
-      if (nl === -1) break; // Never advance past an incomplete trailing line.
+      if (nl === -1) {
+        // Charge scanned bytes even when no newline is present so corrupted files cannot spin unboundedly.
+        const unscanned = slice.length - pos;
+        totalScannedBytes += unscanned;
+        // If we started with a full budget window and still could not find the end of the first line,
+        // the complete record exceeds maxBytes -> surface an explicit budget error rather than returning nothing-new!
+        if (pos === 0 && totalRecords === 0 && toRead >= maxBytes && startOff + slice.length < seg.size) {
+          oversizedSegment = seg.name;
+        }
+        break;
+      }
       const lineBuf = slice.subarray(pos, nl);
       const lineLen = (nl - pos) + 1;
       totalScannedBytes += lineLen;
@@ -345,7 +455,7 @@ export async function shipJournalBackfill({
       if (!trimmed) continue;
       const parsed = parseStoredTelemetryRecord(trimmed);
       if (!parsed.ok) {
-        if (gaps.length < MAX_SHIP_GAPS) gaps.push({ segment: seg.name, reason: parsed.reason });
+        newGaps.push({ segment: seg.name, reason: parsed.reason });
         continue;
       }
       if (parsed.record.kind === 'metric') metricRecords.push(parsed.record);
@@ -355,19 +465,48 @@ export async function shipJournalBackfill({
     nextOffsets[seg.name] = startOff + consumed;
   }
 
+  const nextCheckpointedLoss = {
+    droppedCount: curDropped,
+    evictedSegments: curEvicted,
+    unreadGapCount: curUnread,
+  };
+  const persistedGaps = clearObservationGaps
+    ? mergeBoundedGaps([], newGaps)
+    : mergeBoundedGaps(destState.pendingGaps || [], newGaps);
+
+  if (oversizedSegment && metricRecords.length === 0 && logRecords.length === 0) {
+    return {
+      shipped: false,
+      reason: 'record-exceeds-max-bytes',
+      segment: oversizedSegment,
+      maxBytes,
+      metricCount: 0,
+      logCount: 0,
+      gaps: persistedGaps,
+    };
+  }
+
   const baseHeaders = {
     ...(authHeader ? { authorization: authHeader } : {}),
   };
 
   if (metricRecords.length === 0 && logRecords.length === 0) {
-    const changed = JSON.stringify(prevOffsets) !== JSON.stringify(nextOffsets);
-    if (changed) {
+    const stateChanged = JSON.stringify(prevOffsets) !== JSON.stringify(nextOffsets)
+      || JSON.stringify(prevLoss) !== JSON.stringify(nextCheckpointedLoss)
+      || JSON.stringify(destState.pendingGaps || []) !== JSON.stringify(persistedGaps);
+    if (stateChanged) {
       saveShipperState(stateDir, {
         ...state,
         schemaVersion: TELEMETRY_SCHEMA_VERSION,
         destinations: {
           ...(state.destinations || {}),
-          [destKey]: { ...destState, shippedOffsets: nextOffsets },
+          [destKey]: {
+            ...destState,
+            shippedOffsets: nextOffsets,
+            knownSegmentSizes: nextKnownSizes,
+            checkpointedLoss: nextCheckpointedLoss,
+            pendingGaps: persistedGaps,
+          },
         },
       });
     }
@@ -376,12 +515,13 @@ export async function shipJournalBackfill({
       reason: 'nothing-new',
       metricCount: 0,
       logCount: 0,
-      gaps,
+      gaps: persistedGaps,
     };
   }
 
   let rejectedMetrics = 0;
   let rejectedLogs = 0;
+  const endpointGaps = [];
 
   if (metricRecords.length > 0) {
     const isVmJsonl = metricsFormat === 'vm-jsonl';
@@ -399,31 +539,36 @@ export async function shipJournalBackfill({
     const psGap = await inspectOtlpPartialSuccess(res, 'metric');
     if (psGap) {
       rejectedMetrics = psGap.rejectedCount;
-      if (gaps.length < MAX_SHIP_GAPS) gaps.push(psGap);
+      endpointGaps.push(psGap);
     }
   }
 
   if (logRecords.length > 0) {
-    const body = JSON.stringify(encodeOtlpLogsBatch(logRecords, { machineId, writerId: identity.writerId }));
+    const isVlJsonl = logsFormat === 'vl-jsonl';
+    const body = isVlJsonl
+      ? encodeVictoriaLogsJsonl(logRecords, { machineId, writerId: identity.writerId })
+      : JSON.stringify(encodeOtlpLogsBatch(logRecords, { machineId, writerId: identity.writerId }));
     const res = await fetchImpl(logsEndpoint, {
       method: 'POST',
-      headers: { ...baseHeaders, 'content-type': 'application/json' },
+      headers: { ...baseHeaders, 'content-type': isVlJsonl ? 'application/stream+json' : 'application/json' },
       body,
     });
     if (!res.ok) {
-      throw new Error(`OTLP logs push failed with HTTP ${res.status}`);
+      throw new Error(`Logs push failed with HTTP ${res.status}`);
     }
     const psGap = await inspectOtlpPartialSuccess(res, 'log');
     if (psGap) {
       rejectedLogs = psGap.rejectedCount;
-      if (gaps.length < MAX_SHIP_GAPS) gaps.push(psGap);
+      endpointGaps.push(psGap);
     }
   }
 
+  const finalGaps = mergeBoundedGaps(persistedGaps, endpointGaps);
   const acceptedMetrics = Math.max(0, metricRecords.length - rejectedMetrics);
   const acceptedLogs = Math.max(0, logRecords.length - rejectedLogs);
 
-  // Commit shipper cursor ONLY after endpoints acknowledged 2xx, preserving unknown N+1 destination fields.
+  // Commit shipper cursor + persisted gaps atomically ONLY after endpoints acknowledged 2xx,
+  // preserving unknown N+1 destination fields.
   saveShipperState(stateDir, {
     ...state,
     schemaVersion: TELEMETRY_SCHEMA_VERSION,
@@ -432,6 +577,9 @@ export async function shipJournalBackfill({
       [destKey]: {
         ...destState,
         shippedOffsets: nextOffsets,
+        knownSegmentSizes: nextKnownSizes,
+        checkpointedLoss: nextCheckpointedLoss,
+        pendingGaps: finalGaps,
         shippedRecords: (destState.shippedRecords || 0) + acceptedMetrics + acceptedLogs,
         rejectedRecords: (destState.rejectedRecords || 0) + rejectedMetrics + rejectedLogs,
         lastShippedAt: new Date(nowMs).toISOString(),
@@ -446,23 +594,26 @@ export async function shipJournalBackfill({
     rejectedMetrics,
     rejectedLogs,
     bytesShipped: totalScannedBytes,
-    gaps,
+    gaps: finalGaps,
   };
 }
 
 /**
- * Evaluates candidate-bound pilot health from Gateway/archive/local telemetry records and
- * emits a Gantry-compatible `squawk` verdict for automated `stable-squawk` promotion gating.
- * - Counts ONLY fresh affirmative readiness/health observations (`outcome: 'ok'` + readiness eventType)
- *   within the declared observation window (`sinceMs` / `maxAgeMs`) toward pilot coverage.
- * - Counts distinct authenticated installation identities (`machineId` / `writerId`), never producer roles.
- * - Fails closed when any evidence gaps invalidate the observation window or any candidate failure occurs.
+ * Evaluates candidate-bound pilot health from live Gateway telemetry observations and emits a
+ * Gantry-compatible `squawk` verdict for automated `stable-squawk` promotion gating.
+ * - Requires an EXACT requested `release.track` match (rejecting records with missing track).
+ * - Resolves canonical pilot identity strictly from trusted Gateway/cohort metadata (`resolvePilotId`
+ *   or `trustedPilots` matching `installationId`), NEVER trusting arbitrary payload machineId/writerId.
+ * - Excludes archive-only or unknown provenance from authorizing promotion (`visions/telemetry.md`).
+ * - Fails closed on any evidence gaps or any candidate failure observation.
  */
 export function evaluateCandidateTelemetryHealth(records, {
   candidateRevision,
   track = 'current',
   minPilots = 1,
   gaps = [],
+  trustedPilots = null,
+  resolvePilotId = null,
   nowMs = Date.now(),
   maxAgeMs = 24 * 3_600_000,
   sinceMs = null,
@@ -473,6 +624,10 @@ export function evaluateCandidateTelemetryHealth(records, {
   const safeMinPilots = Number.isInteger(minPilots) && minPilots >= 1 ? minPilots : 1;
   const windowStartMs = Number.isFinite(sinceMs) ? sinceMs : (nowMs - maxAgeMs);
 
+  const trustedSet = trustedPilots instanceof Set
+    ? trustedPilots
+    : (Array.isArray(trustedPilots) ? new Set(trustedPilots) : null);
+
   const matching = [];
   const readyPilots = new Set();
   const blockingReasons = [];
@@ -480,9 +635,11 @@ export function evaluateCandidateTelemetryHealth(records, {
   for (const rec of (records || [])) {
     if (!rec || typeof rec !== 'object') continue;
     if (rec.release?.revision !== candidateRevision) continue;
-    if (track && rec.release?.track && rec.release.track !== track) continue;
+    // Require exact requested track match — records missing `release.track` MUST NOT satisfy track-scoped gating.
+    if (track && rec.release?.track !== track) continue;
     matching.push(rec);
 
+    // Failures from ANY source (live, local, or archive) still block promotion!
     if (isPriorityFailureRecord(rec) || rec.attrs?.squawking === true) {
       blockingReasons.push({
         severity: 'block',
@@ -493,15 +650,28 @@ export function evaluateCandidateTelemetryHealth(records, {
       continue;
     }
 
-    // Count only fresh affirmative startup/readiness evidence from authenticated installation identities.
+    // Archive-only or unknown provenance can NEVER authorize promotion (live Gateway provenance required).
+    const provenance = rec._provenance || rec.provenance || null;
+    if (provenance !== 'gateway-live' && provenance !== 'live') {
+      continue;
+    }
+
+    // Resolve canonical pilot identity strictly from trusted cohort/Gateway metadata, never untrusted payload fields.
+    let pilotIdentity = null;
+    if (typeof resolvePilotId === 'function') {
+      const resolved = resolvePilotId(rec);
+      if (typeof resolved === 'string' && resolved.trim().length > 0) pilotIdentity = resolved.trim();
+    } else if (trustedSet && typeof rec.installationId === 'string' && trustedSet.has(rec.installationId)) {
+      pilotIdentity = rec.installationId;
+    }
+
     const tsMs = typeof rec.ts === 'string' ? Date.parse(rec.ts) : NaN;
     const isFresh = Number.isFinite(tsMs) && tsMs >= windowStartMs && tsMs <= nowMs + 300_000;
     const isAffirmative = rec.kind === 'event'
       && rec.outcome === 'ok'
       && AFFIRMATIVE_READINESS_EVENTS.has(rec.eventType);
-    const pilotIdentity = rec.machineId || rec.writerId || null;
-    if (isFresh && isAffirmative && typeof pilotIdentity === 'string' && pilotIdentity.trim().length > 0) {
-      readyPilots.add(pilotIdentity.trim());
+    if (isFresh && isAffirmative && pilotIdentity) {
+      readyPilots.add(pilotIdentity);
     }
   }
 

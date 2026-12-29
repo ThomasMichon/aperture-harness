@@ -15,6 +15,7 @@ import { emitSshConfigFragments } from '../gateway/ssh-config.mjs';
 import {
   mergeVersionedState, readVersionedState, writeVersionedStateAtomic,
 } from '../state-contract.mjs';
+import { evaluateCandidateTelemetryHealth } from '../telemetry/otlp.mjs';
 import { defaultSwitchframeConfigPath } from './fleet.mjs';
 
 // Unified Sync-Backed Machine Setup & Maintenance Engine (`gantry maintain`).
@@ -3002,7 +3003,12 @@ export function readFleetMaintenanceStatus({ syncRoot, machineId = null, nowMs =
   };
 }
 
-export function evaluateFleetPromotionGate({ syncRoot, candidateCommit = null, nowMs = Date.now() } = {}) {
+export function evaluateFleetPromotionGate({
+  syncRoot,
+  candidateCommit = null,
+  telemetryEvidence = null,
+  nowMs = Date.now(),
+} = {}) {
   const fleet = readFleetMaintenanceStatus({ syncRoot, nowMs });
   const candLower = typeof candidateCommit === 'string' && candidateCommit.trim() ? candidateCommit.trim().toLowerCase() : null;
   if (!fleet.syncRootPresent) {
@@ -3015,6 +3021,7 @@ export function evaluateFleetPromotionGate({ syncRoot, candidateCommit = null, n
       blocking: [{ severity: 'block', code: 'sync-root-missing', detail: `Fleet sync root is missing or unavailable: ${syncRoot || '(unset)'}` }],
       warnings: [],
       updateHealthSummary: null,
+      telemetryHealth: null,
     };
   }
   const blocking = [];
@@ -3034,6 +3041,25 @@ export function evaluateFleetPromotionGate({ syncRoot, candidateCommit = null, n
     if (sq.severity === 'block') blocking.push(sq);
     else warnings.push(sq);
   }
+  let telemetryHealth = null;
+  if (telemetryEvidence && typeof telemetryEvidence === 'object' && candLower) {
+    telemetryHealth = evaluateCandidateTelemetryHealth(telemetryEvidence.records || [], {
+      candidateRevision: candidateCommit,
+      track: telemetryEvidence.track ?? 'current',
+      minPilots: telemetryEvidence.minPilots ?? 1,
+      gaps: telemetryEvidence.gaps || [],
+      trustedPilots: telemetryEvidence.trustedPilots ?? null,
+      resolvePilotId: telemetryEvidence.resolvePilotId ?? null,
+      nowMs,
+      ...(telemetryEvidence.maxAgeMs !== undefined ? { maxAgeMs: telemetryEvidence.maxAgeMs } : {}),
+      ...(telemetryEvidence.sinceMs !== undefined ? { sinceMs: telemetryEvidence.sinceMs } : {}),
+    });
+    if (telemetryHealth.squawk?.squawking) {
+      for (const r of telemetryHealth.squawk.reasons || []) {
+        blocking.push(r);
+      }
+    }
+  }
   return {
     schemaVersion: MAINTENANCE_SCHEMA_VERSION,
     ok: blocking.length === 0,
@@ -3043,6 +3069,7 @@ export function evaluateFleetPromotionGate({ syncRoot, candidateCommit = null, n
     blocking,
     warnings,
     updateHealthSummary: fleet.updateHealthSummary || null,
+    telemetryHealth,
   };
 }
 

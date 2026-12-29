@@ -352,7 +352,7 @@ function hasAnyExpiredSegment(segments, cutoffMs) {
  */
 function measureMetadataAndHeadroomBytes(stateDir) {
   let bytes = 0;
-  for (const name of ['config.json', 'writer-identity.json', 'journal-state.json', 'archive-state.json']) {
+  for (const name of ['config.json', 'writer-identity.json', 'journal-state.json', 'archive-state.json', 'otlp-shipper-state.json']) {
     try {
       const st = statSync(join(stateDir, name));
       if (st.isFile()) bytes += st.size;
