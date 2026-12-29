@@ -1281,6 +1281,14 @@ export function openComputePoolStore(dbPath = ':memory:', {
       .map(r => JSON.parse(String(r.doc_json)));
   }
 
+  function markInstanceIdleIfUnleased(instanceId, nowIso) {
+    if (listActiveLeases(instanceId).length) return;
+    const instance = getInstance(instanceId);
+    if (!instance || instance.mode === 'idle') return;
+    db.prepare("UPDATE compute_instances SET mode = 'idle', doc_json = ?, updated_at = ? WHERE instance_id = ?")
+      .run(JSON.stringify({ ...instance, mode: 'idle', updatedAt: nowIso }), nowIso, instanceId);
+  }
+
   function listUnsettledCustody(instanceId = null) {
     const rows = instanceId
       ? db.prepare("SELECT * FROM subvenue_custody WHERE instance_id = ? AND status != 'settled' ORDER BY updated_at ASC").all(instanceId)
@@ -1641,6 +1649,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
     }, assertWritable);
 
     const { lease } = reserved;
+    const terminalFailure = () => makeError('materialization-failed',
+      `Sub-venue "${lease.leaseId}" failed permanently; make a new request with a new idempotencyKey`);
+    if (lease.status === 'materialization-failed') throw terminalFailure();
     if (lease.status !== 'materializing') return reserved;
     if (inFlightSubVenues.has(lease.leaseId)) {
       const result = await whileWritable(assertWritable, () => inFlightSubVenues.get(lease.leaseId));
@@ -1650,6 +1661,20 @@ export function openComputePoolStore(dbPath = ':memory:', {
 
     const materializing = Promise.resolve().then(async () => {
       const materialized = await whileWritable(assertWritable, () => createSubVenue({ ...lease }));
+      if (['failed', 'cancelled'].includes(materialized?.status)
+        && materialized.terminal === true && materialized.resourcesReleased === true) {
+        transaction(() => {
+          const nowIso = currentIso();
+          const failed = { ...lease, status: 'materialization-failed', assignedPort: null, custodyId: null, updatedAt: nowIso };
+          const updated = db.prepare(`
+            UPDATE compute_leases SET status = 'materialization-failed', assigned_port = NULL, doc_json = ?, updated_at = ?
+            WHERE lease_id = ? AND status = 'materializing'
+          `).run(JSON.stringify(failed), nowIso, lease.leaseId);
+          if (!updated.changes) throw makeError('conflict', `Sub-venue reservation "${lease.leaseId}" changed during materialization`);
+          markInstanceIdleIfUnleased(instanceId, nowIso);
+        }, assertWritable);
+        throw terminalFailure();
+      }
       if (materialized?.status !== 'ready') throw makeError('driver-failed', `Provider did not confirm sub-venue "${lease.leaseId}" is ready`);
       const result = transaction(() => {
         const freshInst = getInstance(instanceId);
@@ -1717,7 +1742,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
    */
   async function releaseLease({
     leaseId, dirtyState = 'unknown', stopAttributablePids = null, releaseSubVenue = null,
-    verifiesSubVenueCleanliness = false,
+    verifiesSubVenueCleanliness = false, verifyExclusiveWorkspace = null,
     reportedPids = null, ownerId = null, fenceToken = null, assertWritable = () => {},
   } = {}) {
     assertWritable();
@@ -1743,6 +1768,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
       }
       if (row.status === 'commandeering' || row.status === 'materializing') {
         throw makeError('conflict', `Compute lease "${safeLeaseId}" is not active: ${row.status}`);
+      }
+      if (row.status === 'materialization-failed') {
+        return { released: true, alreadyReleased: true, disposable: false, custodyRetained: false, lease: doc };
       }
       if (row.status === 'released') {
         return {
@@ -1831,6 +1859,19 @@ export function openComputePoolStore(dbPath = ':memory:', {
         if (normalizedDirtyState === 'clean' && (!verifyCleanliness || reply.workspaceClean !== true)) {
           normalizedDirtyState = 'unknown';
         }
+      } else if (normalizedDirtyState === 'clean') {
+        let evidence;
+        if (doc.workspacePath && typeof verifyExclusiveWorkspace === 'function') {
+          try {
+            evidence = await whileWritable(assertWritable, () => verifyExclusiveWorkspace({
+              instanceId: row.instance_id, leaseId: safeLeaseId, fenceToken: doc.fenceToken,
+              incarnation: doc.incarnation, workspacePath: doc.workspacePath,
+            }));
+          } catch {
+            assertWritable();
+          }
+        }
+        if (evidence?.workspaceClean !== true) normalizedDirtyState = 'unknown';
       }
 
       const isClean = normalizedDirtyState === 'clean';
@@ -1869,15 +1910,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       };
       db.prepare("UPDATE compute_leases SET status = 'released', doc_json = ?, updated_at = ? WHERE lease_id = ?")
         .run(JSON.stringify(nextDoc), nowIso, safeLeaseId);
-      const remainingActive = db.prepare("SELECT COUNT(*) AS cnt FROM compute_leases WHERE instance_id = ? AND status IN ('active', 'releasing', 'materializing')").get(row.instance_id)?.cnt || 0;
-      if (remainingActive === 0) {
-        const inst = getInstance(row.instance_id);
-        if (inst) {
-          const nextInst = { ...inst, mode: 'idle', updatedAt: nowIso };
-          db.prepare("UPDATE compute_instances SET mode = 'idle', doc_json = ?, updated_at = ? WHERE instance_id = ?")
-            .run(JSON.stringify(nextInst), nowIso, row.instance_id);
-        }
-      }
+      markInstanceIdleIfUnleased(row.instance_id, nowIso);
       return {
         released: true,
         disposable: isClean,

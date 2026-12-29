@@ -4617,6 +4617,7 @@ export function createControlPlane({
             stopAttributablePids: typeof driver?.stopAttributablePids === 'function' ? req => driver.stopAttributablePids(req) : null,
             releaseSubVenue: typeof releaseSubVenue === 'function' ? req => releaseSubVenue.call(driver, req) : null,
             verifiesSubVenueCleanliness: driver?.verifiesSubVenueCleanliness === true,
+            verifyExclusiveWorkspace: typeof driver?.verifyCustody === 'function' ? req => driver.verifyCustody(req) : null,
           });
           store.assertWritable();
           emitChange('compute.lease.released', { leaseId: params.leaseId, disposable: result.disposable });
