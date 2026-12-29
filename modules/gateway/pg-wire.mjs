@@ -139,10 +139,13 @@ export function parsePgConnectionUrl(dsn) {
   if (u.protocol !== 'postgres:' && u.protocol !== 'postgresql:') {
     throw new Error(`Unsupported PostgreSQL URL scheme: ${u.protocol}`);
   }
-  const database = u.pathname.replace(/^\//u, '') || 'postgres';
+  const rawDb = u.pathname.replace(/^\//u, '');
+  const database = rawDb ? decodeURIComponent(rawDb) : 'postgres';
   const user = decodeURIComponent(u.username || 'postgres');
   const password = u.password ? decodeURIComponent(u.password) : '';
-  const host = u.hostname || '127.0.0.1';
+  const rawHost = u.hostname || '127.0.0.1';
+  const host = rawHost.replace(/^\[|\]$/gu, '');
+  const displayHost = host.includes(':') ? `[${host}]` : host;
   const port = u.port ? Number.parseInt(u.port, 10) : 5432;
   const sslMode = u.searchParams.get('sslmode') || 'disable';
   return {
@@ -153,7 +156,7 @@ export function parsePgConnectionUrl(dsn) {
     password,
     tls: sslMode === 'require' || sslMode === 'verify-full' || sslMode === 'verify-ca',
     rejectUnauthorized: sslMode === 'verify-full' || sslMode === 'verify-ca',
-    displayUrl: `postgresql://${user}@${host}:${port}/${database}`,
+    displayUrl: `postgresql://${user}@${displayHost}:${port}/${database}`,
   };
 }
 
@@ -412,11 +415,16 @@ export async function createPgWireClient({
           sock.destroy();
           throw new Error('SCRAM-SHA-256 server signature verification failed');
         }
+        scramState.serverVerified = true;
       } else {
         sock.destroy();
         throw new Error(`Unsupported PostgreSQL authentication method code: ${authCode}`);
       }
     } else if (msg.type === 'Z') {
+      if (scramState && !scramState.serverVerified) {
+        sock.destroy();
+        throw new Error('PostgreSQL sent ReadyForQuery without completing SCRAM-SHA-256 server signature verification');
+      }
       break; // ReadyForQuery
     }
     // Ignore ParameterStatus ('S'), BackendKeyData ('K'), NoticeResponse ('N').

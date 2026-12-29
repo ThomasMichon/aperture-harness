@@ -55,10 +55,14 @@ function stripSqlComments(sql) {
   return out.replace(/\s+/gu, ' ').trim();
 }
 
-// Forbidden destructive DDL inside any expand-phase migration (including PostgreSQL optional-keyword forms
-// such as `DROP MATERIALIZED VIEW`, `TRUNCATE tbl`, `ALTER TABLE tbl DROP col`, `ALTER TABLE tbl RENAME col TO ...`,
-// `ALTER TABLE tbl RENAME TO ...`, and `ALTER col TYPE ...`).
-const FORBIDDEN_EXPAND_DDL_RE = /\b(?:DROP\s+(?:MATERIALIZED\s+VIEW|TABLE|VIEW|INDEX|CONSTRAINT|COLUMN)\b|TRUNCATE\s+(?:TABLE\s+)?\S+|ALTER\s+TABLE\s+[\s\S]*?\b(?:DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?\S+|RENAME\s+(?:TO\b|COLUMN\b|\S+\s+TO\b)|ALTER\s+(?:COLUMN\s+)?\S+\s+(?:(?:SET\s+DATA\s+)?TYPE|SET\s+NOT\s+NULL)\b))/iu;
+// Matches either a double-quoted SQL identifier (preserving spaces and escaped quotes) or an unquoted identifier.
+const SQL_IDENT = '(?:"(?:""|[^"])+"|[^\\s,;()]+)';
+// Forbidden destructive DDL inside any expand-phase migration (including DROP SCHEMA/DATABASE/ROLE,
+// DROP MATERIALIZED VIEW, TRUNCATE, and ALTER TABLE DROP/RENAME/TYPE/NOT NULL with quoted identifiers).
+const FORBIDDEN_EXPAND_DDL_RE = new RegExp(
+  `\\b(?:DROP\\s+(?:MATERIALIZED\\s+VIEW|SCHEMA|DATABASE|ROLE|TABLE|VIEW|INDEX|CONSTRAINT|COLUMN)\\b|TRUNCATE\\s+(?:TABLE\\s+)?${SQL_IDENT}|ALTER\\s+TABLE\\s+[\\s\\S]*?\\b(?:DROP\\s+(?:COLUMN\\s+)?(?:IF\\s+EXISTS\\s+)?${SQL_IDENT}|RENAME\\s+(?:TO\\b|COLUMN\\b|${SQL_IDENT}\\s+TO\\b)|ALTER\\s+(?:COLUMN\\s+)?${SQL_IDENT}\\s+(?:(?:SET\\s+DATA\\s+)?TYPE|SET\\s+NOT\\s+NULL)\\b))`,
+  'iu',
+);
 
 export const GATEWAY_RELATIONAL_MIGRATIONS = Object.freeze([
   {

@@ -191,7 +191,10 @@ def run_oci(args, timeout=120):
 def inspect_container(cname):
     rc, out, err = run_oci(["inspect", "--type", "container", "--format", "json", cname], timeout=20)
     if rc != 0:
-        return None
+        low = (err or out).lower()
+        if "no such" in low or "not found" in low or "no container" in low or "does not exist" in low:
+            return None
+        raise RuntimeError(f"Failed inspecting container '{cname}': {err or out}")
     data = json.loads(out)
     item = data[0] if isinstance(data, list) else data
     labels = (item.get("Config") or {}).get("Labels") or {}
@@ -287,19 +290,7 @@ def restore_backup(bname):
     if rc_st != 0:
         raise RuntimeError(f"Failed restarting restored PostgreSQL container {name}: {err_st or out_st}")
 
-existing = inspect_container(name)
-if existing:
-    if not existing["managed"] or existing["role"] != spec["kind"] or existing["namespace"] != spec["namespace"]:
-        raise RuntimeError(
-            f"Refusing to reconcile container '{name}': ownership/role/namespace mismatch "
-            f"(managed={existing['managed']}, role={existing['role']}, namespace={existing['namespace']})"
-        )
-    if existing["running"] and existing["configHash"] == config_hash:
-        ready, msg = check_pg_ready_and_auth(name)
-        if ready:
-            print(json.dumps({"ok": True, "action": "noop", "engine": engine_name, "containerName": name, "configHash": config_hash}))
-            sys.exit(0)
-
+# Perform all host secret, storage-isolation, and network/pod safety checks BEFORE any no-op return.
 os.makedirs(spec["dataDir"], mode=0o700, exist_ok=True)
 if not os.path.isfile(spec["passwordFile"]):
     raise RuntimeError(f"Missing PostgreSQL secret file: {spec['passwordFile']}")
@@ -314,22 +305,44 @@ if spec.get("podName"):
 elif spec.get("network"):
     ensure_internal_network(spec["network"])
 
+existing = inspect_container(name)
+if existing:
+    if not existing["managed"] or existing["role"] != spec["kind"] or existing["namespace"] != spec["namespace"]:
+        raise RuntimeError(
+            f"Refusing to reconcile container '{name}': ownership/role/namespace mismatch "
+            f"(managed={existing['managed']}, role={existing['role']}, namespace={existing['namespace']})"
+        )
+    if existing["running"] and existing["configHash"] == config_hash:
+        ready, msg = check_pg_ready_and_auth(name)
+        if ready:
+            print(json.dumps({"ok": True, "action": "noop", "engine": engine_name, "containerName": name, "configHash": config_hash}))
+            sys.exit(0)
+
 backup_name = f"{name}-prev-{int(time.time())}"
 renamed = False
+stopped_existing = False
 if existing:
     if existing["running"]:
         rc_stop, out_stop, err_stop = run_oci(["stop", "-t", "15", name], timeout=30)
         if rc_stop != 0:
             raise RuntimeError(f"Refusing replacement because stopping previous PostgreSQL container failed: {err_stop or out_stop}")
+        stopped_existing = True
     rc, _, err = run_oci(["rename", name, backup_name], timeout=20)
     if rc != 0:
+        if stopped_existing:
+            try:
+                run_oci(["start", name], timeout=30)
+            except Exception:
+                pass
         raise RuntimeError(f"Failed renaming previous PostgreSQL container: {err}")
     renamed = True
 
+created_by_us = False
 try:
     rc, out, err = run_oci(run_args, timeout=180)
     if rc != 0:
         raise RuntimeError(f"Failed starting PostgreSQL container: {err or out}")
+    created_by_us = True
 
     ready = False
     last_msg = ""
@@ -344,7 +357,7 @@ try:
 except Exception:
     if renamed:
         restore_backup(backup_name)
-    else:
+    elif created_by_us:
         try:
             run_oci(["rm", "-f", name], timeout=20)
         except Exception:

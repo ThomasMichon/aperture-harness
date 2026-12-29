@@ -241,8 +241,10 @@ export async function openRelationalGatewayStore({
     }
     // Idempotent promotion: ONLY an already-active local handle renews without acquiring a fresh incarnation.
     if (activeWriter && !draining && !drained) {
-      await renewLease();
-      return { incarnation: authorityIncarnation, transition: 'renew' };
+      const stillOwned = await renewLease();
+      if (stillOwned) {
+        return { incarnation: authorityIncarnation, transition: 'renew' };
+      }
     }
 
     // Attempt PostgreSQL session advisory lock as mutual-exclusion fast path, but STILL inspect
@@ -493,10 +495,14 @@ export async function openRelationalGatewayStore({
     const now = nowMs();
     const nowIso = new Date(now).toISOString();
     const expiresIso = new Date(now + leaseTtlMs).toISOString();
-    await q(
-      'UPDATE gateway_writer_lease SET heartbeat_at = $1, lease_expires_at = $2 WHERE slot_id = 1 AND writer_id = $3 AND authority_incarnation = $4 AND state = $5',
+    const row = await q1(
+      'UPDATE gateway_writer_lease SET heartbeat_at = $1, lease_expires_at = $2 WHERE slot_id = 1 AND writer_id = $3 AND authority_incarnation = $4 AND state = $5 RETURNING writer_id',
       [nowIso, expiresIso, writerId, authorityIncarnation, 'active'],
     );
+    if (!row) {
+      activeWriter = false;
+      return false;
+    }
     return true;
   }
 

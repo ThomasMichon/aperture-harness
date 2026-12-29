@@ -812,15 +812,17 @@ export async function main(argv) {
       const relCfg = cfg.relationalState && typeof cfg.relationalState === 'object' ? cfg.relationalState : null;
       const relSqlitePath = flags['relational-state-sqlite'] || relCfg?.sqlitePath || null;
       const relPg = flags['relational-state-pg-url'] || relCfg?.pg || null;
+      const relLeaseTtlMs = Number.isFinite(relCfg?.leaseTtlMs) && relCfg.leaseTtlMs >= 1000 ? relCfg.leaseTtlMs : 15_000;
       let relationalStore = null;
       let relationalStandby = false;
       if (relSqlitePath || relPg) {
         const { openRelationalGatewayStore } = await import('./pg-state-store.mjs');
+        const pgOpt = typeof relPg === 'string' ? { dsn: relPg } : relPg;
         const relOpts = {
-          ...(relPg ? { pg: relPg } : { sqlitePath: resolve(relSqlitePath) }),
+          ...(pgOpt ? { pg: pgOpt } : { sqlitePath: resolve(relSqlitePath) }),
           generation,
           writerId: `gw-gen${generation}-${process.pid}`,
-          ...(relCfg?.leaseTtlMs ? { leaseTtlMs: relCfg.leaseTtlMs } : {}),
+          leaseTtlMs: relLeaseTtlMs,
           ...(relCfg?.drainTimeoutMs ? { drainTimeoutMs: relCfg.drainTimeoutMs } : {}),
         };
         try {
@@ -858,6 +860,27 @@ export async function main(argv) {
       });
       const addr = await hub.listen(cfg.port ?? 0, cfg.host || '127.0.0.1');
       let promoteTimer = null;
+      let leaseRenewTimer = null;
+      const startRelationalLeaseRenewal = () => {
+        if (!relationalStore || leaseRenewTimer) return;
+        const renewIntervalMs = Math.max(1000, Math.floor(relLeaseTtlMs / 3));
+        leaseRenewTimer = setInterval(async () => {
+          if (terminating || !relationalStore || relationalStandby) return;
+          try {
+            const renewed = await relationalStore.renewLease();
+            if (!renewed) {
+              console.error(JSON.stringify({ event: 'gateway-relational-lease-lost', generation, writerId: relationalStore.writerId }));
+              if (leaseRenewTimer) { clearInterval(leaseRenewTimer); leaseRenewTimer = null; }
+            }
+          } catch (err) {
+            console.error(JSON.stringify({ event: 'gateway-relational-renew-error', code: err?.code || 'error', message: err?.message || String(err) }));
+          }
+        }, renewIntervalMs);
+        leaseRenewTimer.unref();
+      };
+      if (relationalStore && !relationalStandby) {
+        startRelationalLeaseRenewal();
+      }
       if (stateStore?.standby || relationalStandby) {
         promoteTimer = setInterval(async () => {
           if (terminating) {
@@ -880,6 +903,7 @@ export async function main(argv) {
             try {
               const promoted = await relationalStore.promoteToWriter();
               relationalStandby = false;
+              startRelationalLeaseRenewal();
               console.log(JSON.stringify({ event: 'gateway-relational-writer-promoted', generation, incarnation: promoted.incarnation }));
             } catch (err) {
               if (err?.code !== 'concurrent-writer') {
@@ -918,6 +942,7 @@ export async function main(argv) {
           if (done) return;
           done = true;
           if (promoteTimer) { clearInterval(promoteTimer); promoteTimer = null; }
+          if (leaseRenewTimer) { clearInterval(leaseRenewTimer); leaseRenewTimer = null; }
           stopConfigWatch();
           if (relationalStore) {
             try { await relationalStore.beginDrain(); } catch {}

@@ -273,6 +273,10 @@ describe('Phase 7.1 Tier 1 PostgreSQL control store, expand-and-contract migrati
       const parsed = parsePgConnectionUrl(`postgresql://aperture:scram-demo-password@127.0.0.1:${mock.port}/aperture_gw`);
       assert.equal(parsed.displayUrl, `postgresql://aperture@127.0.0.1:${mock.port}/aperture_gw`);
       assert.ok(!parsed.displayUrl.includes('scram-demo-password'), 'displayUrl must never leak credentials');
+      const v6Parsed = parsePgConnectionUrl('postgresql://aperture@[::1]:5432/my%20db');
+      assert.equal(v6Parsed.host, '::1');
+      assert.equal(v6Parsed.database, 'my db');
+      assert.equal(v6Parsed.displayUrl, 'postgresql://aperture@[::1]:5432/my db');
 
       const client = await createPgWireClient({
         host: '127.0.0.1',
@@ -281,14 +285,15 @@ describe('Phase 7.1 Tier 1 PostgreSQL control store, expand-and-contract migrati
         user: 'aperture',
         password: 'scram-demo-password',
       });
-      const client2 = await createPgWireClient({
-        host: '127.0.0.1',
-        port: mock.port,
-        database: 'aperture_gw',
-        user: 'aperture',
-        password: 'scram-demo-password',
-      });
+      let client2 = null;
       try {
+        client2 = await createPgWireClient({
+          host: '127.0.0.1',
+          port: mock.port,
+          database: 'aperture_gw',
+          user: 'aperture',
+          password: 'scram-demo-password',
+        });
         const res = await client.queryOne('SELECT $1::text AS echo, $2::int AS n', ['hello-pg', 42]);
         assert.equal(res.echo, 'hello-pg');
         assert.equal(res.n, 42);
@@ -313,7 +318,7 @@ describe('Phase 7.1 Tier 1 PostgreSQL control store, expand-and-contract migrati
 
         await assert.rejects(() => client.query('TRIGGER_ERR'), /forced test error/u);
       } finally {
-        await client2.close();
+        if (client2) await client2.close();
         await client.close();
       }
     } finally {
@@ -346,6 +351,12 @@ describe('Phase 7.1 Tier 1 PostgreSQL control store, expand-and-contract migrati
     }], { dialect: 'postgres' }), /forbidden destructive DDL/iu);
     assert.throws(() => validateMigrationPlan([{
       id: '900_matview', schemaVersion: 1, phase: 'expand', sql: { postgres: 'DROP MATERIALIZED VIEW gateway_active_tasks;' },
+    }], { dialect: 'postgres' }), /forbidden destructive DDL/iu);
+    assert.throws(() => validateMigrationPlan([{
+      id: '900_schema', schemaVersion: 1, phase: 'expand', sql: { postgres: 'DROP SCHEMA public CASCADE;' },
+    }], { dialect: 'postgres' }), /forbidden destructive DDL/iu);
+    assert.throws(() => validateMigrationPlan([{
+      id: '900_quoted_type', schemaVersion: 1, phase: 'expand', sql: { postgres: 'ALTER TABLE gateway_records ALTER COLUMN "legacy value" TYPE INTEGER;' },
     }], { dialect: 'postgres' }), /forbidden destructive DDL/iu);
 
     const contractStep = [{
