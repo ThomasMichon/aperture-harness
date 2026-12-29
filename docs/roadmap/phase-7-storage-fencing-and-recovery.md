@@ -38,6 +38,8 @@ File-backed backups stream raw payloads in encrypted archives up to 32 GiB. Use 
 
 Overwrite restore retains the incumbent Tier 1 JSON filename and takes its incarnation into account when allocating a new one. Stop the current writer before overwriting. Restore into a new directory if the target uses a custom layout or contains multiple Tier 1 files.
 
+Whole-system backup includes the default Forum SQLite database next to the JSON state file when it exists. Use `--forum-store <path>` to capture a Forum database configured at another path. Restore publishes the Forum snapshot next to the restored Tier 1 state under its default filename, together with the other restored data. It refuses to overwrite a target Forum database if the archive omits it.
+
 After a restored Hub passes its health check, Gantry records its state binding for that fleet role. Later deployments keep using the restored state directory and Working Wiki, and take authorization policy from the current fleet configuration. If the state directory disappears or its recovery epoch changes, deployment stops rather than starting with empty state. During recovery, automatic Forum sweeps and Wiki distillation stay paused; explicit operator repair remains available. An open pull request, worktree, or repository without a saved head SHA needs operator triage before unattended work resumes.
 
 Sink retention counts only archives that authenticate with an available backup key. It leaves archives with missing keys or invalid authentication untouched and never prunes the requested output of the current backup. Directory sinks accept only byte-identical retries against an existing archive ID when no key is available.

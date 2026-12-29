@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { openArtifactStore } from '../modules/gateway/artifact-store.mjs';
 import { openWorkingWiki } from '../modules/gateway/working-wiki.mjs';
+import { openForumStore } from '../modules/gateway/forum-store.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateStore, resumeGuardPath } from '../modules/gateway/state-store.mjs';
 import { fileSource } from '../modules/gateway/backup-stream.mjs';
@@ -525,6 +526,37 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     } finally {
       await liveResumeHub.close();
     }
+  });
+
+  test('[os-boundary] whole-system restore publishes Forum threads and Steering Cards beside Tier 1', async () => {
+    const dir = makeTmp('restore-forum-cut-');
+    const statePath = join(dir, 'state.json');
+    writeFileSync(statePath, '{"schemaVersion":1}');
+    const forum = openForumStore(`${statePath}.forum.sqlite`);
+    const { threadId } = forum.createThread({ title: 'Retain this decision' });
+    let cardId;
+    let backup;
+    const backupKey = randomBytes(32);
+    const outputPath = join(dir, 'forum.apbk');
+    try {
+      ({ card: { cardId } } = await forum.emitSteeringCard({
+        threadId, kind: 'standalone', title: 'Choose an action',
+        contextBrief: 'This decision is still open.',
+        questions: [{ id: 'confirm', type: 'boolean', prompt: 'Continue?' }],
+      }));
+      backup = await createWholeSystemBackup({ backupKey, tier1: { statePath }, outputPath });
+    } finally { forum.close(); }
+    assert.ok(backup.manifest.forum.sizeBytes > 0);
+    const restored = await restoreWholeSystemBackup({ backupKey, archivePath: outputPath, targetDir: join(dir, 'restored') });
+    assert.equal(restored.paths.forumStorePath, `${restored.paths.tier1Path}.forum.sqlite`);
+    const hub = createGatewayHub({
+      verifyAuth: async () => ({ ok: true, principal: 'operator' }),
+      statePath: restored.paths.tier1Path, recoveryStatePath: restored.paths.recoveryStatePath,
+    });
+    try {
+      assert.equal(hub.forumStore.getThread(threadId).title, 'Retain this decision');
+      assert.equal(hub.forumStore.getSteeringCard(cardId).title, 'Choose an action');
+    } finally { await hub.close(); }
   });
 
   test('[os-boundary] packages Tier 3 Working Wiki git bundle and restores exact commit into a fresh local-only bare repository', async () => {

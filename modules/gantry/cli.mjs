@@ -488,15 +488,20 @@ export async function main(argv, { drivers = null, platform = process.platform }
       const artifactStoreDir = typeof flags['artifacts-dir'] === 'string' && flags['artifacts-dir'].trim() ? resolve(flags['artifacts-dir'].trim()) : null;
       const wikiRepoDir = typeof flags['wiki-dir'] === 'string' && flags['wiki-dir'].trim() ? resolve(flags['wiki-dir'].trim()) : null;
       const sessionLogDbPath = typeof flags['session-log-db'] === 'string' && flags['session-log-db'].trim() ? resolve(flags['session-log-db'].trim()) : null;
+      const forumStorePath = flags['forum-store'] === undefined ? null : flags['forum-store'];
+      if (forumStorePath !== null && (typeof forumStorePath !== 'string' || !forumStorePath.trim())) {
+        throw new Error('--forum-store expects a Forum SQLite path');
+      }
       const retentionDays = flags['session-log-retention-days'] === undefined ? 90 : Number(flags['session-log-retention-days']);
       if (flags['session-log-retention-days'] === true || !Number.isFinite(retentionDays) || retentionDays <= 0) {
         throw new Error('--session-log-retention-days expects a positive number of days');
       }
-      if (!tier1 && !artifactStoreDir && !wikiRepoDir && !sessionLogDbPath) {
-        throw new Error('gantry gateway backup requires at least one backup source (--state, --artifacts-dir, --wiki-dir, or --session-log-db)');
+      if (!tier1 && !artifactStoreDir && !wikiRepoDir && !sessionLogDbPath && !forumStorePath) {
+        throw new Error('gantry gateway backup requires at least one backup source (--state, --forum-store, --artifacts-dir, --wiki-dir, or --session-log-db)');
       }
       const res = await createWholeSystemBackup({
         tier1,
+        forumStorePath: forumStorePath ? resolve(forumStorePath.trim()) : null,
         artifactStoreDir,
         wikiRepoDir,
         sessionLogDbPath,

@@ -40,6 +40,9 @@ export function collectGatewayBuildFiles(gatewaySourceDir = defaultGatewaySource
   const files = {};
   files['Containerfile'] = readFileSync(join(srcDir, 'Containerfile'), 'utf8');
   files['modules/state-contract.mjs'] = readFileSync(stateContractPath, 'utf8');
+  if (files.Containerfile.includes('COPY modules/excerpt-scrubber.mjs ')) {
+    files['modules/excerpt-scrubber.mjs'] = readFileSync(join(srcDir, '..', 'excerpt-scrubber.mjs'), 'utf8');
+  }
   for (const [name, dir] of [['gateway', srcDir], ['session-logging', join(srcDir, '..', 'session-logging')]]) {
     if (name !== 'gateway' && !files.Containerfile.includes(`COPY modules/${name} `)) continue;
     for (const entry of readdirSync(dir, { withFileTypes: true })) {

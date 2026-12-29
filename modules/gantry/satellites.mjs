@@ -85,6 +85,9 @@ export function collectSatelliteBuildFiles(kind, modulesRoot = defaultModulesRoo
   const files = {};
   files['Containerfile'] = readFileSync(containerfilePath, 'utf8');
   files['modules/state-contract.mjs'] = readFileSync(stateContractPath, 'utf8');
+  if (files.Containerfile.includes('COPY modules/excerpt-scrubber.mjs ')) {
+    files['modules/excerpt-scrubber.mjs'] = readFileSync(join(root, 'excerpt-scrubber.mjs'), 'utf8');
+  }
   for (const modName of spec.moduleDirs) {
     const modDir = join(root, modName);
     if (!existsSync(modDir)) {

@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { DEFAULT_MAX_OBJECT_BYTES, DEFAULT_STORE_BUDGET_BYTES, openArtifactStore } from './artifact-store.mjs';
 import { openWorkingWiki } from './working-wiki.mjs';
+import { FORUM_STORE_SCHEMA_VERSION, snapshotForumDatabase } from './forum-store.mjs';
 import { acquireGatewayFileLock, assertNoInterruptedRestore, resumeGuardPath } from './state-store.mjs';
 import { isInteractiveRecoveryTask, readTaskDispatch } from './state-work.mjs';
 import { openSessionLogCatalog } from '../session-logging/catalog.mjs';
@@ -872,7 +873,7 @@ function normalizeRestoredJsonCollections(stateObj) {
   return stateObj;
 }
 
-function assertSeparateBackupOutput(outputPath, { tier1, artifactStoreDir, wikiRepoDir, sessionLogDbPath, sessionLogBlobDir, sessionLogSpoolDir }) {
+function assertSeparateBackupOutput(outputPath, { tier1, artifactStoreDir, wikiRepoDir, sessionLogDbPath, sessionLogBlobDir, sessionLogSpoolDir, forumStorePath }) {
   if (!outputPath) return;
   const canonical = path => {
     try { return realpathSync.native(path); }
@@ -895,7 +896,7 @@ function assertSeparateBackupOutput(outputPath, { tier1, artifactStoreDir, wikiR
       for (const suffix of ['', '.lock', '.lock.reclaim', '.resume-guard']) files.add(`${path}${suffix}`);
     }
   }
-  for (const dbPath of [tier1?.sqlitePath, sessionLogDbPath].filter(Boolean)) {
+  for (const dbPath of [tier1?.sqlitePath, sessionLogDbPath, forumStorePath].filter(Boolean)) {
     for (const path of aliases(dbPath)) {
       for (const suffix of ['', '-wal', '-shm', '-journal']) files.add(`${path}${suffix}`);
     }
@@ -928,6 +929,7 @@ function assertSeparateBackupOutput(outputPath, { tier1, artifactStoreDir, wikiR
  */
 export async function createWholeSystemBackup({
   tier1 = null,
+  forumStorePath = null,
   artifactStoreDir = null,
   wikiRepoDir = null,
   sessionLogDbPath = null,
@@ -944,7 +946,10 @@ export async function createWholeSystemBackup({
   withConsistentCut = null,
   nowMs = Date.now(),
 } = {}) {
-  assertSeparateBackupOutput(outputPath, { tier1, artifactStoreDir, wikiRepoDir, sessionLogDbPath, sessionLogBlobDir, sessionLogSpoolDir });
+  const defaultForumPath = tier1?.statePath ? `${resolve(tier1.statePath)}.forum.sqlite` : null;
+  const forumSource = forumStorePath || (defaultForumPath && existsSync(defaultForumPath) ? defaultForumPath : null);
+  assertSeparateBackupOutput(outputPath, { tier1, artifactStoreDir, wikiRepoDir, sessionLogDbPath, sessionLogBlobDir, sessionLogSpoolDir, forumStorePath: forumStorePath || defaultForumPath });
+  if (forumStorePath && !existsSync(forumStorePath)) throw new Error('Configured Forum SQLite database not found');
   const safeKeyId = assertValidKeyId(keyId);
   const createdAt = new Date(nowMs).toISOString();
   const archiveId = `bk-${createdAt.replace(/[-:.TZ]/gu, '').slice(0, 14)}-${randomBytes(4).toString('hex')}`;
@@ -964,7 +969,7 @@ export async function createWholeSystemBackup({
 
   // Pin Tier 2 non-regenerable CAS objects BEFORE reading Tier 1 (preventing GC deletion) AND re-pin
   // AFTER reading Tier 1 so any artifact added right before Tier 1 was snapshotted is also captured!
-  const hasOtherTiers = Boolean(artifactStoreDir || wikiRepoDir || sessionLogDbPath);
+  const hasOtherTiers = Boolean(artifactStoreDir || wikiRepoDir || sessionLogDbPath || forumSource);
   if (
     tier1
     && (tier1.backendKind === 'sqlite' || tier1.backendKind === 'postgres')
@@ -1005,6 +1010,8 @@ export async function createWholeSystemBackup({
   const pinIdPost = `backup-post-${archiveId}`;
   let tier1Meta = null;
   let tier1PayloadB64 = null;
+  let forumMeta = null;
+  let forumPayloadB64 = null;
   let tier1PreBytesSha = null;
   let capturedAuthorityIncarnation = Number.isInteger(authorityIncarnation) && authorityIncarnation >= 1 ? authorityIncarnation : 1;
   let tier2Meta = { included: false, pinnedCount: 0, totalBytes: 0, objects: [], refs: [] };
@@ -1220,7 +1227,20 @@ export async function createWholeSystemBackup({
       sessionLogSqliteB64 = storeBytes(slBytes);
     }
 
-    // Recheck the Wiki after the catalog cut: the bundle pins bytes, not the live branch tip.
+    if (forumSource) {
+      const forumStage = packed ? null : mkdtempSync(join(tmpdir(), 'apbk-forum-'));
+      try {
+        const path = packed ? nextStageFile() : join(forumStage, 'snapshot.sqlite');
+        snapshotForumDatabase(resolve(forumSource), path);
+        const snapshot = packed ? fileSource(path) : readFileSync(path);
+        forumMeta = describeSource(snapshot);
+        forumPayloadB64 = storeBytes(snapshot);
+      } finally {
+        if (forumStage) rmSync(forumStage, { recursive: true, force: true });
+      }
+    }
+
+    // Recheck the Wiki after all catalog cuts: the bundle pins bytes, not the live branch tip.
     if (capturedWiki) {
       const branch = runGit(['symbolic-ref', 'HEAD'], { cwd: resolve(wikiRepoDir), allowFailure: true });
       if (branch.status !== 0 || branch.stdout.trim() !== tier3Meta.branch
@@ -1269,6 +1289,7 @@ export async function createWholeSystemBackup({
     releaseVersion: String(releaseVersion || '0.0.0-dev'),
     authorityIncarnation: capturedAuthorityIncarnation,
     tier1: tier1Meta,
+    ...(forumMeta ? { forum: forumMeta } : {}),
     tier2: tier2Meta,
     tier3: tier3Meta,
     sessionLogging: sessionLogMeta,
@@ -1278,6 +1299,7 @@ export async function createWholeSystemBackup({
     manifest,
     payloads: {
       tier1B64: tier1PayloadB64,
+      ...(forumMeta ? { forumSqliteB64: forumPayloadB64 } : {}),
       tier2BlobsB64,
       tier3BundleB64,
       sessionLogSqliteB64,
@@ -1498,6 +1520,7 @@ function assertCleanTargetDir(abs, { allowOverwrite = false } = {}) {
   if (allowOverwrite) {
     const managed = new Set([
       ...JSON_TIER1_NAMES, ...JSON_TIER1_NAMES.map(resumeGuardPath), 'gateway-state.sqlite',
+      ...JSON_TIER1_NAMES.flatMap(name => ['', '-wal', '-shm', '-journal'].map(suffix => `${name}.forum.sqlite${suffix}`)),
       'gateway-state.sqlite-wal', 'gateway-state.sqlite-shm', 'gateway-state.sqlite-journal',
       'recovery-state.json', '.resume-transition.json', 'backups', 'artifacts', 'working-wiki.git',
       'session-logging.sqlite', 'session-logging.sqlite-wal', 'session-logging.sqlite-shm',
@@ -1518,6 +1541,7 @@ if (!isMainThread && workerData?.backupRestoreStage) {
       case 'sqlite-tier1': value = await applySafeStartToSqliteTier1(options.path, options); break;
       case 'artifacts': value = restoreArchivedArtifacts(options); break;
       case 'wiki': value = restoreArchivedWiki(options); break;
+      case 'forum': value = await validateArchivedForum(options.path); break;
       case 'session-policy': value = await restoreSessionPolicy(options); break;
       default: throw new Error('Unknown backup restore stage');
     }
@@ -1639,6 +1663,17 @@ function validateRetentionInventory(evidence) {
   return { complete, extraTombstones, watermarks };
 }
 
+async function validateArchivedForum(path) {
+  const DatabaseSync = await getDatabaseSync();
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const version = db.prepare("SELECT value FROM forum_meta WHERE key = 'schemaVersion'").get()?.value;
+    if (version !== String(FORUM_STORE_SCHEMA_VERSION)) throw new Error('Unsupported archived Forum SQLite schema version');
+    const checks = db.prepare('PRAGMA quick_check').all();
+    if (checks.length !== 1 || checks[0].quick_check !== 'ok') throw new Error('Archived Forum SQLite integrity check failed');
+  } finally { db.close(); }
+}
+
 function verifyRestoredBundleChecksums(bundle) {
   if (!bundle || typeof bundle !== 'object' || !bundle.manifest || !bundle.payloads) {
     throw new Error('Malformed backup archive bundle: missing manifest or payloads');
@@ -1653,6 +1688,7 @@ function verifyRestoredBundleChecksums(bundle) {
     if (sizeBytes !== entry.sizeBytes || sha256 !== entry.sha256) throw new Error(`${label} checksum verification failed`);
   };
   if (manifest.tier1) verify(manifest.tier1, payloads.tier1B64, 'Tier 1 backup payload');
+  if (manifest.forum) verify(manifest.forum, payloads.forumSqliteB64, 'Forum SQLite snapshot');
   if (manifest.tier2?.included) {
     const blobMap = payloads.tier2BlobsB64 || {};
     for (const obj of (manifest.tier2.objects || [])) {
@@ -2291,6 +2327,8 @@ async function restoreVerifiedWholeSystemBackup({
     }
     const existingManaged = [
       { present: hasJsonT1 || hasSqliteT1, included: Boolean(manifest.tier1), label: 'Tier 1 state' },
+      { present: jsonPaths.some(path => ['', '-wal', '-shm', '-journal'].some(suffix => existsSync(`${path}.forum.sqlite${suffix}`))),
+        included: Boolean(manifest.forum), label: 'Forum SQLite' },
       { present: existsSync(join(absTarget, 'artifacts')), included: Boolean(manifest.tier2?.included), label: 'Tier 2 artifacts' },
       { present: existsSync(join(absTarget, 'working-wiki.git')), included: Boolean(manifest.tier3?.included), label: 'Tier 3 Working Wiki' },
       { present: ['session-logging.sqlite', 'spool', 'blobs', 'cursors', 'batches'].some(p => existsSync(join(absTarget, p))), included: Boolean(manifest.sessionLogging?.included), label: 'Session Logging' },
@@ -2300,6 +2338,9 @@ async function restoreVerifiedWholeSystemBackup({
       throw new Error(
         `Refusing partial overwrite restore into "${absTarget}": archive omits existing managed tier(s) (${unreplaced.join(', ')})`,
       );
+    }
+    if (jsonPaths.some(path => path !== jsonTier1Path && existsSync(`${path}.forum.sqlite`))) {
+      throw new Error('Refusing overwrite restore: Forum SQLite path does not match the incumbent Tier 1 filename');
     }
     if (hasJsonT1) {
       const incumbent = JSON.parse(readFileSync(jsonTier1Path, 'utf8').replace(/^\uFEFF/u, ''));
@@ -2364,6 +2405,7 @@ async function restoreVerifiedWholeSystemBackup({
     tier1Path: null,
     tier1BackendKind: manifest.tier1?.backendKind || null,
     artifactStoreDir: null,
+    forumStorePath: null,
     wikiRepoDir: null,
     sessionLogDbPath: null,
     quarantinedSessionLogPath: null,
@@ -2537,6 +2579,19 @@ async function restoreVerifiedWholeSystemBackup({
       // have been staged and validated so a late validation error never mutates PostgreSQL!
       restoredPaths.tier1Path = 'postgres://restored';
     }
+  }
+
+  if (manifest.forum) {
+    const forumOut = `${jsonTier1Path}.forum.sqlite`;
+    const forumStage = join(absTarget, `.restore-forum-${randomBytes(4).toString('hex')}.sqlite`);
+    stagedTempFiles.push(forumStage);
+    await writeSourceAsync(forumStage, payloadSource(payloads.forumSqliteB64));
+    await runRestoreStage('forum', { path: forumStage });
+    stagedPublications.push({
+      stagePath: forumStage, targetPath: forumOut,
+      sidecarTargets: ['-wal', '-shm', '-journal'].map(suffix => `${forumOut}${suffix}`),
+    });
+    restoredPaths.forumStorePath = forumOut;
   }
 
   // 3. Restore Tier 2 non-regenerable CAS artifacts into a clean staged store, verifying actual persisted
