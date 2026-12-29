@@ -203,6 +203,16 @@ export async function main(argv) {
       }),
     });
 
+    const runCustodySync = () => allocator.syncWithHubAuthority({
+      syncFn: payload => controlClient.call('fence.sync', payload),
+    }).catch(err => {
+      log({ event: 'venue-allocator-fence-sync-error', machineId: connOpts.machineId, error: err?.message || String(err) });
+    });
+
+    // Synchronize local fence incarnation with Gateway Hub BEFORE registering or rehydrating Venues
+    // so newly rehydrated Venues acquire custody at the Hub's current authority incarnation!
+    await runCustodySync();
+
     const reg = await registerWorktreeAllocatorOnGateway({
       connector,
       allocator,
@@ -217,14 +227,8 @@ export async function main(argv) {
       registeredSources: reg.registeredSources.map(s => ({ sourceId: s.sourceId, repo: s.repo, defaultPrefix: s.defaultPrefix })),
     });
 
-    const runCustodySync = () => allocator.syncWithHubAuthority({
-      syncFn: payload => controlClient.call('fence.sync', payload),
-    }).catch(err => {
-      log({ event: 'venue-allocator-fence-sync-error', machineId: connOpts.machineId, error: err?.message || String(err) });
-    });
-
     // Reconcile existing active worktree Venues from Gateway state across Switchframe version updates / restarts,
-    // then immediately synchronize host custody & authority incarnation with the Gateway Hub.
+    // then publish newly acquired custody entries to the Gateway Hub.
     allocator.reconcileActiveAttachments({ controlClient, onLog: log })
       .then(() => runCustodySync())
       .catch(err => {
@@ -236,8 +240,10 @@ export async function main(argv) {
 
     waitForShutdown(async () => {
       clearInterval(fenceSyncTimer);
-      await allocator.disposeAll();
+      // Dispose Venues and deliver verified stop-proof releases BEFORE closing the local fence DB!
+      await allocator.disposeVenues();
       await runCustodySync();
+      allocator.closeFence();
       controlClient.close();
       await connector.close();
     });

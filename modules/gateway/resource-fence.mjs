@@ -248,6 +248,12 @@ export function openResourceFence(dbPath = ':memory:', {
         grace_until TEXT,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS consumed_releases (
+        resource_key TEXT NOT NULL,
+        containment_token TEXT NOT NULL,
+        released_at TEXT NOT NULL,
+        PRIMARY KEY (resource_key, containment_token)
+      );
       CREATE INDEX IF NOT EXISTS idx_custody_machine ON resource_custody(machine_id, state);
     `);
 
@@ -367,7 +373,7 @@ export function openResourceFence(dbPath = ':memory:', {
     };
   }
 
-  function assertValidStopProof(existing, proof) {
+  function assertValidStopProof(existing, proof, { remoteHostVerified = false } = {}) {
     if (!proof || typeof proof !== 'object' || proof.stopped !== true) {
       throw new Error('Custody transfer/release requires verified proofOfStop ({ stopped: true, method, containmentToken, authorityIncarnation, verifiedBy, verifiedAt })');
     }
@@ -416,7 +422,9 @@ export function openResourceFence(dbPath = ':memory:', {
             if (!Number.isInteger(pid) || pid <= 0) {
               throw new Error(`Invalid PID in proofOfStop.pids: ${String(pid)}`);
             }
-            if (!isLocalProcessStopped(pid)) {
+            // Only probe local OS PIDs for local-host custody; remote machine PIDs live in another OS namespace
+            // and are verified at the authenticated host boundary before synchronization!
+            if (!remoteHostVerified && !isLocalProcessStopped(pid)) {
               throw new Error(`Host process verifier rejected proofOfStop for "${existing.resource_key}": PID ${pid} is still running`);
             }
           }
@@ -694,6 +702,10 @@ export function openResourceFence(dbPath = ':memory:', {
     db.exec('BEGIN IMMEDIATE');
     try {
       const persisted = readPersistedIncarnation();
+      // Reject stale out-of-order authority replies BEFORE applying any fencedResourceKeys!
+      if (authorityIncarnation < persisted) {
+        throw new Error(`Stale authority sync reply: incarnation ${authorityIncarnation} < local persisted ${persisted}`);
+      }
       if (authorityIncarnation > persisted) {
         db.prepare('UPDATE meta SET value = ? WHERE key = ?').run(String(authorityIncarnation), 'authorityIncarnation');
         const rows = db.prepare(`
@@ -707,7 +719,7 @@ export function openResourceFence(dbPath = ':memory:', {
           WHERE authority_incarnation < ? AND state IN ('active', 'disconnect-grace')
         `).run(nowIso, authorityIncarnation);
         handleIncarnation = authorityIncarnation;
-      } else if (authorityIncarnation === persisted) {
+      } else {
         handleIncarnation = persisted;
       }
       if (Array.isArray(fencedResourceKeys)) {
@@ -729,11 +741,6 @@ export function openResourceFence(dbPath = ':memory:', {
     return { authorityIncarnation: handleIncarnation, fencedResourceKeys: fencedKeys };
   }
 
-  /**
-   * Reconciles host-reported active custody entries into the Gateway Hub's authoritative fence
-   * so Hub disconnect detection always holds live remote resources as `disconnect-grace` ->
-   * `awaiting-machine`, and returns any Hub-side authority advance or fenced keys to the host.
-   */
   function reconcileHostCustody({ machineId, custodyEntries = [], releasedKeys = [] } = {}) {
     const safeMachine = assertSafeId(machineId, 'machineId').toLowerCase();
     const nowIso = currentIso();
@@ -744,16 +751,36 @@ export function openResourceFence(dbPath = ':memory:', {
       const persisted = readPersistedIncarnation();
       assertHandleCurrent(persisted, handleIncarnation);
 
-      // Process explicitly verified host releases (entries must include valid stop proof).
+      // Process explicitly verified host releases with containment-token deduplication so replayed
+      // releases after a lost response never fail against or release a newly acquired owner!
       if (Array.isArray(releasedKeys)) {
         for (const rel of releasedKeys) {
           if (!rel || typeof rel !== 'object' || typeof rel.resourceKey !== 'string') continue;
           const parsed = assertCanonicalResourceKey(rel.resourceKey);
           if (parsed.machineId !== safeMachine) continue;
+          const proofToken = typeof rel.proofOfStop?.containmentToken === 'string' ? rel.proofOfStop.containmentToken : null;
+          if (proofToken) {
+            const alreadyConsumed = db.prepare(
+              'SELECT 1 FROM consumed_releases WHERE resource_key = ? AND containment_token = ?',
+            ).get(parsed.resourceKey, proofToken);
+            if (alreadyConsumed) continue;
+          }
           const existing = db.prepare('SELECT * FROM resource_custody WHERE resource_key = ?').get(parsed.resourceKey);
-          if (!existing || existing.state === 'released') continue;
-          assertValidStopProof(existing, rel.proofOfStop);
+          if (!existing || existing.state === 'released') {
+            if (proofToken) {
+              db.prepare(
+                'INSERT OR IGNORE INTO consumed_releases (resource_key, containment_token, released_at) VALUES (?, ?, ?)',
+              ).run(parsed.resourceKey, proofToken, nowIso);
+            }
+            continue;
+          }
+          assertValidStopProof(existing, rel.proofOfStop, { remoteHostVerified: true });
           db.prepare("UPDATE resource_custody SET state = 'released', updated_at = ? WHERE resource_key = ?").run(nowIso, parsed.resourceKey);
+          if (proofToken) {
+            db.prepare(
+              'INSERT OR IGNORE INTO consumed_releases (resource_key, containment_token, released_at) VALUES (?, ?, ?)',
+            ).run(parsed.resourceKey, proofToken, nowIso);
+          }
         }
       }
 
@@ -765,7 +792,8 @@ export function openResourceFence(dbPath = ':memory:', {
             throw new Error(`Host "${safeMachine}" cannot report custody for foreign machine "${parsed.machineId}"`);
           }
           const entryInc = Number(entry.authorityIncarnation);
-          if (!Number.isInteger(entryInc) || entryInc < persisted) {
+          // Admit host custody ONLY when reported incarnation EXACTLY matches Hub's authoritative incarnation!
+          if (!Number.isInteger(entryInc) || entryInc !== persisted) {
             fencedResourceKeys.push(parsed.resourceKey);
             continue;
           }

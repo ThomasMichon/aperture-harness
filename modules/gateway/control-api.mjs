@@ -2932,7 +2932,7 @@ export function createControlPlane({
         case 'fence.status': {
           const fence = typeof getResourceFence === 'function' ? getResourceFence() : null;
           if (!fence) throw new StateStoreError('not-found', 'Gateway resource fence is not configured on this Hub');
-          const mId = typeof params.machineId === 'string' && params.machineId.trim() ? params.machineId.trim() : null;
+          const mId = typeof params.machineId === 'string' && params.machineId.trim() ? params.machineId.trim().toLowerCase() : null;
           if (mId) assertMachineAuthorized(mId, actor, admin);
           let entries = fence.listCustody({ state: params.state || null, machineId: mId });
           if (!admin && Array.isArray(actor.allowedMachines) && !actor.allowedMachines.includes('*')) {
@@ -2951,7 +2951,7 @@ export function createControlPlane({
           if (store.readOnly || store.standby) {
             throw new StateStoreError('standby-writer', 'Gateway Hub is in standby; refusing fence sync');
           }
-          const mId = typeof params.machineId === 'string' ? params.machineId.trim() : '';
+          const mId = typeof params.machineId === 'string' ? params.machineId.trim().toLowerCase() : '';
           if (!mId) throw new StateStoreError('invalid-input', 'fence.sync requires machineId');
           assertMachineAuthorized(mId, actor, admin);
           result = fence.reconcileHostCustody({

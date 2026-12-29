@@ -1,6 +1,6 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
-import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir, hostname, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -15,34 +15,43 @@ const CREDENTIAL_SENSITIVE_SEGMENTS = new Set([
 ]);
 
 /**
- * Detects whether the current process runs inside an OCI container boundary whose mount/user
- * namespace excludes the host operator's credential files.
+ * Returns true ONLY when the runtime is explicitly attested to run inside a credential-isolated
+ * container mount namespace (container existence markers like `/.dockerenv` alone do NOT prove
+ * host credential mounts were excluded).
  */
 export function isRunningInContainerBoundary({
   env = process.env,
-  fileExists = existsSync,
-  readFile = readFileSync,
 } = {}) {
-  if (env.APERTURE_CONTAINER_BOUNDARY === '1') return true;
-  if (fileExists('/.dockerenv') || fileExists('/run/.containerenv')) return true;
-  try {
-    const cg = readFile('/proc/1/cgroup', 'utf8');
-    if (/(?:docker|podman|kubepods|containerd|libpod)/iu.test(cg)) return true;
-  } catch {}
-  return false;
+  return env.APERTURE_CREDENTIAL_ISOLATED_CONTAINER === '1';
 }
 
-function resolveNearestRealPath(absTarget) {
+function resolveNearestRealPath(absTarget, depth = 0) {
+  if (depth > 32) {
+    throw new Error(`Too many symlink indirections while validating workspace path: "${absTarget}"`);
+  }
+  // Walk path components with lstatSync so dangling symlinks inside the workspace are resolved
+  // through readlinkSync (never treated as missing ordinary files!).
   let cursor = absTarget;
   const tail = [];
-  while (!existsSync(cursor)) {
+  while (true) {
+    let st = null;
+    try { st = lstatSync(cursor); } catch { st = null; }
+    if (st) {
+      if (st.isSymbolicLink()) {
+        const linkTarget = readlinkSync(cursor);
+        const resolvedLink = isAbsolute(linkTarget) ? resolve(linkTarget) : resolve(dirname(cursor), linkTarget);
+        const nextFull = tail.length > 0 ? join(resolvedLink, ...tail) : resolvedLink;
+        return resolveNearestRealPath(nextFull, depth + 1);
+      }
+      const baseReal = realpathSync(cursor);
+      return tail.length > 0 ? join(baseReal, ...tail) : baseReal;
+    }
     const parent = dirname(cursor);
     if (parent === cursor) break;
     tail.unshift(cursor.slice(parent.length).replace(/^[/\\]+/u, ''));
     cursor = parent;
   }
-  const baseReal = existsSync(cursor) ? realpathSync(cursor) : cursor;
-  return tail.length > 0 ? join(baseReal, ...tail) : baseReal;
+  return tail.length > 0 ? join(cursor, ...tail) : cursor;
 }
 
 /**
@@ -336,7 +345,7 @@ export async function startVenueRuntime({
     await venueSdk.start();
     const sdkPid = venueSdk?.process?.pid ?? venueSdk?.runtime?.pid ?? venueSdk?._process?.pid ?? null;
     if (Number.isInteger(sdkPid) && sdkPid > 0) {
-      boundary.registerPid(sdkPid, { asProcessGroup: false });
+      boundary.registerPid(sdkPid, { asProcessGroup: process.platform !== 'win32' });
     }
 
     const listedTools = await venueSdk.rpc.tools.list({});

@@ -844,22 +844,32 @@ export function createWorktreeAllocator({
     const fencedKeys = Array.isArray(reply?.fencedResourceKeys) ? reply.fencedResourceKeys : [];
     let syncOut = { authorityIncarnation: activeFence.authorityIncarnation, fencedResourceKeys: [] };
     if (Number.isInteger(authInc) && authInc >= 1) {
-      syncOut = activeFence.syncFromAuthority({
-        authorityIncarnation: authInc,
-        fencedResourceKeys: fencedKeys,
-      });
+      try {
+        syncOut = activeFence.syncFromAuthority({
+          authorityIncarnation: authInc,
+          fencedResourceKeys: fencedKeys,
+        });
+      } catch (err) {
+        // Restore queued releases if the Hub reply was stale/rejected so no verified release is lost!
+        pendingHubReleases.unshift(...releasesToSend);
+        throw err;
+      }
     }
-    const fencedSet = new Set([...fencedKeys, ...syncOut.fencedResourceKeys]);
+    const fencedSet = new Set([...syncOut.fencedResourceKeys]);
     const terminatedVenues = [];
+    const failedTerminations = [];
     for (const entry of [...managedVenues.values()]) {
       const stillValid = makeCustodyValidator(entry.custody)();
       if (!stillValid || fencedSet.has(entry.custody?.resourceKey)) {
-        try { await entry.processBoundary.terminateAll(); } catch {}
         try {
           if (typeof entry.runtime?.dispose === 'function') await entry.runtime.dispose();
-        } catch {}
-        managedVenues.delete(entry.venueId);
-        terminatedVenues.push(entry.venueId);
+          await releaseWorkspaceCustody(entry.custody, entry.processBoundary, 'process-tree-exit');
+          managedVenues.delete(entry.venueId);
+          terminatedVenues.push(entry.venueId);
+        } catch (err) {
+          // Retain the managed Venue & held custody when shutdown cannot be verified!
+          failedTerminations.push({ venueId: entry.venueId, error: err?.message || String(err) });
+        }
       }
     }
     return {
@@ -867,10 +877,11 @@ export function createWorktreeAllocator({
       acceptedKeys: Array.isArray(reply?.acceptedKeys) ? reply.acceptedKeys : [],
       fencedResourceKeys: [...fencedSet],
       terminatedVenues,
+      failedTerminations,
     };
   }
 
-  async function disposeAll() {
+  async function disposeVenues() {
     for (const entry of [...managedVenues.values()]) {
       let stopped = false;
       try {
@@ -887,9 +898,17 @@ export function createWorktreeAllocator({
         } catch {}
       }
     }
+  }
+
+  function closeFence() {
     if (ownsResourceFence) {
       try { activeFence.close(); } catch {}
     }
+  }
+
+  async function disposeAll() {
+    await disposeVenues();
+    closeFence();
   }
 
   return {
@@ -905,6 +924,8 @@ export function createWorktreeAllocator({
     setVenueRouting,
     handleAllocatorRpc,
     handleVenueRpc,
+    disposeVenues,
+    closeFence,
     disposeAll,
   };
 }

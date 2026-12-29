@@ -1138,6 +1138,11 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: false, code: authRes.status === 403 ? 'forbidden' : 'unauthorized', message: authRes.message }));
           return;
         }
+        if (!canActorWriteState(authRes.actor, statePolicy)) {
+          res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Custody synchronization requires write permission' }));
+          return;
+        }
         if (!activeResourceFence || activeStateStore?.standby) {
           res.writeHead(activeStateStore?.standby ? 503 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
           res.end(JSON.stringify({ ok: false, code: activeStateStore?.standby ? 'standby-writer' : 'not-found', message: 'Resource fence unavailable' }));
@@ -1150,7 +1155,7 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err.message }));
           return;
         }
-        const mId = typeof body?.machineId === 'string' ? body.machineId.trim() : '';
+        const mId = typeof body?.machineId === 'string' ? body.machineId.trim().toLowerCase() : '';
         if (!mId) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, code: 'invalid-input', message: 'machineId is required' }));
@@ -1160,7 +1165,9 @@ export function createGatewayHub({
           machineId: mId,
           principal: authRes.actor.principal,
           roles: authRes.actor.roles,
-          allowedMachines: authRes.actor.allowedMachines,
+          allowedMachines: Array.isArray(authRes.actor.allowedMachines)
+            ? authRes.actor.allowedMachines.map(m => (m === '*' ? '*' : String(m).toLowerCase()))
+            : authRes.actor.allowedMachines,
         });
         if (!mAuth.ok) {
           res.writeHead(403, { 'Content-Type': 'application/json' });
@@ -1228,6 +1235,11 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: false, code: authRes.status === 403 ? 'forbidden' : 'unauthorized', message: authRes.message }));
           return;
         }
+        if (!canActorWriteState(authRes.actor, statePolicy)) {
+          res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'External write execution requires write permission' }));
+          return;
+        }
         if (!activeWriteBroker || activeStateStore?.standby) {
           res.writeHead(activeStateStore?.standby ? 503 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
           res.end(JSON.stringify({ ok: false, code: activeStateStore?.standby ? 'standby-writer' : 'not-found', message: 'Write broker unavailable' }));
@@ -1238,6 +1250,13 @@ export function createGatewayHub({
         catch (err) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err.message }));
+          return;
+        }
+        const hasExecutor = typeof executeBrokerWrite === 'function'
+          || Boolean(providerExecutors && typeof providerExecutors === 'object' && typeof providerExecutors[body?.operation] === 'function');
+        if (!hasExecutor) {
+          res.writeHead(503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'broker-executor-unavailable', message: `No Gateway provider executor configured for operation "${String(body?.operation || '')}"` }));
           return;
         }
         try {
@@ -1748,15 +1767,15 @@ export function createGatewayHub({
           storeErr = err;
         }
       }
-      if (ownsResourceFence && activeResourceFence) {
-        try { activeResourceFence.close(); } catch {}
-      }
-      if (ownsWriteBroker && activeWriteBroker) {
-        try { activeWriteBroker.close(); } catch {}
-      }
       return new Promise((resolve, reject) => {
         server.close(() => {
-          // Close owned artifact store ONLY after active HTTP requests finish draining.
+          // Close owned artifact store, resource fence, and write broker ONLY after active HTTP/control requests finish draining!
+          if (ownsResourceFence && activeResourceFence) {
+            try { activeResourceFence.close(); } catch (err) { if (!storeErr) storeErr = err; }
+          }
+          if (ownsWriteBroker && activeWriteBroker) {
+            try { activeWriteBroker.close(); } catch (err) { if (!storeErr) storeErr = err; }
+          }
           if (ownsArtifactStore && activeArtifactStore) {
             try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
           }
