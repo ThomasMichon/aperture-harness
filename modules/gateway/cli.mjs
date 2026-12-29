@@ -827,16 +827,57 @@ export async function main(argv) {
               throw new Error('gateway-hub forges.accountBindings must be an object mapping repo rules to Vault binding IDs');
             }
           }
+          if (c.recoveryStatePath !== undefined && c.recoveryStatePath !== null) {
+            if (typeof c.recoveryStatePath !== 'string' || !c.recoveryStatePath.trim()) {
+              throw new Error('gateway-hub recoveryStatePath must be a non-empty string');
+            }
+          }
+          const wikiPath = flags['working-wiki-path'] ?? c.workingWikiDir;
+          if (wikiPath != null && (typeof wikiPath !== 'string' || !wikiPath.trim())) {
+            throw new Error('Gateway Working Wiki path must be a non-empty string');
+          }
           buildVerifierFromConfig(c.auth);
         },
       });
       if (terminating) break;
 
+      const recoveryStatePath = flags['recovery-state']
+        ? resolve(flags['recovery-state'])
+        : (cfg.recoveryStatePath ? resolve(cfg.recoveryStatePath) : null);
+      const wikiPath = flags['working-wiki-path'] ?? cfg.workingWikiDir;
+      const workingWikiDir = wikiPath ? resolve(wikiPath.trim()) : null;
+      const forumStorePath = resolveForumStorePath(flags['forum-store'], cfg.forumStorePath);
+      const routinesStorePath = resolveRoutinesStorePath(flags['routines-store-path'], cfg.routinesStorePath);
+      const isCliRecoveryPaused = () => {
+        if (!recoveryStatePath) return false;
+        const transitionMarker = join(dirname(recoveryStatePath), '.resume-transition.json');
+        if (existsSync(transitionMarker)) return true;
+        if (!existsSync(recoveryStatePath)) return false;
+        try {
+          const doc = JSON.parse(readFileSync(recoveryStatePath, 'utf8'));
+          return Boolean(doc?.unattendedAutonomyPaused);
+        } catch {
+          return true;
+        }
+      };
+
       const stateCfg = typeof cfg.state === 'string'
         ? { path: cfg.state }
         : (cfg.state && typeof cfg.state === 'object' ? cfg.state : null);
       const statePath = flags['state-file'] || stateCfg?.path || null;
+      const forgeCfg = cfg.forges || null;
+      const forgeStorePath = flags['forge-store-file']
+        ? resolve(flags['forge-store-file'])
+        : (forgeCfg?.enabled === false ? null : forgeCfg?.storePath
+          ? resolve(forgeCfg.storePath) : statePath ? `${resolve(statePath)}.forges.sqlite` : null);
       const stateBackupDir = flags['backup-dir'] || stateCfg?.backupDir || null;
+      const artifactStoreDir = flags['artifact-store-dir']
+        ? resolve(flags['artifact-store-dir'])
+        : (cfg.artifactStoreDir ? resolve(cfg.artifactStoreDir) : null);
+      const relCfg = cfg.relationalState && typeof cfg.relationalState === 'object' ? cfg.relationalState : null;
+      const relSqlitePath = flags['relational-state-sqlite'] || relCfg?.sqlitePath || null;
+      const { assertNoInterruptedRestore } = await import('./state-store.mjs');
+      assertNoInterruptedRestore(statePath, relSqlitePath, recoveryStatePath, artifactStoreDir, workingWikiDir, forumStorePath, routinesStorePath, forgeStorePath);
       let stateStore = null;
       if (statePath) {
         const { createGatewayStateStore } = await import('./state-store.mjs');
@@ -844,6 +885,7 @@ export async function main(argv) {
           statePath: resolve(statePath),
           backupDir: stateBackupDir ? resolve(stateBackupDir) : null,
           autoMigrate: stateCfg?.autoMigrate !== false,
+          isAutonomyPaused: isCliRecoveryPaused,
         };
         try {
           stateStore = createGatewayStateStore(storeOpts);
@@ -857,8 +899,6 @@ export async function main(argv) {
         }
       }
 
-      const relCfg = cfg.relationalState && typeof cfg.relationalState === 'object' ? cfg.relationalState : null;
-      const relSqlitePath = flags['relational-state-sqlite'] || relCfg?.sqlitePath || null;
       const relPg = flags['relational-state-pg-url'] || relCfg?.pg || null;
       const relLeaseTtlMs = Number.isFinite(relCfg?.leaseTtlMs) && relCfg.leaseTtlMs >= 1000 ? relCfg.leaseTtlMs : 15_000;
       let relationalStore = null;
@@ -902,20 +942,6 @@ export async function main(argv) {
         throw new Error(`Invalid --healthz-mode value: "${healthzMode}" (expected "full" or "minimal")`);
       }
 
-      const artifactStoreDir = flags['artifact-store-dir']
-        ? resolve(flags['artifact-store-dir'])
-        : (cfg.artifactStoreDir ? resolve(cfg.artifactStoreDir) : null);
-
-      const forgeCfg = cfg.forges && typeof cfg.forges === 'object' ? cfg.forges : null;
-      const forgeEnabled = forgeCfg?.enabled !== false;
-      const forgeStorePath = flags['forge-store-file']
-        ? resolve(flags['forge-store-file'])
-        : (forgeEnabled
-          ? (forgeCfg?.storePath
-            ? resolve(forgeCfg.storePath)
-            : (statePath ? `${resolve(statePath)}.forges.sqlite` : null))
-          : null);
-
       const hub = createGatewayHub({
         verifyAuth: buildVerifierFromConfig(cfg.auth),
         browserAuth: cfg.browserAuth === undefined ? null : cfg.browserAuth,
@@ -929,8 +955,10 @@ export async function main(argv) {
         forgeVaultService: forgeCfg?.vaultService || 'vault',
         forgeVaultRole: forgeCfg?.vaultRole || null,
         forgeVaultMachineId: forgeCfg?.vaultMachineId || null,
-        forumStorePath: resolveForumStorePath(flags['forum-store'], cfg.forumStorePath),
-        routinesStorePath: resolveRoutinesStorePath(flags['routines-store-path'], cfg.routinesStorePath),
+        recoveryStatePath,
+        workingWikiDir,
+        forumStorePath,
+        routinesStorePath,
         statePolicy: stateCfg?.policy || {},
         providerPolicy: cfg.providerPolicy || {},
         hubMachineId: stateCfg?.machineId || 'gateway-hub',
@@ -940,7 +968,14 @@ export async function main(argv) {
           console.error(JSON.stringify({ event: 'gateway-state-error', ...ctx, code: err?.code || 'error', message: err?.message || String(err) }));
         },
       });
-      const addr = await hub.listen(cfg.port ?? 0, cfg.host || '127.0.0.1');
+      let addr;
+      try {
+        addr = await hub.listen(cfg.port ?? 0, cfg.host || '127.0.0.1');
+      } catch (err) {
+        await relationalStore?.close();
+        await hub.close();
+        throw err;
+      }
       let promoteTimer = null;
       let leaseRenewTimer = null;
       let relReconnectTimer = null;
@@ -1718,7 +1753,7 @@ export async function main(argv) {
         throw new Error(`No cached admin SSH grant for "${targetMachine}" (namespace "${ns}"). Run "gateway admin-grant --target ${targetMachine} --namespace ${ns} --principal <id> --scope session" first.`);
       }
     }
-    const { socket, initialData } = await openSshTransportWithFallback({
+    const { socket, initialData } = await openSshTranrtWithFallback({
       pipePath,
       machineId: targetMachine,
       role,

@@ -40,10 +40,15 @@ export function collectGatewayBuildFiles(gatewaySourceDir = defaultGatewaySource
   const files = {};
   files['Containerfile'] = readFileSync(join(srcDir, 'Containerfile'), 'utf8');
   files['modules/state-contract.mjs'] = readFileSync(stateContractPath, 'utf8');
-  for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
-    if (!entry.isFile()) continue;
-    if (entry.name.endsWith('.mjs')) {
-      files[`modules/gateway/${entry.name}`] = readFileSync(join(srcDir, entry.name), 'utf8');
+  if (files.Containerfile.includes('COPY modules/excerpt-scrubber.mjs ')) {
+    files['modules/excerpt-scrubber.mjs'] = readFileSync(join(srcDir, '..', 'excerpt-scrubber.mjs'), 'utf8');
+  }
+  for (const [name, dir] of [['gateway', srcDir], ['session-logging', join(srcDir, '..', 'session-logging')]]) {
+    if (name !== 'gateway' && !files.Containerfile.includes(`COPY modules/${name} `)) continue;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith('.mjs')) {
+        files[`modules/${name}/${entry.name}`] = readFileSync(join(dir, entry.name), 'utf8');
+      }
     }
   }
   return files;
@@ -73,7 +78,7 @@ export function computeGatewayRoleConfigHash({
 // Remote/local Linux OCI reconciler script executed via `python3 -` with JSON payload on stdin.
 // Zero secrets in argv/env; respects configurable `allowedEngines` policy (default: podman, nerdctl, docker).
 export const REMOTE_GATEWAY_RECONCILER_PY = String.raw`
-import json, os, shutil, subprocess, sys, time, urllib.request
+import errno, hashlib, json, os, shutil, subprocess, sys, time, urllib.request
 
 payload = json.loads(sys.stdin.read())
 action = payload["action"]
@@ -136,6 +141,7 @@ def inspect_container(name):
         "namespace": labels.get("aperture.namespace"),
         "configHash": labels.get("aperture.configHash"),
         "dedupeKey": labels.get("aperture.dedupeKey"),
+        "mounts": item.get("Mounts") or [],
     }
 
 def probe_healthz(p, timeout_s=3):
@@ -144,6 +150,9 @@ def probe_healthz(p, timeout_s=3):
         with urllib.request.urlopen(url, timeout=timeout_s) as resp:
             body = json.loads(resp.read().decode("utf-8"))
             ok = resp.status == 200 and body.get("ok") is True and body.get("protocol") == "aperture-gw/1"
+            if payload.get("recoveryEpochId"):
+                recovery = body.get("recovery") or {}
+                ok = ok and recovery.get("interactiveReady") is True and recovery.get("recoveryEpochId") == payload["recoveryEpochId"]
             return ok, body
     except Exception as exc:
         return False, {"ok": False, "error": str(exc)}
@@ -170,14 +179,132 @@ if existing:
         raise RuntimeError(f"Refusing to modify container '{container_name}' owned by namespace '{existing_ns}' (requested '{namespace}')")
 
 config_hash = payload["configHash"]
+role_dir = os.path.expanduser(f"~/.aperture/gantry/namespaces/{namespace}/roles/{payload['roleId']}")
+adoption_path = os.path.join(role_dir, "restored-state.json")
+adopting = bool(payload.get("restoredStateDir"))
+if adopting:
+    recovery_config = json.loads(payload["hubConfigJson"])
+    layout_keys = ("backupDir", "machineId", "autoMigrate")
+    adoption = {
+        "schemaVersion": 1,
+        "stateDir": payload["restoredStateDir"],
+        "epoch": payload["recoveryEpochId"],
+        "tier1File": os.path.basename((recovery_config.get("state") or {}).get("path", "gateway-state.json")),
+        "state": {key: value for key, value in (recovery_config.get("state") or {}).items() if key in layout_keys},
+        "artifactStoreDir": recovery_config.get("artifactStoreDir"),
+        "workingWikiDir": recovery_config.get("workingWikiDir"),
+    }
+    forge_file = f"{adoption['tier1File']}.forges.sqlite"
+    if os.path.isfile(os.path.join(adoption["stateDir"], forge_file)):
+        adoption["forgeFile"] = forge_file
+elif os.path.exists(adoption_path):
+    with open(adoption_path, encoding="utf-8") as fh:
+        adoption = json.load(fh)
+else:
+    adoption = None
+
+if adoption is not None:
+    state_dir = adoption.get("stateDir")
+    tier1_file = adoption.get("tier1File", "gateway-state.json")
+    if adoption.get("schemaVersion") != 1 or not isinstance(state_dir, str) or not os.path.isabs(state_dir) or not adoption.get("epoch") or tier1_file not in ("gateway-state.json", "state.json", "tier1-state.json"):
+        raise RuntimeError("Invalid restored Gateway state binding; refusing to deploy against another state directory")
+    for filename in (tier1_file, "recovery-state.json"):
+        if not os.path.isfile(os.path.join(state_dir, filename)):
+            raise RuntimeError(f"Restored Gateway {filename} is missing from its state mount")
+    with open(os.path.join(state_dir, "recovery-state.json"), encoding="utf-8-sig") as fh:
+        if json.load(fh).get("recoveryEpochId") != adoption["epoch"]:
+            raise RuntimeError("Restored Gateway state mount has a different recovery epoch")
+    cfg = json.loads(payload["hubConfigJson"])
+    # Older bindings may contain superseded authorization. Only reuse layout defaults.
+    saved_layout = {key: value for key, value in (adoption.get("state") or {}).items() if key in ("backupDir", "machineId", "autoMigrate")}
+    cfg["state"] = {**saved_layout, **(cfg.get("state") or {}), "path": f"/var/lib/aperture-gateway/{tier1_file}"}
+    cfg["recoveryStatePath"] = "/var/lib/aperture-gateway/recovery-state.json"
+    forge_file = adoption.get("forgeFile")
+    if forge_file is not None:
+        if forge_file != f"{tier1_file}.forges.sqlite" or not os.path.isfile(os.path.join(state_dir, forge_file)):
+            raise RuntimeError("Restored Gateway Forge SQLite database is missing from its state mount")
+        cfg["forges"] = {**(cfg.get("forges") or {}), "storePath": f"/var/lib/aperture-gateway/{forge_file}"}
+    wiki_dir = adoption.get("workingWikiDir")
+    if "workingWikiDir" not in adoption and os.path.isdir(os.path.join(state_dir, "working-wiki.git")):
+        wiki_dir = "/var/lib/aperture-gateway/working-wiki.git"
+    if wiki_dir:
+        cfg["workingWikiDir"] = wiki_dir
+    cfg.pop("artifactStoreDir", None)
+    if adoption.get("artifactStoreDir"):
+        cfg["artifactStoreDir"] = adoption["artifactStoreDir"]
+    payload["hubConfigJson"] = json.dumps(cfg, sort_keys=True)
+    payload["stateMount"] = True
+    payload["restoredStateDir"] = state_dir
+    payload["recoveryEpochId"] = adoption["epoch"]
+    config_hash = hashlib.sha256((config_hash + "\0" + state_dir + "\0" + adoption["epoch"] + "\0" + payload["hubConfigJson"]).encode()).hexdigest()[:16]
+
+def replace_adoption(contents):
+    adoption_tmp = f"{adoption_path}.tmp.{os.getpid()}"
+    fd = os.open(adoption_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(contents)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(adoption_tmp, adoption_path)
+    finally:
+        try:
+            os.unlink(adoption_tmp)
+        except FileNotFoundError:
+            pass
+
+def sync_adoption_directory():
+    try:
+        dir_fd = os.open(role_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError as err:
+        if err.errno not in (errno.EISDIR, errno.EINVAL, errno.ENOTSUP, errno.EBADF) and not (
+            os.name == "nt" and err.errno in (errno.EACCES, errno.EPERM)
+        ):
+            raise
+
+def persist_adoption():
+    if not adopting:
+        return
+    os.makedirs(role_dir, mode=0o700, exist_ok=True)
+    try:
+        with open(adoption_path, "rb") as fh:
+            previous = fh.read()
+    except FileNotFoundError:
+        previous = None
+    replace_adoption(json.dumps(adoption).encode("utf-8"))
+    try:
+        sync_adoption_directory()
+    except OSError as publish_error:
+        try:
+            if previous is None:
+                os.unlink(adoption_path)
+            else:
+                replace_adoption(previous)
+            sync_adoption_directory()
+        except OSError as rollback_error:
+            raise RuntimeError(f"Could not roll back restored Gateway state binding: {rollback_error}") from publish_error
+        raise
+
 dedupe_key = payload.get("dedupeKey")
 replace = bool(payload.get("replace", False))
 if existing and existing["running"] and not replace:
     same_cfg = existing.get("configHash") == config_hash
-    same_dedupe = bool(dedupe_key) and existing.get("dedupeKey") == dedupe_key
+    if adoption and same_cfg:
+        same_cfg = any(
+            mount.get("Destination") == "/var/lib/aperture-gateway"
+            and mount.get("Source")
+            and os.path.realpath(mount["Source"]) == os.path.realpath(adoption["stateDir"])
+            for mount in existing["mounts"]
+        )
+    same_dedupe = not adoption and bool(dedupe_key) and existing.get("dedupeKey") == dedupe_key
     if same_cfg or same_dedupe:
         healthy, hbody = probe_healthz(port, timeout_s=3)
         if healthy:
+            persist_adoption()
             print(json.dumps({
                 "event": "unchanged",
                 "engine": engine_name,
@@ -195,7 +322,6 @@ if existing and existing["running"] and not replace:
             }))
             sys.exit(0)
 
-role_dir = os.path.expanduser(f"~/.aperture/gantry/namespaces/{namespace}/roles/{payload['roleId']}")
 ctx_dir = os.path.join(role_dir, "context")
 os.makedirs(ctx_dir, mode=0o700, exist_ok=True)
 os.chmod(role_dir, 0o700)
@@ -252,11 +378,14 @@ create_args += [
     "-v", f"{cfg_path}:/etc/aperture-gateway/gateway-hub.json:ro",
 ]
 if payload.get("stateMount"):
-    state_dir = os.path.join(role_dir, "state")
+    state_dir = payload.get("restoredStateDir") or os.path.join(role_dir, "state")
+    if payload.get("restoredStateDir") and not os.path.isfile(os.path.join(state_dir, "recovery-state.json")):
+        raise RuntimeError("Restored Gateway recovery document is missing from its state mount")
     os.makedirs(state_dir, mode=0o700, exist_ok=True)
     os.makedirs(os.path.join(state_dir, "backups"), mode=0o700, exist_ok=True)
-    os.makedirs(os.path.join(state_dir, "artifacts"), mode=0o700, exist_ok=True)
-    os.makedirs(os.path.join(state_dir, "working-wiki.git"), mode=0o700, exist_ok=True)
+    if not payload.get("restoredStateDir"):
+        os.makedirs(os.path.join(state_dir, "artifacts"), mode=0o700, exist_ok=True)
+        os.makedirs(os.path.join(state_dir, "working-wiki.git"), mode=0o700, exist_ok=True)
     create_args += ["-v", f"{state_dir}:/var/lib/aperture-gateway:rw"]
 create_args += [image_id]
 
@@ -283,6 +412,7 @@ try:
     if not healthy:
         _, logs_out, logs_err = run_oci(["logs", "--tail", "30", created_id], timeout=10)
         raise RuntimeError(f"Gateway /healthz check failed on 127.0.0.1:{port}: {hbody} | logs: {(logs_err or logs_out)[-500:]}")
+    persist_adoption()
 except Exception:
     if created_id:
         run_oci(["rm", "-f", created_id], timeout=20)
@@ -803,6 +933,8 @@ export function deployGatewayRole({
   namespace = 'default',
   gatewaySourceDir = defaultGatewaySourceDir(),
   dryRun = false,
+  restoredStateDir = null,
+  recoveryEpochId = null,
 }) {
   const ns = assertValidName(roleSpec.namespace || namespace || 'default', 'namespace');
   const roleId = assertValidName(roleSpec.id || 'gateway', 'role.id');
@@ -838,13 +970,19 @@ export function deployGatewayRole({
     providerPolicy: roleSpec.providerPolicy || null,
     forges: roleSpec.forges ?? null,
   });
+  if (restoredStateDir) {
+    if (driver.id !== 'local' || !recoveryEpochId) throw new Error('Restored Gateway deployment requires a local state mount and recovery epoch');
+    hubConfig.recoveryStatePath = `${GATEWAY_STATE_MOUNT_DIR}/recovery-state.json`;
+  }
+  if (roleSpec.browserAuth !== undefined) hubConfig.browserAuth = roleSpec.browserAuth;
+  if (roleSpec.workingWikiDir) hubConfig.workingWikiDir = assertGatewayStateContainerPath(roleSpec.workingWikiDir, 'workingWikiDir');
   const stateMount = Boolean(stateOpt) || Boolean(hubConfig.artifactStoreDir);
   const hubConfigJson = `${JSON.stringify(hubConfig, null, 2)}\n`;
   const configHash = computeGatewayRoleConfigHash({
     containerName,
     port,
     path: gwPath,
-    restart: `${restart}:${bindHost}:${ns}:${stateMount ? 'state' : 'nostate'}`,
+    restart: `${restart}:${bindHost}:${ns}:${stateMount ? 'state' : 'nostate'}${restoredStateDir ? `:${resolve(restoredStateDir)}:${recoveryEpochId}` : ''}`,
     hubConfigJson,
     files,
   });
@@ -879,6 +1017,7 @@ export function deployGatewayRole({
     path: gwPath,
     restart,
     stateMount,
+    ...(restoredStateDir ? { restoredStateDir: resolve(restoredStateDir), recoveryEpochId } : {}),
     engine: roleSpec.engine || 'auto',
     allowedEngines: Array.isArray(roleSpec.allowedEngines) ? roleSpec.allowedEngines : ['podman', 'nerdctl', 'docker'],
     configHash,
