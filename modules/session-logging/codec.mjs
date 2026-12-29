@@ -18,21 +18,14 @@ export function hasNativeZstd() {
  */
 export function compressPayload(input, { level = 3 } = {}) {
   const raw = Buffer.isBuffer(input) ? input : Buffer.from(String(input ?? ''), 'utf8');
-  if (hasNativeZstd()) {
-    const compressed = zlib.zstdCompressSync(raw, {
-      params: { [zlib.constants.ZSTD_c_compressionLevel]: level },
-    });
-    return {
-      codec: 'zstd',
-      compressed,
-      uncompressedBytes: raw.length,
-      compressedBytes: compressed.length,
-      sha256: sha256Hex(raw),
-    };
+  if (!hasNativeZstd()) {
+    throw new Error('Native Zstd compression is required for session logging (Node.js >= 22.15 or >= 23.8)');
   }
-  const compressed = zlib.gzipSync(raw, { level: 6 });
+  const compressed = zlib.zstdCompressSync(raw, {
+    params: { [zlib.constants.ZSTD_c_compressionLevel]: level },
+  });
   return {
-    codec: 'gzip',
+    codec: 'zstd',
     compressed,
     uncompressedBytes: raw.length,
     compressedBytes: compressed.length,

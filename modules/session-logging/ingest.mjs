@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import {
-  chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync,
-  readSync, rmSync, statSync, writeFileSync,
+  chmodSync, closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync,
+  readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { mergeVersionedState, readVersionedState, writeVersionedStateAtomic } from '../state-contract.mjs';
 import { compressPayload, SESSION_LOG_SCHEMA_VERSION, sha256Hex } from './codec.mjs';
 
@@ -25,13 +25,17 @@ const MAX_INSPECTABLE_EXCERPT_CHARS = 65_536;
 const COMPLETE_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu;
 const URL_PARAM_RE = /([?&#])([^=&#\s]+)=([^&#\s]+)/gu;
 const HEADER_SECRET_RE = /\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*[^\r\n]+/giu;
-const QUOTED_KV_SECRET_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])((?:\\.|(?!\5)[^\r\n])*)\5/gu;
+const QUOTED_KV_SECRET_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])((?:\\.|(?!\5)[^\\\r\n])*)\5/gu;
 const KV_SECRET_ASSIGN_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["']?)([^,\s;}"']+)(["']?)/gu;
 const SECRET_PARAM_KEY_RE = /(?:token|secret|password|passwd|pwd|apikey|auth|authorization|credential|sig|signature|privatekey|accesskey|sessionkey|cookie)$/u;
 const SCRUB_PATTERNS = [
   /\b(?:bearer|basic)\s+\S+/giu,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/gu,
   /\bgithub_pat_[A-Za-z0-9_]{20,}\b/gu,
+  /\bsk-[A-Za-z0-9_-]{12,}\b/gu,
+  /\bAKIA[0-9A-Z]{16}\b/gu,
+  /\bAIza[0-9A-Za-z_-]{20,}\b/gu,
+  /\bxox[baprs]-[A-Za-z0-9-]{8,}\b/gu,
   /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/gu,
   COMPLETE_PRIVATE_KEY_RE,
   // Consume the entire remainder of an unmatched private-key block so key material never leaks.
@@ -274,8 +278,45 @@ function mergeIntervals(intervals) {
   return merged;
 }
 
-function readSourceFileIdentity(sourcePath, prefixLen = 256, boundaryOffset = 0) {
-  const st = statSync(sourcePath, { bigint: true });
+function fsyncDirBestEffort(dirPath) {
+  if (process.platform === 'win32') return;
+  try {
+    const dfd = openSync(dirPath, 'r');
+    try { fsyncSync(dfd); } finally { closeSync(dfd); }
+  } catch { /* Directory fsync may be unsupported on some virtual filesystems. */ }
+}
+
+/**
+ * Crash-durable atomic JSON writer: writes temp file with 0600 permissions, fsyncs file data,
+ * atomically renames into place, and fsyncs the parent directory so sealed batches and cursors
+ * survive power loss in strict commit order.
+ */
+function writeVersionedStateDurable(filePath, doc) {
+  const dir = dirname(filePath);
+  ensurePrivateDir(dir);
+  const content = `${JSON.stringify(doc, null, 2)}\n`;
+  const tmp = `${filePath}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`;
+  let fd = null;
+  try {
+    fd = openSync(tmp, 'wx', 0o600);
+    writeFileSync(fd, content, 'utf8');
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = null;
+    if (process.platform !== 'win32') {
+      try { chmodSync(tmp, 0o600); } catch { /* Best-effort POSIX tightening. */ }
+    }
+    renameSync(tmp, filePath);
+    fsyncDirBestEffort(dir);
+  } catch (err) {
+    if (fd !== null) { try { closeSync(fd); } catch {} }
+    try { rmSync(tmp, { force: true }); } catch {}
+    throw err;
+  }
+}
+
+function readSourceFileIdentityFromFd(fd, prefixLen = 256, boundaryOffset = 0) {
+  const st = fstatSync(fd, { bigint: true });
   const size = Number(st.size);
   const ino = st.ino ? String(st.ino) : null;
   let headHash = null;
@@ -283,27 +324,31 @@ function readSourceFileIdentity(sourcePath, prefixLen = 256, boundaryOffset = 0)
   let tailHash = null;
   let tailBytes = 0;
   if (size > 0) {
-    const fd = openSync(sourcePath, 'r');
-    try {
-      const toRead = Math.min(prefixLen > 0 ? prefixLen : 256, size);
-      const buf = Buffer.allocUnsafe(toRead);
-      headBytes = readSync(fd, buf, 0, toRead, 0);
-      if (headBytes > 0) headHash = sha256Hex(buf.subarray(0, headBytes)).slice(0, 32);
+    const toRead = Math.min(prefixLen > 0 ? prefixLen : 256, size);
+    const buf = Buffer.allocUnsafe(toRead);
+    headBytes = readSync(fd, buf, 0, toRead, 0);
+    if (headBytes > 0) headHash = sha256Hex(buf.subarray(0, headBytes)).slice(0, 32);
 
-      // Fingerprint a bounded window ending at `boundaryOffset` to detect in-place rewrites
-      // that preserve the file's first 256 bytes and total size.
-      if (boundaryOffset > 0 && size >= boundaryOffset) {
-        const winLen = Math.min(256, boundaryOffset);
-        const startPos = boundaryOffset - winLen;
-        const tBuf = Buffer.allocUnsafe(winLen);
-        tailBytes = readSync(fd, tBuf, 0, winLen, startPos);
-        if (tailBytes > 0) tailHash = sha256Hex(tBuf.subarray(0, tailBytes)).slice(0, 32);
-      }
-    } finally {
-      closeSync(fd);
+    // Fingerprint a bounded window ending at `boundaryOffset` on the SAME open fd to detect
+    // in-place rewrites or rotations without any path-based race window.
+    if (boundaryOffset > 0 && size >= boundaryOffset) {
+      const winLen = Math.min(256, boundaryOffset);
+      const startPos = boundaryOffset - winLen;
+      const tBuf = Buffer.allocUnsafe(winLen);
+      tailBytes = readSync(fd, tBuf, 0, winLen, startPos);
+      if (tailBytes > 0) tailHash = sha256Hex(tBuf.subarray(0, tailBytes)).slice(0, 32);
     }
   }
   return { size, ino, headHash, headBytes, tailHash, tailBytes };
+}
+
+function readSourceFileIdentity(sourcePath, prefixLen = 256, boundaryOffset = 0) {
+  const fd = openSync(sourcePath, 'r');
+  try {
+    return readSourceFileIdentityFromFd(fd, prefixLen, boundaryOffset);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function isSourceReplaced(cur, ident) {
@@ -353,10 +398,7 @@ function saveSourceCursor(spoolDir, sourceId, patch, scopeKey = 'default') {
     supportedVersion: SESSION_LOG_SCHEMA_VERSION,
     label: 'session-log cursor',
   });
-  writeVersionedStateAtomic(p, merged, {
-    supportedVersion: SESSION_LOG_SCHEMA_VERSION,
-    label: 'session-log cursor',
-  });
+  writeVersionedStateDurable(p, merged);
   return merged;
 }
 
@@ -726,29 +768,11 @@ export function ingestSessionSourceDelta({
   // and immediately forward any newly recorded eviction omissions.
   pruneProducerSpool(spoolDir, { nowMs, maxBytes: maxSpoolBytes });
   const cur = loadSourceCursor(spoolDir, sourceId, safeScope);
-  const ident = readSourceFileIdentity(sourcePath, cur.headBytes || 256, cur.byteOffset);
 
   let effectiveGen = sourceGeneration ?? cur.sourceGeneration;
   let startOff = cur.byteOffset;
   let generationChanged = false;
   const gaps = [...(cur.pendingGaps || [])];
-
-  // Detect file rotation/replacement via explicit generation, size shrink, inode change, head-prefix, or consumed-boundary hash.
-  if (sourceGeneration !== null && sourceGeneration !== cur.sourceGeneration) {
-    startOff = 0;
-    generationChanged = true;
-  } else if (isSourceReplaced(cur, ident)) {
-    effectiveGen = (cur.sourceGeneration || 1) + 1;
-    startOff = 0;
-    generationChanged = true;
-    gaps.push({
-      reason: 'source-truncated-or-rotated',
-      sourceGeneration: effectiveGen,
-      startOffset: 0,
-      endOffset: ident.size,
-      detail: `previousGen=${cur.sourceGeneration},previousOffset=${cur.byteOffset}`,
-    });
-  }
 
   const events = [];
   const serializedLines = [];
@@ -756,146 +780,174 @@ export function ingestSessionSourceDelta({
   let omittedCount = 0;
   let invalidJsonCount = 0;
   let nextOffset = startOff;
-  let hasNewBytes = false;
+  let nextIdent = null;
 
-  if (startOff < ident.size) {
-    hasNewBytes = true;
+  // Allow sealing pending gap-only batches even after legitimate source retirement removes sourcePath.
+  if (!existsSync(sourcePath)) {
+    if (gaps.length === 0) {
+      throw new Error(`Session log source file not found: ${sourcePath}`);
+    }
+  } else {
+    // Open the source file ONCE and reuse the same fd for both initial fingerprinting, delta reading,
+    // and post-delta boundary fingerprinting so concurrent rotation can never pair an old offset with a new inode.
     const fd = openSync(sourcePath, 'r');
-    let completeChunk = null;
     try {
-      const remainingBytes = ident.size - startOff;
-      const toRead = Math.min(maxBatchBytes, remainingBytes);
-      const buf = Buffer.allocUnsafe(toRead);
-      const bytesRead = readSync(fd, buf, 0, toRead, startOff);
-      const slice = buf.subarray(0, bytesRead);
-      const lastNl = slice.lastIndexOf(0x0a);
-      if (lastNl === -1) {
-        if (bytesRead >= maxBatchBytes && startOff + bytesRead < ident.size) {
-          // Single JSONL record exceeds maxBatchBytes: scan forward for its terminator and record an explicit omission.
-          const termPos = scanForLineTerminator(fd, startOff + bytesRead, ident.size);
-          if (termPos === -1) {
-            if (cur.terminalPosition !== null && effectiveGen === cur.terminalGeneration && ident.size >= cur.terminalPosition) {
-              nextOffset = ident.size;
+      const ident = readSourceFileIdentityFromFd(fd, cur.headBytes || 256, cur.byteOffset);
+
+      if (sourceGeneration !== null && sourceGeneration !== cur.sourceGeneration) {
+        startOff = 0;
+        nextOffset = 0;
+        generationChanged = true;
+      } else if (isSourceReplaced(cur, ident)) {
+        effectiveGen = (cur.sourceGeneration || 1) + 1;
+        startOff = 0;
+        nextOffset = 0;
+        generationChanged = true;
+        gaps.push({
+          reason: 'source-truncated-or-rotated',
+          sourceGeneration: effectiveGen,
+          startOffset: 0,
+          endOffset: ident.size,
+          detail: `previousGen=${cur.sourceGeneration},previousOffset=${cur.byteOffset}`,
+        });
+      }
+
+      if (startOff < ident.size) {
+        let completeChunk = null;
+        const remainingBytes = ident.size - startOff;
+        const toRead = Math.min(maxBatchBytes, remainingBytes);
+        const buf = Buffer.allocUnsafe(toRead);
+        const bytesRead = readSync(fd, buf, 0, toRead, startOff);
+        const slice = buf.subarray(0, bytesRead);
+        const lastNl = slice.lastIndexOf(0x0a);
+        if (lastNl === -1) {
+          if (bytesRead >= maxBatchBytes && startOff + bytesRead < ident.size) {
+            const termPos = scanForLineTerminator(fd, startOff + bytesRead, ident.size);
+            if (termPos === -1) {
+              if (cur.terminalPosition !== null && effectiveGen === cur.terminalGeneration && ident.size >= cur.terminalPosition) {
+                nextOffset = ident.size;
+                omittedCount++;
+                gaps.push({
+                  reason: 'unterminated-terminal-tail-omitted',
+                  sourceGeneration: effectiveGen,
+                  startOffset: startOff,
+                  endOffset: nextOffset,
+                  detail: `bytes=${nextOffset - startOff}`,
+                });
+              } else if (gaps.length === 0) {
+                return { sealed: false, reason: 'partial-record-pending', cursor: cur, gaps };
+              }
+            } else {
+              nextOffset = termPos + 1;
               omittedCount++;
               gaps.push({
-                reason: 'unterminated-terminal-tail-omitted',
+                reason: 'oversized-source-record-omitted',
                 sourceGeneration: effectiveGen,
                 startOffset: startOff,
                 endOffset: nextOffset,
                 detail: `bytes=${nextOffset - startOff}`,
               });
-            } else if (gaps.length === 0) {
-              return { sealed: false, reason: 'partial-record-pending', cursor: cur, gaps };
             }
-          } else {
-            nextOffset = termPos + 1;
+          } else if (cur.terminalPosition !== null && effectiveGen === cur.terminalGeneration && ident.size >= cur.terminalPosition) {
+            nextOffset = ident.size;
             omittedCount++;
             gaps.push({
-              reason: 'oversized-source-record-omitted',
+              reason: 'unterminated-terminal-tail-omitted',
               sourceGeneration: effectiveGen,
               startOffset: startOff,
               endOffset: nextOffset,
               detail: `bytes=${nextOffset - startOff}`,
             });
+          } else if (gaps.length === 0) {
+            return { sealed: false, reason: 'partial-record-pending', cursor: cur, gaps };
           }
-        } else if (cur.terminalPosition !== null && effectiveGen === cur.terminalGeneration && ident.size >= cur.terminalPosition) {
-          // Source is declared quiescent (terminal) with an unrecoverable unterminated tail: seal explicit omission.
-          nextOffset = ident.size;
-          omittedCount++;
-          gaps.push({
-            reason: 'unterminated-terminal-tail-omitted',
-            sourceGeneration: effectiveGen,
-            startOffset: startOff,
-            endOffset: nextOffset,
-            detail: `bytes=${nextOffset - startOff}`,
-          });
-        } else if (gaps.length === 0) {
-          // Wait for partial record at EOF to complete when no pending gaps need forwarding.
-          return { sealed: false, reason: 'partial-record-pending', cursor: cur, gaps };
+        } else {
+          completeChunk = slice.subarray(0, lastNl + 1);
         }
-      } else {
-        completeChunk = slice.subarray(0, lastNl + 1);
+
+        if (completeChunk) {
+          let pos = 0;
+          let consumedBytes = 0;
+          while (pos < completeChunk.length) {
+            const nl = completeChunk.indexOf(0x0a, pos);
+            if (nl === -1) break;
+            const lineEnd = nl + 1;
+            const trimmed = completeChunk.subarray(pos, nl).toString('utf8').trim();
+            if (!trimmed) {
+              consumedBytes = lineEnd;
+              pos = lineEnd;
+              continue;
+            }
+            let raw;
+            try {
+              raw = JSON.parse(trimmed);
+            } catch {
+              invalidJsonCount++;
+              consumedBytes = lineEnd;
+              pos = lineEnd;
+              continue;
+            }
+            const sanitized = sanitizeSessionEvent(raw, { sourceId, machineId, allowTextExcerpts });
+            if (!sanitized.ok) {
+              omittedCount++;
+              consumedBytes = lineEnd;
+              pos = lineEnd;
+              continue;
+            }
+            const jsonLine = `${JSON.stringify(sanitized.event)}\n`;
+            const lineBytes = Buffer.byteLength(jsonLine, 'utf8');
+            if (lineBytes > maxBatchBytes) {
+              omittedCount++;
+              gaps.push({
+                reason: 'oversized-sanitized-record-omitted',
+                sourceGeneration: effectiveGen,
+                startOffset: startOff + pos,
+                endOffset: startOff + lineEnd,
+                detail: `bytes=${lineBytes}`,
+              });
+              consumedBytes = lineEnd;
+              pos = lineEnd;
+              continue;
+            }
+            if (serializedLines.length > 0 && serializedBytes + lineBytes > maxBatchBytes) {
+              break;
+            }
+            events.push(sanitized.event);
+            serializedLines.push(jsonLine);
+            serializedBytes += lineBytes;
+            consumedBytes = lineEnd;
+            pos = lineEnd;
+          }
+          nextOffset = startOff + consumedBytes;
+          if (invalidJsonCount > 0) {
+            gaps.push({
+              reason: 'invalid-source-json',
+              sourceGeneration: effectiveGen,
+              startOffset: startOff,
+              endOffset: nextOffset,
+              detail: `count=${invalidJsonCount}`,
+            });
+          }
+          if (omittedCount > 0) {
+            gaps.push({
+              reason: 'records-omitted-by-sanitization',
+              sourceGeneration: effectiveGen,
+              startOffset: startOff,
+              endOffset: nextOffset,
+              detail: `count=${omittedCount}`,
+            });
+          }
+        }
       }
+
+      if (nextOffset === startOff && gaps.length === 0) {
+        return { sealed: false, reason: 'nothing-new', cursor: cur, gaps };
+      }
+
+      // Fingerprint the EXACT same open fd that was read so inode/head/tail always match nextOffset.
+      nextIdent = readSourceFileIdentityFromFd(fd, startOff === 0 ? 256 : (cur.headBytes || 256), nextOffset);
     } finally {
       closeSync(fd);
-    }
-
-    if (completeChunk) {
-      // Iterate line-by-line by byte offsets so `maxBatchBytes` bounds the SERIALIZED sanitized payload
-      // (including the very first record) and the cursor advances strictly through included lines.
-      let pos = 0;
-      let consumedBytes = 0;
-      while (pos < completeChunk.length) {
-        const nl = completeChunk.indexOf(0x0a, pos);
-        if (nl === -1) break;
-        const lineEnd = nl + 1;
-        const trimmed = completeChunk.subarray(pos, nl).toString('utf8').trim();
-        if (!trimmed) {
-          consumedBytes = lineEnd;
-          pos = lineEnd;
-          continue;
-        }
-        let raw;
-        try {
-          raw = JSON.parse(trimmed);
-        } catch {
-          invalidJsonCount++;
-          consumedBytes = lineEnd;
-          pos = lineEnd;
-          continue;
-        }
-        const sanitized = sanitizeSessionEvent(raw, { sourceId, machineId, allowTextExcerpts });
-        if (!sanitized.ok) {
-          omittedCount++;
-          consumedBytes = lineEnd;
-          pos = lineEnd;
-          continue;
-        }
-        const jsonLine = `${JSON.stringify(sanitized.event)}\n`;
-        const lineBytes = Buffer.byteLength(jsonLine, 'utf8');
-        if (lineBytes > maxBatchBytes) {
-          // Individually oversized sanitized record: omit with explicit gap rather than emitting an oversized batch.
-          omittedCount++;
-          gaps.push({
-            reason: 'oversized-sanitized-record-omitted',
-            sourceGeneration: effectiveGen,
-            startOffset: startOff + pos,
-            endOffset: startOff + lineEnd,
-            detail: `bytes=${lineBytes}`,
-          });
-          consumedBytes = lineEnd;
-          pos = lineEnd;
-          continue;
-        }
-        if (serializedLines.length > 0 && serializedBytes + lineBytes > maxBatchBytes) {
-          // Stop cleanly before exceeding the serialized batch bound; remaining lines ingest on next call.
-          break;
-        }
-        events.push(sanitized.event);
-        serializedLines.push(jsonLine);
-        serializedBytes += lineBytes;
-        consumedBytes = lineEnd;
-        pos = lineEnd;
-      }
-      nextOffset = startOff + consumedBytes;
-      if (invalidJsonCount > 0) {
-        gaps.push({
-          reason: 'invalid-source-json',
-          sourceGeneration: effectiveGen,
-          startOffset: startOff,
-          endOffset: nextOffset,
-          detail: `count=${invalidJsonCount}`,
-        });
-      }
-      if (omittedCount > 0) {
-        gaps.push({
-          reason: 'records-omitted-by-sanitization',
-          sourceGeneration: effectiveGen,
-          startOffset: startOff,
-          endOffset: nextOffset,
-          detail: `count=${omittedCount}`,
-        });
-      }
     }
   }
 
@@ -904,16 +956,14 @@ export function ingestSessionSourceDelta({
     return { sealed: false, reason: 'nothing-new', cursor: cur, gaps };
   }
 
-  // Capture head AND consumed-boundary fingerprints for future rotation / in-place rewrite detection.
-  const nextIdent = readSourceFileIdentity(sourcePath, startOff === 0 ? 256 : (cur.headBytes || 256), nextOffset);
-  const cursorIdentPatch = {
+  const cursorIdentPatch = nextIdent ? {
     sourceIno: nextIdent.ino ?? cur.sourceIno,
     headHash: nextIdent.headHash ?? cur.headHash,
     headBytes: nextIdent.headBytes || cur.headBytes || 0,
     tailHash: nextIdent.tailHash ?? cur.tailHash ?? null,
     tailBytes: nextIdent.tailBytes || cur.tailBytes || 0,
     ...(generationChanged ? { acknowledgedThroughOffset: 0 } : {}),
-  };
+  } : {};
 
   // Seal coverage for EVERY consumed byte range (including rejected-only, whitespace-only, and gap-only deltas)
   // so the catalog records omissions and terminal retirement coverage stays continuous.
@@ -970,11 +1020,8 @@ export function ingestSessionSourceDelta({
     };
   }
 
-  // Persist sealed batch BEFORE advancing cursor (crash-safe progress).
-  writeVersionedStateAtomic(batchPath, batchEnvelope, {
-    supportedVersion: SESSION_LOG_SCHEMA_VERSION,
-    label: 'session-log batch',
-  });
+  // Persist sealed batch durably (write + fsync + atomic rename + dir fsync) BEFORE advancing cursor!
+  writeVersionedStateDurable(batchPath, batchEnvelope);
 
   // Reload cursor after pruneProducerSpool so any brand-new eviction gaps created during prune are preserved in pendingGaps!
   const postPruneCur = loadSourceCursor(spoolDir, sourceId, safeScope);

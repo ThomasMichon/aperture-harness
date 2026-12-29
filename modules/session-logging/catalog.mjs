@@ -68,6 +68,36 @@ function escapeFtsQuery(raw) {
  * Designed behind a clean repository interface so local/prototype deployments run zero-dep on
  * `node:sqlite`, while full Gateway pods can plug in PostgreSQL under the exact same contract.
  */
+const ALLOWED_GAP_REASONS = new Set([
+  'source-truncated-or-rotated',
+  'unterminated-terminal-tail-omitted',
+  'oversized-source-record-omitted',
+  'oversized-sanitized-record-omitted',
+  'invalid-source-json',
+  'records-omitted-by-sanitization',
+  'spool-batch-evicted-unacknowledged',
+  'skipped-invalid-records',
+  'budget-evicted-events',
+  'unclassified-gap',
+]);
+const SAFE_GAP_DETAIL_RE = /^[A-Za-z0-9._:=,-]{1,128}$/u;
+const GAP_SECRET_RE = /(?:bearer|basic|password|passwd|secret|token|apikey|api_key|gh[pousr]_|github_pat_|sk-|AKIA|AIza|xox[baprs]-|BEGIN .*PRIVATE KEY|\/Users\/|\/home\/|[A-Za-z]:\\Users\\)/iu;
+
+function sanitizeGapReason(rawReason) {
+  if (typeof rawReason !== 'string') return 'unclassified-gap';
+  const trimmed = rawReason.trim();
+  return ALLOWED_GAP_REASONS.has(trimmed) ? trimmed : 'unclassified-gap';
+}
+
+function sanitizeGapDetail(rawDetail, rawBatchId = null) {
+  const candidate = typeof rawDetail === 'string'
+    ? rawDetail.trim()
+    : (typeof rawBatchId === 'string' ? `batchId=${rawBatchId.trim().slice(0, 110)}` : '');
+  if (!candidate) return null;
+  if (!SAFE_GAP_DETAIL_RE.test(candidate) || GAP_SECRET_RE.test(candidate)) return null;
+  return candidate;
+}
+
 export function openSessionLogCatalog(dbPath, {
   maxBudgetBytes = DEFAULT_CATALOG_BUDGET_BYTES,
   maxPhysicalBytes = null,
@@ -76,9 +106,10 @@ export function openSessionLogCatalog(dbPath, {
   const safeMaxBudgetBytes = Number.isFinite(maxBudgetBytes) && maxBudgetBytes >= 4096
     ? Math.floor(maxBudgetBytes)
     : DEFAULT_CATALOG_BUDGET_BYTES;
+  // Enforce a physical disk ceiling by default for file-backed catalogs (including WAL/indexes).
   const safeMaxPhysicalBytes = Number.isFinite(maxPhysicalBytes) && maxPhysicalBytes >= 4096
     ? Math.floor(maxPhysicalBytes)
-    : null;
+    : (dbPath !== ':memory:' ? safeMaxBudgetBytes : null);
 
   if (dbPath !== ':memory:') {
     const dir = dirname(dbPath);
@@ -355,14 +386,30 @@ export function openSessionLogCatalog(dbPath, {
   }
 
   function measureLogicalScopeBytes(scopeKey) {
-    // Full overhead estimate covering blobs, events + B-tree/FTS5 indexes, sessions, tombstones, gaps, and batch receipts.
-    const b = db.prepare('SELECT COALESCE(SUM(compressed_bytes + 128), 0) AS bytes FROM blobs WHERE scope_key = ?').get(scopeKey)?.bytes || 0;
-    const e = db.prepare('SELECT COUNT(*) AS cnt FROM events WHERE scope_key = ?').get(scopeKey)?.cnt || 0;
-    const s = db.prepare('SELECT COUNT(*) AS cnt FROM sessions WHERE scope_key = ?').get(scopeKey)?.cnt || 0;
-    const t = db.prepare('SELECT COUNT(*) AS cnt FROM tombstones WHERE scope_key = ?').get(scopeKey)?.cnt || 0;
-    const g = db.prepare('SELECT COUNT(*) AS cnt FROM gaps WHERE scope_key = ?').get(scopeKey)?.cnt || 0;
-    const ib = db.prepare('SELECT COUNT(*) AS cnt FROM ingest_batches WHERE scope_key = ?').get(scopeKey)?.cnt || 0;
-    return b + e * 512 + s * 256 + t * 160 + g * 256 + ib * 256;
+    // Account for actual stored column byte lengths plus B-tree/FTS index overhead across all tables.
+    const b = db.prepare(
+      'SELECT COALESCE(SUM(compressed_bytes + LENGTH(blob_hash) + LENGTH(scope_key) + 128), 0) AS bytes FROM blobs WHERE scope_key = ?',
+    ).get(scopeKey)?.bytes || 0;
+    const e = db.prepare(
+      `SELECT COALESCE(SUM(
+        LENGTH(source_id) + LENGTH(event_id) + LENGTH(session_id) + LENGTH(machine_id) + LENGTH(scope_key)
+        + LENGTH(ts) + LENGTH(event_type) + LENGTH(outcome)
+        + COALESCE(LENGTH(model), 0) + COALESCE(LENGTH(pricing_basis), 0) + COALESCE(LENGTH(blob_hash), 0) + 384
+      ), 0) AS bytes FROM events WHERE scope_key = ?`,
+    ).get(scopeKey)?.bytes || 0;
+    const s = db.prepare(
+      'SELECT COALESCE(SUM(LENGTH(scope_key) + LENGTH(session_id) + LENGTH(source_id) + LENGTH(machine_id) + 192), 0) AS bytes FROM sessions WHERE scope_key = ?',
+    ).get(scopeKey)?.bytes || 0;
+    const t = db.prepare(
+      'SELECT COALESCE(SUM(LENGTH(scope_key) + LENGTH(session_id) + LENGTH(reason) + 128), 0) AS bytes FROM tombstones WHERE scope_key = ?',
+    ).get(scopeKey)?.bytes || 0;
+    const g = db.prepare(
+      'SELECT COALESCE(SUM(LENGTH(scope_key) + LENGTH(source_id) + LENGTH(reason) + COALESCE(LENGTH(detail), 0) + 192), 0) AS bytes FROM gaps WHERE scope_key = ?',
+    ).get(scopeKey)?.bytes || 0;
+    const ib = db.prepare(
+      'SELECT COALESCE(SUM(LENGTH(batch_id) + LENGTH(source_id) + LENGTH(scope_key) + 256), 0) AS bytes FROM ingest_batches WHERE scope_key = ?',
+    ).get(scopeKey)?.bytes || 0;
+    return b + e + s + t + g + ib;
   }
 
   function reclaimFreedPages() {
@@ -596,7 +643,8 @@ export function openSessionLogCatalog(dbPath, {
         const incomingGaps = [];
         for (const g of (Array.isArray(batchEnvelope.gaps) ? batchEnvelope.gaps : [])) {
           if (!g || typeof g.reason !== 'string') continue;
-          const reason = g.reason.slice(0, 128);
+          const reason = sanitizeGapReason(g.reason);
+          const detail = sanitizeGapDetail(g.detail, g.batchId);
           const gen = Number.isInteger(g.sourceGeneration) ? g.sourceGeneration : null;
           const sOff = Number.isInteger(g.startOffset) ? g.startOffset : null;
           const eOff = Number.isInteger(g.endOffset) ? g.endOffset : null;
@@ -604,24 +652,46 @@ export function openSessionLogCatalog(dbPath, {
           if (seenGapKeys.has(gk)) continue;
           if (stmtGapExists.get(scopeKey, sourceId, reason, gen, sOff, eOff)) continue;
           seenGapKeys.add(gk);
-          incomingGaps.push(g);
+          incomingGaps.push({ reason, detail, sourceGeneration: gen, startOffset: sOff, endOffset: eOff });
         }
         const gapCount = incomingGaps.length + (skippedInvalid > 0 ? 1 : 0);
+
+        const estimateEventRowBytes = (ev, blobHash) => (
+          Buffer.byteLength(ev.sourceId, 'utf8') + Buffer.byteLength(ev.eventId, 'utf8')
+          + Buffer.byteLength(ev.sessionId, 'utf8') + Buffer.byteLength(ev.machineId, 'utf8')
+          + Buffer.byteLength(scopeKey, 'utf8') + Buffer.byteLength(ev.ts, 'utf8')
+          + Buffer.byteLength(ev.eventType, 'utf8') + Buffer.byteLength(ev.outcome, 'utf8')
+          + (ev.model ? Buffer.byteLength(ev.model, 'utf8') : 0)
+          + (ev.pricingBasis ? Buffer.byteLength(ev.pricingBasis, 'utf8') : 0)
+          + (blobHash ? Buffer.byteLength(blobHash, 'utf8') : 0)
+          + 384
+        );
 
         const computeStagedCost = (items) => {
           const blobs = new Map();
           const sessions = new Set();
           let blobBytes = 0;
+          let eventBytes = 0;
+          let sessionBytes = 0;
           for (const item of items) {
+            eventBytes += estimateEventRowBytes(item.ev, item.packedExcerpt?.sha256 || null);
             if (!sessions.has(item.ev.sessionId) && !stmtSessionExists.get(scopeKey, item.ev.sessionId)) {
               sessions.add(item.ev.sessionId);
+              sessionBytes += Buffer.byteLength(scopeKey, 'utf8') + Buffer.byteLength(item.ev.sessionId, 'utf8')
+                + Buffer.byteLength(item.ev.sourceId, 'utf8') + Buffer.byteLength(item.ev.machineId, 'utf8') + 192;
             }
             if (item.packedExcerpt && !blobs.has(item.packedExcerpt.sha256) && !stmtBlobExists.get(item.packedExcerpt.sha256, scopeKey)) {
               blobs.set(item.packedExcerpt.sha256, item.packedExcerpt);
-              blobBytes += item.packedExcerpt.compressedBytes + 128;
+              blobBytes += item.packedExcerpt.compressedBytes + item.packedExcerpt.sha256.length + Buffer.byteLength(scopeKey, 'utf8') + 128;
             }
           }
-          return items.length * 512 + sessions.size * 256 + blobBytes + gapCount * 256 + 256;
+          const incomingGapBytes = incomingGaps.reduce(
+            (acc, g) => acc + Buffer.byteLength(scopeKey, 'utf8') + Buffer.byteLength(sourceId, 'utf8')
+              + Buffer.byteLength(g.reason, 'utf8') + (g.detail ? Buffer.byteLength(g.detail, 'utf8') : 0) + 192,
+            0,
+          ) + (skippedInvalid > 0 ? Buffer.byteLength(scopeKey, 'utf8') + Buffer.byteLength(sourceId, 'utf8') + 256 : 0);
+          const batchReceiptBytes = Buffer.byteLength(batchId, 'utf8') + Buffer.byteLength(sourceId, 'utf8') + Buffer.byteLength(scopeKey, 'utf8') + 256;
+          return eventBytes + sessionBytes + blobBytes + incomingGapBytes + batchReceiptBytes;
         };
 
         // Joint retention selection across existing AND staged events (oldest-first) so an out-of-order
@@ -645,38 +715,54 @@ export function openSessionLogCatalog(dbPath, {
           const stmtOldestExisting = db.prepare(
             'SELECT id, ts, blob_hash FROM events WHERE scope_key = ? ORDER BY ts ASC, id ASC LIMIT 1',
           );
-          const stmtBlobMeta = db.prepare('SELECT compressed_bytes, ref_count FROM blobs WHERE blob_hash = ? AND scope_key = ?');
-          let currentExistingBytes = measureLogicalScopeBytes(scopeKey);
           let maxCutoffTs = budgetEvictedThroughTs;
+          const evictionGapBytes = Buffer.byteLength(scopeKey, 'utf8') + 256;
 
-          // While combined existing + staged exceeds budget, evict/drop whichever single record is OLDEST.
-          while (currentExistingBytes + exactIncomingBytes > safeMaxBudgetBytes) {
-            const oldestExisting = stmtOldestExisting.get(scopeKey);
-            const oldestStaged = admittedStaged.length > 0 ? admittedStaged[0] : null;
-            if (!oldestExisting && !oldestStaged) break;
+          const runOldestFirstSelection = () => {
+            while (measureLogicalScopeBytes(scopeKey) + exactIncomingBytes + (budgetEvicted > 0 ? evictionGapBytes : 0) > safeMaxBudgetBytes) {
+              const oldestExisting = stmtOldestExisting.get(scopeKey);
+              const oldestStaged = admittedStaged.length > 0 ? admittedStaged[0] : null;
+              if (!oldestExisting && !oldestStaged) break;
 
-            const dropStaged = oldestStaged && (!oldestExisting || oldestStaged.ev.ts <= oldestExisting.ts);
-            if (dropStaged) {
-              const dropped = admittedStaged.shift();
-              skippedExpired++;
-              if (!maxCutoffTs || dropped.ev.ts > maxCutoffTs) maxCutoffTs = dropped.ev.ts;
-              exactIncomingBytes = computeStagedCost(admittedStaged);
-            } else if (oldestExisting) {
-              if (oldestExisting.blob_hash) {
-                const bInfo = stmtBlobMeta.get(oldestExisting.blob_hash, scopeKey);
-                stmtDeleteFtsById.run(oldestExisting.id);
-                decrementAndReclaimBlob(oldestExisting.blob_hash, scopeKey);
-                if (bInfo && bInfo.ref_count <= 1) {
-                  currentExistingBytes = Math.max(0, currentExistingBytes - (bInfo.compressed_bytes + 128));
+              const dropStaged = oldestStaged && (!oldestExisting || oldestStaged.ev.ts <= oldestExisting.ts);
+              if (dropStaged) {
+                const dropped = admittedStaged.shift();
+                skippedExpired++;
+                if (!maxCutoffTs || dropped.ev.ts > maxCutoffTs) maxCutoffTs = dropped.ev.ts;
+                exactIncomingBytes = computeStagedCost(admittedStaged);
+              } else if (oldestExisting) {
+                const hadBlob = Boolean(oldestExisting.blob_hash);
+                if (hadBlob) {
+                  stmtDeleteFtsById.run(oldestExisting.id);
+                  decrementAndReclaimBlob(oldestExisting.blob_hash, scopeKey);
                 }
+                stmtDelEventById.run(oldestExisting.id);
+                stmtDelOrphanSessions.run(scopeKey);
+                if (!maxCutoffTs || oldestExisting.ts > maxCutoffTs) maxCutoffTs = oldestExisting.ts;
+                budgetEvicted++;
+                // Refresh staged blob/session costs after eviction in case an evicted row freed the last reference.
+                exactIncomingBytes = computeStagedCost(admittedStaged);
+              } else {
+                break;
               }
-              stmtDelEventById.run(oldestExisting.id);
-              currentExistingBytes = Math.max(0, currentExistingBytes - 512);
-              if (!maxCutoffTs || oldestExisting.ts > maxCutoffTs) maxCutoffTs = oldestExisting.ts;
-              budgetEvicted++;
-            } else {
-              break;
             }
+          };
+
+          runOldestFirstSelection();
+
+          // Enforce the final cutoff on every remaining staged event and continue selection if recalculated costs still exceed budget.
+          if (maxCutoffTs) {
+            const filtered = [];
+            for (const item of admittedStaged) {
+              if (item.ev.ts <= maxCutoffTs) {
+                skippedExpired++;
+              } else {
+                filtered.push(item);
+              }
+            }
+            admittedStaged = filtered;
+            exactIncomingBytes = computeStagedCost(admittedStaged);
+            runOldestFirstSelection();
           }
 
           if (budgetEvicted > 0) {
@@ -688,20 +774,6 @@ export function openSessionLogCatalog(dbPath, {
           if (maxCutoffTs && maxCutoffTs !== budgetEvictedThroughTs) {
             stmtUpsertBudgetWatermark.run(scopeKey, maxCutoffTs, nowIso);
             budgetEvictedThroughTs = maxCutoffTs;
-          }
-
-          // Enforce the final cutoff on every remaining staged event before insertion.
-          if (budgetEvictedThroughTs) {
-            const filtered = [];
-            for (const item of admittedStaged) {
-              if (item.ev.ts <= budgetEvictedThroughTs) {
-                skippedExpired++;
-              } else {
-                filtered.push(item);
-              }
-            }
-            admittedStaged = filtered;
-            exactIncomingBytes = computeStagedCost(admittedStaged);
           }
 
           if (measureLogicalScopeBytes(scopeKey) + exactIncomingBytes > safeMaxBudgetBytes) {
@@ -783,13 +855,7 @@ export function openSessionLogCatalog(dbPath, {
         }
 
         for (const g of incomingGaps) {
-          const gen = Number.isInteger(g.sourceGeneration) ? g.sourceGeneration : null;
-          const sOff = Number.isInteger(g.startOffset) ? g.startOffset : null;
-          const eOff = Number.isInteger(g.endOffset) ? g.endOffset : null;
-          const detail = typeof g.detail === 'string'
-            ? g.detail.slice(0, 256)
-            : (typeof g.batchId === 'string' ? `batchId=${g.batchId.slice(0, 128)}` : null);
-          stmtInsertGap.run(scopeKey, sourceId, batchId, g.reason.slice(0, 128), gen, sOff, eOff, detail, nowIso);
+          stmtInsertGap.run(scopeKey, sourceId, batchId, g.reason, g.sourceGeneration, g.startOffset, g.endOffset, g.detail, nowIso);
         }
         if (skippedInvalid > 0) {
           stmtInsertGap.run(scopeKey, sourceId, batchId, 'skipped-invalid-records', null, null, null, `count=${skippedInvalid}`, nowIso);
