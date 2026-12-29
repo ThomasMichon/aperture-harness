@@ -252,6 +252,11 @@ export function openComputePoolStore(dbPath = ':memory:', {
 
   function writeProfile(input) {
     if (!isPlainObject(input)) throw makeError('invalid-input', 'Profile must be an object');
+    for (const flag of ['permissionGrant', 'cleanupPreauthorized']) {
+      if (input[flag] !== undefined && typeof input[flag] !== 'boolean') {
+        throw makeError('invalid-input', `${flag} must be a boolean`);
+      }
+    }
     const profileId = assertSafeId(input.profileId, 'profileId');
     const existing = db.prepare('SELECT doc_json FROM compute_profiles WHERE profile_id = ?').get(profileId);
     const prev = existing ? JSON.parse(String(existing.doc_json)) : {};
@@ -282,9 +287,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
         defaultEstimatedCostUsd: input.quota?.defaultEstimatedCostUsd,
       },
       permissionGrant: input.permissionGrant !== undefined
-        ? Boolean(input.permissionGrant)
-        : tier === 'B' && prev.tier !== 'B' ? false : Boolean(prev.permissionGrant ?? (tier === 'A')),
-      cleanupPreauthorized: input.cleanupPreauthorized !== undefined ? Boolean(input.cleanupPreauthorized) : Boolean(prev.cleanupPreauthorized ?? false),
+        ? input.permissionGrant
+        : tier === 'B' && prev.tier !== 'B' ? false : (prev.permissionGrant ?? (tier === 'A')) === true,
+      cleanupPreauthorized: input.cleanupPreauthorized ?? (prev.cleanupPreauthorized === true),
       updatedAt: nowIso,
     });
     db.prepare(`
@@ -507,6 +512,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
   async function provisionCompute(opts = {}) {
     const assertWritable = opts.assertWritable ?? (() => {});
     assertWritable();
+    if (opts.operatorGrant !== undefined && typeof opts.operatorGrant !== 'boolean') {
+      throw makeError('invalid-input', 'operatorGrant must be a boolean');
+    }
     const profile = getProfile(opts.profileId);
     if (!profile) throw makeError('not-found', `Compute profile not found: ${opts.profileId}`);
     const safeActor = String(opts.actor || 'agent').trim() || 'agent';
@@ -775,16 +783,20 @@ export function openComputePoolStore(dbPath = ':memory:', {
     const tier = retryOf?.tier || profile.tier;
     const scopes = effectiveScopes(requestedScopes, retryOf || profile);
     const creatingProfile = { ...(retryOf?.profileSnapshot || profile), ...scopes };
+    const intentId = retryOf?.intentId || `cint-${randomUUID().slice(0, 12)}`;
+    const correlationId = retryOf?.correlationId || `corr-${randomUUID().slice(0, 12)}`;
+    const createdAt = retryOf?.createdAt || currentIso();
     function reserveIntent(intent) {
-      if (retryOf) {
-        const cleared = { ...retryOf, idempotencyKey: null, updatedAt: currentIso() };
-        const result = db.prepare(`
-          UPDATE compute_intents SET idempotency_key = NULL, doc_json = ?, updated_at = ?
-          WHERE intent_id = ? AND status = 'confirmed-absent' AND doc_json = ?
-        `).run(JSON.stringify(cleared), cleared.updatedAt, retryOf.intentId, JSON.stringify(retryOf));
-        if (!result.changes) throw makeError('conflict', `Compute intent "${retryOf.intentId}" changed during retry`);
-      }
-      return saveIntent(intent);
+      if (!retryOf) return saveIntent(intent);
+      // Absence is only a snapshot: the original create may still reach the provider.
+      const reserved = { ...intent, idempotencyKey: retryOf.idempotencyKey, updatedAt: currentIso() };
+      const result = db.prepare(`
+        UPDATE compute_intents SET status = 'pending-create', provider_handle = NULL, budget_usd = ?,
+          expires_at = ?, doc_json = ?, updated_at = ?
+        WHERE intent_id = ? AND status = 'confirmed-absent' AND doc_json = ?
+      `).run(reserved.budgetUsd, reserved.expiresAt, JSON.stringify(reserved), reserved.updatedAt, intentId, JSON.stringify(retryOf));
+      if (!result.changes) throw makeError('conflict', `Compute intent "${intentId}" changed during retry`);
+      return reserved;
     }
     const getBinding = selectedDriver => ({
       engine: creatingProfile.engine,
@@ -799,9 +811,6 @@ export function openComputePoolStore(dbPath = ':memory:', {
       if (typeof selectedDriver?.create !== 'function') {
         throw makeError('driver-unavailable', `No compute driver supplied for Tier A profile "${profile.profileId}"`);
       }
-      const intentId = `cint-${randomUUID().slice(0, 12)}`;
-      const correlationId = `corr-${randomUUID().slice(0, 12)}`;
-      const createdAt = currentIso();
       const expiresAt = new Date(nowMs() + Math.max(60, Number(ttlSec || 3600)) * 1000).toISOString();
       const preIntent = transaction(() => reserveIntent({
         schemaVersion: COMPUTE_POOL_SCHEMA_VERSION,
@@ -818,7 +827,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
         ...getBinding(selectedDriver),
         instanceId: null,
         ...scopes,
-        cleanupPreauthorized: Boolean(profile.cleanupPreauthorized),
+        cleanupPreauthorized: profile.cleanupPreauthorized === true,
         createdAt,
       }), assertWritable);
       acquireLiveIntentGuard(intentId);
@@ -870,7 +879,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       }
     }
 
-    if (tier === 'B' && !(profile.tier === 'B' && profile.permissionGrant) && operatorGrant !== true) {
+    if (tier === 'B' && !(profile.tier === 'B' && profile.permissionGrant === true) && operatorGrant !== true) {
       return {
         status: 'steering-required',
         tier: 'B',
@@ -889,9 +898,6 @@ export function openComputePoolStore(dbPath = ':memory:', {
       throw makeError('driver-unavailable', `No compute driver supplied for Tier ${tier} profile "${profile.profileId}"`);
     }
 
-    const intentId = `cint-${randomUUID().slice(0, 12)}`;
-    const correlationId = `corr-${randomUUID().slice(0, 12)}`;
-    const createdAt = currentIso();
     const expiresAt = new Date(nowMs() + Math.max(60, Number(ttlSec || 3600)) * 1000).toISOString();
     let preIntent = null;
     let quotaBlocked = null;
@@ -943,7 +949,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
           ...getBinding(selectedDriver),
           instanceId: null,
           ...scopes,
-          cleanupPreauthorized: Boolean(profile.cleanupPreauthorized),
+          cleanupPreauthorized: profile.cleanupPreauthorized === true,
           createdAt,
         });
       }
@@ -1118,7 +1124,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       // Automatic deletion requires BOTH cleanupPreauthorized AND positive `found.unused === true`
       // identification, AND atomically claiming status='cleaning-up' BEFORE deleting so an interactive
       // resume or adoption can NEVER race with VM deletion!
-      if (found.unused === true && providerHandle && intent.cleanupPreauthorized && typeof deleteProvisional === 'function') {
+      if (found.unused === true && providerHandle && intent.cleanupPreauthorized === true && typeof deleteProvisional === 'function') {
         const claimedForDelete = saveIntentIfStatusIn(intent, reconcilableStatuses, {
           status: 'cleaning-up',
           providerHandle,
@@ -1591,6 +1597,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
    */
   async function releaseLease({
     leaseId, dirtyState = 'unknown', stopAttributablePids = null, releaseSubVenue = null,
+    verifiesSubVenueCleanliness = false,
     reportedPids = null, ownerId = null, fenceToken = null, assertWritable = () => {},
   } = {}) {
     assertWritable();
@@ -1677,10 +1684,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
         }
       }
 
-      const normalizedDirtyState = doc.releaseDirtyState ?? requestedDirtyState;
-      const isClean = normalizedDirtyState === 'clean';
-      const isDirty = !isClean;
+      let normalizedDirtyState = doc.releaseDirtyState ?? requestedDirtyState;
       if (row.mode === 'shared') {
+        const verifyCleanliness = normalizedDirtyState === 'clean' && verifiesSubVenueCleanliness === true;
         const reply = await whileWritable(assertWritable, () => releaseSubVenue({
           leaseId: safeLeaseId,
           instanceId: row.instance_id,
@@ -1690,13 +1696,19 @@ export function openComputePoolStore(dbPath = ':memory:', {
           workspacePath: doc.workspacePath,
           scratchDir: doc.scratchDir,
           configDir: doc.configDir,
-          preserveWorkspace: isDirty,
+          preserveWorkspace: !verifyCleanliness,
+          ...(verifyCleanliness ? { verifyCleanliness: true } : {}),
         }));
         if (reply?.status !== 'released') {
           throw makeError('driver-failed', `Provider did not confirm teardown of sub-venue "${safeLeaseId}"`);
         }
+        if (normalizedDirtyState === 'clean' && (!verifyCleanliness || reply.workspaceClean !== true)) {
+          normalizedDirtyState = 'unknown';
+        }
       }
 
+      const isClean = normalizedDirtyState === 'clean';
+      const isDirty = !isClean;
     const nowIso = currentIso();
     let retainedCustodyId = doc.custodyId || null;
 

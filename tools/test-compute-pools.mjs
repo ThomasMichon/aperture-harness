@@ -261,10 +261,12 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
         leaseId: sub1.lease.leaseId,
         dirtyState: 'clean',
         stopAttributablePids: async ({ pids }) => { stoppedPids.push(...pids); },
-        releaseSubVenue: async ({ preserveWorkspace }) => {
+        verifiesSubVenueCleanliness: true,
+        releaseSubVenue: async ({ preserveWorkspace, verifyCleanliness }) => {
           assert.deepEqual(stoppedPids, [41234]);
           assert.equal(preserveWorkspace, false);
-          return { status: 'released' };
+          assert.equal(verifyCleanliness, true);
+          return { status: 'released', workspaceClean: true };
         },
       });
       assert.deepEqual(stoppedPids, [41234]);
@@ -485,6 +487,40 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
 
     store.upsertProfile({ profileId: 'guided', tier: 'C', estimatedCostUsd: 0 });
     assert.equal((await store.provisionCompute({ ...request, profileId: 'guided', idempotencyKey: 'guided-check' })).intent.budgetUsd, 0);
+  });
+
+  test('billing and cleanup grants require literal booleans at the control and pool boundaries', async t => {
+    const pools = openComputePoolStore();
+    const stateStore = createGatewayStateStore({ statePath: null });
+    t.after(() => { stateStore.close(); pools.close(); });
+    const profileId = 'strict-grants';
+    pools.upsertProfile({ profileId, tier: 'B', estimatedCostUsd: 1 });
+    const create = t.mock.fn(async () => ({ instanceId: 'granted-vm' }));
+    const plane = createControlPlane({ stateStore, getComputePoolStore: () => pools, getComputeDriver: () => ({ create }) });
+    const admin = { principal: 'operator@example.org', roles: ['admin'] };
+    const request = { profileId, idempotencyKey: 'grant-key' };
+    for (const value of ['false', 1, null]) {
+      for (const flag of ['permissionGrant', 'cleanupPreauthorized']) {
+        assert.equal((await plane.dispatch({
+          op: 'compute.profiles.upsert', params: { profileId, [flag]: value },
+        }, admin)).code, 'invalid-input');
+      }
+      assert.equal((await plane.dispatch({
+        op: 'compute.provision', params: { ...request, operatorGrant: value },
+      }, admin)).code, 'invalid-input');
+      await assert.rejects(pools.provisionCompute({ ...request, operatorGrant: value, driver: { create } }), {
+        code: 'invalid-input',
+      });
+    }
+    assert.equal(pools.getProfile(profileId).permissionGrant, false);
+    assert.equal(pools.getProfile(profileId).cleanupPreauthorized, false);
+    const provision = (operatorGrant, actor = admin) =>
+      plane.dispatch({ op: 'compute.provision', params: { ...request, operatorGrant } }, actor);
+    assert.equal((await provision(false)).result.reason, 'permission-grant-required');
+    assert.equal((await provision(true, { principal: 'member@example.org', roles: ['member'] })).result.reason, 'permission-grant-required');
+    assert.equal(create.mock.callCount(), 0);
+    assert.equal((await provision(true)).result.status, 'ready');
+    assert.equal(create.mock.callCount(), 1);
   });
 
   test('instance updates cannot change or clear provider identity', async t => {
@@ -783,7 +819,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       });
       for (const role of [driverRole, 'replacement-driver']) {
         await connector.registerProvider({
-          service: 'compute-driver', role, generation: 2, capabilities: ['compute.subvenue/1'],
+          service: 'compute-driver', role, generation: 2, capabilities: ['compute.subvenue/1', 'compute.subvenue.verified-clean/1'],
           onStream: async stream => {
             let request = '';
             stream.onData(chunk => {
@@ -798,7 +834,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
                 'compute.resume': { status: 'ready', providerHandle: 'original-vm' },
                 'compute.stopPids': {},
                 'compute.createSubVenue': { status: 'ready' },
-                'compute.releaseSubVenue': { status: 'released' },
+                'compute.releaseSubVenue': { status: 'released', workspaceClean: true },
               }[op];
               stream.write(Buffer.from(`${JSON.stringify({ ok: true, result })}\n`));
             });
@@ -850,7 +886,8 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       const sub = await control.call('compute.lease.subvenue', request);
       assert.equal(sub.lease.status, 'active');
       assert.equal((await control.call('compute.lease.subvenue', request)).lease.leaseId, sub.lease.leaseId);
-      await control.call('compute.lease.release', { leaseId: sub.lease.leaseId, dirtyState: 'dirty' });
+      const released = await control.call('compute.lease.release', { leaseId: sub.lease.leaseId, dirtyState: 'clean' });
+      assert.equal(released.disposable, true);
       assert.deepEqual(ops.map(({ role, op }) => [role, op]), [
         [driverRole, 'compute.create'],
         [driverRole, 'compute.lookup'],
@@ -868,7 +905,8 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       assert.equal(ops[4].fenceToken, fenceToken);
       assert.equal(ops[5].workspacePath, sub.lease.workspacePath);
       assert.equal(ops[6].assignedPort, sub.lease.assignedPort);
-      assert.equal(ops[6].preserveWorkspace, true);
+      assert.equal(ops[6].preserveWorkspace, false);
+      assert.equal(ops[6].verifyCleanliness, true);
       assert.equal(staleCalls, 0);
     } finally {
       control.close();
@@ -919,7 +957,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     }
   });
 
-  test('an outgoing writer cannot claim cleanup while the new writer continues enrollment', async t => {
+  test('[os-boundary] an outgoing writer cannot claim cleanup while the new writer continues enrollment', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'ap-pools-handover-'));
     const statePath = join(dir, 'state.json');
     const poolPath = join(dir, 'pools.sqlite');
@@ -970,7 +1008,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     assert.equal(newPool.listIntents()[0].status, 'ready');
   });
 
-  test('compute control rejects stale writes and leaves interrupted lease operations resumable', async t => {
+  test('[os-boundary] compute control rejects stale writes and leaves interrupted lease operations resumable', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'ap-lease-handover-'));
     let clock = Date.now();
     const stateOpts = { statePath: join(dir, 'state.json'), lockTtlMs: 900, lockNowMs: () => clock };
@@ -1131,6 +1169,63 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     assert.equal(replaced.status, 'ready');
     assert.equal(replaced.instance.imageDigest, 'sha256:original');
     assert.deepEqual(creates, [creates[0], creates[0]]);
+  });
+
+  test('[os-boundary] a second writer reuses the provider create identity while the original call is in flight', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'ap-retry-correlation-'));
+    const path = join(dir, 'pools.sqlite');
+    const first = openComputePoolStore(path);
+    const second = openComputePoolStore(path);
+    t.after(() => {
+      first.close();
+      second.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    for (const tier of ['A', 'C']) {
+      const profileId = `overlap-${tier}`;
+      first.upsertProfile({ profileId, tier, estimatedCostUsd: 1 });
+      const received = Promise.withResolvers();
+      const deliverOriginal = Promise.withResolvers();
+      const resourceByCorrelation = new Map();
+      const requests = [];
+      const driver = {
+        lookupByCorrelation: async ({ correlationId }) => ({ exists: resourceByCorrelation.has(correlationId) }),
+        create: async ({ correlationId }) => {
+          requests.push(correlationId);
+          if (requests.length === 1) {
+            received.resolve(correlationId);
+            await deliverOriginal.promise;
+          }
+          if (!resourceByCorrelation.has(correlationId)) {
+            resourceByCorrelation.set(correlationId, { providerHandle: `vm-${correlationId}` });
+          }
+          return resourceByCorrelation.get(correlationId);
+        },
+      };
+      const request = { profileId, idempotencyKey: `overlap-key-${tier}`, driver };
+      let firstCanWrite = true;
+      const inFlight = first.provisionCompute({
+        ...request,
+        assertWritable: () => {
+          if (!firstCanWrite) throw new StateStoreError('concurrent-writer', 'Writer lease expired');
+        },
+      });
+      const rejected = assert.rejects(inFlight, { code: 'concurrent-writer' });
+      const originalCorrelationId = await received.promise;
+      const [original] = first.listIntents({ profileId });
+      firstCanWrite = false;
+      try {
+        const retry = await second.provisionCompute(request);
+        assert.equal(retry.status, 'ready');
+        assert.equal(retry.instance.correlationId, originalCorrelationId);
+      } finally {
+        deliverOriginal.resolve();
+        await rejected;
+      }
+      assert.deepEqual(requests, [originalCorrelationId, originalCorrelationId]);
+      assert.equal(resourceByCorrelation.size, 1);
+      assert.deepEqual(second.listIntents({ profileId }).map(intent => intent.intentId), [original.intentId]);
+    }
   });
 
   test('fresh billable provisioning requires a stable key before reaching the provider', async t => {
@@ -1297,6 +1392,35 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     assert.equal(released.custodyRetained, true);
     assert.equal(store.listUnsettledCustody(instanceId)[0].workspacePath, lease.workspacePath);
     assert.equal((await store.acquireSubVenueLease(second)).lease.assignedPort, lease.assignedPort);
+  });
+
+  test('caller-reported cleanliness never releases shared custody without provider verification', async t => {
+    const pools = openComputePoolStore();
+    t.after(() => pools.close());
+    for (const [name, verifiesSubVenueCleanliness, workspaceClean] of [
+      ['no-verifier', false, true],
+      ['verification-failed', true, false],
+      ['verification-missing', true, undefined],
+    ]) {
+      pools.registerInstance({ instanceId: name });
+      const request = { instanceId: name, ownerId: 'owner', threadId: 'thread', accountBinding: 'vault:github/team', idempotencyKey: name };
+      const { lease } = await pools.acquireSubVenueLease({
+        ...request, createSubVenue: async () => ({ status: 'ready' }),
+      });
+      const result = await pools.releaseLease({
+        leaseId: lease.leaseId,
+        dirtyState: 'clean',
+        verifiesSubVenueCleanliness,
+        releaseSubVenue: async req => {
+          assert.equal(req.verifyCleanliness === true, verifiesSubVenueCleanliness);
+          assert.equal(req.preserveWorkspace, !verifiesSubVenueCleanliness);
+          return { status: 'released', workspaceClean };
+        },
+      });
+      assert.equal(result.disposable, false);
+      assert.equal(pools.getCustody(lease.custodyId).status, 'unsettled-dirty');
+      await assert.rejects(pools.acquireExclusiveLease({ instanceId: name, ownerId: request.ownerId }), { code: 'unsettled-sibling-custody' });
+    }
   });
 
   test('exclusive acquisition replay reports an in-progress release as releasing', async t => {

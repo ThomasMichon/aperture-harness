@@ -412,11 +412,14 @@ export function createGatewayHub({
         resumeInteractive: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.resume', ...req } }),
         deleteProvisional: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.delete', ...req } }),
         ...(liveProv.capabilities.includes('compute.subvenue/1') ? {
+          verifiesSubVenueCleanliness: liveProv.capabilities.includes('compute.subvenue.verified-clean/1'),
           createSubVenue: (req) => callComputeDriverProvider({
             ...callOpts, requiredCapability: 'compute.subvenue/1', payload: instancePayload('compute.createSubVenue', req),
           }),
           releaseSubVenue: (req) => callComputeDriverProvider({
-            ...callOpts, requiredCapability: 'compute.subvenue/1', payload: instancePayload('compute.releaseSubVenue', req),
+            ...callOpts,
+            requiredCapability: req.verifyCleanliness === true ? 'compute.subvenue.verified-clean/1' : 'compute.subvenue/1',
+            payload: instancePayload('compute.releaseSubVenue', req),
           }),
         } : {}),
         stopAttributablePids: (req) => callComputeDriverProvider({ ...callOpts, payload: instancePayload('compute.stopPids', req) }),

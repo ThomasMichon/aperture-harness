@@ -3320,10 +3320,13 @@ export function createControlPlane({
         case 'compute.provision': {
           const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
           if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
+          if (params.operatorGrant !== undefined && typeof params.operatorGrant !== 'boolean') {
+            throw new StateStoreError('invalid-input', 'operatorGrant must be a boolean');
+          }
           result = await pools.provisionCompute({
             ...params,
             actor: actor.principal,
-            operatorGrant: Boolean(params.operatorGrant && admin),
+            operatorGrant: params.operatorGrant === true && admin,
             assertWritable: store.assertWritable,
             resolveDriver: intent => {
               const { providerMachineId = null, driverRole = null } = intent || {};
@@ -3421,6 +3424,7 @@ export function createControlPlane({
             assertWritable: store.assertWritable,
             stopAttributablePids: typeof driver?.stopAttributablePids === 'function' ? req => driver.stopAttributablePids(req) : null,
             releaseSubVenue: typeof releaseSubVenue === 'function' ? req => releaseSubVenue.call(driver, req) : null,
+            verifiesSubVenueCleanliness: driver?.verifiesSubVenueCleanliness === true,
           });
           store.assertWritable();
           emitChange('compute.lease.released', { leaseId: params.leaseId, disposable: result.disposable });
