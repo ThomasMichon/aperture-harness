@@ -211,8 +211,10 @@ def inspect_container(cname):
 def check_cross_namespace_storage_conflicts():
     target_data = os.path.realpath(spec["dataDir"])
     target_pw = os.path.realpath(spec["passwordFile"])
-    rc, out, _ = run_oci(["ps", "-a", "--filter", f"label=aperture.role={spec['kind']}", "--format", "{{.Names}}"], timeout=20)
-    if rc != 0 or not out:
+    rc, out, err = run_oci(["ps", "-a", "--filter", f"label=aperture.role={spec['kind']}", "--format", "{{.Names}}"], timeout=20)
+    if rc != 0:
+        raise RuntimeError(f"Failed enumerating PostgreSQL containers for storage-conflict check: {err or out}")
+    if not out:
         return
     for other in [ln.strip() for ln in out.splitlines() if ln.strip()]:
         if other == name:
@@ -266,12 +268,12 @@ def check_pg_ready_and_auth(cname):
         return False, out or err
     auth_cmd = [
         "exec", cname, "sh", "-c",
-        'PGPASSWORD="$(cat /run/secrets/pg_password)" psql -h 127.0.0.1 -U "$1" -d "$2" -tAc "SELECT 1"',
+        'PGPASSWORD="$(cat /run/secrets/pg_password)" psql -h 127.0.0.1 -U "$1" -d "$2" -tAc "SELECT 1 WHERE current_setting(\'password_encryption\') = \'scram-sha-256\' AND NOT EXISTS (SELECT 1 FROM pg_hba_file_rules WHERE type IN (\'host\', \'hostssl\', \'hostnossl\') AND auth_method NOT IN (\'scram-sha-256\', \'reject\'))"',
         "sh", spec["user"], spec["database"],
     ]
     rc2, out2, err2 = run_oci(auth_cmd, timeout=15)
     if rc2 != 0 or out2.strip() != "1":
-        return False, f"authenticated query failed: {err2 or out2}"
+        return False, f"authenticated SCRAM-SHA-256 verification failed: {err2 or out2}"
     return True, "ready"
 
 def restore_backup(bname):

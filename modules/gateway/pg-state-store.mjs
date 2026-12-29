@@ -814,6 +814,11 @@ export async function openRelationalGatewayStore({
   async function close() {
     if (closed) return;
     closed = true;
+    // Wait for any in-flight standby promotion to settle before draining/closing so a late promotion
+    // can never leave an active lease orphaned after close().
+    if (promoteInFlight) {
+      try { await promoteInFlight; } catch { /* Ignore failed in-flight promotion during shutdown. */ }
+    }
     if (activeWriter && !drained) {
       try { await beginDrain(); } catch { /* Best-effort drain on close. */ }
     }
@@ -835,6 +840,9 @@ export async function openRelationalGatewayStore({
     sourceDigest,
     extraTopLevel = null,
   } = {}) {
+    if (typeof sourceDigest !== 'string' || sourceDigest.trim().length === 0) {
+      throw new StateStoreError('invalid-input', 'importRecordsAtomically requires a non-empty sourceDigest');
+    }
     return withMutationTracking(async () => {
       return execClient.transaction(async (tx) => {
         await verifyLeaseOwnershipInTx(tx);
@@ -1029,10 +1037,15 @@ export async function migrateEmbeddedJsonToRelationalStore({
   }
   for (const col of COLLECTIONS) {
     const bucket = raw[col];
-    if (!isPlainObject(bucket)) continue;
+    if (bucket === undefined || bucket === null) continue;
+    if (!isPlainObject(bucket)) {
+      throw new StateStoreError('corrupt-state', `Malformed collection "${col}" in embedded JSON state: expected object`);
+    }
     for (const id of Object.keys(bucket).sort()) {
       const rec = bucket[id];
-      if (!isPlainObject(rec)) continue;
+      if (!isPlainObject(rec)) {
+        throw new StateStoreError('corrupt-state', `Malformed record "${col}/${id}" in embedded JSON state: expected object`);
+      }
       entries.push({ collection: col, recordId: id, payload: rec });
       srcDigestHash.update(`${col}/${id}:${canonicalizeForDigest(rec)}\n`);
     }

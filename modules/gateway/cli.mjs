@@ -863,7 +863,7 @@ export async function main(argv) {
       let leaseRenewTimer = null;
       const startRelationalLeaseRenewal = () => {
         if (!relationalStore || leaseRenewTimer) return;
-        const renewIntervalMs = Math.max(1000, Math.floor(relLeaseTtlMs / 3));
+        const renewIntervalMs = Math.max(200, Math.floor(relLeaseTtlMs / 3));
         leaseRenewTimer = setInterval(async () => {
           if (terminating || !relationalStore || relationalStandby) return;
           try {

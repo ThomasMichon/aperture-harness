@@ -57,10 +57,10 @@ function stripSqlComments(sql) {
 
 // Matches either a double-quoted SQL identifier (preserving spaces and escaped quotes) or an unquoted identifier.
 const SQL_IDENT = '(?:"(?:""|[^"])+"|[^\\s,;()]+)';
-// Forbidden destructive DDL inside any expand-phase migration (including DROP SCHEMA/DATABASE/ROLE,
-// DROP MATERIALIZED VIEW, TRUNCATE, and ALTER TABLE DROP/RENAME/TYPE/NOT NULL with quoted identifiers).
+// Forbidden destructive DDL inside any expand-phase migration (any DROP, TRUNCATE, schema move,
+// or destructive ALTER TABLE DROP/RENAME/TYPE/NOT NULL including double-quoted identifiers).
 const FORBIDDEN_EXPAND_DDL_RE = new RegExp(
-  `\\b(?:DROP\\s+(?:MATERIALIZED\\s+VIEW|SCHEMA|DATABASE|ROLE|TABLE|VIEW|INDEX|CONSTRAINT|COLUMN)\\b|TRUNCATE\\s+(?:TABLE\\s+)?${SQL_IDENT}|ALTER\\s+TABLE\\s+[\\s\\S]*?\\b(?:DROP\\s+(?:COLUMN\\s+)?(?:IF\\s+EXISTS\\s+)?${SQL_IDENT}|RENAME\\s+(?:TO\\b|COLUMN\\b|${SQL_IDENT}\\s+TO\\b)|ALTER\\s+(?:COLUMN\\s+)?${SQL_IDENT}\\s+(?:(?:SET\\s+DATA\\s+)?TYPE|SET\\s+NOT\\s+NULL)\\b))`,
+  `\\b(?:DROP\\s+${SQL_IDENT}|TRUNCATE\\s+(?:TABLE\\s+)?${SQL_IDENT}|ALTER\\s+TABLE\\s+[\\s\\S]*?\\b(?:SET\\s+SCHEMA\\b|DROP\\s+(?:COLUMN\\s+)?(?:IF\\s+EXISTS\\s+)?${SQL_IDENT}|RENAME\\s+(?:TO\\b|COLUMN\\b|${SQL_IDENT}\\s+TO\\b)|ALTER\\s+(?:COLUMN\\s+)?${SQL_IDENT}\\s+(?:(?:SET\\s+DATA\\s+)?TYPE|SET\\s+NOT\\s+NULL)\\b))`,
   'iu',
 );
 

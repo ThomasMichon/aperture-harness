@@ -443,15 +443,17 @@ export async function createPgWireClient({
     let cols = [];
     const rows = [];
     let errObj = null;
+    let commandTag = null;
     while (true) {
       const msg = await nextMessage();
       if (msg.type === 'T') cols = parseRowDescription(msg.payload);
       else if (msg.type === 'D') rows.push(parseDataRow(msg.payload, cols));
+      else if (msg.type === 'C') commandTag = msg.payload.subarray(0, Math.max(0, msg.payload.length - 1)).toString('utf8');
       else if (msg.type === 'E') errObj = new PgWireError(parseErrorFields(msg.payload));
       else if (msg.type === 'Z') break;
     }
     if (errObj) throw errObj;
-    return { rows };
+    return { rows, commandTag };
   }
 
   async function queryUnlocked(sql, params = []) {
@@ -540,7 +542,10 @@ export async function createPgWireClient({
         const result = await fn(tx);
         await txChain;
         txFinished = true;
-        await execSimpleUnlocked('COMMIT');
+        const commitRes = await execSimpleUnlocked('COMMIT');
+        if (commitRes.commandTag && /^ROLLBACK\b/iu.test(commitRes.commandTag)) {
+          throw new Error('PostgreSQL transaction rolled back on COMMIT after an aborted statement');
+        }
         return result;
       } catch (err) {
         await txChain.catch(() => {});
