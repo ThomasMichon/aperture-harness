@@ -9174,8 +9174,7 @@ export function createControlPlane({
           }
           const forum = requireForumStore();
           const target = forum.getThread(params.threadId);
-          if (!target) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
-          assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
+          assertForumThreadAccess(target, store, actor, admin);
           const effSessId = typeof params.sessionId === 'string' ? params.sessionId.trim() : null;
           if (effSessId && (params.kind || 'worker-blocking') === 'worker-blocking') {
             const sess = store.getSession(effSessId);
@@ -9195,7 +9194,13 @@ export function createControlPlane({
         }
         case 'forum.steeringCards.list': {
           const forum = requireForumStore();
-          result = forum.listSteeringCards(params);
+          const visibleThreads = new Map();
+          result = forum.listSteeringCards(params, threadId => {
+            if (!visibleThreads.has(threadId)) {
+              visibleThreads.set(threadId, canReadForumThread(forum.getThread(threadId), store, actor, admin));
+            }
+            return visibleThreads.get(threadId);
+          });
           break;
         }
         case 'forum.steeringCards.answer': {
@@ -9205,8 +9210,8 @@ export function createControlPlane({
           const forum = requireForumStore();
           const card = forum.getSteeringCard(params.cardId);
           if (!card) throw new StateStoreError('not-found', `Steering Card not found: ${params.cardId}`);
-          const target = forum.getThread(card.threadId);
-          if (target) assertOwnedOrAdmin(target, actor, admin, `forum thread "${card.threadId}"`);
+          const assertParentAccess = () => assertForumThreadAccess(forum.getThread(card.threadId), store, actor, admin);
+          assertParentAccess();
           if (!admin) {
             throw new StateStoreError('forbidden', 'Only an authorized operator/admin principal can answer a Steering Card');
           }
@@ -9227,6 +9232,7 @@ export function createControlPlane({
             ? await withSessionLifecycleLock(card.sessionId, () => {
               const session = store.getSession(card.sessionId);
               if (!session) throw new StateStoreError('not-found', `Session not found: ${card.sessionId}`);
+              assertParentAccess();
               assertMachineAuthorized(session.machineId, actor, admin);
               return answer();
             }) : await answer();

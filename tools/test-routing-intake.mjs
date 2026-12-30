@@ -552,6 +552,31 @@ test('Forum dispatch and history retain the intake owner and full machine scope'
   }
 });
 
+test('Steering Card pages and mutations respect their parent Thread scope', async t => {
+  const { call, send, forum } = fixture(t);
+  const scopedA = { ...admin, allowedMachines: ['machine-a'] };
+  const scopedB = { ...admin, allowedMachines: ['machine-b'] };
+  const privateThread = forum.createThread({ owner: owner.principal, title: 'Private task', metadata: { intakeMachineScope: ['machine-a'] } });
+  const visibleThread = forum.createThread({ owner: owner.principal, title: 'Visible task', metadata: { machineId: 'machine-b' } });
+  const details = threadId => ({ threadId, title: 'Confirm plan', kind: 'standalone', contextBrief: 'Task details',
+    questions: [{ id: 'confirm', type: 'boolean', prompt: 'Proceed?' }] });
+  const emit = async (target, actor) => (await call('forum.steeringCards.emit', details(target.threadId), actor)).card.cardId;
+  const hidden = await emit(privateThread, scopedA);
+  const firstVisible = await emit(visibleThread, scopedB);
+  await emit(privateThread, scopedA);
+  const secondVisible = await emit(visibleThread, scopedB);
+  const first = await call('forum.steeringCards.list', { limit: 1 }, scopedB);
+  assert.deepEqual(first.cards.map(card => card.cardId), [firstVisible]);
+  assert.notEqual(first.nextCursor, null);
+  const last = await call('forum.steeringCards.list', { limit: 1, cursor: first.nextCursor }, scopedB);
+  assert.deepEqual(last.cards.map(card => card.cardId), [secondVisible]);
+  assert.equal(last.nextCursor, null);
+  assert.deepEqual(await call('forum.steeringCards.list', { threadId: privateThread.threadId }, scopedB), { cards: [], nextCursor: null });
+  assert.equal((await send('forum.steeringCards.emit', details(privateThread.threadId), scopedB)).code, 'forbidden');
+  assert.equal((await send('forum.steeringCards.answer', { cardId: hidden, answers: { confirm: true } }, scopedB)).code, 'forbidden');
+  assert.equal(forum.getSteeringCard(hidden).status, 'pending');
+});
+
 test('MCP lists and invokes intake operations from the same control schemas', async t => {
   const { call } = fixture(t, { statePolicy: { allowedPrincipals: ['operator'] } });
   const mcp = createControlMcpHandler({ controlClient: { call } });
