@@ -1927,13 +1927,15 @@ function forgeCreateItemId(row) {
 function pendingForgeCreateDelta(ref) {
   return {
     deltaId: `forge:${ref.itemId}`, scope: 'forge', kind: 'forge-pr-create-unconfirmed', itemId: ref.itemId,
-    detail: 'An archived PR create has no confirmed local result. Reconcile it using the original request and idempotency key, or explicitly triage it.',
+    detail: ref.archivedCreateBaseline
+      ? 'An archived PR create has no confirmed local result. Reconcile it using the original request and idempotency key, or explicitly triage it.'
+      : 'The backup has no confirmed PR create baseline. Replay can identify the PR, but explicit operator triage is required.',
   };
 }
 
 async function reconcileForgeCreates(state, recoveryDir) {
   const pending = new Map((state.externalRefs || []).filter(ref =>
-    ref.kind === 'pr-create' && ref.status === 'pending-reconciliation').map(ref => [ref.itemId, ref]));
+    ref.kind === 'pr-create' && ref.status === 'pending-reconciliation' && ref.archivedCreateBaseline).map(ref => [ref.itemId, ref]));
   if (!pending.size || !JSON_TIER1_NAMES.some(name => state.forgeStoreFile === `${name}.forges.sqlite`)) return;
   const path = join(recoveryDir, state.forgeStoreFile);
   assertSafeDatabasePaths(path);
@@ -1944,9 +1946,7 @@ async function reconcileForgeCreates(state, recoveryDir) {
   try {
     // Replay identifies the PR but may return a snapshot refreshed after the backup.
     const completed = db.prepare(`
-      SELECT idem.principal, idem.idempotency_key, idem.request_hash, prs.pr_id, prs.repo_key, prs.number,
-        json_extract(idem.response_json, '$.pr.state') AS create_state,
-        json_extract(idem.response_json, '$.pr.headSha') AS create_head_sha
+      SELECT idem.principal, idem.idempotency_key, idem.request_hash, prs.pr_id, prs.repo_key, prs.number
       FROM pr_idempotency AS idem
       JOIN prs ON prs.pr_id = json_extract(idem.response_json, '$.pr.prId')
       WHERE idem.op = 'prs.open' AND json_type(idem.response_json, '$._pending') IS NULL
@@ -1956,9 +1956,7 @@ async function reconcileForgeCreates(state, recoveryDir) {
       const itemId = forgeCreateItemId(row);
       const ref = pending.get(itemId);
       if (ref) {
-        const baseline = ref.archivedCreateBaseline || {
-          headSha: row.create_head_sha || null, state: row.create_state || 'open',
-        };
+        const baseline = ref.archivedCreateBaseline;
         Object.assign(ref, {
           itemId: row.pr_id,
           kind: 'pr',

@@ -668,7 +668,11 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
           accepted++;
           if (headRef === 'feature') throw new Error('Create response lost');
         }
-        return { ...normalizePrId(desc, headRef === 'feature' ? 1 : 2), state: 'open', headSha: archivedHead };
+        return {
+          ...normalizePrId(desc, headRef === 'feature' ? 1 : 2),
+          state: 'open',
+          headSha: headRef === 'feature' ? 'head-found-after-backup' : archivedHead,
+        };
       },
       async getPr(desc, number) {
         return { ...normalizePrId(desc, number), state: 'closed', headSha: 'new-snapshot-head' };
@@ -741,8 +745,29 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const closed = await probeLive({ state: replayedPr.state, headSha: replayedPr.headSha });
     assert.ok(closed.unresolvedDeltas.some(delta => delta.kind === 'forge-state-diverged'));
     await assert.rejects(resumeRestoredAutonomy({ ...options, operatorOverrides }), /unresolved post-backup delta/u);
-    const verified = await probeLive({ state: 'open', headSha: archivedHead });
+
+    const pendingForge = openForgeStore(paths.forgeStorePath, { adapterRegistry });
+    let recoveredPr;
+    try {
+      ({ pr: recoveredPr } = await pendingForge.openPr(args));
+      assert.equal(recoveredPr.number, 1, 'Same-key replay finds the PR created before the backup');
+      assert.equal(recoveredPr.headSha, 'head-found-after-backup');
+      assert.equal(accepted, 2, 'Replay must not resend the unconfirmed create');
+    } finally { pendingForge.close(); }
+    const probes = [];
+    const verified = await reconcileRestoredGateway({
+      ...options,
+      probeForgeState: async ({ prNumber }) => {
+        probes.push(prNumber);
+        return prNumber === 1 ? { state: recoveredPr.state, headSha: recoveredPr.headSha } : { state: 'open', headSha: archivedHead };
+      },
+    });
     assert.deepEqual(verified.unresolvedDeltas.map(delta => delta.kind), ['forge-pr-create-unconfirmed']);
+    assert.deepEqual(probes, [2], 'A replay result without an archived baseline is not eligible for automatic reconciliation');
+    const unconfirmed = verified.recoveryState.externalRefs.find(ref => ref.kind === 'pr-create');
+    assert.equal(unconfirmed.status, 'pending-reconciliation');
+    assert.equal(unconfirmed.archivedCreateBaseline, undefined);
+    await assert.rejects(resumeRestoredAutonomy(options), /reconciliation has not completed/u);
     const resumed = await resumeRestoredAutonomy({ ...options, operatorOverrides });
     assert.equal(resumed.resumed, true);
     assert.equal(resumed.recoveryState.forgeReconciliationCompleted, true);
