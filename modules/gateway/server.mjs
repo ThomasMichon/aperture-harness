@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { dirname, join } from 'node:path';
@@ -16,6 +16,7 @@ import {
   GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, configuredMachineOwnerAllows, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
 import { createGatewayStateStore, StateStoreError } from './state-store.mjs';
+import { readRecoveryState, UNREADABLE_RECOVERY_STATE } from './authority-store-paths.mjs';
 import { openResourceFence } from './resource-fence.mjs';
 import { openWriteBroker } from './write-broker.mjs';
 import { ComputeCreateNotSentError, openComputePoolStore } from './compute-pools.mjs';
@@ -2003,7 +2004,8 @@ export function createGatewayHub({
     }
     const transitionMarker = join(dirname(recoveryStatePath), '.resume-transition.json');
     const interruptedResumeTransition = existsSync(transitionMarker);
-    if (!existsSync(recoveryStatePath)) {
+    const doc = readRecoveryState(recoveryStatePath);
+    if (doc === undefined) {
       if (interruptedResumeTransition) {
         return {
           mode: 'safe-start-recovery',
@@ -2016,20 +2018,7 @@ export function createGatewayHub({
       }
       return null;
     }
-    try {
-      const doc = JSON.parse(readFileSync(recoveryStatePath, 'utf8'));
-      return {
-        ...doc,
-        gatewayStarted: true,
-        interactiveReady,
-        ...(interruptedResumeTransition ? {
-          mode: 'safe-start-recovery',
-          unattendedAutonomyPaused: true,
-          interruptedResumeTransition: true,
-        } : {}),
-      };
-    } catch {
-      // Fail closed on corrupt/unreadable recovery-state.json so claim guards remain paused!
+    if (doc === UNREADABLE_RECOVERY_STATE) {
       return {
         mode: 'safe-start-recovery',
         gatewayStarted: true,
@@ -2039,6 +2028,16 @@ export function createGatewayHub({
         readError: true,
       };
     }
+    return {
+      ...doc,
+      gatewayStarted: true,
+      interactiveReady,
+      ...(interruptedResumeTransition ? {
+        mode: 'safe-start-recovery',
+        unattendedAutonomyPaused: true,
+        interruptedResumeTransition: true,
+      } : {}),
+    };
   }
 
   const requestHandler = (req, res) => {

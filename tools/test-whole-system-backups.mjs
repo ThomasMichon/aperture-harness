@@ -665,6 +665,18 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     } finally { await hub.close(); }
   });
 
+  test('whole-system backup refuses to omit authority history when recovery state is unreadable', async () => {
+    const dir = makeTmp('backup-authority-recovery-');
+    const statePath = join(dir, 'state.json');
+    const outputPath = join(dir, 'backup.apbk');
+    createGatewayStateStore({ statePath }).close();
+    mkdirSync(join(dir, 'recovery-state.json'));
+    await assert.rejects(createWholeSystemBackup({
+      backupKey: randomBytes(32), tier1: { statePath }, outputPath,
+    }), /Cannot determine authority databases: recovery state is unavailable/u);
+    assert.equal(existsSync(outputPath), false);
+  });
+
   test('[os-boundary] authority-only overwrite excludes incumbents and fences startups through publication', async (t) => {
     const dir = makeTmp('restore-authority-overwrite-');
     const statePath = join(dir, 'state.json');

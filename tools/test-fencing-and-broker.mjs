@@ -2673,17 +2673,9 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     assert.deepEqual(restoredAuthorityAdmission(missing), { ready: false, floor: 1 });
   });
 
-  test('[os-boundary] Gateway serve refuses grants when its configured recovery file is missing', async () => {
-    const dir = makeTmp('fence-serve-recovery-');
-    const configPath = join(dir, 'gateway.json');
-    const writeBrokerPath = join(dir, 'write-broker.sqlite');
-    openWriteBroker(writeBrokerPath, { initialIncarnation: 15 }).close();
-    writeFileSync(configPath, JSON.stringify({
-      port: 0, resourceFencePath: false, writeBrokerPath,
-      auth: { scheme: 'static-tokens', tokens: { 'test-admin': { principal: 'operator', roles: ['admin'] } } },
-    }));
-    const child = spawn(process.execPath, ['modules/gateway/cli.mjs', 'serve', '--config', configPath,
-      '--recovery-state', join(dir, 'missing.json')], { stdio: ['ignore', 'pipe', 'pipe'] });
+  async function withServingGateway(configPath, args, check) {
+    const child = spawn(process.execPath, ['modules/gateway/cli.mjs', 'serve', '--config', configPath, ...args],
+      { stdio: ['ignore', 'pipe', 'pipe'] });
     const closed = once(child, 'close');
     const listening = Promise.withResolvers();
     let stdout = '';
@@ -2707,20 +2699,72 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         closed.then(([code]) => { throw new Error(`Gateway exited before listening (${code}): ${stderr}`); }),
         new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Gateway did not start')), 3500); }),
       ]);
-      const response = await fetch(`http://127.0.0.1:${port}/api/v1/broker/grants`, {
-        method: 'POST', headers: { Authorization: 'Bearer test-admin', 'Content-Type': 'application/json' },
-        body: JSON.stringify({ actor: 'worker', repo: 'example/repo', allowedOperations: ['pr.comment'] }),
-        signal: AbortSignal.timeout(1000),
-      });
-      assert.equal(response.status, 503);
-      assert.equal((await response.json()).code, 'authority-unavailable');
+      await check(`http://127.0.0.1:${port}`);
     } finally {
       clearTimeout(timer);
       child.kill();
       await closed;
     }
-    const broker = openWriteBroker(writeBrokerPath);
-    try { assert.equal(broker.authorityIncarnation, 15); } finally { broker.close(); }
+  }
+
+  test('Gateway serve diagnoses unreadable recovery without selecting authority history', async (t) => {
+    const cases = [
+      ['automatic', 'malformed'],
+      ['automatic', 'unreadable'],
+      ['flag', 'malformed'],
+      ['config', 'unreadable'],
+      ['flag', 'missing'],
+    ];
+    for (const [source, problem] of cases) {
+      await t.test(`[os-boundary] ${source} ${problem}`, async () => {
+        const dir = makeTmp('fence-serve-recovery-');
+        const configPath = join(dir, 'gateway.json');
+        const relationalPath = join(dir, 'state.sqlite');
+        const recoveryPath = join(dir, source === 'automatic' ? 'recovery-state.json' : 'custom-recovery.json');
+        const defaultPaths = gatewayAuthorityStorePaths({ relationalPath });
+        const writeBrokerPath = source === 'automatic' ? null : join(dir, 'prior-broker.sqlite');
+        if (writeBrokerPath) openWriteBroker(writeBrokerPath, { initialIncarnation: 15 }).close();
+        if (problem === 'malformed') writeFileSync(recoveryPath, '{');
+        if (problem === 'unreadable') mkdirSync(recoveryPath);
+        writeFileSync(configPath, JSON.stringify({
+          port: 0, relationalState: { sqlitePath: relationalPath },
+          ...(writeBrokerPath ? { writeBrokerPath } : {}),
+          ...(source === 'config' ? { recoveryStatePath: recoveryPath } : {}),
+          auth: { scheme: 'static-tokens', tokens: { 'test-admin': { principal: 'operator', roles: ['admin'] } } },
+        }));
+        const args = source === 'flag' ? ['--recovery-state', recoveryPath] : [];
+        await withServingGateway(configPath, args, async (url) => {
+          const health = await fetch(`${url}/healthz`, { signal: AbortSignal.timeout(1000) });
+          assert.equal(health.status, 200);
+          const healthBody = await health.json();
+          assert.equal(healthBody.ok, true);
+          if (problem !== 'missing') {
+            assert.equal(healthBody.recovery?.mode, 'safe-start-recovery');
+            assert.equal(healthBody.recovery?.unattendedAutonomyPaused, true);
+          }
+          for (const [route, body] of [
+            ['broker/grants', { actor: 'worker', repo: 'example/repo', allowedOperations: ['pr.comment'], idempotencyKey: 'grant-1' }],
+            ['broker/writes', { operation: 'pr.comment', idempotencyKey: 'write-1' }],
+            ['fence/sync', { machineId: 'box-a' }],
+          ]) {
+            const response = await fetch(`${url}/api/v1/${route}`, {
+              method: 'POST', headers: { Authorization: 'Bearer test-admin', 'Content-Type': 'application/json' },
+              body: JSON.stringify(body), signal: AbortSignal.timeout(1000),
+            });
+            assert.equal(response.status, 503, route);
+            assert.equal((await response.json()).code, 'authority-unavailable', route);
+          }
+        });
+        if (source === 'automatic') assert.equal(findAuthorityRecoveryState(relationalPath), recoveryPath);
+        assert.deepEqual(restoredAuthorityAdmission(recoveryPath, { explicit: false }), { ready: problem === 'missing', floor: 1 });
+        assert.equal(gatewayAuthorityStorePaths({ relationalPath, recoveryStatePath: recoveryPath, cfg: { writeBrokerPath } }), null);
+        for (const path of Object.values(defaultPaths)) assert.equal(existsSync(path), false);
+        if (writeBrokerPath) {
+          const broker = openWriteBroker(writeBrokerPath);
+          try { assert.equal(broker.authorityIncarnation, 15); } finally { broker.close(); }
+        }
+      });
+    }
   });
 
   test('[os-boundary] HTTP requests disconnected before or during body reads do not pin the Gateway writer', async () => {

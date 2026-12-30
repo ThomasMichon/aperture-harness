@@ -994,6 +994,7 @@ export async function createWholeSystemBackup({
   const authorityPaths = gatewayAuthorityStorePaths({
     statePath: stateSource, recoveryStatePath, cfg: { resourceFencePath, writeBrokerPath },
   });
+  if (!authorityPaths) throw new Error('Cannot determine authority databases: recovery state is unavailable');
   const executorGuardPath = authorityPaths.writeBrokerPath ? `${authorityPaths.writeBrokerPath}.executors.sqlite` : null;
   assertNoInterruptedRestore(...Object.values(authorityPaths), recoveryStatePath);
   const authoritySources = AUTHORITY_STORES.filter(({ option }) => {

@@ -502,7 +502,7 @@ Authority database defaults are specific to the Gateway's state file. If you use
 
 When starting a whole-system restore manually, keep `recovery-state.json` beside its matching state file, or specify the recovery file with `--recovery-state`. Gantry deployment sets this path automatically. The restored Gateway keeps workspace holds and broker write history. It does not admit new authority writes until reconciliation confirms that the prior Gateway is stopped or fenced and its grants are revoked. Reconcile writes marked `outcome-unknown` with the provider before retrying them.
 
-If you specify a recovery state path, the Gateway does not admit authority writes when that file is missing or cannot be read. Restore the recovery file from the same archive; do not remove the setting to unblock a restored Gateway.
+If the Gateway finds a malformed or unreadable recovery file beside its state file, or if an explicitly configured recovery file is missing or unreadable, it stays available for diagnostics. It does not open replacement authority databases or admit authority writes. Restore the recovery file from the same archive and restart the Gateway. Do not remove the file or its setting to unblock a restored Gateway.
 
 Before overwriting an existing authority database, stop every Gateway that has it open. Restore refuses to proceed while an authority database in the target directory is in use and blocks new opens until publication finishes. Keep `.authority-restore.sqlite` beside the authority databases; do not delete it to force a restore.
 

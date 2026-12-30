@@ -1,6 +1,8 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { findAuthorityRecoveryState, gatewayAuthorityStorePaths, restoredAuthorityAdmission } from './authority-store-paths.mjs';
+import {
+  findAuthorityRecoveryState, gatewayAuthorityStorePaths, readRecoveryState, restoredAuthorityAdmission, UNREADABLE_RECOVERY_STATE,
+} from './authority-store-paths.mjs';
 export { gatewayAuthorityStorePaths } from './authority-store-paths.mjs';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -867,13 +869,8 @@ export async function main(argv) {
         if (!recoveryStatePath) return false;
         const transitionMarker = join(dirname(recoveryStatePath), '.resume-transition.json');
         if (existsSync(transitionMarker)) return true;
-        if (!existsSync(recoveryStatePath)) return false;
-        try {
-          const doc = JSON.parse(readFileSync(recoveryStatePath, 'utf8'));
-          return Boolean(doc?.unattendedAutonomyPaused);
-        } catch {
-          return true;
-        }
+        const doc = readRecoveryState(recoveryStatePath);
+        return doc === UNREADABLE_RECOVERY_STATE || Boolean(doc?.unattendedAutonomyPaused);
       };
 
       const stateCfg = typeof cfg.state === 'string'
@@ -895,9 +892,13 @@ export async function main(argv) {
       const { assertNoInterruptedRestore } = await import('./state-store.mjs');
       assertNoInterruptedRestore(statePath, relSqlitePath, recoveryStatePath, artifactStoreDir, workingWikiDir,
         forumStorePath, routinesStorePath, agendaStorePath, computePoolStorePath);
-      const { resourceFencePath, writeBrokerPath } = gatewayAuthorityStorePaths({
+      const authorityPaths = gatewayAuthorityStorePaths({
         statePath, relationalPath: relSqlitePath, runtimeDir, configPath: cfgPath, recoveryStatePath, cfg, flags,
       });
+      if (!authorityPaths) {
+        console.error(JSON.stringify({ event: 'gateway-authority-unavailable', reason: 'recovery-state-unavailable' }));
+      }
+      const { resourceFencePath = null, writeBrokerPath = null } = authorityPaths ?? {};
       assertNoInterruptedRestore(resourceFencePath, writeBrokerPath);
       if (process.platform === 'win32' && computePoolStorePath && existsSync(dirname(computePoolStorePath))) {
         // Secure an empty default state directory before the other stores create their files.
@@ -993,7 +994,7 @@ export async function main(argv) {
         closeStateStore: true,
         resourceFencePath: resourceFencePath ? resolve(resourceFencePath) : null,
         writeBrokerPath: writeBrokerPath ? resolve(writeBrokerPath) : null,
-        requireAuthorityActivation: Boolean(resourceFencePath || writeBrokerPath),
+        requireAuthorityActivation: !authorityPaths || Boolean(resourceFencePath || writeBrokerPath),
         verifyHostRelease: createCustodyReleaseVerifier(cfg.custodyAttestationKeyFiles, file =>
           readCustodyKeyFile(resolve(dirname(cfgPath), file))),
         onStateError(err, ctx) {
@@ -1008,19 +1009,19 @@ export async function main(argv) {
         await hub.close();
         throw err;
       }
-      let authorityActivated = !(resourceFencePath || writeBrokerPath || hub.resourceFence || hub.writeBroker);
+      let authorityActivationPending = Boolean(resourceFencePath || writeBrokerPath || hub.resourceFence || hub.writeBroker);
       const relationalConfigured = Boolean(relSqlitePath || relPg);
       const writersReady = () => gatewayAuthorityWritersReady({
         stateStore, relationalConfigured, relationalStore, relationalStandby,
       });
       let reportedBrokerBackup = null;
       const tryActivateAuthority = () => {
-        if (authorityActivated || !writersReady()) return;
+        if (!authorityActivationPending || !writersReady()) return;
         try {
           const admission = restoredAuthorityAdmission(recoveryStatePath);
           if (!admission.ready) return;
           hub.activateAuthority({ incarnationFloor: admission.floor });
-          authorityActivated = true;
+          authorityActivationPending = false;
           hub.reconcileLivePresence();
         } catch (err) {
           console.error(JSON.stringify({ event: 'gateway-authority-activate-error', code: err?.code || 'error', message: err?.message || String(err) }));
@@ -1085,7 +1086,7 @@ export async function main(argv) {
             if (!relationalStandby) {
               startRelationalLeaseRenewal();
               tryActivateAuthority();
-              if (!authorityActivated) ensurePromoteTimer();
+              if (authorityActivationPending) ensurePromoteTimer();
             } else {
               ensurePromoteTimer();
             }
@@ -1107,7 +1108,7 @@ export async function main(argv) {
         relationalStore = null;
         relationalStandby = false;
         if (resourceFencePath || writeBrokerPath) {
-          authorityActivated = false;
+          authorityActivationPending = true;
           hub.suspendAuthority();
         }
         if (failed) {
@@ -1175,7 +1176,7 @@ export async function main(argv) {
             }
           }
           tryActivateAuthority();
-          if (writersReady() && authorityActivated) {
+          if (writersReady() && !authorityActivationPending) {
             clearInterval(promoteTimer);
             promoteTimer = null;
           }
@@ -1187,7 +1188,7 @@ export async function main(argv) {
       } else if (!relationalStore && (relSqlitePath || relPg)) {
         scheduleRelationalReconnect();
       }
-      if (stateStore?.standby || relationalStandby || !authorityActivated) {
+      if (stateStore?.standby || relationalStandby || authorityActivationPending) {
         ensurePromoteTimer();
       }
       writePeerHeartbeat(runtimeDir, 'gateway-hub', generation, 'ready', {

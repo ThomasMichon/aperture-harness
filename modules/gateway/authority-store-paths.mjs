@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 
 export const RECOVERY_STATE_SCHEMA_VERSION = 1;
+export const UNREADABLE_RECOVERY_STATE = Symbol('unreadable recovery state');
 
 export const AUTHORITY_STORES = [
   { key: 'resourceFence', option: 'resourceFencePath', flag: 'resource-fence-db', file: 'resource-fence.sqlite' },
@@ -14,8 +15,20 @@ export function isAuthorityStoreFilename(name, file) {
     && (name === file || (/^[0-9a-f]{32}-/u.test(name) && name.slice(33) === file));
 }
 
-function readRecoveryState(path) {
-  return path && existsSync(path) ? JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/u, '')) : undefined;
+export function readRecoveryState(path) {
+  if (!path) return undefined;
+  try {
+    const recovery = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/u, ''));
+    if (recovery && typeof recovery === 'object' && !Array.isArray(recovery)) return recovery;
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      try {
+        // A dangling symlink is unreadable, not absent.
+        if (!lstatSync(path, { throwIfNoEntry: false })) return undefined;
+      } catch { /* Treat a failed lookup as unreadable. */ }
+    }
+  }
+  return UNREADABLE_RECOVERY_STATE;
 }
 
 export function hasSupportedRecoverySchema(recovery) {
@@ -30,6 +43,7 @@ export function findAuthorityRecoveryState(statePath) {
   try { state = realpathSync.native(state); } catch { /* A new Gateway may not have a state file yet. */ }
   const candidate = join(dirname(state), 'recovery-state.json');
   const recovery = readRecoveryState(candidate);
+  if (recovery === UNREADABLE_RECOVERY_STATE) return candidate;
   if (!recovery || (!recovery.authorityStores && hasSupportedRecoverySchema(recovery))
       || typeof recovery.tier1Path !== 'string' || basename(recovery.tier1Path) !== recovery.tier1Path) {
     return null;
@@ -38,9 +52,7 @@ export function findAuthorityRecoveryState(statePath) {
 }
 
 export function restoredAuthorityAdmission(path, { explicit = Boolean(path) } = {}) {
-  let recovery;
-  try { recovery = readRecoveryState(path); }
-  catch { return { ready: false, floor: 1 }; }
+  const recovery = readRecoveryState(path);
   if (recovery === undefined) return { ready: !explicit, floor: 1 };
   if (!hasSupportedRecoverySchema(recovery)) return { ready: false, floor: 1 };
   if (!recovery?.authorityStores) return { ready: true, floor: 1 };
@@ -66,12 +78,14 @@ function canonicalAuthorityPath(path) {
 export function gatewayAuthorityStorePaths({
   statePath, relationalPath, runtimeDir, configPath, recoveryStatePath, cfg = {}, flags = {},
 } = {}) {
+  const recovery = readRecoveryState(recoveryStatePath);
+  // Do not infer database paths if the selected recovery document cannot be read.
+  if (recoveryStatePath && (recovery === undefined || recovery === UNREADABLE_RECOVERY_STATE)) return null;
   const stateIdentity = statePath || relationalPath;
   const identityPath = stateIdentity || configPath;
   const stateDir = stateIdentity ? dirname(canonicalAuthorityPath(stateIdentity)) : runtimeDir;
   const namespace = identityPath
     ? createHash('sha256').update(canonicalAuthorityPath(identityPath)).digest('hex').slice(0, 32) : null;
-  const recovery = readRecoveryState(recoveryStatePath);
   return Object.fromEntries(AUTHORITY_STORES.map(({ key, option, flag, file }) => {
     const configured = flags[flag] || cfg[option];
     if (recovery?.authorityStores && Object.hasOwn(recovery.authorityStores, key)) {
