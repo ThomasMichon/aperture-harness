@@ -658,6 +658,7 @@ export function createGatewayConnector({
     get endpoint() { return activeEndpoint; },
     get pipePath() { return pipePath; },
     get activeStreamCount() { return activeStreams.size; },
+    supportsCapability(name) { return hubCapabilities.has(name); },
 
     async start() {
       if (pipePath) await startLocalIpc(pipePath);

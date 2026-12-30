@@ -551,7 +551,8 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       return get(queueItemId);
     });
   }
-  function updateStatus({ queueItemId, status, blockerInfo, expectedRevision, actor, reason = null, authorize, resolveMachineId }) {
+  function updateStatus({ queueItemId, status, blockerInfo, expectedRevision, actor, reason = null, authorize,
+    resolveMachineId, verifyActiveQuiescence }) {
     if (!QUEUE_ITEM_STATUSES.has(status) || status === 'reassigned') throw invalid('Invalid queue status transition');
     actor = text(actor, 'actor', 1024);
     if (reason !== null) reason = text(reason, 'reason', 500);
@@ -561,6 +562,10 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       requireLive(row);
       if (row.status !== status && !TRANSITIONS[row.status].includes(status)) {
         throw error('invalid-state', 'Invalid queue status transition');
+      }
+      if (verifyActiveQuiescence && row.status === 'active' && (status === 'waiting' || status === 'returned')) {
+        verifyActiveQuiescence(project(row));
+        checkRevision(getRow.get(queueItemId) ?? {}, expectedRevision);
       }
       const blocker = status === 'returned' ? row.blocker_json
         : status === 'waiting' ? (blockerInfo === undefined ? row.blocker_json
@@ -578,7 +583,8 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       return get(queueItemId);
     });
   }
-  function transfer(rows, toSessionId, { machineId, actor, reason, activeId, activeExecutionRevision, sessionCreatedAt = null, fresh = false }) {
+  function transfer(rows, toSessionId, { machineId, actor, reason, activeId, activeExecutionRevision,
+    sessionCreatedAt = null, fresh = false, operatorOverride = false }) {
     if (!rows.length) return;
     const destination = rowsForSession(toSessionId);
     if (fresh && destination.length) throw error('task-switch-isolation-required', 'The successor session must have an empty queue');
@@ -586,8 +592,8 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       throw error('queue-handoff-conflict', 'A successor queue cannot hold more than one active follow-up');
     }
     const positions = new Set(destination.map(row => row.position));
-    if (rows.some(row => positions.has(row.position) || destination.some(target => target.thread_id !== row.thread_id
-      && (target.assignment_mode === 'dedicated' || row.assignment_mode === 'dedicated')))) {
+    if (rows.some(row => positions.has(row.position) || (!operatorOverride && destination.some(target => target.thread_id !== row.thread_id
+      && (target.assignment_mode === 'dedicated' || row.assignment_mode === 'dedicated'))))) {
       throw error('queue-handoff-conflict', 'The successor queue conflicts with the incoming queue');
     }
     const time = at();
@@ -597,7 +603,7 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       const activate = row.queue_item_id === activeId;
       write.run(toSessionId, machineId ?? null, sessionCreatedAt, activate ? 'active' : row.status,
         activate ? null : row.blocker_json, activate ? activeExecutionRevision : row.active_execution_revision, time, row.queue_item_id);
-      audit(row, 'successor-handoff', actor, time, toSessionId, { reason, activated: activate });
+      audit(row, 'successor-handoff', actor, time, toSessionId, { reason, activated: activate, ...(operatorOverride ? { operatorOverride } : {}) });
     }
   }
   function receipt(kind, sessionId, actor, key, payload) {
@@ -764,14 +770,16 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
     });
   }
   function handoffToSuccessor({ fromSessionId, toSessionId, machineId, actor, reason = null, authorize, verifyHandoff,
-    authorizeReplay, idempotencyKey = null, sessionCreatedAt = null }) {
+    authorizeReplay, idempotencyKey = null, sessionCreatedAt = null, operatorOverride = false }) {
     id(fromSessionId, 'fromSessionId');
     id(toSessionId, 'toSessionId');
     if (fromSessionId === toSessionId) throw invalid('A handoff requires a distinct successor session');
     if (machineId != null) id(machineId, 'machineId');
     actor = text(actor, 'actor', 1024);
     if (reason !== null) reason = text(reason, 'reason', 500);
-    const replayReceipt = receipt('handoff', fromSessionId, actor, idempotencyKey, { toSessionId, reason });
+    if (typeof operatorOverride !== 'boolean') throw invalid('operatorOverride must be a boolean');
+    const replayReceipt = receipt('handoff', fromSessionId, actor, idempotencyKey,
+      { toSessionId, reason, ...(operatorOverride ? { operatorOverride } : {}) });
     const summarize = (count, activeItemId = null) => ({
       fromSessionId, toSessionId, transferredCount: count, activeItemId, idempotencyKey,
     });
@@ -788,7 +796,11 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       const rows = rowsForSession(fromSessionId);
       for (const row of rows) authorize?.(project(row));
       verifyHandoff?.(rows.map(project));
-      transfer(rows, toSessionId, { machineId, sessionCreatedAt, actor, reason });
+      if (!operatorOverride && rows.some(row => row.assignment_mode === 'dedicated'
+        && rows.some(other => other.thread_id !== row.thread_id))) {
+        throw error('dedicated-agent-required', 'The incoming queue contains work for an exclusive agent session');
+      }
+      transfer(rows, toSessionId, { machineId, sessionCreatedAt, actor, reason, operatorOverride });
       const activeId = rows.find(row => row.status === 'active')?.queue_item_id;
       if (activeId) {
         recordSessionStart(toSessionId, sessionCreatedAt);

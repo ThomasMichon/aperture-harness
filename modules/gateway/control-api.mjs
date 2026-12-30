@@ -133,6 +133,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
   queueOperation('handoffToSuccessor', 'Transfer a session queue before retiring the predecessor.',
     ['fromSessionId', 'toSessionId', 'idempotencyKey'], {
       fromSessionId: queueId, toSessionId: queueId, reason: queueReason, idempotencyKey: queueIdempotencyKey,
+      operatorOverride: queueOverride,
     }),
   queueOperation('reclaimOrphaned', 'Return all remaining follow-ups from a terminated session.',
     ['sessionId'], { sessionId: queueId, reason: queueReason }),
@@ -2954,9 +2955,22 @@ export function createControlPlane({
 
   function assertQueueAssignable(session) {
     assertQueueSessionLive(session);
-    if (hasBridgeSatelliteBinding(session) && !isGatewayStateId(session.metadata?.bridgeInstanceId)) {
-      throw new StateStoreError('bridge-upgrade-required', 'Upgrade the hosting Bridge satellite before assigning queue work');
+    if (hasBridgeSatelliteBinding(session)) {
+      if (!isGatewayStateId(session.metadata?.bridgeInstanceId) || !session.bridgePrincipal) {
+        throw new StateStoreError('bridge-upgrade-required', 'Register a session with a verified Bridge provider binding before assigning queue work');
+      }
+      if (session.bridgeQueueStopVerifiable !== true) {
+        throw new StateStoreError('bridge-boundary-unverifiable', 'This Bridge session cannot verify worker shutdown for queue work');
+      }
     }
+  }
+
+  function isQueueSessionQuiescent(store, session) {
+    return session && !session.pendingHostCloseIds?.length
+      && !admittedSessionSends.has(session.sessionId) && !sessionLifecycleLocks.has(session.sessionId)
+      && (hasBridgeSatelliteBinding(session) ? hasVerifiedBridgeStop(session)
+        : (session.executionEndConfirmed === true || session.hostLossConfirmed === true
+          || Boolean(currentSuspensionBinding(store, session))));
   }
 
   function assertQueueCanExecute(session) {
@@ -3398,6 +3412,11 @@ export function createControlPlane({
       }
       case 'agents.queue.updateStatus': {
         const item = queue.updateStatus({ ...args, resolveMachineId: item => item.sessionId && store.getSession(item.sessionId)?.machineId,
+          verifyActiveQuiescence: item => {
+            if (!isQueueSessionQuiescent(store, store.getSession(item.sessionId))) {
+              throw new StateStoreError('task-switch-isolation-required', 'Confirm the worker stopped or suspended on its Host before parking or returning active work');
+            }
+          },
           authorize: item => {
           authorize(item);
           if (params.status === 'active' && item.status !== 'active') {
@@ -3562,6 +3581,9 @@ export function createControlPlane({
         const predecessor = session(params.fromSessionId);
         const target = session(params.toSessionId);
         assertQueueTargetOwner(predecessor.owner, target);
+        if (params.operatorOverride === true && !admin) {
+          throw new StateStoreError('forbidden', 'Dedicated assignment overrides require operator/admin authority');
+        }
         let replayed = false;
         const result = queue.handoffToSuccessor({ ...args, idempotencyKey: key, machineId: target.machineId ?? null, sessionCreatedAt: target.createdAt,
           authorizeReplay: () => { replayed = true; }, verifyHandoff: items => {
@@ -3587,15 +3609,17 @@ export function createControlPlane({
             throw new StateStoreError('task-switch-isolation-required', 'Park or return active work from an unverified or stale Task execution revision');
           }
           if (carriesActive) {
-            const predecessorQuiescent = !predecessor.pendingHostCloseIds?.length && (hasBridgeSatelliteBinding(predecessor)
-              ? hasVerifiedBridgeStop(predecessor)
-              : (predecessor.executionEndConfirmed === true || predecessor.hostLossConfirmed === true
-                || Boolean(currentSuspensionBinding(store, predecessor))));
-            if (!predecessorQuiescent
-              || admittedSessionSends.has(predecessor.sessionId) || sessionLifecycleLocks.has(predecessor.sessionId)) {
+            if (!isQueueSessionQuiescent(store, predecessor)) {
               throw new StateStoreError('task-switch-isolation-required', 'Confirm the predecessor stopped or suspended on its Host before transferring active work');
             }
             assertForumWorkerAuthority(target.sessionId);
+          }
+          for (const item of items) {
+            const requirements = resolveQueueRequirements(store, target, actor, admin, item);
+            if (requirements.dedicatedAgent === true && item.assignmentMode !== 'dedicated' && params.operatorOverride !== true) {
+              throw new StateStoreError('dedicated-agent-required', 'This follow-up requires a dedicated agent');
+            }
+            assertQueueAssignmentTask(store, target, actor, admin, { ...item, requirements, operatorOverride: params.operatorOverride });
           }
           store.trackSessionQueue(target.sessionId);
         } });

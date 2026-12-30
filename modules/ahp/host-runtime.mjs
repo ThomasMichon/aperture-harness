@@ -44,6 +44,23 @@ export async function confirmMissingHostSession(baseDir, sessionId, listSessions
   } catch { return false; }
 }
 
+export function createSessionLossReconciler(scan, onError = () => {}) {
+  let running;
+  let rescanNeeded = false;
+  return function schedule() {
+    rescanNeeded = true;
+    running ??= Promise.resolve().then(async () => {
+      try {
+        while (rescanNeeded) {
+          rescanNeeded = false;
+          try { await scan(); } catch (err) { onError(err); }
+        }
+      } finally { running = null; }
+    });
+    return running;
+  };
+}
+
 export async function reportMissingHostSession({
   session, hostId, hostGeneration, getSession, confirmMissing, report,
   canReport = () => true, retryDelaysMs = [100, 300, 900], delay = ms => sleep(ms, undefined, { ref: false }),
@@ -2254,8 +2271,11 @@ export async function startProductionAhpHost({
     return entry;
   }
 
+  const scheduleSessionReconciliation = createSessionLossReconciler(reconcileActiveSessions,
+    err => log({ event: 'host-reconcile-failed', hostId, error: err?.message || String(err) }));
+
   async function reconcileActiveSessions() {
-    if (!host || !client) return;
+    if (!host || !client || hostDisposing) return;
     let sessions = [];
     try {
       sessions = await controlClient.call('sessions.list', { machineId });
@@ -2274,6 +2294,7 @@ export async function startProductionAhpHost({
     const candidates = (Array.isArray(sessions) ? sessions : []).filter(isActiveOnHost);
     let restored = 0;
     for (const s of candidates) {
+      if (hostDisposing) return;
       try {
         const record = await rehydrateHostSession(s.sessionId, {
           rehydrate: sessionLifecycle.rehydrate,
@@ -2472,9 +2493,7 @@ export async function startProductionAhpHost({
         model,
       });
       // Rehydrate any previously active durable sessions from /state on every successful Host boot (including dormant recovery).
-      if (providersReady) reconcileActiveSessions().catch(err => {
-        log({ event: 'host-reconcile-failed', hostId, error: err?.message || String(err) });
-      });
+      if (providersReady) void scheduleSessionReconciliation();
     })();
 
     try { await initPromise; }
@@ -3122,6 +3141,7 @@ export async function startProductionAhpHost({
     generation,
     capabilities: ['ahp-host-control/1', 'ahp-host-decision/1', 'ahp-host-queue-admission/1'],
     metadata: { hostId, ahpService: service, queueAdmissionInstanceId },
+    onRegistered: () => providersReady && !hostDisposing ? scheduleSessionReconciliation() : undefined,
     async onStream(gwStream, streamMeta) {
       if (streamMeta?.metadata?.via !== 'hub-control') {
         return { ok: false, code: 'forbidden', message: 'Host control provider requires Hub gateway-control/1 mediation' };
@@ -3176,9 +3196,7 @@ export async function startProductionAhpHost({
   void watcher?.refresh();
 
   providersReady = true;
-  reconcileActiveSessions().catch(err => {
-    log({ event: 'host-reconcile-failed', hostId, error: err?.message || String(err) });
-  });
+  void scheduleSessionReconciliation();
   return {
     hostId,
     machineId,

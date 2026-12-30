@@ -1904,7 +1904,7 @@ export function createGatewayHub({
             protocol: PROTOCOL_V1,
             principal: conn.principal,
             connectionId: connId,
-            hubCapabilities: ['provider-auth-v1'],
+            hubCapabilities: ['provider-auth-v1', 'bridge-boundary-v1'],
             serverTime: new Date().toISOString(),
           }));
           return;

@@ -1552,7 +1552,7 @@ export function createGatewayStateStore({
     generation = undefined,
     metadata = undefined,
     expectedRevision = undefined,
-  }, { resetTaskAdmission = false, beforeWrite, bridgePrincipal } = {}) {
+  }, { resetTaskAdmission = false, beforeWrite, bridgePrincipal, bridgeQueueStopVerifiable } = {}) {
     assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidName(machineId, 'machineId');
@@ -1579,6 +1579,7 @@ export function createGatewayStateStore({
       ) ? { freshQueueAdmission: false } : {}),
       ...(owner !== null ? { owner: String(owner) } : {}),
       ...(bridgePrincipal !== undefined ? { bridgePrincipal } : {}),
+      ...(bridgeQueueStopVerifiable !== undefined ? { bridgeQueueStopVerifiable } : {}),
       ...(existing?.hostCloseConfirmed === true && status !== 'closed' ? { hostCloseConfirmed: false } : {}),
       ...(existing?.status === 'closed' && status !== 'closed'
         ? { closeAcceptedRevision: null, hostLossConfirmed: false, executionEndConfirmed: false } : {}),
@@ -1638,6 +1639,7 @@ export function createGatewayStateStore({
           const { bridgeInstanceId, bridgeCreateId, backend, callerPrincipal, ...metadata } = record.metadata ?? {};
           record.metadata = metadata;
           delete record.bridgePrincipal;
+          delete record.bridgeQueueStopVerifiable;
         }
       }
     } else {
@@ -1693,7 +1695,7 @@ export function createGatewayStateStore({
     expectedRevision = undefined,
   }, { forumBound, hostClosed = false, pendingHostCloseIds, compensatedInstantiation = false, guidanceReloadReceipt,
     freshQueueAdmission, closeAcceptedRevision, hostLossConfirmed, executionEndConfirmed,
-    bridgeExecutionEndConfirmed, bridgeSuspensionConfirmed } = {}) {
+    bridgeExecutionEndConfirmed, bridgeSuspensionConfirmed, bridgePrincipal, bridgeQueueStopVerifiable } = {}) {
     assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidEnum(status, SESSION_STATUSES, 'session status');
@@ -1712,6 +1714,8 @@ export function createGatewayStateStore({
         : existing.status === 'closed' && status !== 'closed' ? { hostLossConfirmed: false } : {}),
       ...(bridgeExecutionEndConfirmed === true ? { bridgeExecutionEndConfirmed: true } : {}),
       ...(bridgeSuspensionConfirmed === true && status === 'suspended' ? { bridgeSuspensionConfirmed: true } : {}),
+      ...(bridgePrincipal !== undefined ? { bridgePrincipal } : {}),
+      ...(bridgeQueueStopVerifiable !== undefined ? { bridgeQueueStopVerifiable } : {}),
       ...(executionEndConfirmed !== undefined || hostClosed || compensatedInstantiation
         ? { executionEndConfirmed: executionEndConfirmed === true || hostClosed || compensatedInstantiation }
         : status !== existing.status && ['starting', 'active', 'idle'].includes(status) ? { executionEndConfirmed: false } : {}),

@@ -6,7 +6,7 @@ import { PassThrough } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createQueueTurnAdmission, fenceQueueSessionSends } from '../modules/ahp/queue-turn-admission.mjs';
-import { confirmMissingHostSession, rehydrateHostSession, reportMissingHostSession } from '../modules/ahp/host-runtime.mjs';
+import { confirmMissingHostSession, createSessionLossReconciler, rehydrateHostSession, reportMissingHostSession } from '../modules/ahp/host-runtime.mjs';
 import { randomBytes } from 'node:crypto';
 import { checkAgentQueueSchema, clearArchivedQueueReservations, openAgentQueueStore,
   snapshotAgentQueueDatabase, withAgentQueueReader } from '../modules/gateway/agent-queues.mjs';
@@ -721,7 +721,23 @@ test('finishing active work requires its Task lease and original execution revis
   assert.equal((await write(stale, 'done')).code, 'task-switch-isolation-required');
   releaseThread(state, advanced);
   assert.equal((await write(stale, 'done')).code, 'task-switch-isolation-required');
+  state.updateSessionStatus(sessionId, { status: 'suspended' }, { executionEndConfirmed: true });
   assert.equal((await write(stale, 'waiting', { blockerInfo })).result.status, 'waiting');
+});
+
+test('an active follow-up cannot be parked or returned until its turn is confirmed stopped', async t => {
+  const { state, queue, dispatch } = controlFixture(t);
+  const active = setStatus(queue, add(queue), 'active');
+  const change = (status, expectedRevision = active.revision) => dispatch('agents.queue.updateStatus', {
+    queueItemId: active.queueItemId, status, expectedRevision,
+  });
+  for (const status of ['waiting', 'returned']) {
+    assert.equal((await change(status)).code, 'task-switch-isolation-required');
+  }
+  assert.deepEqual(find(queue, active), active);
+  state.updateSessionStatus(active.sessionId, { status: 'suspended' }, { executionEndConfirmed: true });
+  assert.equal((await change('waiting', active.revision + 1)).code, 'stale-revision');
+  assert.equal((await change('returned')).result.status, 'returned');
 });
 
 for (const status of ['suspended', 'idle']) {
@@ -982,6 +998,60 @@ test('new assignments reject old Bridge satellites but not the default state-onl
     queueItemId: item.queueItemId, expectedRevision: item.revision, toSessionId: hosted,
   })).code, 'bridge-upgrade-required');
   assert.equal(find(queue, item).sessionId, item.sessionId);
+});
+
+test('Bridge queue placement requires both a verified principal and a verifiable stop boundary', async t => {
+  const { state, queue, dispatch, control } = controlFixture(t);
+  const unbound = state.upsertSession({ sessionId: 'unbound-worker', machineId: 'node-a', owner, provider: 'bridge', status: 'idle',
+    metadata: { bridgeInstanceId: 'old-instance', bridgeCreateId: 'old-create', bridgeQueueStopVerifiable: true } });
+  const native = state.upsertSession({ sessionId: 'native-worker', machineId: 'node-a', owner, provider: 'bridge', status: 'idle',
+    metadata: { bridgeInstanceId: 'native-instance', bridgeQueueStopVerifiable: false } },
+  { bridgePrincipal: owner, bridgeQueueStopVerifiable: false });
+  const place = sessionId => dispatch('agents.queue.enqueue', { sessionId, threadId: 'task-a', title: 'Follow-up' });
+  assert.equal((await place(unbound.sessionId)).code, 'bridge-upgrade-required');
+  assert.equal((await place(native.sessionId)).code, 'bridge-boundary-unverifiable');
+  const reconcile = actor => dispatchStateRpc(state, {
+    op: 'sessions.updateStatus', params: { sessionId: unbound.sessionId, status: 'idle', expectedRevision: unbound.revision,
+      bridgeInstanceId: 'old-instance', bridgeCreateId: 'old-create', bridgeSessionCreatedAt: unbound.createdAt,
+      bridgeQueueStopVerifiable: true },
+  }, { ...actor, connectionId: 'reconnected-instance' }, {}, {
+    isAuthenticatedProviderPrincipal: identity => identity.connectionId === 'reconnected-instance'
+      && identity.bridgeInstanceId === 'old-instance',
+  });
+  assert.equal(reconcile(operator).code, 'bridge-binding-unverified');
+  assert.equal(reconcile({ ...admin, allowedMachines: ['*'] }).ok, true);
+  assert.equal((await place(unbound.sessionId)).ok, true);
+  const close = () => dispatchStateRpc(state, {
+    op: 'sessions.updateStatus', params: { sessionId: native.sessionId, status: 'closed', expectedRevision: native.revision,
+      bridgeInstanceId: native.metadata.bridgeInstanceId, bridgeSessionCreatedAt: native.createdAt, bridgeWorkerExited: true },
+  }, { ...operator, connectionId: 'native-connection' }, {}, {
+    isAuthenticatedProviderPrincipal: identity => identity.connectionId === 'native-connection',
+    sessionHasQueuedWork: control.sessionHasQueuedWork,
+  });
+  const old = add(queue, { sessionId: native.sessionId });
+  assert.equal(close().code, 'bridge-boundary-unverifiable');
+  setStatus(queue, old, 'returned');
+  const closed = close();
+  assert.equal(closed.result?.status, 'closed', closed.message);
+  assert.notEqual(closed.result?.bridgeExecutionEndConfirmed, true);
+});
+
+test('a reconnect during Host session loss reconciliation schedules a serialized retry', async () => {
+  const interrupted = Promise.withResolvers();
+  const errors = [];
+  let scans = 0;
+  const onRegistered = createSessionLossReconciler(async () => {
+    if (++scans === 1) await interrupted.promise;
+  }, error => errors.push(error.message));
+  const initial = onRegistered();
+  await Promise.resolve();
+  assert.equal(scans, 1);
+  assert.equal(onRegistered(), initial);
+  assert.equal(onRegistered(), initial);
+  interrupted.reject(new Error('Gateway disconnected'));
+  await initial;
+  assert.equal(scans, 2);
+  assert.deepEqual(errors, ['Gateway disconnected']);
 });
 
 test('a fleet operator can verify termination of a specific crashed Bridge instance, but disconnect alone does not return work', async t => {
@@ -1962,6 +2032,24 @@ test('a later lease transfer cannot carry active work from an older execution re
   const moved = await handoff();
   assert.equal(moved.result.transferredCount, 1, moved.message);
   assert.equal(find(queue, item).status, 'waiting');
+});
+
+test('handoff enforces the successor Task dedication unless a Gateway admin explicitly overrides it', async t => {
+  const { state, queue, dispatch } = controlFixture(t, { getForumStore: () => ({
+    getWorkerBinding: () => null,
+    getThread: threadId => threadId === 'task-a'
+      ? { threadId, owner, metadata: { machineId: 'node-a', assignmentMode: 'dedicated' } } : null,
+  }) });
+  const staged = add(queue, { threadId: 'task-b' });
+  const lease = state.upsertThread({ threadId: 'task-a', activeSessionId: staged.sessionId });
+  state.upsertThread({ threadId: lease.threadId, activeSessionId: 'session-d', expectedRevision: lease.revision });
+  const request = { fromSessionId: staged.sessionId, toSessionId: 'session-d', idempotencyKey: 'exclusive-handoff' };
+  assert.equal((await dispatch('agents.queue.handoffToSuccessor', request)).code, 'dedicated-agent-required');
+  assert.deepEqual(find(queue, staged), staged);
+  assert.equal((await dispatch('agents.queue.handoffToSuccessor', { ...request, operatorOverride: true })).code, 'forbidden');
+  const moved = await dispatch('agents.queue.handoffToSuccessor', { ...request, operatorOverride: true }, admin);
+  assert.equal(moved.result?.transferredCount, 1, moved.message);
+  assert.equal(find(queue, staged).sessionId, 'session-d');
 });
 
 test('a draining successor cannot receive queued or waiting work by explicit handoff', async t => {

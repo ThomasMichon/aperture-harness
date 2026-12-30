@@ -62,9 +62,9 @@ async function waitForProcessExit(exited, timeoutMs = 3000) {
   } finally { clearTimeout(timer); }
 }
 
-function spawnWorker(command, args, options, spawnFn) {
-  const grouped = process.platform !== 'win32';
-  const boundary = createVenueProcessBoundary({ requireEnforcedContainment: false, spawnFn });
+function spawnWorker(command, args, options, spawnFn, createBoundary, platform) {
+  const grouped = platform !== 'win32';
+  const boundary = createBoundary({ requireEnforcedContainment: false, spawnFn, platform });
   const child = spawnFn(command, args, { ...options, detached: grouped });
   let tracked = false;
   if (child.pid) {
@@ -75,18 +75,27 @@ function spawnWorker(command, args, options, spawnFn) {
   }
   const tracksGroup = grouped && tracked;
   let processClosed = false;
+  let rootExited = false;
   let boundaryConfirmed = false;
   let stopping;
   const exited = new Promise(resolve => child.once('close', (code, signal) => {
     processClosed = true;
+    rootExited = true;
     resolve({ code, signal });
   }));
-  return {
+  const worker = {
     child, exited,
-    get rootExited() { return processClosed; },
+    get rootExited() { return rootExited; },
     tracksGroup,
+    disconnectExitedRoot() {
+      if (!tracksGroup && rootExited && !processClosed) {
+        child.stdin.destroy();
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }
+    },
     stop() {
-      if (boundaryConfirmed) return Promise.resolve({ boundaryConfirmed });
+      if (boundaryConfirmed) return Promise.resolve({ boundaryConfirmed, rootExited: processClosed });
       stopping ??= (async () => {
         try {
           if (tracksGroup || (tracked && !processClosed && child.exitCode === null && child.signalCode === null)) {
@@ -94,17 +103,23 @@ function spawnWorker(command, args, options, spawnFn) {
           } else if (!processClosed) {
             killProcessBestEffort(child);
           }
-          await waitForProcessExit(exited);
+          if (tracksGroup || !rootExited) await waitForProcessExit(exited);
           // A Windows child exit alone does not establish an empty process tree.
           boundaryConfirmed = tracksGroup || !child.pid;
         } catch {
           if (!tracksGroup && !processClosed) killProcessBestEffort(child);
         }
-        return { boundaryConfirmed };
+        return { boundaryConfirmed, rootExited };
       })().finally(() => { stopping = null; });
       return stopping;
     },
   };
+  // A descendant can keep stdout open after the root exits. Stop the group before waiting for close.
+  child.once('exit', () => {
+    rootExited = true;
+    if (tracksGroup) void worker.stop();
+  });
+  return worker;
 }
 
 /**
@@ -119,6 +134,7 @@ function spawnWorker(command, args, options, spawnFn) {
  */
 export function createStdioNdjsonBackend(spec, {
   sessionId, metadata = {}, maxOutputChars = DEFAULT_MAX_OUTPUT_CHARS, onUnexpectedExit, onExit, spawnFn = spawn,
+  createBoundary = createVenueProcessBoundary, platform = process.platform,
 } = {}) {
   const env = buildBackendEnv(spec.envAllowlist, {
     APERTURE_BRIDGE_SESSION_ID: sessionId,
@@ -129,7 +145,7 @@ export function createStdioNdjsonBackend(spec, {
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
-  }, spawnFn);
+  }, spawnFn, createBoundary, platform);
   const { child } = worker;
   let closed = false;
   let stopping = false;
@@ -199,8 +215,8 @@ export function createStdioNdjsonBackend(spec, {
     parser.halt();
     const detail = stderrTail.trim() ? `: ${stderrTail.trim().slice(-400)}` : '';
     failAll(new BridgeError('backend-exited', `Backend worker exited (code=${code}, signal=${signal})${detail}`));
-    const { boundaryConfirmed } = await worker.stop();
-    if (onExit) await onExit({ code, signal, boundaryConfirmed, unexpected: !stopping });
+    const { boundaryConfirmed, rootExited } = await worker.stop();
+    if (onExit) await onExit({ code, signal, boundaryConfirmed, rootExited, unexpected: !stopping });
     else if (!stopping && onUnexpectedExit) await onUnexpectedExit({ code, signal, boundaryConfirmed });
   }).catch(() => {});
 
@@ -211,6 +227,7 @@ export function createStdioNdjsonBackend(spec, {
 
   return {
     kind: 'stdio-ndjson',
+    queueStopVerifiable: worker.tracksGroup,
     get closed() { return closed; },
 
     async send({ turnId = randomUUID(), prompt, metadata: turnMeta = {}, timeoutMs = spec.timeoutMs ?? DEFAULT_TURN_TIMEOUT_MS }) {
@@ -256,7 +273,9 @@ export function createStdioNdjsonBackend(spec, {
       if (!worker.rootExited) {
         try { await waitForProcessExit(worker.exited, 500); } catch { /* Escalate to a boundary stop. */ }
       }
-      return worker.stop();
+      const proof = await worker.stop();
+      if (!proof.boundaryConfirmed) worker.disconnectExitedRoot();
+      return proof;
     },
   };
 }
@@ -265,7 +284,10 @@ export function createStdioNdjsonBackend(spec, {
  * One-shot headless command adapter backend: spawns the configured command per turn,
  * delivers the prompt on stdin, captures bounded stdout/stderr, and supports cancellation.
  */
-export function createCommandBackend(spec, { sessionId, maxOutputChars = DEFAULT_MAX_OUTPUT_CHARS, onExit, spawnFn = spawn } = {}) {
+export function createCommandBackend(spec, {
+  sessionId, maxOutputChars = DEFAULT_MAX_OUTPUT_CHARS, onExit, spawnFn = spawn,
+  createBoundary = createVenueProcessBoundary, platform = process.platform,
+} = {}) {
   let closed = false;
   let unconfirmedBoundary = false;
   let exitNotified = false;
@@ -285,6 +307,7 @@ export function createCommandBackend(spec, { sessionId, maxOutputChars = DEFAULT
 
   return {
     kind: 'command',
+    queueStopVerifiable: platform !== 'win32',
     get closed() { return closed; },
 
     async send({ turnId = randomUUID(), prompt, timeoutMs = spec.timeoutMs ?? DEFAULT_TURN_TIMEOUT_MS }) {
@@ -301,7 +324,7 @@ export function createCommandBackend(spec, { sessionId, maxOutputChars = DEFAULT
           env,
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
-        }, spawnFn);
+        }, spawnFn, createBoundary, platform);
         const { child } = worker;
         let settled = false;
         let outText = '';
@@ -372,8 +395,12 @@ export function createCommandBackend(spec, { sessionId, maxOutputChars = DEFAULT
       for (const [turnId, entry] of processes) {
         entry.finish(false, new BridgeError('backend-closed', `Backend closed during turn ${turnId}`));
       }
-      await Promise.all(processes.map(([turnId, entry]) => settleWorker(turnId, entry)));
-      return { boundaryConfirmed: !unconfirmedBoundary && activeChildren.size === 0 };
+      await Promise.all(processes.map(async ([turnId, entry]) => {
+        await settleWorker(turnId, entry);
+        entry.worker.disconnectExitedRoot();
+      }));
+      return { boundaryConfirmed: !unconfirmedBoundary && activeChildren.size === 0,
+        rootExited: [...activeChildren.values()].every(entry => entry.worker.rootExited) };
     },
   };
 }
@@ -436,6 +463,9 @@ export function createBackendRegistry(configuredBackends = {}, customFactories =
     },
     defaultName(preferred = null) {
       return this.resolveName(preferred, null);
+    },
+    supportsQueueStop(name) {
+      return factories.has(name) || process.platform !== 'win32';
     },
     async create(name, ctx) {
       if (factories.has(name)) {

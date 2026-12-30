@@ -32,7 +32,8 @@ function statusFixture(t, close, beforeReport = () => {}, onDeregister = () => {
     ...state,
     async upsertSession(params) {
       if (worker.beforeUpsert) await worker.beforeUpsert(params);
-      const record = state.upsertSession(params, { bridgePrincipal: actor.principal });
+      const record = state.upsertSession(params, { bridgePrincipal: actor.principal,
+        bridgeQueueStopVerifiable: params.metadata?.bridgeQueueStopVerifiable });
       worker.onUpsert?.(record);
       return record;
     },
@@ -65,6 +66,7 @@ function statusFixture(t, close, beforeReport = () => {}, onDeregister = () => {
     backendFactories: { test: ({ sessionId, onUnexpectedExit, onExit }) => {
       worker.onCreate?.(sessionId, onUnexpectedExit, onExit);
       return {
+        queueStopVerifiable: worker.queueStopVerifiable,
         async send() { return worker.send?.(sessionId) ?? { output: 'finished' }; },
         async cancel() { worker.cancel?.(sessionId); },
         close: () => close(sessionId),
@@ -141,6 +143,48 @@ test('a stopped child without boundary proof does not authorize a terminal repor
   assert.equal((await call('sessions.stop', sessionId)).code, 'backend-stop-unconfirmed');
   assert.equal(satellite.hostedSessionCount, 1);
   assert.equal(state.getSession(sessionId).status, 'idle');
+});
+
+test('ordinary Bridge drain finishes after an unverifiable backend reports root exit without claiming proof', async t => {
+  const reports = [];
+  const { state, satellite, call } = statusFixture(t, () => ({ boundaryConfirmed: false, rootExited: true }),
+    patch => reports.push(patch), undefined, { queueStopVerifiable: false });
+  assert.equal((await call('sessions.create', 'ordinary-worker')).ok, true);
+  const result = await finishBridgeDrain(satellite, {
+    graceMs: 0, waitForRetry: () => assert.fail('A root-exited ordinary session must not block drain'),
+  });
+  assert.equal(result.drained, true);
+  assert.equal(reports[0].bridgeWorkerExited, true);
+  assert.equal(reports[0].bridgeExecutionEnded, undefined);
+  assert.equal(state.getSession('ordinary-worker').status, 'closed');
+  assert.notEqual(state.getSession('ordinary-worker').bridgeExecutionEndConfirmed, true);
+});
+
+test('both worker kinds start group cleanup on root exit before output closes', async () => {
+  for (const create of [createStdioNdjsonBackend, createCommandBackend]) {
+    let child;
+    let stops = 0;
+    const exited = Promise.withResolvers();
+    const backend = create({ command: 'fixture' }, {
+      sessionId: 'boundary-fixture', platform: 'linux', onExit: exited.resolve,
+      createBoundary: () => ({ registerPid() {}, terminateAll() { stops++; } }),
+      spawnFn() {
+        child = Object.assign(new EventEmitter(), {
+          pid: 42, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+        });
+        return child;
+      },
+    });
+    const turn = create === createCommandBackend ? backend.send({ prompt: 'Review' }) : null;
+    child.emit('exit', 0, null);
+    const stopsBeforeClose = stops;
+    if (turn) child.stdout.write('tail');
+    child.emit('close', 0, null);
+    if (turn) assert.equal((await turn).output, 'tail');
+    else assert.equal((await exited.promise).boundaryConfirmed, true);
+    assert.equal((await backend.close()).boundaryConfirmed, true);
+    assert.equal(stopsBeforeClose, 1);
+  }
 });
 
 test('command cancellation does not admit a different turn before the first child exits', async () => {

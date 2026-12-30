@@ -139,6 +139,7 @@ export async function finishBridgeDrain(satellite, { graceMs, onIncomplete, wait
     catch (err) { result = { drained: false, code: err.code ?? 'drain-failed', message: err.message }; }
     if (result.drained) return result;
     onIncomplete?.(result);
+    if (result.blocked) return result;
     graceMs = 0;
     await waitForRetry();
   }
@@ -301,12 +302,16 @@ export async function main(argv = process.argv.slice(2)) {
             try { rmSync(readyReceiptPath, { force: true }); } catch {}
             stopWatch();
             console.log(JSON.stringify({ event: 'bridge-satellite-draining', machineId: cfg.machineId, generation: satellite.generation, reason }));
-            await finishBridgeDrain(satellite, {
+            const result = await finishBridgeDrain(satellite, {
               graceMs: cfg.drainGraceMs,
               onIncomplete: result => console.warn(JSON.stringify({
                 event: 'bridge-satellite-drain-incomplete', machineId: cfg.machineId, generation: satellite.generation, ...result,
               })),
             });
+            if (!result.drained) {
+              terminating = true;
+              process.exitCode = 1;
+            }
             try { await connector.close(); }
             catch (err) {
               console.warn(JSON.stringify({ event: 'bridge-satellite-disconnect-failed', machineId: cfg.machineId, message: err.message }));

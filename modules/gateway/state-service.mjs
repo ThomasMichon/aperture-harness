@@ -356,6 +356,11 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
         const existingBridge = hasBridgeSatelliteBinding(existing) && !reusesSessionId;
         const bridgeInstanceId = params.metadata?.bridgeInstanceId;
         const bridgeCreateId = params.metadata?.bridgeCreateId;
+        const bridgeQueueStopVerifiable = params.metadata?.bridgeQueueStopVerifiable;
+        if (bridgeQueueStopVerifiable !== undefined && (!isGatewayStateId(bridgeInstanceId)
+          || typeof bridgeQueueStopVerifiable !== 'boolean')) {
+          throw new StateStoreError('invalid-input', 'A Bridge queue stop capability requires a valid satellite instance');
+        }
         if (bridgeCreateId !== undefined && (!isGatewayStateId(bridgeCreateId) || !isGatewayStateId(bridgeInstanceId))) {
           throw new StateStoreError('invalid-input', 'A Bridge creation ID requires a valid satellite instance');
         }
@@ -363,7 +368,8 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
           || (params.provider !== undefined && params.provider !== existing.provider)
           || (params.generation !== undefined && params.generation !== existing.generation)
           || (bridgeInstanceId !== undefined && bridgeInstanceId !== existing.metadata?.bridgeInstanceId)
-          || (bridgeCreateId !== undefined && bridgeCreateId !== existing.metadata?.bridgeCreateId))) {
+          || (bridgeCreateId !== undefined && bridgeCreateId !== existing.metadata?.bridgeCreateId)
+          || (bridgeQueueStopVerifiable !== undefined && bridgeQueueStopVerifiable !== existing.bridgeQueueStopVerifiable))) {
           throw new StateStoreError('conflict', 'Cannot change the hosting Bridge identity of an existing session');
         }
         if (bridgeInstanceId !== undefined && !existingBridge
@@ -385,7 +391,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
           ...(existing?.agendaAssignmentId && { status: existing.status }),
           machineId,
           owner,
-        }, bridgeInstanceId !== undefined && !existingBridge ? { bridgePrincipal: actor.principal } : undefined);
+        }, bridgeInstanceId !== undefined && !existingBridge ? { bridgePrincipal: actor.principal, bridgeQueueStopVerifiable } : undefined);
         if (terminal) onSessionTerminal?.(updated, actor);
         result = projectSession(updated);
         break;
@@ -421,10 +427,13 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
           && params.bridgeExecutionEnded === undefined
           && !sessionHasQueuedWork?.(existing.sessionId);
         if (terminal && (!legacyBridgeClose || params.expectedRevision !== undefined)) requireStopRevision();
-        if (params.metadata && (Object.hasOwn(params.metadata, 'bridgeInstanceId') || Object.hasOwn(params.metadata, 'bridgeCreateId'))) {
+        if (params.metadata && ['bridgeInstanceId', 'bridgeCreateId', 'bridgeQueueStopVerifiable']
+          .some(key => Object.hasOwn(params.metadata, key))) {
           throw new StateStoreError('invalid-input', 'Bridge identity cannot be changed through a status report');
         }
-        if (params.bridgeInstanceId !== undefined || params.bridgeCreateId !== undefined || params.bridgeSessionCreatedAt !== undefined) {
+        const stopCapability = params.bridgeQueueStopVerifiable;
+        if (params.bridgeInstanceId !== undefined || params.bridgeCreateId !== undefined
+          || params.bridgeSessionCreatedAt !== undefined || stopCapability !== undefined) {
           stateStore.assertWritable();
           if (!existing?.metadata?.bridgeInstanceId || params.bridgeInstanceId !== existing.metadata.bridgeInstanceId
             || params.bridgeCreateId !== existing.metadata.bridgeCreateId
@@ -435,21 +444,47 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
             throw new StateStoreError('forbidden', 'The Bridge session belongs to another authenticated provider', { bridgeIdentityMismatch: true });
           }
         }
+        let verifiedBinding;
+        if (stopCapability !== undefined) {
+          requireStopRevision('Bridge binding');
+          const canRepairBinding = admin && (!actor.allowedMachines?.length || actor.allowedMachines.includes('*'));
+          if (typeof stopCapability !== 'boolean'
+            || !hasBridgeAuthority(existing.machineId, existing.generation, existing.metadata.bridgeInstanceId)
+            || (!existing.bridgePrincipal && !canRepairBinding)) {
+            throw new StateStoreError('bridge-binding-unverified', 'A fleet-authorized Bridge provider must verify the legacy binding');
+          }
+          if (existing.bridgeQueueStopVerifiable !== undefined && existing.bridgeQueueStopVerifiable !== stopCapability) {
+            throw new StateStoreError('conflict', 'The Bridge stop capability cannot change within a session incarnation');
+          }
+          verifiedBinding = { bridgePrincipal: actor.principal, bridgeQueueStopVerifiable: stopCapability };
+        }
+        const boundPrincipal = verifiedBinding?.bridgePrincipal ?? existing?.bridgePrincipal;
+        const boundStopCapability = verifiedBinding?.bridgeQueueStopVerifiable ?? existing?.bridgeQueueStopVerifiable;
         const bridgeExecutionEndConfirmed = params.bridgeExecutionEnded === true;
         const bridgeSuspensionConfirmed = params.bridgeExecutionSuspended === true;
-        if (bridgeSuspensionConfirmed) requireStopRevision('Bridge suspension');
-        if ((bridgeExecutionEndConfirmed || bridgeSuspensionConfirmed)
+        const bridgeWorkerExited = params.bridgeWorkerExited === true;
+        if (bridgeSuspensionConfirmed || bridgeWorkerExited) requireStopRevision('Bridge stop');
+        if ((bridgeExecutionEndConfirmed || bridgeSuspensionConfirmed || bridgeWorkerExited)
+          && hasBridgeSatelliteBinding(existing) && !boundPrincipal) {
+          throw new StateStoreError('bridge-binding-unverified', 'The Bridge session predates the verified provider binding');
+        }
+        if ((bridgeExecutionEndConfirmed || bridgeSuspensionConfirmed || bridgeWorkerExited)
           && ((bridgeExecutionEndConfirmed && !terminal) || (bridgeSuspensionConfirmed && params.status !== 'suspended')
           || !hasBridgeSatelliteBinding(existing)
-          || existing.bridgePrincipal !== actor.principal
+          || boundPrincipal !== actor.principal
           || params.bridgeSessionCreatedAt !== existing.createdAt || params.bridgeInstanceId !== existing.metadata?.bridgeInstanceId
           || !hasBridgeAuthority(existing.machineId, existing.generation, existing.metadata?.bridgeInstanceId))) {
           throw new StateStoreError('forbidden', 'Only the hosting Bridge satellite can confirm its worker stopped');
         }
+        if (bridgeWorkerExited && (bridgeExecutionEndConfirmed || bridgeSuspensionConfirmed
+          || (!terminal && params.status !== 'suspended') || boundStopCapability !== false
+          || sessionHasQueuedWork?.(existing.sessionId))) {
+          throw new StateStoreError('bridge-boundary-unverifiable', 'An unverified worker exit cannot settle queued work');
+        }
         if (bridgeSuspensionConfirmed && (existing.status === 'closed' || existing.bridgeExecutionEndConfirmed === true)) {
           throw new StateStoreError('conflict', 'A terminated Bridge session cannot be suspended');
         }
-        if (terminal && hasBridgeSatelliteBinding(existing) && !legacyBridgeClose && !bridgeExecutionEndConfirmed
+        if (terminal && hasBridgeSatelliteBinding(existing) && !legacyBridgeClose && !bridgeExecutionEndConfirmed && !bridgeWorkerExited
           && existing.bridgeExecutionEndConfirmed !== true) {
           throw new StateStoreError('bridge-stop-unconfirmed', 'Stop the session on its Bridge satellite before closing it');
         }
@@ -457,8 +492,8 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
         const updated = stateStore.updateSessionStatus(params.sessionId, {
           ...params, hostCloseConfirmed: false, retirementNeedsSettlement: undefined,
           lifecycleGeneration: undefined, agendaAssignmentId: undefined, settlementRecoveryActive: undefined,
-        }, bridgeExecutionEndConfirmed ? { bridgeExecutionEndConfirmed: true, executionEndConfirmed: true }
-          : bridgeSuspensionConfirmed ? { bridgeSuspensionConfirmed: true } : undefined);
+        }, { ...verifiedBinding, ...(bridgeExecutionEndConfirmed ? { bridgeExecutionEndConfirmed: true, executionEndConfirmed: true }
+          : bridgeSuspensionConfirmed ? { bridgeSuspensionConfirmed: true } : {}) });
         if (terminal) onSessionTerminal?.(updated, actor);
         result = projectSession(updated);
         break;
