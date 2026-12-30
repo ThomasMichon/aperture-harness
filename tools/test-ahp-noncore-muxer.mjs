@@ -187,6 +187,21 @@ test('Gateway batches projection refresh and fences tool and resource calls by t
     assert.deepEqual((await rpc('venues.readCustomizationResource', { ...route(alpha), ...resource })).result, { data: 'alpha' });
     assert.equal((await rpc('venues.readCustomizationResource', { ...route(beta), ...resource })).code, 'forbidden');
     assert.equal(requests.filter(req => req.op === 'venue.readCustomizationResource').length, 1);
+    const renew = projection => rpc('venues.renew', { attachmentId: alpha.attachmentId, leaseId: alpha.leaseId,
+      projection: { projectionMode: 'muxed', ...projection } });
+    for (const [projection, message] of [
+      [{ nonCoreTools: [tool(), tool()] }, /duplicate native Venue tool/u],
+      [{ customizations: [{ ...plugin, id: '' }] }, /Invalid or duplicate Venue plugin/u],
+    ]) {
+      const rejected = await renew(projection);
+      assert.equal(rejected.code, 'venue-projection-conflict');
+      assert.match(rejected.message, message);
+      assert.deepEqual((await rpc('venues.muxRoster', { includeProjection: true })).result, roster);
+    }
+    const renewed = await renew({ customizations: [{ ...plugin, nonce: 'updated' }] });
+    assert.equal(renewed.ok, true, renewed.message);
+    assert.equal(renewed.result.projectionClientId, alpha.projectionClientId);
+    assert.equal(renewed.result.customizations[0].nonce, 'updated');
     store.detachVenue({ attachmentId: alpha.attachmentId, cleanupConfirmed: true });
     assert.equal((await rpc('venues.readCustomizationResource', { ...route(alpha), ...resource })).code, 'conflict');
   } finally { store.close(); }
@@ -504,7 +519,7 @@ const projectionRoster = (tools = [tool()], nonce = 'one') => [venue('alpha', to
   projectionClientId: 'live-alpha', admitting: true, customizations: [{ ...plugin, nonce }],
 })];
 
-function projectionPeer(onDispatch = () => {}) {
+function projectionPeer(onDispatch = () => {}, state = { activeClients: [{ clientId: 'live-alpha' }] }) {
   const events = new EventEmitter(), sent = [];
   const echo = action => events.emit('action', { type: 'action', params: { action } });
   class Client {
@@ -514,7 +529,7 @@ function projectionPeer(onDispatch = () => {}) {
       const incoming = on(events, 'action');
       return {
         subscription: { async *[Symbol.asyncIterator]() { for await (const [event] of incoming) yield event; }, close: () => incoming.return() },
-        result: { snapshot: { state: { activeClients: [{ clientId: 'live-alpha' }] } } },
+        result: { snapshot: { state } },
       };
     }
     dispatch(_uri, action) { sent.push(action); onDispatch(action, sent.length); }
@@ -528,6 +543,90 @@ function projectionPeer(onDispatch = () => {}) {
     }),
   };
 }
+
+const executionRequest = (id, name = 'alpha_query', args = { query: id }) => ({
+  id: `input-${id}`, kind: 'toolClientExecution', clientId: 'aggregate',
+  chat: 'ahp-chat:/unit/default', turnId: 'turn',
+  toolCall: { toolCallId: id, toolName: name, toolInput: JSON.stringify(args) },
+});
+
+test('snapshot calls wait for a missing Venue and its catalog acknowledgement, but removed tools fail', async () => {
+  const peer = projectionPeer(undefined, { activeClients: [{ clientId: 'live-beta' }], inputNeeded: [
+    executionRequest('prefixed'),
+    executionRequest('cancelled'),
+    executionRequest('shared', 'venue_query', { venue: 'alpha', query: 'shared' }),
+    executionRequest('removed', 'alpha_gone'),
+  ] });
+  const connection = await peer.connect({});
+  const executions = [];
+  const alpha = { ...projectionRoster()[0], executor: call => {
+    executions.push(call.toolCallId);
+    return { success: true };
+  } };
+  const beta = venue('beta', [tool()], { projectionClientId: 'live-beta', admitting: false });
+  const completions = () => peer.sent.filter(action => action.type === 'chat/toolCallComplete');
+  try {
+    assert.equal((await connection.update([alpha, beta], { flush: true })).requiresTurnBoundary, false);
+    await nextEventLoop();
+    assert.deepEqual(completions().map(action => action.toolCallId), ['removed']);
+    assert.equal(completions()[0].result.success, false);
+    assert.deepEqual(executions, []);
+    peer.echo({ type: 'session/inputNeededRemoved', id: 'input-cancelled' });
+    peer.echo({ type: 'session/activeClientSet', activeClient: { clientId: 'live-alpha', tools: [] } });
+    await nextEventLoop();
+    const prefixed = connection.update([alpha, beta], { flush: true });
+    await nextEventLoop();
+    assert.deepEqual(executions, []);
+    assert.deepEqual(sortedNames(peer.sent.at(-1)), ['alpha_query']);
+    peer.echo(peer.sent.at(-1));
+    await prefixed;
+    await nextEventLoop();
+    assert.deepEqual(executions, ['prefixed']);
+    const shared = connection.update([alpha, { ...beta, admitting: true }], { flush: true });
+    await nextEventLoop();
+    assert.deepEqual(executions, ['prefixed']);
+    assert.deepEqual(sortedNames(peer.sent.at(-1)), ['venue_query']);
+    peer.echo(peer.sent.at(-1));
+    await shared;
+    await nextEventLoop();
+    assert.deepEqual(executions, ['prefixed', 'shared']);
+    assert.deepEqual(completions().map(action => [action.toolCallId, action.result.success]), [
+      ['removed', false], ['prefixed', true], ['shared', true],
+    ]);
+  } finally { await connection.close(); }
+});
+
+test('completed request IDs retire and evict FIFO without evicting an in-flight call', async () => {
+  const held = Promise.withResolvers();
+  const peer = projectionPeer(action => { if (action.type === 'session/activeClientSet') peer.echo(action); });
+  const connection = await peer.connect({});
+  const submitted = [];
+  const emit = id => peer.echo({ type: 'session/inputNeededSet', request: executionRequest(id) });
+  const completed = id => peer.sent.filter(action => action.type === 'chat/toolCallComplete' && action.toolCallId === id).length;
+  const alpha = { ...projectionRoster()[0], executor: call => {
+    submitted.push(call.toolCallId);
+    return call.toolCallId === 'held' ? held.promise : { success: true };
+  } };
+  try {
+    await connection.update([alpha], { flush: true });
+    emit('held');
+    for (let i = 0; i <= 256; i++) emit(`call-${i}`);
+    await nextEventLoop();
+    emit('held');
+    emit('call-0');
+    emit('call-256');
+    await nextEventLoop();
+    assert.equal(submitted.filter(id => id === 'held').length, 1);
+    assert.equal(completed('call-0'), 2);
+    assert.equal(completed('call-256'), 1);
+    peer.echo({ type: 'session/inputNeededRemoved', id: 'input-call-256' });
+    emit('call-256');
+    held.resolve({ success: true });
+    await nextEventLoop();
+    assert.equal(completed('call-256'), 2, 'retired IDs no longer suppress replays');
+    assert.equal(completed('held'), 1);
+  } finally { await connection.close(); }
+});
 
 test('debounced dispatch and acknowledgement failures retain the retry budget until publication succeeds', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });

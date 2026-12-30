@@ -218,6 +218,15 @@ function buildProjection(venues, reservedToolNames) {
   return { tools: tools.sort(named), customizations: projectCustomizations(venues.filter(admitted)), routes };
 }
 
+function routeTarget(route, args) {
+  if (!route) return;
+  const key = route.routingProperty;
+  const handle = key ? (Object.hasOwn(args, key) ? args[key] : undefined) : route.handles[0];
+  if (typeof handle === 'string') return route.targets.get(handle.trim());
+}
+
+const MAX_COMPLETED_CALLS = 256;
+
 function validateVenues(venues, reservedToolNames) {
   const ids = new Set(), prefixes = new Set();
   const projections = new Set(reservedToolNames);
@@ -261,13 +270,16 @@ export async function connectAhpVenueProjection({
   const transport = await WebSocketTransport.connect(hostUrl);
   const ahp = new AhpClient(transport);
   const liveClients = new Set();
-  const pendingExecutions = new Map(), handledExecutions = new Set();
+  const pendingExecutions = new Map(), inFlightExecutions = new Map(), completedExecutionIds = new Map();
   let subscription, roster = [], confirmation, closing, deliberatelyClosed = false, routesReady = false;
+  let possibleRoutes = new Map(), currentRoutes = new Map();
+  let unavailableFallbacks = new Set();
   function restoreRoutes() {
-    if (closing || routesReady) return;
+    if (closing) return;
     routesReady = true;
-    for (const request of pendingExecutions.values()) startExecution(request);
-    pendingExecutions.clear();
+    for (const [id, request] of pendingExecutions) {
+      if (tryExecution(request)) pendingExecutions.delete(id);
+    }
   }
   const muxer = createAhpNonCoreToolMuxer({
     clientId, onError: err => onPublishError(projection, err),
@@ -292,40 +304,57 @@ export async function connectAhpVenueProjection({
     },
   });
   function applyRoster() {
-    muxer.setVenues(roster.filter(venue => venue.projectionClientId).map(venue => ({
+    const aggregate = roster.filter(venue => venue.projectionClientId);
+    const reserved = [...reservedToolNames, ...roster.flatMap(venue => venue.fallbackTools ?? [])];
+    const connected = aggregate.map(venue => ({
       ...venue, admitting: venue.admitting && liveClients.has(venue.projectionClientId),
-    })), { reservedToolNames: [...reservedToolNames, ...roster.flatMap(venue => venue.fallbackTools ?? [])] });
+    }));
+    muxer.setVenues(connected, { reservedToolNames: reserved });
+    currentRoutes = buildProjection(connected, reserved).routes;
+    const unavailable = connected.filter(venue => !admitted(venue));
+    // Calls from an earlier catalog can use a fallback or the shared name of a disconnected Venue.
+    possibleRoutes = unavailable.length
+      ? buildProjection(aggregate.map(venue => ({ ...venue, admitting: true, isAdmitting: null })), reserved).routes
+      : currentRoutes;
+    unavailableFallbacks = new Set(unavailable.flatMap(venue => (venue.tools ?? [])
+      .filter(tool => isNonCoreVenueTool(tool.name)).map(tool => `${venue.prefix}_${tool.name}`)));
   }
   function queueExecution(request) {
     if (closing || request?.kind !== 'toolClientExecution' || request.clientId !== clientId) return;
     const id = request.toolCall?.toolCallId;
-    if (typeof id !== 'string' || !id || handledExecutions.has(id)) return;
-    if (routesReady) startExecution(request);
-    else pendingExecutions.set(id, request);
+    if (typeof id !== 'string' || !id || pendingExecutions.has(id)
+      || inFlightExecutions.has(id) || completedExecutionIds.has(id)) return;
+    if (!routesReady || !tryExecution(request)) pendingExecutions.set(id, request);
   }
-  function startExecution(request) {
-    handledExecutions.add(request.toolCall.toolCallId);
-    void handleExecution(request).catch(err => {
-      handledExecutions.delete(request.toolCall.toolCallId);
-      onError(err);
-    });
-  }
-  async function handleExecution(request) {
+  function tryExecution(request) {
     const { toolName, toolCallId, toolInput } = request.toolCall;
-    let result;
+    let args, failure;
     try {
       const input = typeof toolInput === 'string' ? toolInput : toolInput?.inline ?? toolInput?.value ?? toolInput ?? {};
-      result = await muxer.executeToolCall({
-        toolName, toolCallId, arguments: typeof input === 'string' ? JSON.parse(input) : input,
-      });
+      args = typeof input === 'string' ? JSON.parse(input) : input;
+      if (!record(args)) throw new Error('Expected tool arguments');
     } catch (err) {
-      result = { success: false, error: { message: err.message }, pastTenseMessage: 'Venue tool call failed' };
+      failure = err;
     }
-    if (!closing) ahp.dispatch(request.chat, { type: 'chat/toolCallComplete', turnId: request.turnId, toolCallId, result });
+    if (!failure && !muxer.hasLiveRoute(toolName, args)
+      && (unavailableFallbacks.has(toolName) || routeTarget(possibleRoutes.get(toolName), args)
+        || routeTarget(currentRoutes.get(toolName), args))) return false;
+    const call = { requestId: request.id, removed: false };
+    inFlightExecutions.set(toolCallId, call);
+    const execution = failure ? Promise.reject(failure) : muxer.executeToolCall({ toolName, toolCallId, arguments: args });
+    void execution.catch(err => ({ success: false, error: { message: err.message }, pastTenseMessage: 'Venue tool call failed' }))
+      .then(result => {
+        if (closing || call.removed) return;
+        ahp.dispatch(request.chat, { type: 'chat/toolCallComplete', turnId: request.turnId, toolCallId, result });
+        if (completedExecutionIds.size >= MAX_COMPLETED_CALLS) completedExecutionIds.delete(completedExecutionIds.keys().next().value);
+        completedExecutionIds.set(toolCallId, request.id);
+      }).catch(onError).finally(() => inFlightExecutions.delete(toolCallId));
+    return true;
   }
   function shutdown() {
     closing ??= Promise.resolve().then(async () => {
       pendingExecutions.clear();
+      completedExecutionIds.clear();
       confirmation?.reject(new Error('Venue projection connection closed'));
       await muxer.close();
       try { await subscription?.close?.(); } catch {}
@@ -387,6 +416,12 @@ export async function connectAhpVenueProjection({
           for (const [toolCallId, request] of pendingExecutions) {
             if (request.id === action.id) pendingExecutions.delete(toolCallId);
           }
+          for (const call of inFlightExecutions.values()) {
+            if (call.requestId === action.id) call.removed = true;
+          }
+          for (const [toolCallId, requestId] of completedExecutionIds) {
+            if (requestId === action.id) completedExecutionIds.delete(toolCallId);
+          }
         }
       }
     })().catch(onError).finally(async () => {
@@ -423,8 +458,6 @@ export function createAhpNonCoreToolMuxer({
         previousTools: published.tools, nextTools: next.tools,
         previousCustomizations: published.customizations, nextCustomizations: next.customizations,
       });
-      const previous = published;
-      published = next;
       if (boundary.requiresTurnBoundary || publicationUncertain) {
         try {
           await onSnapshot({ type: 'session/activeClientSet', activeClient: {
@@ -432,10 +465,10 @@ export function createAhpNonCoreToolMuxer({
           } }, boundary);
           publicationUncertain = false;
         } catch (err) {
-          published = previous;
           publicationUncertain = true;
           throw err;
         }
+        published = next;
       }
       return boundary;
     });
@@ -469,21 +502,23 @@ export function createAhpNonCoreToolMuxer({
     }, debounceMs);
     timer.unref?.();
   }
+  function resolveLiveRoute(toolName, args, current) {
+    const target = routeTarget(published.routes.get(toolName), args);
+    const candidate = routeTarget(current.routes.get(toolName), args);
+    if (target && target.controller === candidate?.controller
+      && isDeepStrictEqual(published.tools.find(tool => tool.name === toolName)?.inputSchema,
+        current.tools.find(tool => tool.name === toolName)?.inputSchema)) return candidate;
+  }
   async function executeToolCall({ toolName, arguments: args = {}, toolCallId }) {
     const route = published.routes.get(toolName);
     if (!route) throw new Error(`Unknown or inactive Venue tool "${toolName}"`);
     if (!record(args) || typeof toolCallId !== 'string' || !toolCallId) throw new Error('Expected tool arguments and a tool call ID');
     const { name, routingProperty } = route;
-    const handle = routingProperty ? (Object.hasOwn(args, routingProperty) ? args[routingProperty] : undefined) : route.handles[0];
     // Refuse stale shared schemas while a change to the cohort is waiting to publish.
     const current = buildProjection([...venues.values()], reserved);
-    const previousTool = published.tools.find(tool => tool.name === toolName);
-    const currentTool = current.tools.find(tool => tool.name === toolName);
-    const target = typeof handle === 'string' && route.targets.get(handle.trim());
     const currentRoute = current.routes.get(toolName);
-    const venue = target && currentRoute?.targets.get(target.prefix);
-    if (!venue || !currentTool || target.controller !== venue.controller || !isDeepStrictEqual(previousTool.inputSchema, currentTool.inputSchema)
-      || typeof venue.executor !== 'function') {
+    const venue = resolveLiveRoute(toolName, args, current);
+    if (typeof venue?.executor !== 'function') {
       const supporting = currentRoute?.handles ?? [];
       throw new Error(`${toolName} requires an available Venue${routingProperty ? ` in "${routingProperty}"` : ''}. Supporting Venues: ${supporting.join(', ') || 'none'}; refresh the tool list if it changed.`);
     }
@@ -500,7 +535,7 @@ export function createAhpNonCoreToolMuxer({
     // The Venue remains the idempotency boundary across reconnects and Host restarts.
     try {
       const result = await call;
-      if (venue.completed.size >= 256) venue.completed.delete(venue.completed.keys().next().value);
+      if (venue.completed.size >= MAX_COMPLETED_CALLS) venue.completed.delete(venue.completed.keys().next().value);
       venue.completed.set(toolCallId, result);
       return result;
     } finally { venue.calls.delete(toolCallId); }
@@ -510,6 +545,9 @@ export function createAhpNonCoreToolMuxer({
     registerVenue(venue) { setVenues([...venues.values()].filter(old => old.venueId !== venue.venueId).concat(venue)); },
     markDegraded(venueId) {
       if (venues.has(venueId)) setVenues([...venues.values()].map(venue => venue.venueId === venueId ? { ...venue, admitting: false } : venue));
+    },
+    hasLiveRoute(toolName, args) {
+      return Boolean(resolveLiveRoute(toolName, args, buildProjection([...venues.values()], reserved)));
     },
     detachVenue(venueId) { if (venues.has(venueId)) setVenues([...venues.values()].filter(venue => venue.venueId !== venueId)); },
     flush, executeToolCall,

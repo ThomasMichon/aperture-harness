@@ -3137,17 +3137,18 @@ export function createControlPlane({
 
   function validateVenueProjection(store, attachment, projection) {
     projection = normalizeVenueProjection(projection);
-    const active = store.listAttachments({ sessionId: attachment.sessionId, status: 'attached' });
-    if (projection.projectionClientId || active.some(att => att.projectionClientId)) {
+    const candidate = { ...attachment, ...projection };
+    const active = store.listAttachments({ sessionId: attachment.sessionId, status: 'attached' })
+      .filter(att => att.attachmentId !== attachment.attachmentId);
+    const aggregate = Boolean(candidate.projectionClientId || active.some(att => att.projectionClientId));
+    if (aggregate) {
       try {
-        visibleAttachmentCatalog(store, attachment.sessionId, [
-          ...active, { ...attachment, ...projection },
-        ]);
+        visibleAttachmentCatalog(store, attachment.sessionId, [...active, candidate]);
       } catch (err) {
         throw new StateStoreError('venue-projection-conflict', err.message);
       }
     }
-    return Boolean(projection.projectionClientId || active.some(att => att.projectionClientId));
+    return aggregate;
   }
 
   async function confirmVenueProjection(store, reserved, { actor, venue, ack, beforeConfirm }) {
@@ -7718,14 +7719,10 @@ export function createControlPlane({
             if (attSession) assertMachineAuthorized(attSession.machineId, actor, admin);
             const v = store.getVenue(existingAtt.venueId);
             if (v) assertMachineAuthorized(v.machineId, actor, admin);
-            if (params.projection?.projectionClientId && params.leaseId === existingAtt.leaseId && existingAtt.status === 'attached'
+            if (params.projection && (params.projection.projectionClientId || existingAtt.projectionClientId)
+              && params.leaseId === existingAtt.leaseId && existingAtt.status === 'attached'
               && (params.health ?? 'connected') === 'connected') {
-              visibleAttachmentCatalog(store, existingAtt.sessionId, [
-                ...store.listAttachments({ sessionId: existingAtt.sessionId, status: 'attached' })
-                  .filter(att => att.attachmentId !== existingAtt.attachmentId),
-                { ...existingAtt, ...normalizeVenueProjection(params.projection),
-                  connectivity: { health: 'connected' } },
-              ]);
+              validateVenueProjection(store, { ...existingAtt, connectivity: { health: 'connected' } }, params.projection);
             }
             const renewed = store.renewAttachmentLease({
               attachmentId: existingAtt.attachmentId,
