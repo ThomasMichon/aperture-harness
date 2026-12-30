@@ -367,7 +367,8 @@ test('turn notice consumption forgets current, stale, and failed tracker entries
   assert.equal(tracker.getStatus(sessionId), null);
 });
 
-function reloadFixture(t, { status = 'active', legacySource = false, hostOwner = actor.principal, onRequest = () => null } = {}) {
+function reloadFixture(t, { status = 'active', legacySource = false, hostOwner = actor.principal,
+  onRequest = () => null, refreshProjectedVenue } = {}) {
   const state = createGatewayStateStore();
   t.after(() => state.close());
   const machineId = 'machine-a';
@@ -386,7 +387,7 @@ function reloadFixture(t, { status = 'active', legacySource = false, hostOwner =
   const calls = [];
   const opens = [];
   const control = createControlPlane({
-    stateStore: state,
+    stateStore: state, refreshProjectedVenue,
     isAuthenticatedProviderPrincipal: identity => identity.principal === hostOwner && identity.connectionId === identity.hostId
       && providers.some(provider => provider.metadata.hostId === identity.hostId
         && provider.service === identity.service && provider.role === identity.role && provider.machineId === identity.machineId),
@@ -410,6 +411,90 @@ function reloadFixture(t, { status = 'active', legacySource = false, hostOwner =
   return { state, host, providers, calls, opens,
     dispatch: (op, params = {}, who = actor) => control.dispatch({ op, params: { sessionId, ...params } }, who) };
 }
+
+async function blueprintReloadFixture(t) {
+  const service = { principal: 'svc-host', machineId: 'machine-a', connectionId: 'host-old', roles: [] };
+  const fixture = reloadFixture(t, {
+    hostOwner: service.principal,
+    refreshProjectedVenue: () => ({ projectionDigest: fingerprints('machine-projection').digest }),
+    onRequest(request) {
+      if (request.op === 'venue.attach') return { ok: true, projectionMode: 'muxed', muxedTools: ['venue_view'] };
+      if (request.op === 'venue.executeMuxed') return { ok: true, result: { success: true } };
+      return null;
+    },
+  });
+  const { state, dispatch, providers } = fixture;
+  const venueId = service.machineId;
+  providers.find(provider => provider.service === 'venue').metadata = { venueId };
+  reconcileBlueprintToGateway({ stateStore: state, blueprint: {
+    machines: [{ machineId: venueId, machineVenue: { enabled: true } }],
+  } });
+  assert.equal(state.getVenue(venueId).owner, null);
+  const refreshed = await dispatch('venues.refresh', { venueId });
+  assert.equal(refreshed.ok, true, JSON.stringify(refreshed));
+  const attached = await dispatch('venues.attach', { venueId });
+  assert.equal(attached.result?.status, 'attached', JSON.stringify(attached));
+  return { ...fixture, service, venueId };
+}
+
+test('the current Host can list and use an operator lease on an unowned Blueprint Machine Venue', async t => {
+  const { service, venueId, dispatch } = await blueprintReloadFixture(t);
+  const route = { hostId: 'host-old' };
+  const roster = await dispatch('venues.muxRoster', route, service);
+  assert.deepEqual(roster.result?.map(venue => venue.venueId), [venueId], JSON.stringify(roster));
+  const { attachmentId, leaseId } = roster.result[0];
+  const call = { ...route, attachmentId, leaseId, name: 'view', arguments: { path: 'example.md' }, toolCallId: 'blueprint-read' };
+  assert.equal((await dispatch('venues.executeMuxed', call, service)).result?.success, true);
+  assert.equal((await dispatch('venues.executeMuxed', { ...call, leaseId: 'wrong-lease' }, service)).code, 'conflict');
+});
+
+test('delegated reload preserves the operator attachment and lease on an unowned Blueprint Machine Venue', async t => {
+  const { state, service, venueId, dispatch } = await blueprintReloadFixture(t);
+  const reply = await dispatch('hosts.reload', { sourceHostId: 'host-old', targetHostId: 'host-new' }, service);
+  assert.deepEqual(reply.result?.reattachedVenues.map(({ venueId, owner }) => [venueId, owner]),
+    [[venueId, actor.principal]], JSON.stringify(reply));
+  const venue = state.getVenue(venueId);
+  assert.equal(venue.owner, null);
+  assert.equal(venue.lease.owner, actor.principal);
+  const roster = await dispatch('venues.muxRoster', { hostId: 'host-new' }, { ...service, connectionId: 'host-new' });
+  assert.deepEqual(roster.result?.map(item => item.venueId), [venueId], JSON.stringify(roster));
+});
+
+test('only the authenticated original reload request can retry its migrated continuation', async t => {
+  const service = { principal: 'svc-host', machineId: 'machine-a', connectionId: 'host-old', roles: [] };
+  let first = true;
+  const { state, calls, dispatch } = reloadFixture(t, { hostOwner: service.principal, onRequest(request) {
+    if (request.op === 'session.send' && first) {
+      first = false;
+      return { ok: false, code: 'host-send-failed', message: 'Fixture continuation interrupted' };
+    }
+    return null;
+  } });
+  const args = { sourceHostId: 'host-old', targetHostId: 'host-new', reloadKey: 'fixture-reload-key' };
+  const initial = await dispatch('hosts.reload', args, service);
+  assert.equal(initial.result?.targetHostId, 'host-new', JSON.stringify(initial));
+  const { continuationError, ...outcome } = initial.result;
+  assert.match(continuationError, /Fixture continuation interrupted/u);
+  assert.equal(state.getSession(sessionId).metadata.hostId, 'host-new');
+  state.upsertSession({ sessionId: 'other-session', machineId: service.machineId, owner: actor.principal, metadata: { hostId: 'host-new' } });
+
+  assert.equal((await dispatch('hosts.reload', args, { ...service, principal: 'unrelated' })).code, 'forbidden');
+  assert.equal((await dispatch('hosts.reload', args, { ...service, connectionId: 'host-new' })).code, 'forbidden');
+  assert.equal((await dispatch('hosts.reload', { ...args, reloadKey: 'different-key' }, service)).code, 'forbidden');
+  assert.equal((await dispatch('hosts.reload', { ...args, sessionId: 'other-session' }, service)).code, 'forbidden');
+  assert.equal((await dispatch('hosts.reload', { ...args, targetHostId: 'host-old' }, service)).code, 'idempotency-conflict');
+
+  const retried = await dispatch('hosts.reload', args, service);
+  assert.deepEqual(retried.result, { ...outcome, deduplicated: true });
+  assert.deepEqual((await dispatch('hosts.reload', args, service)).result, retried.result);
+  assert.deepEqual(calls.map(request => request.op), [
+    'session.suspend', 'session.state.export', 'session.state.import', 'session.resume', 'session.send', 'session.send',
+  ]);
+  const sends = calls.filter(request => request.op === 'session.send');
+  assert.deepEqual(sends.map(request => request.registrationId), ['host-new', 'host-new']);
+  assert.ok(sends.every(request => request.requireAcknowledgement === true));
+  assert.equal(sends[0].idempotencyKey, sends[1].idempotencyKey);
+});
 
 test('a delegated Host restores only the operator session’s saved custody and dispatches its continuation', async t => {
   const service = { principal: 'svc-host', machineId: 'machine-a', connectionId: 'host-old', roles: [] };
@@ -491,10 +576,9 @@ test('retrying one terminal reload keeps its continuation key and a later no-op 
   await reload.queue();
   await reload.start();
   const sends = calls.filter(request => request.op === 'session.send');
-  assert.equal(sends.length, 3);
+  assert.equal(sends.length, 2);
   assert.ok(sends[0].idempotencyKey);
-  assert.equal(sends[0].idempotencyKey, sends[1].idempotencyKey);
-  assert.notEqual(sends[0].idempotencyKey, sends[2].idempotencyKey);
+  assert.notEqual(sends[0].idempotencyKey, sends[1].idempotencyKey);
   assert.notEqual(keys[0], keys[1]);
   assert.equal(state.getSession(sessionId).lifecycleGeneration, originalGeneration);
 });

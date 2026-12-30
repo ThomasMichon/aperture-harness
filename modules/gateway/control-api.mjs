@@ -3137,12 +3137,15 @@ export function createControlPlane({
     return dispatchRequest(request, actor, null, heldSessionId);
   }
 
+  function isAuthenticatedHostProvider(host, actor) {
+    return actor.machineId === host.machineId && isAuthenticatedProviderPrincipal?.({
+      hostId: host.hostId, service: host.service, role: host.role, machineId: host.machineId,
+      principal: actor.principal, connectionId: actor.connectionId,
+    });
+  }
+
   function isAuthenticatedCurrentHost(host, session, actor) {
-    return session.metadata?.hostId === host.hostId && session.machineId === host.machineId
-      && actor.machineId === host.machineId && isAuthenticatedProviderPrincipal?.({
-        hostId: host.hostId, service: host.service, role: host.role, machineId: host.machineId,
-        principal: actor.principal, connectionId: actor.connectionId,
-      });
+    return session.metadata?.hostId === host.hostId && session.machineId === host.machineId && isAuthenticatedHostProvider(host, actor);
   }
 
   function authorizedMuxSession(store, params, actor, admin) {
@@ -3166,7 +3169,7 @@ export function createControlPlane({
   }
 
   function hasOperatorAttachmentAuthority(authenticatedHost, session, attachment, venue) {
-    return authenticatedHost && Boolean(session.owner) && attachment.owner === session.owner && venue.owner === session.owner
+    return authenticatedHost && Boolean(session.owner) && attachment.owner === session.owner && (!venue.owner || venue.owner === session.owner)
       && !isHomeVenue(venue) && venue.lease?.sessionId === session.sessionId && venue.lease?.leaseId === attachment.leaseId;
   }
 
@@ -3783,6 +3786,8 @@ export function createControlPlane({
 
   const lifecycleCommands = new Map();
   const guidanceReloadAuthority = Symbol('guidance-reload');
+  const guidanceReloadOutcomes = new Map();
+  const maxGuidanceReloadOutcomes = 128;
   function hasReloadSessionAuthority(scope, session) {
     return scope?.delegated === true && scope.sessionId === session.sessionId && scope.sessionOwner === session.owner
       && scope.sessionHostId === session.metadata?.hostId;
@@ -4354,11 +4359,17 @@ export function createControlPlane({
             if (!session) throw new StateStoreError('not-found', `Session not found: ${sid}`);
             assertMachineAuthorized(session.machineId, actor, admin);
             const delegated = params.sourceHostId !== undefined;
-            const continuationKey = `guidance-reload:${params.reloadKey?.trim() ?? randomUUID()}`;
+            const reloadKey = params.reloadKey?.trim();
+            const continuationKey = `guidance-reload:${reloadKey ?? randomUUID()}`;
             if (!delegated) assertOwnedOrAdmin(session, actor, admin, `session "${sid}"`);
             assertCurrentAhpSchema(session, `Session "${sid}"`, StateStoreError);
-            const source = authorizeHost(session.metadata?.hostId);
-            if (delegated && (params.sourceHostId !== source.hostId || !isAuthenticatedCurrentHost(source, session, actor))) {
+            const source = authorizeHost(delegated ? params.sourceHostId : session.metadata?.hostId);
+            if (delegated && !isAuthenticatedHostProvider(source, actor)) {
+              throw new StateStoreError('forbidden', 'Only the authenticated source Host can request a reload continuation');
+            }
+            const outcomeKey = reloadKey && JSON.stringify([actor.principal, source.hostId, sid, reloadKey]);
+            const recorded = outcomeKey ? guidanceReloadOutcomes.get(outcomeKey) : null;
+            if (delegated && !recorded && (session.metadata?.hostId !== source.hostId || session.machineId !== source.machineId)) {
               throw new StateStoreError('forbidden', 'Only the authenticated current Host can request a reload continuation');
             }
             if (!['active', 'idle', 'suspended'].includes(session.status) || session.metadata?.hostClosePending === true
@@ -4366,13 +4377,45 @@ export function createControlPlane({
               throw new StateStoreError('conflict', `Session "${sid}" cannot be reloaded in its current lifecycle state`);
             }
             assertForumWorkerAuthority(sid, { resume: true });
-            if (admittedSessionSends.has(sid)) throw new StateStoreError('session-not-idle', 'Finish the current turn before reloading guidance');
+            if (!recorded?.continuationSent && admittedSessionSends.has(sid)) {
+              throw new StateStoreError('session-not-idle', 'Finish the current turn before reloading guidance');
+            }
             const invoke = async (op, args, sessionHostId = source.hostId) => {
               const scope = { kind: guidanceReloadAuthority, actor, delegated, sessionId: sid, sessionOwner: session.owner, sessionHostId };
               const reply = await dispatchRequest({ op, params: { ...args, sessionId: sid } }, actor, null, sid, scope);
               if (!reply.ok) throw new StateStoreError(reply.code, reply.message, reply.detail);
               return reply.result;
             };
+            const continueReload = async entry => {
+              const outcome = structuredClone(entry.outcome);
+              if (!entry.continuationSent) {
+                const digest = outcome.loadedDigest ?? 'unknown';
+                const failed = outcome.reattachErrors?.length ?? 0;
+                try {
+                  await invoke('sessions.send', {
+                    text: `[Aperture Host] Active guidance fingerprint: ${digest}.${failed ? ` ${failed} Venue attachment(s) need attention.` : ''} Continue fulfilling the user's request.`,
+                    flushProjection: true, idempotencyKey: continuationKey,
+                  }, outcome.targetHostId);
+                  entry.continuationSent = true;
+                } catch (error) {
+                  return { ...outcome, continuationError: error.message };
+                }
+              }
+              return outcome;
+            };
+            if (recorded) {
+              if (recorded.requestedTargetHostId !== params.targetHostId || recorded.reason !== reason) {
+                throw new StateStoreError('idempotency-conflict', 'Reload key was used with different parameters');
+              }
+              const saved = recorded.outcome.session;
+              const destination = authorizeHost(recorded.outcome.targetHostId);
+              if (session.owner !== saved.owner || session.metadata?.hostId !== destination.hostId
+                || session.machineId !== saved.machineId || destination.machineId !== saved.machineId
+                || session.generation !== saved.generation || session.lifecycleGeneration !== saved.lifecycleGeneration) {
+                throw new StateStoreError('conflict', 'Session lifecycle changed since the recorded reload');
+              }
+              return { ...await continueReload(recorded), deduplicated: true };
+            }
             const resumeOn = host => invoke('sessions.resume', {
               targetHostId: host.hostId, reattachVenues: true, expectedGuidanceDigest: host.guidanceFingerprint?.digest,
             });
@@ -4447,17 +4490,14 @@ export function createControlPlane({
               throw error;
             }
             if (delegated) {
-              const digest = outcome.loadedDigest ?? 'unknown';
-              const failed = outcome.reattachErrors?.length ?? 0;
-              try {
-                await invoke('sessions.send', {
-                  text: `[Aperture Host] Active guidance fingerprint: ${digest}.${failed ? ` ${failed} Venue attachment(s) need attention.` : ''} Continue fulfilling the user's request.`,
-                  flushProjection: true,
-                  idempotencyKey: continuationKey,
-                }, outcome.targetHostId);
-              } catch (error) {
-                outcome.continuationError = error.message;
+              const entry = { outcome, requestedTargetHostId: params.targetHostId, reason, continuationSent: false };
+              if (outcomeKey) {
+                if (guidanceReloadOutcomes.size >= maxGuidanceReloadOutcomes) {
+                  guidanceReloadOutcomes.delete(guidanceReloadOutcomes.keys().next().value);
+                }
+                guidanceReloadOutcomes.set(outcomeKey, entry);
               }
+              return continueReload(entry);
             }
             return outcome;
           });
@@ -5651,7 +5691,7 @@ export function createControlPlane({
                   const savedOperatorAttachment = prior && prior.owner === restoreOwner && (!spec.prefix || spec.prefix === prior.prefix)
                     && (prior.status === 'attached' || prior.status === 'pending'
                       || (prior.detachReason === 'session-suspended' && isConfirmedDeliberateDetach(prior)));
-                  const restoreSavedOperatorVenue = restoreOwner && v.owner === restoreOwner && savedSpecsMap.has(vid) && !isHomeVenue(v)
+                  const restoreSavedOperatorVenue = restoreOwner && (!v.owner || v.owner === restoreOwner) && savedSpecsMap.has(vid) && !isHomeVenue(v)
                     && (savedOperatorAttachment || savedOperatorClaims.has(vid));
                   if (!restoreSavedOperatorVenue) assertOwnedOrAdmin(v, actor, admin, `venue "${vid}"`);
                   assertForumWorkerAuthority(sid, { resume: true });
@@ -6234,7 +6274,7 @@ export function createControlPlane({
             actor,
             request: { op: 'session.send', sessionId: sid, text: params.text, wait, timeoutMs, idempotencyKey: scopedIdempotencyKey,
               ...(params.flushProjection === true ? { flushProjection: true } : {}),
-              ...(actor === routinesActor ? { requireAcknowledgement: true } : {}) },
+              ...(actor === routinesActor || reloadScope ? { requireAcknowledgement: true } : {}) },
             timeoutMs: wait || params.flushProjection === true ? timeoutMs + 5000 : 5000,
             maxReplyBytes: MAX_CONTROL_REPLY_BYTES,
             sendUnderLock: send => {
