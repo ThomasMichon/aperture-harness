@@ -171,6 +171,30 @@ function deepMergePreservingUnknown(base, patch) {
   return out;
 }
 
+function mergeBlueprintVenuePolicy(existing, next) {
+  const updated = deepMergePreservingUnknown(existing ? structuredClone(existing) : {}, next ?? {});
+  for (const field of ['schemaVersion', 'desiredPolicyDigest', 'homeDir']) {
+    if (!Object.hasOwn(next ?? {}, field)) delete updated[field];
+  }
+  for (const [group, fields] of [
+    ['machineVenue', ['enabled', 'syncRoots', 'authorizedPaths', 'profile', 'consumingSuites']],
+    ['homeEscapeHatch', ['allowHomeEscapeHatch', 'requireOperatorApproval']],
+  ]) {
+    if (!isPlainObject(updated[group])) continue;
+    const nextGroup = next?.[group] ?? {};
+    for (const field of fields) if (!Object.hasOwn(nextGroup, field)) delete updated[group][field];
+    if (!Object.hasOwn(next ?? {}, group) && !Object.keys(updated[group]).length) delete updated[group];
+  }
+  return next === null && !Object.keys(updated).length ? null : updated;
+}
+
+export function assertBlueprintVenuePolicyVersion(machineId, policy) {
+  const version = policy?.schemaVersion;
+  if (version !== undefined && version !== 1) {
+    throw new StateStoreError('incompatible-schema', `machines/${machineId}/blueprintVenuePolicy is write-blocked pending version-aware repair`);
+  }
+}
+
 export function isGatewayStateId(value) {
   return typeof value === 'string' && ID_RE.test(value);
 }
@@ -612,7 +636,7 @@ export function createNdjsonLineParser({ maxLineBytes, onLine, onOversized }) {
   };
 }
 
-function applyPagination(items, filter = {}) {
+export function applyPagination(items, filter = {}) {
   const offset = Number.isInteger(filter.offset) && filter.offset > 0 ? filter.offset : 0;
   const limit = Number.isInteger(filter.limit) && filter.limit > 0 ? filter.limit : null;
   if (offset === 0 && limit === null) return items;
@@ -1322,6 +1346,7 @@ export function createGatewayStateStore({
     capabilities = undefined,
     providers = undefined,
     platform = undefined,
+    blueprintVenuePolicy = undefined,
     generation = undefined,
     metadata = undefined,
     expectedRevision = undefined,
@@ -1330,6 +1355,8 @@ export function createGatewayStateStore({
     assertValidName(machineId, 'machineId');
     assertValidEnum(status, MACHINE_STATUSES, 'machine status');
     const existing = doc.machines[machineId] || null;
+    assertBlueprintVenuePolicyVersion(machineId, existing?.blueprintVenuePolicy);
+    assertBlueprintVenuePolicyVersion(machineId, blueprintVenuePolicy);
     if (existing) checkExpectedRevision(existing, expectedRevision, `machines/${machineId}`);
     else if (expectedRevision !== undefined && expectedRevision !== 0) {
       checkExpectedRevision(null, expectedRevision, `machines/${machineId}`);
@@ -1366,10 +1393,15 @@ export function createGatewayStateStore({
       updatedAt: nowIso,
       revision: 0,
     };
-    const prevRecord = existing;
-    doc.machines[machineId] = deepMergePreservingUnknown(base, patch);
+    const next = deepMergePreservingUnknown(base, patch);
+    if (blueprintVenuePolicy !== undefined) {
+      next.blueprintVenuePolicy = mergeBlueprintVenuePolicy(
+        existing?.blueprintVenuePolicy, structuredClone(blueprintVenuePolicy),
+      );
+    }
+    doc.machines[machineId] = next;
     commitMutation(() => {
-      if (prevRecord) doc.machines[machineId] = prevRecord;
+      if (existing) doc.machines[machineId] = existing;
       else delete doc.machines[machineId];
     });
     return structuredClone(doc.machines[machineId]);
