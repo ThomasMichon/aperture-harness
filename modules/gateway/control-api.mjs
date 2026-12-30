@@ -2689,6 +2689,25 @@ export function createControlPlane({
     };
   }
 
+  function venueProviderRoute(venue) {
+    return {
+      service: typeof venue.metadata?.service === 'string' ? venue.metadata.service : 'venue',
+      role: typeof venue.metadata?.role === 'string' ? venue.metadata.role : 'provider',
+      machineId: venue.machineId,
+      ...(venue.metadata?.standaloneProvider === true ? { providerVenueId: venue.venueId } : {}),
+    };
+  }
+
+  function listLiveVenueProviders(venue) {
+    const { providerVenueId, ...route } = venueProviderRoute(venue);
+    const providers = listLiveProviders?.(route) ?? [];
+    return providerVenueId ? providers.filter(p => p.metadata?.venueId === providerVenueId) : providers;
+  }
+
+  function callVenueProvider(venue, options) {
+    return requestProviderJsonRpc({ ...options, ...venueProviderRoute(venue) });
+  }
+
   // Application-level JSON-RPC exchange over a Hub-initiated provider stream.
   // Used for Vault (`{ op: "status" }`), Host session creation (`{ op: "session.create", ... }`),
   // Host readiness (`{ op: "ping" }`), and Venue readiness/attachment (`{ op: "status" | "venue.attach" }`).
@@ -4304,15 +4323,9 @@ export function createControlPlane({
                   if (isNewForAttempt) createdByThisAttempt.push(resAtt);
                   if (resAtt.status === 'attached') return resAtt;
                   const v = store.getVenue(vid);
-                  const venueSvc = typeof v?.metadata?.service === 'string' ? v.metadata.service : 'venue';
-                  const venueRole = typeof v?.metadata?.role === 'string' ? v.metadata.role : 'provider';
-                  const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
+                  const [liveVenueProv] = listLiveVenueProviders(v);
                   if (!liveVenueProv) return resAtt;
-                  const venueAck = await requestProviderJsonRpc({
-                    service: venueSvc,
-                    role: venueRole,
-                    machineId: v.machineId,
-                    ...(v.metadata?.standaloneProvider === true ? { providerVenueId: v.venueId } : {}),
+                  const venueAck = await callVenueProvider(v, {
                     actor,
                     request: {
                       op: 'venue.attach',
@@ -4342,10 +4355,7 @@ export function createControlPlane({
                     try {
                       return store.confirmAttachment(resAtt.attachmentId, confirmedVenueProjection(venueAck, v, resAtt.prefix));
                     } catch (confirmErr) {
-                      await requestProviderJsonRpc({
-                        service: venueSvc,
-                        role: venueRole,
-                        machineId: v.machineId,
+                      await callVenueProvider(v, {
                         actor,
                         request: { op: 'venue.detach', sessionId: session.sessionId, venueId: vid, leaseId: resAtt.leaseId },
                         timeoutMs: 2000,
@@ -4377,12 +4387,7 @@ export function createControlPlane({
                 await withVenueLock(created.venueId, async () => {
                   if (runtimeActiveOrUncertain.has(created.attachmentId)) {
                     const v = store.getVenue(created.venueId);
-                    const venueSvc = typeof v?.metadata?.service === 'string' ? v.metadata.service : 'venue';
-                    const venueRole = typeof v?.metadata?.role === 'string' ? v.metadata.role : 'provider';
-                    const detAck = await requestProviderJsonRpc({
-                      service: venueSvc,
-                      role: venueRole,
-                      machineId: v.machineId,
+                    const detAck = await callVenueProvider(v, {
                       actor,
                       request: { op: 'venue.detach', sessionId: created.sessionId, venueId: created.venueId, leaseId: created.leaseId },
                       timeoutMs: 2000,
@@ -4533,9 +4538,7 @@ export function createControlPlane({
                   throw new StateStoreError('detach-unconfirmed', `Venue "${liveAtt.venueId}" is missing; cannot confirm detach`);
                 }
                 if (requiresRuntimeCleanup && v) {
-                  const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
-                  const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
-                  const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
+                  const [liveVenueProv] = listLiveVenueProviders(v);
                   if (!liveVenueProv) {
                     try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
                     throw new StateStoreError(
@@ -4548,10 +4551,7 @@ export function createControlPlane({
                     assertWorktreeDisposalCompatible(store, v);
                     persistSuspendedVenueSpec(store, sid, liveAtt);
                   }
-                  const detAck = await requestProviderJsonRpc({
-                    service: venueSvc,
-                    role: venueRole,
-                    machineId: v.machineId,
+                  const detAck = await callVenueProvider(v, {
                     actor,
                     request: {
                       op: 'venue.detach', sessionId: sid, venueId: liveAtt.venueId, leaseId: liveAtt.leaseId,
@@ -5037,15 +5037,9 @@ export function createControlPlane({
                     runtimeConfirmed: false,
                   });
                   if (reserved.status === 'attached') return reserved;
-                  const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
-                  const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
-                  const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
+                  const [liveVenueProv] = listLiveVenueProviders(v);
                   if (!liveVenueProv) return reserved;
-                  const ack = await requestProviderJsonRpc({
-                    service: venueSvc,
-                    role: venueRole,
-                    machineId: v.machineId,
-                    ...(v.metadata?.standaloneProvider === true ? { providerVenueId: v.venueId } : {}),
+                  const ack = await callVenueProvider(v, {
                     actor,
                     request: {
                       op: 'venue.attach',
@@ -5262,9 +5256,7 @@ export function createControlPlane({
                     throw new StateStoreError('detach-unconfirmed', `Venue "${liveAtt.venueId}" is missing; cannot confirm detach`);
                   }
                   if (requiresRuntimeCleanup && v) {
-                    const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
-                    const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
-                    const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
+                    const [liveVenueProv] = listLiveVenueProviders(v);
                     if (!liveVenueProv) {
                       try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
                       throw new StateStoreError(
@@ -5272,10 +5264,7 @@ export function createControlPlane({
                         `Venue "${v.venueId}" provider is absent; retained lease and marked venue draining until runtime detach is confirmed`,
                       );
                     }
-                    const detAck = await requestProviderJsonRpc({
-                      service: venueSvc,
-                      role: venueRole,
-                      machineId: v.machineId,
+                    const detAck = await callVenueProvider(v, {
                       actor,
                       request: { op: 'venue.detach', sessionId: sid, venueId: liveAtt.venueId, leaseId: liveAtt.leaseId },
                       timeoutMs: 4000,
@@ -6163,14 +6152,9 @@ export function createControlPlane({
                       const v = store.getVenue(liveAtt.venueId);
                       let runtimeDetached = true;
                       if (v && (liveAtt.status === 'attached' || v.state === 'draining')) {
-                        const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
-                        const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
-                        const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
+                        const [liveVenueProv] = listLiveVenueProviders(v);
                         if (liveVenueProv) {
-                          const detAck = await requestProviderJsonRpc({
-                            service: venueSvc,
-                            role: venueRole,
-                            machineId: v.machineId,
+                          const detAck = await callVenueProvider(v, {
                             actor,
                             request: { op: 'venue.detach', sessionId: s.sessionId, venueId: liveAtt.venueId, leaseId: liveAtt.leaseId },
                             timeoutMs: 4000,
@@ -7005,14 +6989,9 @@ export function createControlPlane({
                   runtimeConfirmed: false,
                 });
                 if (reserved.status === 'attached') return reserved;
-                const venueSvc = typeof venue.metadata?.service === 'string' ? venue.metadata.service : 'venue';
-                const venueRole = typeof venue.metadata?.role === 'string' ? venue.metadata.role : 'provider';
-                const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: venue.machineId })[0];
+                const [liveVenueProv] = listLiveVenueProviders(venue);
                 if (!liveVenueProv) return reserved;
-                const ack = await requestProviderJsonRpc({
-                  service: venueSvc,
-                  role: venueRole,
-                  machineId: venue.machineId,
+                const ack = await callVenueProvider(venue, {
                   actor,
                   request: {
                     op: 'venue.attach',
@@ -7041,10 +7020,7 @@ export function createControlPlane({
                   try {
                     return store.confirmAttachment(reserved.attachmentId, confirmedVenueProjection(ack, venue, reserved.prefix));
                   } catch (confirmErr) {
-                    const detAck = await requestProviderJsonRpc({
-                      service: venueSvc,
-                      role: venueRole,
-                      machineId: venue.machineId,
+                    const detAck = await callVenueProvider(venue, {
                       actor,
                       request: { op: 'venue.detach', sessionId: reserved.sessionId, venueId: reserved.venueId, leaseId: reserved.leaseId },
                       timeoutMs: 2000,
@@ -7197,18 +7173,12 @@ export function createControlPlane({
               return reserved;
             }
             if (!venue) return reserved;
-            const venueSvc = typeof venue.metadata?.service === 'string' ? venue.metadata.service : 'venue';
-            const venueRole = typeof venue.metadata?.role === 'string' ? venue.metadata.role : 'provider';
-            const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: venue.machineId })[0];
+            const [liveVenueProv] = listLiveVenueProviders(venue);
             if (!liveVenueProv) {
               // No live provider yet — honestly stays `pending` (assigned) until runtime confirmation!
               return reserved;
             }
-            const ack = await requestProviderJsonRpc({
-              service: venueSvc,
-              role: venueRole,
-              machineId: venue.machineId,
-              ...(venue.metadata?.standaloneProvider === true ? { providerVenueId: venue.venueId } : {}),
+            const ack = await callVenueProvider(venue, {
               actor,
               request: {
                 op: 'venue.attach',
@@ -7237,10 +7207,7 @@ export function createControlPlane({
               try {
                 return store.confirmAttachment(reserved.attachmentId, confirmedVenueProjection(ack, venue, reserved.prefix));
               } catch (confirmErr) {
-                await requestProviderJsonRpc({
-                  service: venueSvc,
-                  role: venueRole,
-                  machineId: venue.machineId,
+                await callVenueProvider(venue, {
                   actor,
                   request: { op: 'venue.detach', sessionId: reserved.sessionId, venueId: reserved.venueId, leaseId: reserved.leaseId },
                   timeoutMs: 2000,
@@ -7322,18 +7289,15 @@ export function createControlPlane({
             return venue;
           }
           const venue = currentRoute();
-          const reply = await requestProviderJsonRpc({
-            service: venue.metadata?.service || 'venue', role: venue.metadata?.role || 'provider',
-            machineId: venue.machineId, actor, timeoutMs: MUXED_EXECUTION_TIMEOUT_MS, maxReplyBytes: MAX_CONTROL_REPLY_BYTES,
-            ...(venue.metadata?.standaloneProvider === true ? { providerVenueId: venue.venueId } : {}),
+          const route = venueProviderRoute(venue);
+          const reply = await callVenueProvider(venue, {
+            actor, timeoutMs: MUXED_EXECUTION_TIMEOUT_MS, maxReplyBytes: MAX_CONTROL_REPLY_BYTES,
             request: {
               op: 'venue.executeMuxed', venueId: venue.venueId, sessionId: params.sessionId,
               leaseId: params.leaseId, name: params.name, arguments: params.arguments, toolCallId: params.toolCallId,
             },
             sendUnderLock: send => withSessionLifecycleLock(params.sessionId, () => {
-              const current = currentRoute();
-              if (current.machineId !== venue.machineId || current.metadata?.service !== venue.metadata?.service
-                || current.metadata?.role !== venue.metadata?.role) {
+              if (!isDeepStrictEqual(venueProviderRoute(currentRoute()), route)) {
                 throw new StateStoreError('conflict', 'Venue route changed before the tool call was sent');
               }
               send();
@@ -7377,9 +7341,7 @@ export function createControlPlane({
             let disposal = null;
             if (requiresRuntimeCleanup && v) {
               if (canDispose) assertWorktreeDisposalCompatible(store, v);
-              const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
-              const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
-              const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
+              const [liveVenueProv] = listLiveVenueProviders(v);
               if (!liveVenueProv) {
                 if (existingAtt.status !== 'detached') {
                   try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
@@ -7389,10 +7351,7 @@ export function createControlPlane({
                   `Venue "${v.venueId}" provider is absent/draining; retained lease and marked venue draining until runtime detach is confirmed`,
                 );
               }
-              const detAck = await requestProviderJsonRpc({
-                service: venueSvc,
-                role: venueRole,
-                machineId: v.machineId,
+              const detAck = await callVenueProvider(v, {
                 actor,
                 request: {
                   op: 'venue.detach', sessionId: existingAtt.sessionId, venueId: existingAtt.venueId, leaseId: existingAtt.leaseId,
@@ -8239,12 +8198,7 @@ export function createControlPlane({
             if (!targetVenue) {
               checks.push({ hop: `venue:${params.venueId}`, ok: false, detail: 'Venue record not found' });
             } else {
-              const venueService = typeof targetVenue.metadata?.service === 'string' ? targetVenue.metadata.service : 'venue';
-              const venueRole = typeof targetVenue.metadata?.role === 'string' ? targetVenue.metadata.role : 'provider';
-              const venueProbe = await requestProviderJsonRpc({
-                service: venueService,
-                role: venueRole,
-                machineId: targetVenue.machineId,
+              const venueProbe = await callVenueProvider(targetVenue, {
                 actor,
                 request: {
                   op: 'status',
@@ -8617,9 +8571,11 @@ export function createControlPlane({
           for (const venue of venues) {
             const source = venue.sourceId ? store.getVenueSource?.(venue.sourceId) : null;
             const metadata = source?.machineId?.trim().toLowerCase() === custody.machineId ? source.metadata : null;
-            const standalone = venue.kind === 'static' && !venue.sourceId && venue.metadata?.service;
+            const standalone = venue.metadata?.standaloneProvider === true
+              || (venue.kind === 'static' && !venue.sourceId && venue.metadata?.service);
+            const endpoint = standalone ? venueProviderRoute(venue) : null;
             const route = standalone
-              ? [venue.metadata.service, venue.metadata.role || 'provider', venue.venueId]
+              ? [endpoint.service, endpoint.role, endpoint.providerVenueId ?? venue.venueId]
               : [metadata?.allocatorService || 'venue-allocator', metadata?.allocatorRole || 'provider', null];
             routes.set(JSON.stringify(route), route);
           }
@@ -8815,14 +8771,13 @@ export function createControlPlane({
               if (store.listAttachments({ venueId }).some(a => a.status === 'pending' || a.status === 'attached')) {
                 throw new StateStoreError('venue-attached', `Venue "${venueId}" has a session attachment; detach it before taking an exclusive lease`);
               }
-              const routing = { service: venue.metadata?.service || 'venue', role: venue.metadata?.role || 'provider', machineId: venue.machineId };
-              const providers = () => listLiveProviders?.(routing) || [];
+              const providers = () => listLiveVenueProviders(venue);
               const [provider, competing] = providers();
               if (!provider || competing) {
                 throw new StateStoreError('venue-not-quiescent', `Cannot verify a single live runtime for Venue "${venueId}"`);
               }
-              const reply = await requestProviderJsonRpc({
-                ...routing, registrationId: provider.registrationId, actor,
+              const reply = await callVenueProvider(venue, {
+                registrationId: provider.registrationId, actor,
                 request: { op: 'venue.verifyQuiescent', venueId },
               });
               assertComputeWritable();

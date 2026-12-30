@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { buildControlToolsForSession } from '../modules/ahp/host-runtime.mjs';
 import { createVenueToolExecution } from '../modules/ahp/venue-runtime.mjs';
+import { executeWorkspaceFileTool } from '../modules/ahp/workspace-file-tools.mjs';
 import {
   CORE_MUXED_VENUE_TOOLS, CORE_VENUE_TOOL_SCHEMAS, VENUE_MUX_CAPABILITY,
   checkCoreToolSchemaCompatibility, classifyAttachTurnBoundary, createVenueToolMuxer, projectVenueTools,
@@ -186,8 +187,42 @@ function seed(store, venues) {
     capabilities: [VENUE_MUX_CAPABILITY], metadata: { venueCoreSchemas: CORE_VENUE_TOOL_SCHEMAS } });
   store.upsertSession({ sessionId, machineId: actor.machineId, provider: 'ahp', status: 'active', owner: actor.principal, metadata: { hostId } });
   for (const v of venues) {
-    store.upsertVenue({ venueId: v.id, prefix: v.id, machineId: 'venue-node', workspace: '/workspace', owner: v.owner ?? actor.principal });
+    store.upsertVenue({ venueId: v.id, prefix: v.id, machineId: 'venue-node', workspace: '/workspace',
+      owner: v.owner ?? actor.principal, metadata: v.metadata });
   }
+}
+
+test('workspace searches and directory listings apply the credential boundary before inspecting entries', () => {
+  for (const [rootSegments, denied] of [
+    [['workspace', '.config'], 'gh'],
+    [['workspace', '.config', 'git'], 'credentials'],
+    [['workspace', 'AppData', 'Roaming'], 'GitHub CLI'],
+  ]) {
+    const forbiddenEntry = { name: denied, isDirectory: () => assert.fail('Blocked entry was inspected') };
+    const normalEntry = { name: 'notes.txt', isDirectory: () => false, isFile: () => true };
+    const options = {
+      rootSegments,
+      readEntries: (_dir, opts) => opts?.withFileTypes ? [forbiddenEntry, normalEntry] : [denied, normalEntry.name],
+      readText: (_dir, name) => {
+        assert.equal(name, normalEntry.name);
+        return 'public notes';
+      },
+    };
+    assert.equal(executeWorkspaceFileTool(-1, 'glob', [], { pattern: '*' }, options), 'notes.txt');
+    assert.equal(executeWorkspaceFileTool(-1, 'grep', [], { pattern: 'notes' }, options), 'notes.txt:1');
+    assert.equal(executeWorkspaceFileTool(-1, 'view', [], {}, options), 'notes.txt');
+  }
+});
+
+function inProcessProvider(respondTo) {
+  let respond;
+  return { ok: true, stream: {
+    onData: cb => { respond = cb; }, onClose() {}, end() {},
+    write(bytes) {
+      const result = respondTo(JSON.parse(bytes.toString()));
+      queueMicrotask(() => respond(Buffer.from(`${JSON.stringify(result)}\n`)));
+    },
+  } };
 }
 
 test('Gateway batch attachment authorizes each Venue and Host schedules one handoff only when the catalog changes', async () => {
@@ -205,20 +240,13 @@ test('Gateway batch attachment authorizes each Venue and Host schedules one hand
   seed(store, [...providers.keys()].map(id => ({ id })).concat({ id: 'foreign', owner: 'other@example.org' }));
   const api = createControlPlane({
     stateStore: store, listLiveProviders: () => [{}],
-    openHubStream: async () => {
-      let respond;
-      return { ok: true, stream: {
-        onData: cb => { respond = cb; }, onClose() {}, end() {},
-        write(bytes) {
-          const req = JSON.parse(bytes.toString());
-          calls.push(req);
-          const result = req.op === 'venue.attach'
-            ? { ...providers.get(req.venueId) }
-            : { result: { success: true, content: [{ text: req.arguments.path }] } };
-          queueMicrotask(() => respond(Buffer.from(`${JSON.stringify({ ok: true, ...result })}\n`)));
-        },
-      } };
-    },
+    openHubStream: async () => inProcessProvider(req => {
+      calls.push(req);
+      const result = req.op === 'venue.attach'
+        ? { ...providers.get(req.venueId) }
+        : { result: { success: true, content: [{ text: req.arguments.path }] } };
+      return { ok: true, ...result };
+    }),
   });
   async function rpc(op, params) {
     const reply = await api.dispatch({ op, params }, actor);
@@ -261,6 +289,61 @@ test('Gateway batch attachment authorizes each Venue and Host schedules one hand
   } finally { store.close(); }
 });
 
+test('Gateway pins detach and both instantiation cleanup requests to the attached standalone provider', async () => {
+  const store = createGatewayStateStore();
+  const metadata = { service: 'venue', role: 'provider', standaloneProvider: true };
+  seed(store, [{ id: 'target', metadata }, { id: 'sibling', metadata }]);
+  const routes = ['sibling', 'target'].map(venueId => ({
+    service: 'venue', role: 'provider', machineId: 'venue-node', metadata: { venueId },
+  }));
+  let targetOnline = true;
+  const requests = [];
+  const api = createControlPlane({
+    stateStore: store,
+    listLiveProviders: ({ service, role, machineId } = {}) => routes.filter(provider =>
+      (targetOnline || provider.metadata.venueId !== 'target')
+      && (!service || provider.service === service) && (!role || provider.role === role)
+      && (!machineId || provider.machineId === machineId)),
+    openHubStream: async ({ service, providerVenueId }) => inProcessProvider(req => {
+      if (service === 'venue') {
+        const provider = routes.find(candidate => !providerVenueId || candidate.metadata.venueId === providerVenueId);
+        requests.push({ op: req.op, provider: provider?.metadata.venueId, leaseId: req.leaseId });
+      }
+      return { ok: true, sessionId: req.sessionId, closed: req.op === 'session.close' };
+    }),
+  });
+  const dispatch = (op, params) => api.dispatch({ op, params }, actor);
+  try {
+    const attached = await dispatch('venues.attach', { venueId: 'target', sessionId });
+    assert.equal(attached.result?.status, 'attached');
+    targetOnline = false;
+    const unavailable = await dispatch('venues.detach', { attachmentId: attached.result.attachmentId });
+    assert.equal(unavailable.code, 'detach-unconfirmed');
+    assert.equal(store.getVenue('target').lease.leaseId, attached.result.leaseId);
+    assert.equal(requests.length, 1);
+    targetOnline = true;
+    const detached = await dispatch('venues.detach', { attachmentId: attached.result.attachmentId });
+    assert.equal(detached.result?.status, 'detached');
+    assert.deepEqual(requests.splice(0), [
+      { op: 'venue.attach', provider: 'target', leaseId: attached.result.leaseId },
+      { op: 'venue.detach', provider: 'target', leaseId: attached.result.leaseId },
+    ]);
+
+    store.transitionVenueState('target', { state: 'available' });
+    store.confirmAttachment = () => { throw new Error('test attachment confirmation failure'); };
+    const failed = await dispatch('sessions.instantiate', { hostId, sessionId: 'rollback-session', venueIds: ['target'] });
+    assert.equal(failed.ok, false);
+    assert.match(failed.message, /test attachment confirmation failure/);
+    const rollbackLease = requests[0]?.leaseId;
+    assert.ok(rollbackLease);
+    assert.deepEqual(requests, [
+      { op: 'venue.attach', provider: 'target', leaseId: rollbackLease },
+      { op: 'venue.detach', provider: 'target', leaseId: rollbackLease },
+      { op: 'venue.detach', provider: 'target', leaseId: rollbackLease },
+    ]);
+  } finally { store.close(); }
+});
+
 test('turn-boundary classification detects customizations and changes to existing definitions', () => {
   const tool = { name: 'repo_view', description: 'Read one file' };
   const guidance = { uri: 'aperture-venue://repo/plugin', nonce: 'one' };
@@ -274,12 +357,11 @@ test('turn-boundary classification detects customizations and changes to existin
 });
 
 test('version 1 state round-trips projection and drift while preserving legacy and future records', () => {
-  const dir = `.venue-state-test-${randomUUID()}`;
+  const dir = mkdtempSync(join(tmpdir(), 'venue-state-test-'));
   const path = join(dir, 'state.json');
-  mkdirSync(dir);
-  const store = createGatewayStateStore();
-  let reopened;
+  let store, reopened;
   try {
+    store = createGatewayStateStore();
     seed(store, [{ id: 'legacy' }, { id: 'modern' }, { id: 'future' }]);
     const reserve = venueId => store.attachVenue({ sessionId, hostId, venueId });
     const legacy = store.confirmAttachment(reserve('legacy').attachmentId);
@@ -313,7 +395,35 @@ test('version 1 state round-trips projection and drift while preserving legacy a
     assert.deepEqual(get(modern.attachmentId).unknownAdditiveField, { retained: true });
   } finally {
     reopened?.close();
-    store.close();
+    store?.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('a reconnect heartbeat commits the changed projection once', () => {
+  const store = createGatewayStateStore({ nowMs: () => 1_800_000_000_000 });
+  try {
+    seed(store, [{ id: 'reconnecting' }]);
+    const reserved = store.attachVenue({ sessionId, hostId, venueId: 'reconnecting', ttlSec: 3600 });
+    const { attachmentId, leaseId } = store.confirmAttachment(reserved.attachmentId, {
+      projectionMode: 'muxed', muxedTools: ['venue_view'], fallbackTools: [], schemaDrift: [],
+    });
+    const heartbeat = { attachmentId, leaseId, health: 'connected', ttlSec: 3600 };
+    store.renewAttachmentLease(heartbeat);
+    const before = store.revision;
+
+    const drift = native(CORE_VENUE_TOOL_SCHEMAS.view);
+    drift.required.push('encoding');
+    const changed = projection('reconnecting', ['view'], { view: drift });
+    const updatedProjection = {
+      projectionMode: 'prefixed', muxedTools: [], fallbackTools: changed.fallbackTools, schemaDrift: changed.schemaDrift,
+    };
+    store.renewAttachmentLease({ ...heartbeat, projection: updatedProjection });
+
+    assert.equal(store.revision, before + 1);
+    const saved = store.findAttachmentForDetach({ attachmentId });
+    for (const [key, value] of Object.entries(updatedProjection)) assert.deepEqual(saved[key], value);
+    store.renewAttachmentLease({ ...heartbeat, projection: updatedProjection });
+    assert.equal(store.revision, before + 1);
+  } finally { store.close(); }
 });

@@ -1005,13 +1005,11 @@ export function createAhpControlOps({
       ? normalizeVenueProjection(projection) : {};
     const projectionChanged = Object.entries(projectionPatch).some(([key, value]) => !isDeepStrictEqual(target[key], value));
     const shouldPersist = healthChanged || leaseSignificantlyExtended || projectionChanged;
+    const attachmentPatch = { ...projectionPatch, connectivity: nextConnectivity };
 
     if (!shouldPersist) {
       // Steady-state heartbeat: update in-memory connectivity without triggering a redundant whole-file disk rewrite!
-      attachments[target.attachmentId] = deepMergePreservingUnknown(target, {
-        ...projectionPatch,
-        connectivity: nextConnectivity,
-      });
+      attachments[target.attachmentId] = deepMergePreservingUnknown(target, attachmentPatch);
       venues[target.venueId] = deepMergePreservingUnknown(venue, {
         connectivity: nextConnectivity,
       });
@@ -1019,8 +1017,8 @@ export function createAhpControlOps({
     }
 
     attachments[target.attachmentId] = deepMergePreservingUnknown(target, {
+      ...attachmentPatch,
       leaseExpiresAt: nextExpiresAt,
-      connectivity: nextConnectivity,
       updatedAt: nowIso,
       revision: target.revision + 1,
     });

@@ -38,13 +38,13 @@ function openDirectory(rootFd, names) {
   }
 }
 
-function listDirectory(fd, segments) {
-  return readdirSync(fdPath(fd)).filter(entry => {
+function listDirectory(fd, segments, readEntries) {
+  return readEntries(fdPath(fd)).filter(entry => {
     try { checkSegments([...segments, entry]); return true; } catch { return false; }
   }).slice(0, 1000).join('\n');
 }
 
-function searchWorkspace(rootFd, name, segments, args) {
+function searchWorkspace(rootFd, name, segments, args, { rootSegments, readEntries, readText }) {
   if (typeof args.pattern !== 'string' || !args.pattern || args.pattern.length > 1024) {
     throw new Error('Expected a non-empty search pattern no longer than 1024 characters');
   }
@@ -53,10 +53,10 @@ function searchWorkspace(rootFd, name, segments, args) {
   let visited = 0;
   let bytes = 0;
   function walk(dir, base, depth) {
-    for (const entry of readdirSync(fdPath(dir), { withFileTypes: true })) {
+    for (const entry of readEntries(fdPath(dir), { withFileTypes: true })) {
       if (++visited > 10_000 || output.length >= 100 || bytes >= 4 * MAX_BYTES) return;
       const current = [...base, entry.name];
-      try { checkSegments(current); } catch { continue; }
+      try { checkSegments([...rootSegments, ...current]); } catch { continue; }
       const path = current.join('/');
       const local = current.slice(segments.length).join('/');
       if (entry.isDirectory() && depth < 24) {
@@ -74,7 +74,7 @@ function searchWorkspace(rootFd, name, segments, args) {
           if (matchesGlob(local, args.pattern)) output.push(path);
         } else if (!args.glob || matchesGlob(local, args.glob)) {
           let text;
-          try { text = readWorkspaceText(dir, entry.name); } catch { continue; }
+          try { text = readText(dir, entry.name); } catch { continue; }
           bytes += Buffer.byteLength(text);
           const line = text.split('\n').findIndex(line => expression.test(line));
           if (line !== -1) output.push(`${path}:${line + 1}`);
@@ -82,7 +82,6 @@ function searchWorkspace(rootFd, name, segments, args) {
       }
     }
   }
-  if (segments.length) checkSegments(segments);
   const fd = openDirectory(rootFd, segments);
   try { walk(fd, segments, 0); } finally { if (fd !== rootFd) closeSync(fd); }
   return output.join('\n');
@@ -106,10 +105,16 @@ function readWorkspaceTextFromFd(fd, st) {
   return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, count));
 }
 
-export function executeWorkspaceFileTool(rootFd, name, segments, args) {
-  if (name === 'grep' || name === 'glob') return searchWorkspace(rootFd, name, segments, args);
-  if (name === 'view' && Array.isArray(segments) && segments.length === 0) return listDirectory(rootFd, segments);
-  checkSegments(segments);
+export function executeWorkspaceFileTool(rootFd, name, segments, args, {
+  rootSegments = [], readEntries = readdirSync, readText = readWorkspaceText,
+} = {}) {
+  if (!Array.isArray(segments) || !Array.isArray(rootSegments)) throw new Error('Expected workspace path segments');
+  const search = name === 'grep' || name === 'glob';
+  const fullSegments = [...rootSegments, ...segments];
+  if (fullSegments.length || (!search && name !== 'view')) checkSegments(fullSegments);
+  if (search) return searchWorkspace(rootFd, name, segments, args, { rootSegments, readEntries, readText });
+  if (name === 'view' && segments.length === 0) return listDirectory(rootFd, fullSegments, readEntries);
+  if (!segments.length) checkSegments(segments);
   const parent = openDirectory(rootFd, segments.slice(0, -1));
   let fd;
   try {
@@ -123,7 +128,7 @@ export function executeWorkspaceFileTool(rootFd, name, segments, args) {
     if (name !== 'view' && name !== 'edit') throw new Error('Unsupported workspace file tool');
     fd = openSync(leaf, FILE_FLAGS | (name === 'view' ? constants.O_RDONLY : constants.O_RDWR));
     const st = fstatSync(fd);
-    if (name === 'view' && st.isDirectory()) return listDirectory(fd, segments);
+    if (name === 'view' && st.isDirectory()) return listDirectory(fd, fullSegments, readEntries);
     const text = readWorkspaceTextFromFd(fd, st);
     if (name === 'view') {
       const range = args.view_range;
@@ -222,7 +227,7 @@ export function createWorkspaceFileTools(workspace, boundary) {
   return {
     execute: createWorkspaceFileDispatcher(root, (name, segments, args) => {
       if (rootFd === null) throw new Error('Workspace file tools are closed');
-      const input = JSON.stringify({ name, segments, args });
+      const input = JSON.stringify({ name, segments, args, rootSegments });
       if (Buffer.byteLength(input) > 4 * MAX_BYTES) throw new Error('Workspace file request is too large');
       return new Promise((resolveTool, reject) => {
         const child = boundary.spawnContained(process.execPath, [helperPath, '--workspace-file-tool'], {
@@ -272,8 +277,9 @@ if (process.argv[1] === helperPath && process.argv[2] === '--workspace-file-tool
       if (size > 4 * MAX_BYTES) throw new Error('Workspace file request is too large');
       chunks.push(chunk);
     }
-    const { name, segments, args } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    process.stdout.write(JSON.stringify({ text: executeWorkspaceFileTool(3, name, segments, args) }));
+    const { name, segments, args, rootSegments } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (!Array.isArray(rootSegments) || !rootSegments.length) throw new Error('Missing workspace root context');
+    process.stdout.write(JSON.stringify({ text: executeWorkspaceFileTool(3, name, segments, args, { rootSegments }) }));
   } catch (err) {
     process.stdout.write(JSON.stringify({ error: err.code ? `Workspace file operation failed (${err.code})` : err.message }));
   }
