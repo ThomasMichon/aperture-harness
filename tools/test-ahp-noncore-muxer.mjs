@@ -596,6 +596,54 @@ test('snapshot calls wait for a missing Venue and its catalog acknowledgement, b
   } finally { await connection.close(); }
 });
 
+test('an unchanged catalog refreshes routing after a Venue changes client and lease', async () => {
+  const peer = projectionPeer(action => { if (action.type === 'session/activeClientSet') peer.echo(action); });
+  const connection = await peer.connect({});
+  const [alpha] = projectionRoster();
+  const executions = [];
+  try {
+    assert.equal((await connection.update([{ ...alpha, executor: () => assert.fail('Old lease executed the call') }],
+      { flush: true })).requiresTurnBoundary, true);
+    peer.echo({ type: 'session/activeClientSet', activeClient: { clientId: 'live-alpha-next', tools: [] } });
+    await nextEventLoop();
+    assert.equal((await connection.update([{
+      ...alpha, projectionClientId: 'live-alpha-next', leaseId: 'lease-alpha-next',
+      executor: call => { executions.push(call.toolCallId); return { success: true }; },
+    }], { flush: true })).requiresTurnBoundary, false);
+    peer.echo({ type: 'session/inputNeededSet', request: executionRequest('replacement') });
+    await nextEventLoop();
+    assert.deepEqual(executions, ['replacement']);
+    assert.deepEqual(peer.sent.map(action => action.type), ['session/activeClientSet', 'chat/toolCallComplete']);
+    assert.equal(peer.sent[1].result.success, true);
+  } finally { await connection.close(); }
+});
+
+test('expired leases fail queued and new calls without a Venue reconnect or roster update', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  const peer = projectionPeer(undefined, { activeClients: [], inputNeeded: [
+    executionRequest('prefixed'),
+    executionRequest('shared', 'venue_query', { venue: 'alpha', query: 'shared' }),
+  ] });
+  const connection = await peer.connect({});
+  const alpha = { ...projectionRoster()[0], leaseExpiresAt: new Date(1050).toISOString(),
+    isAdmitting: () => Date.now() < 1050, executor: () => assert.fail('Expired Venue executed a call') };
+  const beta = venue('beta', [tool()], { projectionClientId: 'live-beta', admitting: false });
+  const completions = () => peer.sent.filter(action => action.type === 'chat/toolCallComplete');
+  try {
+    await connection.update([alpha, beta], { flush: true });
+    t.mock.timers.tick(49);
+    await nextEventLoop();
+    assert.deepEqual(completions(), []);
+    t.mock.timers.tick(1);
+    await nextEventLoop();
+    assert.deepEqual(completions().map(action => action.toolCallId), ['prefixed', 'shared']);
+    peer.echo({ type: 'session/inputNeededSet', request: executionRequest('after-expiry') });
+    await nextEventLoop();
+    assert.deepEqual(completions().map(action => action.toolCallId), ['prefixed', 'shared', 'after-expiry']);
+    assert.ok(completions().every(action => action.result.success === false));
+  } finally { await connection.close(); }
+});
+
 test('completed request IDs retire and evict FIFO without evicting an in-flight call', async () => {
   const held = Promise.withResolvers();
   const peer = projectionPeer(action => { if (action.type === 'session/activeClientSet') peer.echo(action); });

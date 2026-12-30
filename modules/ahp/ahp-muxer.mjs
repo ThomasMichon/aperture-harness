@@ -111,7 +111,9 @@ export function resolveVenueResourceUri(venueId, customizations, uri) {
   return childUri(parsed.root, parsed.parts, parsed.directory);
 }
 
-const admitted = venue => venue?.admitting !== false && (!venue?.isAdmitting || venue.isAdmitting());
+const leaseAdmissionOpen = venue => (!venue.isAdmitting || venue.isAdmitting())
+  && (venue.leaseExpiresAt == null || Date.parse(venue.leaseExpiresAt) > Date.now());
+const admitted = venue => Boolean(venue && venue.admitting !== false && leaseAdmissionOpen(venue));
 
 export function createCustomizationUriRouter({ getVenue } = {}) {
   const venues = new Map();
@@ -271,9 +273,9 @@ export async function connectAhpVenueProjection({
   const ahp = new AhpClient(transport);
   const liveClients = new Set();
   const pendingExecutions = new Map(), inFlightExecutions = new Map(), completedExecutionIds = new Map();
-  let subscription, roster = [], confirmation, closing, deliberatelyClosed = false, routesReady = false;
+  let subscription, roster = [], confirmation, closing, deliberatelyClosed = false, routesReady = false, leaseTimer;
   let possibleRoutes = new Map(), currentRoutes = new Map();
-  let unavailableFallbacks = new Set();
+  let unavailableFallbacks = new Map();
   function restoreRoutes() {
     if (closing) return;
     routesReady = true;
@@ -307,17 +309,33 @@ export async function connectAhpVenueProjection({
     const aggregate = roster.filter(venue => venue.projectionClientId);
     const reserved = [...reservedToolNames, ...roster.flatMap(venue => venue.fallbackTools ?? [])];
     const connected = aggregate.map(venue => ({
-      ...venue, admitting: venue.admitting && liveClients.has(venue.projectionClientId),
+      ...venue, admitting: Boolean(venue.admitting && liveClients.has(venue.projectionClientId) && leaseAdmissionOpen(venue)),
     }));
     muxer.setVenues(connected, { reservedToolNames: reserved });
     currentRoutes = buildProjection(connected, reserved).routes;
-    const unavailable = connected.filter(venue => !admitted(venue));
+    const unavailable = connected.filter(venue => leaseAdmissionOpen(venue) && !admitted(venue));
     // Calls from an earlier catalog can use a fallback or the shared name of a disconnected Venue.
     possibleRoutes = unavailable.length
-      ? buildProjection(aggregate.map(venue => ({ ...venue, admitting: true, isAdmitting: null })), reserved).routes
+      ? buildProjection(aggregate.map(venue => ({ ...venue, admitting: true })), reserved).routes
       : currentRoutes;
-    unavailableFallbacks = new Set(unavailable.flatMap(venue => (venue.tools ?? [])
-      .filter(tool => isNonCoreVenueTool(tool.name)).map(tool => `${venue.prefix}_${tool.name}`)));
+    unavailableFallbacks = new Map(unavailable.flatMap(venue => (venue.tools ?? [])
+      .filter(tool => isNonCoreVenueTool(tool.name)).map(tool => [`${venue.prefix}_${tool.name}`, venue])));
+    clearTimeout(leaseTimer);
+    const now = Date.now();
+    const nextExpiry = Math.min(...aggregate.map(venue => Date.parse(venue.leaseExpiresAt)).filter(expiry => expiry > now));
+    if (Number.isFinite(nextExpiry)) {
+      leaseTimer = setTimeout(() => {
+        if (closing) return;
+        try {
+          applyRoster();
+          // Expired requests do not need to wait for the removal snapshot to be acknowledged.
+          if (routesReady) restoreRoutes();
+        } catch (err) {
+          onPublishError(projection, err);
+        }
+      }, Math.min(nextExpiry - now, 2_147_483_647));
+      leaseTimer.unref?.();
+    }
   }
   function queueExecution(request) {
     if (closing || request?.kind !== 'toolClientExecution' || request.clientId !== clientId) return;
@@ -336,9 +354,11 @@ export async function connectAhpVenueProjection({
     } catch (err) {
       failure = err;
     }
-    if (!failure && !muxer.hasLiveRoute(toolName, args)
-      && (unavailableFallbacks.has(toolName) || routeTarget(possibleRoutes.get(toolName), args)
-        || routeTarget(currentRoutes.get(toolName), args))) return false;
+    if (!failure && !muxer.hasLiveRoute(toolName, args)) {
+      const candidates = [unavailableFallbacks.get(toolName), routeTarget(possibleRoutes.get(toolName), args),
+        routeTarget(currentRoutes.get(toolName), args)];
+      if (candidates.some(venue => venue && leaseAdmissionOpen(venue))) return false;
+    }
     const call = { requestId: request.id, removed: false };
     inFlightExecutions.set(toolCallId, call);
     const execution = failure ? Promise.reject(failure) : muxer.executeToolCall({ toolName, toolCallId, arguments: args });
@@ -353,6 +373,7 @@ export async function connectAhpVenueProjection({
   }
   function shutdown() {
     closing ??= Promise.resolve().then(async () => {
+      clearTimeout(leaseTimer);
       pendingExecutions.clear();
       completedExecutionIds.clear();
       confirmation?.reject(new Error('Venue projection connection closed'));
@@ -468,8 +489,8 @@ export function createAhpNonCoreToolMuxer({
           publicationUncertain = true;
           throw err;
         }
-        published = next;
       }
+      published = next;
       return boundary;
     });
     publishing = run.catch(() => {});
