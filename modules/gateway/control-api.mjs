@@ -2468,6 +2468,15 @@ export function createControlPlane({
     if (type.startsWith('forum.')) {
       try { syncForumInbox(stateStore); }
       catch (err) { onRoutineTickError?.(err, { op: 'forum.inbox.projection' }); }
+      const additionalVisibility = canRead;
+      let thread;
+      canRead = actor => {
+        const { admin } = authorizeControlRequest({ op: 'forum.threads.get', actor });
+        if (thread === undefined) {
+          thread = detail.threadId ? getForumStore?.()?.getThread(detail.threadId) ?? null : null;
+        }
+        return canReadForumThread(thread, stateStore, actor, admin) && (!additionalVisibility || additionalVisibility(actor));
+      };
     }
     const ev = { type, timestamp: new Date().toISOString(), ...detail };
     for (const fn of sseListeners) {
@@ -2479,7 +2488,7 @@ export function createControlPlane({
   }
 
   function subscribeEvents(fn, actor = null) {
-    const listener = (ev, canRead) => { if (!actor || !canRead || canRead(actor)) fn(ev); };
+    const listener = (ev, canRead) => { if (!canRead || (actor && canRead(actor))) fn(ev); };
     sseListeners.add(listener);
     return () => sseListeners.delete(listener);
   }
@@ -9236,7 +9245,7 @@ export function createControlPlane({
               assertMachineAuthorized(session.machineId, actor, admin);
               return answer();
             }) : await answer();
-          emitChange('forum.steering_card.answered', { cardId: result.card.cardId, applied: result.applied });
+          emitChange('forum.steering_card.answered', { cardId: result.card.cardId, threadId: card.threadId, applied: result.applied });
           break;
         }
         case 'router.route': {

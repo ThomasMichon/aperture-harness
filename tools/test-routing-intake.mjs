@@ -577,6 +577,35 @@ test('Steering Card pages and mutations respect their parent Thread scope', asyn
   assert.equal(forum.getSteeringCard(hidden).status, 'pending');
 });
 
+test('Forum events reach only subscribers authorized for the parent intake Thread', async t => {
+  const { call, control } = fixture(t, { steeringDecisionHandlers: new Map([['review.confirm', {
+    resolveRevisions: () => ({ proposalRevision: 1, targetRevisions: {} }),
+    commit: () => ({ accepted: true }),
+  }]]) });
+  const scopedA = { ...admin, allowedMachines: ['machine-a'] };
+  const scopedB = { ...admin, allowedMachines: ['machine-b'] };
+  const item = await call('intake.submit', { ...work, machineId: 'machine-a' }, scopedA);
+  const task = await call('intake.decide', { intakeId: item.intakeId, expectedRevision: item.revision, verdict: 'approved' }, scopedA);
+  const { threadId } = task.resultRef;
+  const visible = [];
+  const denied = [];
+  t.after(control.subscribeEvents(event => visible.push(event), scopedA));
+  t.after(control.subscribeEvents(event => denied.push(event), scopedB));
+
+  await call('forum.threads.setMode', { threadId, mode: 'Plan' }, scopedA);
+  await call('forum.threads.postInput', { threadId, inputType: 'reply', body: 'Private follow-up' }, scopedA);
+  const { card } = await call('forum.steeringCards.emit', {
+    threadId, kind: 'standalone', title: 'Confirm plan', contextBrief: 'Task details', proposalAction: 'review.confirm',
+    questions: [{ id: 'confirm', type: 'boolean', prompt: 'Proceed?' }],
+  }, scopedA);
+  await call('forum.steeringCards.answer', { cardId: card.cardId, answers: { confirm: true } }, scopedA);
+  assert.deepEqual(visible.map(event => event.type), [
+    'forum.thread.mode_changed', 'forum.input.posted', 'forum.steering_card.emitted', 'forum.steering_card.answered',
+  ]);
+  assert.ok(visible.every(event => event.threadId === threadId));
+  assert.deepEqual(denied, []);
+});
+
 test('MCP lists and invokes intake operations from the same control schemas', async t => {
   const { call } = fixture(t, { statePolicy: { allowedPrincipals: ['operator'] } });
   const mcp = createControlMcpHandler({ controlClient: { call } });
