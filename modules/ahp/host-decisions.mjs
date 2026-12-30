@@ -21,6 +21,7 @@ const QUESTIONS = new Map([
   ['triage-overlap', [
     choice('priorityBand', 'What is the stated urgency?', ['low', 'normal', 'high', 'urgent']),
   ]],
+  ['intake-routing', []],
   ['session-affinity', [
     choice('routing', 'Does this fit the prior session without a significant scope change?', ['resume-prior', 'fresh-session']),
   ]],
@@ -54,6 +55,17 @@ export async function askHostDecision(req, getDecisions) {
     if (threadIds.length) {
       questions.push(choice('duplicateOf', 'Which supplied candidate covers the same work? Choose __none__ if none matches.', [...threadIds, NO_DUPLICATE]));
     }
+  } else if (req.task === 'intake-routing') {
+    const ids = candidates(Array.isArray(payload.candidates) ? payload.candidates.map(item => item?.threadId).slice(0, 5) : [], THREAD_ID);
+    questions.push(choice('routeKind', 'Does this message need only an answer, new work, or input to existing work?',
+      ['instant_answer', 'new_task', ...(ids.length ? ['continue_task'] : [])]));
+    if (ids.length) questions.push(choice('targetThreadId', 'For continue_task, which supplied candidate covers the message?', ids));
+    questions.push(
+      choice('proposedMode', 'For new_task, choose Discuss for conversation, Plan for design, or Autopilot for implementation.',
+        ['Discuss', 'Plan', 'Autopilot']),
+      choice('proposedAssignmentMode', 'For new_task, does the work need a dedicated agent or can it be queued?',
+        ['dedicated', 'queued']),
+    );
   } else if (req.task === 'knowledge-gate') {
     const seed = typeof payload.topicKey === 'string' && TOPIC_KEY.test(payload.topicKey) ? payload.topicKey : 'general';
     const keys = candidates(payload.candidateTopicKeys, TOPIC_KEY, seed);
@@ -75,6 +87,8 @@ export async function askHostDecision(req, getDecisions) {
   for (const question of questions) {
     if (question.name === 'duplicateOf' && result.classification !== 'duplicate') continue;
     if (question.name === 'topicKey' && !result.valuable) continue;
+    if (question.name === 'targetThreadId' && result.routeKind !== 'continue_task') continue;
+    if (['proposedMode', 'proposedAssignmentMode'].includes(question.name) && result.routeKind !== 'new_task') continue;
     const answer = byName.get(question.name);
     const probability = question.kind === 'boolean' ? answer?.probability : answer?.confidence;
     if (answer?.kind !== question.kind || !Number.isFinite(probability) || probability < 0 || probability > 1
@@ -83,7 +97,15 @@ export async function askHostDecision(req, getDecisions) {
       return failure('invalid-router-output', `decision.ask did not return a valid answer for "${question.name}"`);
     }
     result[question.name] = question.kind === 'boolean' ? probability > 0.5 : answer.value;
-    if (question.name === 'domainShard') result.confidence = probability;
+    if (question.name === 'domainShard' || question.name === 'routeKind') result.confidence = probability;
+    if (['targetThreadId', 'proposedMode', 'proposedAssignmentMode'].includes(question.name)) {
+      result.confidence = Math.min(result.confidence, probability);
+    }
   }
+  if (req.task === 'intake-routing') result.rationale = ({
+    instant_answer: 'The message can be answered without starting work.',
+    new_task: 'The message needs new work.',
+    continue_task: 'A supplied thread covers the message.',
+  })[result.routeKind];
   return { ok: true, result };
 }

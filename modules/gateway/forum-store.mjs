@@ -684,7 +684,7 @@ export function openForumStore(dbPath, {
     return result;
   }
 
-  function insertInputRow({ threadId, inputType, actor, body, payload = null, executionRevision, artifactRevision, nowIso }) {
+  function insertInputRow({ threadId, inputType, actor, body, payload = null, intakeScope = null, executionRevision, artifactRevision, nowIso }) {
     const maxSeq = db.prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM forum_inputs WHERE thread_id = ?').get(threadId)?.m || 0;
     const seq = Number(maxSeq) + 1;
     const inputId = `fin-${randomUUID().slice(0, 12)}`;
@@ -696,6 +696,7 @@ export function openForumStore(dbPath, {
       actor: String(actor || 'operator'),
       body: typeof body === 'string' ? body.trim().slice(0, 16_000) : '',
       ...(payload !== null ? { payload } : {}),
+      ...(intakeScope ? { intakeScope } : {}),
       executionRevision,
       artifactRevision,
       createdAt: nowIso,
@@ -707,7 +708,7 @@ export function openForumStore(dbPath, {
     return record;
   }
 
-  function listThreads({ mode = null, conversationStatus = null, executionStatus = null, owner = null, limit = 100 } = {}) {
+  function listThreads({ mode = null, conversationStatus = null, executionStatus = null, owner = null, limit = 100 } = {}, authorize = null) {
     const clauses = [];
     const params = [];
     if (mode) { clauses.push('mode = ?'); params.push(mode); }
@@ -715,8 +716,16 @@ export function openForumStore(dbPath, {
     if (executionStatus) { clauses.push('execution_status = ?'); params.push(executionStatus); }
     if (owner) { clauses.push('owner = ?'); params.push(owner); }
     const lim = Math.max(1, Math.min(500, Number(limit || 100)));
-    const sql = `SELECT doc_json FROM forum_threads${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY updated_at DESC LIMIT ?`;
-    return db.prepare(sql).all(...params, lim).map(r => JSON.parse(String(r.doc_json)));
+    if (!Number.isSafeInteger(lim)) throw makeError('invalid-input', 'Forum thread limit must be an integer');
+    const sql = `SELECT doc_json FROM forum_threads${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY updated_at DESC`;
+    if (!authorize) return db.prepare(`${sql} LIMIT ?`).all(...params, lim).map(r => JSON.parse(String(r.doc_json)));
+    const visible = [];
+    for (const row of db.prepare(sql).iterate(...params)) {
+      const thread = JSON.parse(String(row.doc_json));
+      if (authorize(thread)) visible.push(thread);
+      if (visible.length >= lim) break;
+    }
+    return visible;
   }
 
   function inboxProjectionRevision() {
@@ -791,7 +800,7 @@ export function openForumStore(dbPath, {
     return page;
   }
 
-  function listSteeringCards({ threadId = null, status = null, limit = 20, cursor = 0 } = {}) {
+  function listSteeringCards({ threadId = null, status = null, limit = 20, cursor = 0 } = {}, authorizeThread = null) {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(cursor) || cursor < 0) {
       throw makeError('invalid-input', 'Steering Card history needs a limit from 1 to 100 and a non-negative integer cursor');
     }
@@ -803,12 +812,14 @@ export function openForumStore(dbPath, {
       clauses.push('status = ?');
       params.push(status);
     }
-    const rows = db.prepare(`SELECT rowid AS cursor, doc_json FROM forum_steering_cards
-      WHERE ${clauses.join(' AND ')} ORDER BY rowid LIMIT ?`).iterate(...params, limit + 1);
+    const sql = `SELECT rowid AS cursor, thread_id, doc_json FROM forum_steering_cards
+      WHERE ${clauses.join(' AND ')} ORDER BY rowid`;
+    const rows = authorizeThread ? db.prepare(sql).iterate(...params) : db.prepare(`${sql} LIMIT ?`).iterate(...params, limit + 1);
     const cards = [];
     let used = 0;
     let last = cursor;
     for (const row of rows) {
+      if (authorizeThread && !authorizeThread(row.thread_id)) continue;
       const bytes = Buffer.byteLength(row.doc_json) + 1;
       if (cards.length >= limit || (cards.length && used + bytes > MAX_HISTORY_BYTES_PER_KIND)) {
         return { cards, nextCursor: last };
@@ -853,6 +864,7 @@ export function openForumStore(dbPath, {
     expectedArtifactRevision = undefined,
     stopActiveWritersFn = null,
     idempotencyKey,
+    intakeScope = null,
   } = {}) {
     if (!INPUT_TYPES.has(inputType)) {
       throw makeError('invalid-input', `Invalid inputType "${inputType}" (expected reply|steer|approval|external-evidence)`);
@@ -867,9 +879,13 @@ export function openForumStore(dbPath, {
 
     const { result, replayed } = mutate('postInput', actor, idempotencyKey, {
       threadId, inputType, body, payload, expectedExecutionRevision, expectedArtifactRevision,
+      ...(intakeScope ? { intakeScope } : {}),
     }, () => {
       const thr = getThread(threadId);
       if (!thr) throw makeError('not-found', `Forum thread not found: ${threadId}`);
+      if (intakeScope && (intakeScope.owner !== thr.owner || intakeScope.owner !== actor)) {
+        throw makeError('forbidden', 'Intake input must retain its owner in Forum');
+      }
       const nowIso = currentIso();
 
       if (inputType === 'approval') {
@@ -910,6 +926,14 @@ export function openForumStore(dbPath, {
       const thread = {
         ...thr,
         ...fence,
+        // Keep the intake's restrictions after the active worker changes.
+        ...(intakeScope?.machineScope.length ? { metadata: {
+          ...thr.metadata,
+          intakeMachineScope: [...new Set([
+            ...(Array.isArray(thr.metadata?.intakeMachineScope) ? thr.metadata.intakeMachineScope : []),
+            ...intakeScope.machineScope,
+          ])],
+        } } : {}),
         conversationStatus: nextConvStatus,
         executionStatus: nextExecStatus,
         executionRevision: nextExecRev,
@@ -924,6 +948,7 @@ export function openForumStore(dbPath, {
         actor,
         body: cleanBody,
         payload,
+        intakeScope,
         executionRevision: nextExecRev,
         artifactRevision: thr.artifactRevision,
         nowIso,

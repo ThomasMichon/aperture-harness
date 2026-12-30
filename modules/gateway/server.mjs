@@ -29,6 +29,7 @@ import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mj
 import { AgendaSchedulerError, openAgendaScheduler } from './agenda-scheduler.mjs';
 import { openRoutinesAndInboxStore } from './routines-and-inbox.mjs';
 import { openForumStore } from './forum-store.mjs';
+import { openRoutingIntakeStore } from './routing-intake.mjs';
 import {
   createKnowledgeDistiller,
   createModeratorCoordinator,
@@ -81,6 +82,8 @@ export function createGatewayHub({
   routinesStorePath = null,
   forumStore = null,
   forumStorePath = null,
+  routingIntakeStore = null,
+  routingIntakeStorePath = null,
   steeringDecisionHandlers,
   workingWiki = null,
   workingWikiDir = null,
@@ -142,13 +145,17 @@ export function createGatewayHub({
     || routinesStorePath.includes('\0') || routinesStorePath.trim() === ':memory:')) {
     throw new Error('routinesStorePath must be a non-empty file path');
   }
+  if (routingIntakeStorePath !== null && (typeof routingIntakeStorePath !== 'string' || !routingIntakeStorePath.trim()
+    || routingIntakeStorePath.includes('\0') || routingIntakeStorePath.trim() === ':memory:')) {
+    throw new Error('routingIntakeStorePath must be a non-empty file path');
+  }
   if (!Number.isSafeInteger(moderatorSweepIntervalMs) || moderatorSweepIntervalMs < 1) {
     throw new Error('moderatorSweepIntervalMs must be a positive integer');
   }
   const browserAuthHandler = createBrowserAuthHandler(browserAuth);
 
   // Refuse startup if an interrupted restore publication journal exists in the target state/recovery dir!
-  for (const checkPath of [statePath, stateStore?.statePath, recoveryStatePath, artifactStoreDir, workingWikiDir, forumStorePath, routinesStorePath, agendaStorePath]) {
+  for (const checkPath of [statePath, stateStore?.statePath, recoveryStatePath, artifactStoreDir, workingWikiDir, forumStorePath, routinesStorePath, agendaStorePath, routingIntakeStorePath]) {
     if (!checkPath) continue;
     const candidateDirs = [dirname(checkPath), checkPath];
     for (const d of candidateDirs) {
@@ -481,6 +488,28 @@ export function createGatewayHub({
   }
   if (activeStateStore?.withWriterLease) activeForumStore?.bindWriterLease?.(activeStateStore.withWriterLease);
   initializeForumStore();
+  const resolvedIntakePath = routingIntakeStorePath || (persistentStatePath ? `${persistentStatePath}.intake.sqlite` : null);
+  const ownsIntakeStore = !routingIntakeStore && Boolean(resolvedIntakePath);
+  let activeRoutingIntakeStore = routingIntakeStore;
+  let routingIntakeStoreError = null;
+  if (activeStateStore?.withWriterLease) activeRoutingIntakeStore?.bindWriterLease?.(activeStateStore.withWriterLease);
+  function getRoutingIntakeStore() {
+    if (activeRoutingIntakeStore || routingIntakeStoreError || !ownsIntakeStore
+      || !activeStateStore || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) return activeRoutingIntakeStore;
+    try {
+      const withWriterLease = activeStateStore.withWriterLease;
+      const open = () => openRoutingIntakeStore(resolvedIntakePath, { withWriterLease });
+      activeRoutingIntakeStore = withWriterLease ? withWriterLease(open) : open();
+    } catch (err) {
+      if (err.code !== 'concurrent-writer') {
+        routingIntakeStoreError = err.code === 'unsupported-schema'
+          ? { code: err.code, message: err.message }
+          : { code: 'intake-unavailable', message: 'Routing intake store could not be opened; check Gateway diagnostics' };
+      }
+      reportStateError(err, { op: 'intake.open' });
+    }
+    return activeRoutingIntakeStore;
+  }
   const defaultAskDecisionHostFn = async ({ task, payload, actor = null, stateless, transcript }) => {
     const callerActor = actor || { principal: hubMachineId, roles: ['admin'] };
     const allowedByActor = (machineId) => {
@@ -1357,6 +1386,8 @@ export function createGatewayHub({
     onRoutineTickError: (err, context) => reportStateError(err, { subsystem: 'routines-tick', ...context }),
     getForumStore,
     getForumStoreError: () => forumStoreError,
+    getRoutingIntakeStore,
+    getRoutingIntakeStoreError: () => routingIntakeStoreError,
     getArtifactStore: () => activeArtifactStore,
     steeringDecisionHandlers,
     getStatelessRouter: () => activeStatelessRouter,
@@ -1940,6 +1971,7 @@ export function createGatewayHub({
                     computePoolStorePath,
                     forumStore: activeForumStore, forumStorePath: resolvedForumPath,
                     routinesStore: activeRoutinesStore, routinesStorePath: resolvedRoutinesPath,
+                    routingIntakeStore: activeRoutingIntakeStore, routingIntakeStorePath: resolvedIntakePath,
                     forgeStorePath: activeForgeStore?.dbPath ?? forgeStorePath,
                   }),
                   actor,
@@ -2844,7 +2876,7 @@ export function createGatewayHub({
         res.write(`event: connected\ndata: ${JSON.stringify({ protocol: GATEWAY_CONTROL_PROTOCOL, timestamp: new Date().toISOString() })}\n\n`);
         const unsub = controlPlane.subscribeEvents(ev => {
           if (!res.writableEnded) res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
-        });
+        }, authRes.actor);
         let cancelSseExpiry = () => {};
         const sseEntry = {
           res,
@@ -3215,6 +3247,8 @@ export function createGatewayHub({
     get routinesStore() { return getRoutinesStore(false); },
     get forumStore() { return getForumStore(); },
     get forumStoreError() { return forumStoreError; },
+    get routingIntakeStore() { return getRoutingIntakeStore(); },
+    get routingIntakeStoreError() { return routingIntakeStoreError; },
     initializeForumStore,
     statelessRouter: activeStatelessRouter,
     moderatorCoordinator: activeModeratorCoordinator,
@@ -3319,6 +3353,10 @@ export function createGatewayHub({
         }
         if (ownsForumStore && activeForumStore) {
           try { activeForumStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+        }
+        if (ownsIntakeStore && activeRoutingIntakeStore) {
+          try { activeRoutingIntakeStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+          activeRoutingIntakeStore = null;
         }
         if (ownsArtifactStore && activeArtifactStore) {
           try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
