@@ -5,6 +5,8 @@ import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isSafeMetadataIdentifier } from '../excerpt-scrubber.mjs';
 import { assertSafeDatabasePaths, makeSnapshotStagingPrivate, secureWindowsDatabasePaths, writeDatabaseSnapshot } from './forum-store.mjs';
+import { isGatewayStateId } from './gateway-state-id.mjs';
+import { NAME_RE } from './protocol.mjs';
 
 const require = createRequire(import.meta.url);
 export const AGENT_QUEUE_SCHEMA_VERSION = 1;
@@ -36,7 +38,9 @@ const object = value => Boolean(value) && typeof value === 'object' && !Array.is
 const decode = value => value === null ? null : JSON.parse(value);
 
 function id(value, label) {
-  if (!isSafeMetadataIdentifier(value)) throw invalid(`${label} must be a safe identifier`);
+  if (!isGatewayStateId(value) || (label === 'machineId' && !NAME_RE.test(value))) {
+    throw invalid(`${label} must be a Gateway identifier`);
+  }
   return value;
 }
 
@@ -124,10 +128,11 @@ export function snapshotAgentQueueDatabase(source, destination) {
   const { DatabaseSync } = require('node:sqlite');
   const path = resolve(source);
   assertStorageFiles(path);
-  return withProbe(DatabaseSync, path, db => {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
     checkSchema(db, { required: true });
     return snapshot(db, destination);
-  });
+  } finally { db.close(); }
 }
 
 function fingerprint(payload) {
@@ -198,6 +203,12 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
           actor TEXT NOT NULL, detail_json TEXT, created_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS agent_queue_event_item ON agent_queue_events(queue_item_id, event_id);
+        CREATE TABLE IF NOT EXISTS agent_queue_next_requests (
+          session_id TEXT NOT NULL, actor TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+          fingerprint TEXT NOT NULL, result_json TEXT NOT NULL,
+          PRIMARY KEY (session_id, actor, idempotency_key)
+        );
+        CREATE TABLE IF NOT EXISTS agent_queue_session_starts (session_id TEXT PRIMARY KEY);
         INSERT OR IGNORE INTO agent_queue_meta VALUES ('schemaVersion', '${AGENT_QUEUE_SCHEMA_VERSION}');
         COMMIT;
       `);
@@ -267,11 +278,11 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
     owner, sessionId, agentKey = sessionId, machineId = null, threadId, intakeId = null, title,
     requirements = {}, priority = requirements?.priority ?? 50, assignmentMode = 'queued',
     enqueuedBy = owner, actor = enqueuedBy, reason = null, idempotencyKey = null, extra = null,
-    operatorOverride = false, authorize,
+    operatorOverride = false, authorize, verifyNew, onReplay, requestMachineId = machineId,
   }) {
     const payload = {
       owner: text(owner, 'owner', 1024), sessionId: id(sessionId, 'sessionId'), agentKey: id(agentKey, 'agentKey'),
-      threadId: id(threadId, 'threadId'), machineId, intakeId: intakeId === null ? null : id(intakeId, 'intakeId'),
+      threadId: id(threadId, 'threadId'), machineId: requestMachineId, intakeId: intakeId === null ? null : id(intakeId, 'intakeId'),
       title: text(title, 'title', 300), priority: integer(priority, 'priority', 0, 100),
       assignmentMode, requirements: JSON.parse(queueRequirements(requirements)),
       enqueuedBy: text(actor, 'actor', 1024), reason: reason === null ? null : text(reason, 'reason', 500),
@@ -287,8 +298,10 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
         if (enqueueFingerprint !== replay.enqueue_fingerprint) {
           throw error('idempotency-conflict', 'This key was already used with a different enqueue payload');
         }
+        onReplay?.();
         return project(replay);
       }
+      verifyNew?.();
       checkAssignment(payload);
       const queueItemId = randomUUID();
       const time = at();
@@ -386,7 +399,7 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       return get(queueItemId);
     });
   }
-  function updateStatus({ queueItemId, status, blockerInfo, expectedRevision, actor, reason = null, authorize }) {
+  function updateStatus({ queueItemId, status, blockerInfo, expectedRevision, actor, reason = null, authorize, resolveMachineId }) {
     if (!QUEUE_ITEM_STATUSES.has(status) || status === 'reassigned') throw invalid('Invalid queue status transition');
     actor = text(actor, 'actor', 1024);
     if (reason !== null) reason = text(reason, 'reason', 500);
@@ -402,9 +415,10 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
           : blockerInfo === null ? null : jsonObject(blockerInfo, 'blockerInfo')) : null;
       const time = at();
       const sessionId = status === 'returned' ? null : row.session_id;
-      db.prepare(`UPDATE agent_queue_items SET status = ?, session_id = ?, blocker_json = ?, reason = ?,
+      const machineId = status === 'returned' ? resolveMachineId?.(project(row)) ?? row.machine_id : row.machine_id;
+      db.prepare(`UPDATE agent_queue_items SET status = ?, session_id = ?, machine_id = ?, blocker_json = ?, reason = ?,
         revision = revision + 1, updated_at = ? WHERE queue_item_id = ?`)
-        .run(status, sessionId, blocker, reason ?? row.reason, time, queueItemId);
+        .run(status, sessionId, machineId, blocker, reason ?? row.reason, time, queueItemId);
       audit(row, 'status-updated', actor, time, sessionId, { fromStatus: row.status, status, reason });
       return get(queueItemId);
     });
@@ -429,16 +443,42 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       return get(row.queue_item_id);
     });
   }
-  function next({ sessionId, currentThreadId, taskSwitchVerified, successorSessionId, machineId, actor, authorize, authorizeSuccessor }) {
+  function next({ sessionId, currentThreadId, taskSwitchVerified, successorSessionId, machineId, actor, authorize,
+    authorizeSuccessor, authorizeTransfer, verifyCurrent, authorizeReplay, idempotencyKey = null }) {
     id(sessionId, 'sessionId');
     id(currentThreadId, 'currentThreadId');
     actor = text(actor, 'actor', 1024);
     if (machineId != null) id(machineId, 'machineId');
+    let keyArgs;
+    let digest;
+    if (idempotencyKey !== null) {
+      keyArgs = [sessionId, actor, text(idempotencyKey, 'idempotencyKey', 256)];
+      digest = fingerprint({ currentThreadId, taskSwitchVerified, successorSessionId, machineId });
+    }
     return transaction(() => {
+      const prior = keyArgs && db.prepare(`SELECT fingerprint, result_json FROM agent_queue_next_requests
+        WHERE session_id = ? AND actor = ? AND idempotency_key = ?`).get(...keyArgs);
+      if (prior) {
+        if (prior.fingerprint !== digest) throw error('idempotency-conflict', 'This key was already used with a different activation request');
+        const replay = JSON.parse(prior.result_json);
+        if (replay) {
+          authorizeReplay?.(replay);
+          const current = get(replay.queueItemId);
+          if (current) authorize?.(current);
+        }
+        return replay;
+      }
+      const remember = item => {
+        if (keyArgs) db.prepare('INSERT INTO agent_queue_next_requests VALUES (?, ?, ?, ?, ?)')
+          .run(...keyArgs, digest, JSON.stringify(item));
+        if (item) db.prepare('INSERT OR IGNORE INTO agent_queue_session_starts VALUES (?)').run(item.sessionId);
+        return item;
+      };
       const row = db.prepare(`SELECT * FROM agent_queue_items WHERE session_id = ? AND status = 'queued' AND removed = 0
         ORDER BY ${QUEUE_ORDER} LIMIT 1`).get(sessionId);
-      if (!row) return null;
-      authorize?.(project(row));
+      if (row) authorize?.(project(row));
+      verifyCurrent?.(row && project(row));
+      if (!row) return remember(null);
       const rows = rowsForSession(sessionId);
       if (rows.some(item => item.status === 'active' && item.thread_id !== currentThreadId)) {
         throw error('task-switch-isolation-required', 'The reported current Task does not match active queue work');
@@ -448,22 +488,28 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
         db.prepare(`UPDATE agent_queue_items SET status = 'active', blocker_json = NULL, revision = revision + 1,
           updated_at = ? WHERE queue_item_id = ?`).run(time, row.queue_item_id);
         audit(row, 'status-updated', actor, time, sessionId, { fromStatus: 'queued', status: 'active' });
-        return get(row.queue_item_id);
+        return remember(get(row.queue_item_id));
       }
       if (!successorSessionId || successorSessionId === sessionId || !object(taskSwitchVerified)
         || !['venuesDetached', 'grantsRevoked', 'freshAdmissionAuthorized'].every(key => taskSwitchVerified[key] === true)) {
         throw error('task-switch-isolation-required', 'Switching Tasks requires verified isolation and a distinct successor session');
       }
       id(successorSessionId, 'successorSessionId');
-      const successorMachine = authorizeSuccessor ? authorizeSuccessor(successorSessionId) : machineId;
-      const remaining = rows.filter(row => row.status !== 'active');
-      for (const item of remaining) authorize?.(project(item));
-      return transfer(remaining, successorSessionId, {
+      if (rows.some(item => item.status === 'active')) {
+        throw error('task-switch-isolation-required', 'Finish, park, or return active work before switching Tasks');
+      }
+      if (db.prepare('SELECT 1 FROM agent_queue_session_starts WHERE session_id = ?').get(successorSessionId)) {
+        throw error('task-switch-isolation-required', 'The successor has already activated queue work');
+      }
+      for (const item of rows) authorize?.(project(item));
+      const successorMachine = authorizeSuccessor ? authorizeSuccessor(successorSessionId, project(row)) : machineId;
+      for (const item of rows) authorizeTransfer?.(project(item));
+      return remember(transfer(rows, successorSessionId, {
         machineId: successorMachine, actor, reason: 'task-switch', activeId: row.queue_item_id, fresh: true,
-      }).find(item => item.queueItemId === row.queue_item_id);
+      }).find(item => item.queueItemId === row.queue_item_id));
     });
   }
-  function handoffToSuccessor({ fromSessionId, toSessionId, machineId, actor, reason = null, authorize }) {
+  function handoffToSuccessor({ fromSessionId, toSessionId, machineId, actor, reason = null, authorize, verifyHandoff }) {
     id(fromSessionId, 'fromSessionId');
     id(toSessionId, 'toSessionId');
     if (fromSessionId === toSessionId) throw invalid('A handoff requires a distinct successor session');
@@ -473,7 +519,11 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
     return transaction(() => {
       const rows = rowsForSession(fromSessionId);
       for (const row of rows) authorize?.(project(row));
+      verifyHandoff?.(rows.map(project));
       const items = transfer(rows, toSessionId, { machineId, actor, reason });
+      if (items.some(item => item.status === 'active')) {
+        db.prepare('INSERT OR IGNORE INTO agent_queue_session_starts VALUES (?)').run(toSessionId);
+      }
       return { transferredCount: items.length, items };
     });
   }

@@ -873,6 +873,11 @@ export async function main(argv) {
       const wikiPath = flags['working-wiki-path'] ?? cfg.workingWikiDir;
       const workingWikiDir = wikiPath ? resolve(wikiPath.trim()) : null;
       const forumStorePath = resolveForumStorePath(flags['forum-store'], cfg.forumStorePath);
+      const queuePath = flags['agent-queue-store-path'] ?? cfg.agentQueueStorePath;
+      if (queuePath !== undefined && (typeof queuePath !== 'string' || !queuePath.trim())) {
+        throw new Error('--agent-queue-store-path or agentQueueStorePath must be a non-empty path');
+      }
+      const agentQueueStorePath = queuePath ? resolve(queuePath.trim()) : null;
       const routinesStorePath = resolveRoutinesStorePath(flags['routines-store-path'], cfg.routinesStorePath);
       const agendaPath = flags['agenda-store-path'] ?? process.env.APERTURE_AGENDA_STORE_PATH ?? cfg.agendaStorePath;
       const agendaStorePath = agendaPath ? resolve(agendaPath) : null;
@@ -1025,6 +1030,7 @@ export async function main(argv) {
         recoveryStatePath,
         workingWikiDir,
         forumStorePath,
+        agentQueueStorePath,
         routinesStorePath,
         statePolicy: stateCfg?.policy || {},
         providerPolicy: cfg.providerPolicy || {},

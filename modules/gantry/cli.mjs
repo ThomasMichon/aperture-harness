@@ -535,6 +535,10 @@ export async function main(argv, { drivers = null, platform = process.platform }
         throw new Error('--forum-store expects a Forum SQLite path');
       }
       const routinesStorePath = flags['routines-store-path'] ?? null;
+      const agentQueueStorePath = flags['agent-queue-store-path'] ?? null;
+      if (agentQueueStorePath !== null && (typeof agentQueueStorePath !== 'string' || !agentQueueStorePath.trim())) {
+        throw new Error('--agent-queue-store-path expects an agent queue SQLite path');
+      }
       const computePoolStorePath = flags['compute-pool-db'] ?? null;
       if (computePoolStorePath !== null && (typeof computePoolStorePath !== 'string' || !computePoolStorePath.trim())) {
         throw new Error('--compute-pool-db must be a non-empty file path');
@@ -560,12 +564,13 @@ export async function main(argv, { drivers = null, platform = process.platform }
         throw new Error('--session-log-retention-days expects a positive number of days');
       }
       if (!tier1 && !artifactStoreDir && !wikiRepoDir && !sessionLogDbPath && !agendaStorePath
-          && !forumStorePath && !routinesStorePath && !forgeStorePath && !resourceFencePath && !writeBrokerPath && !computePoolStorePath) {
+          && !forumStorePath && !agentQueueStorePath && !routinesStorePath && !forgeStorePath && !resourceFencePath && !writeBrokerPath && !computePoolStorePath) {
         throw new Error('gantry gateway backup requires at least one source (--state, --agenda-store-path, --forum-store, --routines-store-path, --forge-store-path, --resource-fence-db, --write-broker-db, --compute-pool-db, --artifacts-dir, --wiki-dir, or --session-log-db)');
       }
       const res = await createWholeSystemBackup({
         tier1,
         forumStorePath: forumStorePath ? resolve(forumStorePath.trim()) : null,
+        agentQueueStorePath: agentQueueStorePath ? resolve(agentQueueStorePath.trim()) : null,
         agendaStorePath: agendaStorePath ? resolve(agendaStorePath.trim()) : null,
         routinesStorePath: routinesStorePath ? resolve(routinesStorePath.trim()) : null,
         forgeStorePath: forgeStorePath ? resolve(forgeStorePath.trim()) : null,

@@ -20,7 +20,7 @@ import {
 import { createGatewayStateStore, isGatewayStateId, StateStoreError } from './state-store.mjs';
 import { createForgeAdapterRegistry } from './forge-adapters.mjs';
 import { openForgeStore } from './forge-store.mjs';
-import { readRecoveryState, UNREADABLE_RECOVERY_STATE } from './authority-store-paths.mjs';
+import { readRecoveryState, resolveAgentQueueStorePath, UNREADABLE_RECOVERY_STATE } from './authority-store-paths.mjs';
 import { openResourceFence } from './resource-fence.mjs';
 import { openWriteBroker } from './write-broker.mjs';
 import { ComputeCreateNotSentError, openComputePoolStore } from './compute-pools.mjs';
@@ -461,35 +461,84 @@ export function createGatewayHub({
     throw new StateStoreError('routines-store-unavailable', 'The routines database cannot be inspected');
   }
   const persistentStatePath = activeStateStore?.statePath || statePath;
-  const resolvedAgentQueuePath = agentQueueStorePath || (persistentStatePath ? `${persistentStatePath}.agent-queues.sqlite` : null);
+  const resolvedAgentQueuePath = resolveAgentQueueStorePath(persistentStatePath, agentQueueStorePath);
   const ownsAgentQueueStore = !agentQueueStore && Boolean(resolvedAgentQueuePath);
   let activeAgentQueueStore = agentQueueStore;
   let agentQueueStoreError = null;
+  let agentQueueOpenRetry = null;
+  let scanQueueOrphans = Boolean(agentQueueStore);
+  let recoveringQueueOrphans = false;
+  const pendingQueueReclaims = new Map();
+  function deferQueueReclaim(sessionId, principal, reason, err) {
+    if (agentQueueStoreError?.code === 'unsupported-schema') return;
+    if (!activeAgentQueueStore && !agentQueueStoreError && !activeStateStore?.standby) return;
+    const prior = pendingQueueReclaims.get(sessionId);
+    const delay = Math.min((prior?.delay ?? 0) * 2 || 250, 30_000);
+    pendingQueueReclaims.set(sessionId, { principal, reason, delay, after: Date.now() + delay });
+    if (err) reportStateError(err, { op: 'agents.queue.recover', sessionId });
+  }
+  function retryQueueReclaims(excludeSessionId) {
+    if (recoveringQueueOrphans || !activeAgentQueueStore || !controlPlane) return;
+    recoveringQueueOrphans = true;
+    try {
+      if (scanQueueOrphans) {
+        for (const sessionId of activeAgentQueueStore.listBoundSessionIds()) {
+          if (sessionId === excludeSessionId) continue;
+          const session = activeStateStore?.getSession(sessionId);
+          if ((!session || ['closed', 'failed', 'error'].includes(session.status)) && !pendingQueueReclaims.has(sessionId)) {
+            pendingQueueReclaims.set(sessionId, { principal: hubMachineId, reason: 'session-closed', after: 0 });
+          }
+        }
+        scanQueueOrphans = false;
+      }
+      for (const [sessionId, retry] of pendingQueueReclaims) {
+        if (sessionId === excludeSessionId || retry.after > Date.now()) continue;
+        const session = activeStateStore?.getSession(sessionId);
+        if (session && !['closed', 'failed', 'error'].includes(session.status)) {
+          pendingQueueReclaims.delete(sessionId);
+          continue;
+        }
+        try {
+          const result = controlPlane.reclaimSessionQueue(session ?? { sessionId }, retry.principal, retry.reason, { retry: false });
+          if (result) pendingQueueReclaims.delete(sessionId);
+        } catch (err) { deferQueueReclaim(sessionId, retry.principal, retry.reason, err); }
+      }
+    } catch (err) {
+      reportStateError(err, { op: 'agents.queue.recover' });
+    } finally { recoveringQueueOrphans = false; }
+  }
   function getAgentQueueStore({ create = true, excludeSessionId = null } = {}) {
-    if (!ownsAgentQueueStore || activeAgentQueueStore || agentQueueStoreError
-      || activeStateStore?.standby || activeStateStore?.readOnly) return activeAgentQueueStore;
+    if (activeStateStore?.standby || activeStateStore?.readOnly || activeStateStore?.closed) return null;
+    if (activeAgentQueueStore) {
+      retryQueueReclaims(excludeSessionId);
+      return activeAgentQueueStore;
+    }
+    if (!ownsAgentQueueStore || agentQueueStoreError?.code === 'unsupported-schema'
+      || (agentQueueOpenRetry && Date.now() < agentQueueOpenRetry.after)) return null;
+    create ||= agentQueueOpenRetry?.create === true;
     try {
       if (!create) {
         try { statSync(resolvedAgentQueuePath); }
         catch (err) { if (err.code === 'ENOENT') return null; throw err; }
       }
       activeAgentQueueStore = openAgentQueueStore(resolvedAgentQueuePath, { withWriterLease: activeStateStore?.withWriterLease });
+      agentQueueOpenRetry = null;
+      agentQueueStoreError = null;
+      scanQueueOrphans = true;
     } catch (err) {
       agentQueueStoreError = err.code === 'unsupported-schema'
         ? { code: err.code, message: err.message }
         : { code: 'agent-queue-unavailable', message: 'Agent queue store could not be opened; check Gateway diagnostics' };
+      if (err.code === 'unsupported-schema') {
+        agentQueueOpenRetry = null;
+      } else {
+        const delay = Math.min((agentQueueOpenRetry?.delay ?? 0) * 2 || 250, 30_000);
+        agentQueueOpenRetry = { delay, after: Date.now() + delay, create };
+      }
       reportStateError(err, { op: 'agents.queue.open' });
       return null;
     }
-    // Retry returns interrupted between the durable session update and the queue transaction.
-    for (const sessionId of activeAgentQueueStore.listBoundSessionIds()) {
-      if (sessionId === excludeSessionId) continue;
-      const session = activeStateStore?.getSession(sessionId);
-      if (!session || ['closed', 'failed', 'error'].includes(session.status)) {
-        try { controlPlane?.reclaimSessionQueue(session ?? { sessionId }, hubMachineId); }
-        catch (err) { reportStateError(err, { op: 'agents.queue.recover', sessionId }); }
-      }
-    }
+    retryQueueReclaims(excludeSessionId);
     return activeAgentQueueStore;
   }
   const resolvedForumPath = forumStorePath || (persistentStatePath ? `${persistentStatePath}.forum.sqlite` : null);
@@ -1394,6 +1443,7 @@ export function createGatewayHub({
     getForumStoreError: () => forumStoreError,
     getAgentQueueStore,
     getAgentQueueStoreError: () => agentQueueStoreError,
+    deferQueueReclaim,
     getArtifactStore: () => activeArtifactStore,
     steeringDecisionHandlers,
     getStatelessRouter: () => activeStatelessRouter,
@@ -1977,6 +2027,7 @@ export function createGatewayHub({
                     computePoolStore: activeComputePoolStore,
                     computePoolStorePath,
                     forumStore: activeForumStore, forumStorePath: resolvedForumPath,
+                    agentQueueStore: activeAgentQueueStore, agentQueueStorePath: resolvedAgentQueuePath,
                     routinesStore: activeRoutinesStore, routinesStorePath: resolvedRoutinesPath,
                     forgeStorePath: activeForgeStore?.dbPath ?? forgeStorePath,
                   }),
@@ -3137,6 +3188,7 @@ export function createGatewayHub({
       browserAuthHandler.checkSecretRotation();
     }
     runComputeProvisionalReconciliation();
+    if (agentQueueOpenRetry || scanQueueOrphans || pendingQueueReclaims.size) getAgentQueueStore({ create: false });
     if (canRunMaintenance()) {
       try {
         const routines = getRoutinesStore(false);
@@ -3217,10 +3269,12 @@ export function createGatewayHub({
       if (!activeResourceFence && !activeWriteBroker) {
         authorityTransitionError = null;
         authorityReady = true;
+        getAgentQueueStore({ create: false });
         return null;
       }
       const next = advanceAuthorityIncarnation({ incarnationFloor });
       authorityReady = true;
+      getAgentQueueStore({ create: false });
       return next;
     } catch (err) {
       authorityTransitionError = err?.message || String(err);

@@ -1464,6 +1464,8 @@ export function createAhpControlOps({
       ...(status !== undefined ? { status } : {}),
       executionRevision: nextExecRev,
       ...(activeSessionId !== undefined ? { activeSessionId: activeSessionId ?? null } : {}),
+      ...(activeSessionId !== undefined && existing?.activeSessionId && activeSessionId !== existing.activeSessionId
+        ? { previousActiveSessionId: existing.activeSessionId, previousActiveExecutionRevision: existing.executionRevision ?? 1 } : {}),
       ...(owner !== null ? { owner: String(owner) } : {}),
       ...(normalizedHandback !== undefined ? { handback: normalizedHandback } : {}),
       ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
@@ -1517,6 +1519,8 @@ export function createAhpControlOps({
     threads[threadId] = deepMergePreservingUnknown(existing, {
       status: 'archived',
       activeSessionId: null,
+      ...(existing.activeSessionId
+        ? { previousActiveSessionId: existing.activeSessionId, previousActiveExecutionRevision: existing.executionRevision ?? 1 } : {}),
       archivedAt: nowIso,
       ...(reason ? { archiveReason: String(reason).slice(0, 256) } : {}),
       updatedAt: nowIso,

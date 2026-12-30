@@ -8,6 +8,7 @@ import { after, before, describe, test } from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { openArtifactStore } from '../modules/gateway/artifact-store.mjs';
+import { openAgentQueueStore } from '../modules/gateway/agent-queues.mjs';
 import { openComputePoolStore } from '../modules/gateway/compute-pools.mjs';
 import { snapshotComputeDatabase } from '../modules/gateway/compute-snapshot.mjs';
 import { openWorkingWiki } from '../modules/gateway/working-wiki.mjs';
@@ -537,6 +538,50 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     } finally {
       await liveResumeHub.close();
     }
+  });
+
+  test('[os-boundary] fresh-host whole-system restore preserves waiting and returned agent queues', async () => {
+    const dir = makeTmp('restore-agent-queues-');
+    const sourceDir = join(dir, 'source');
+    mkdirSync(sourceDir);
+    makeSnapshotStagingPrivate(sourceDir);
+    const statePath = join(sourceDir, 'state.json');
+    const state = createGatewayStateStore({ statePath });
+    const queue = openAgentQueueStore(`${statePath}.agent-queues.sqlite`, { withWriterLease: state.withWriterLease });
+    const blockerInfo = { kind: 'awaiting-review', check: 'build' };
+    const backupKey = randomBytes(32);
+    const archivePath = join(dir, 'queue.apbk');
+    let waiting;
+    let returned;
+    try {
+      state.upsertSession({ sessionId: 'live', machineId: 'node-a', owner: 'operator', status: 'suspended' });
+      const add = sessionId => queue.enqueue({
+        sessionId, machineId: 'node-a', owner: 'operator', threadId: 'task-a', title: 'Review the results',
+      });
+      const wait = item => queue.updateStatus({
+        queueItemId: item.queueItemId, expectedRevision: item.revision, actor: 'operator', status: 'waiting', blockerInfo,
+      });
+      waiting = wait(add('live'));
+      returned = wait(add('gone'));
+      queue.reclaimOrphaned({ sessionId: 'gone', actor: 'operator', reason: 'host-closed' });
+    } finally { queue.close(); state.close(); }
+    const backup = await createWholeSystemBackup({ backupKey, tier1: { statePath }, outputPath: archivePath });
+    assert.ok(backup.manifest.agentQueues.sizeBytes > 0);
+    const restored = await restoreWholeSystemBackup({ backupKey, archivePath, targetDir: join(dir, 'fresh-host') });
+    assert.equal(restored.paths.agentQueueStorePath, `${restored.paths.tier1Path}.agent-queues.sqlite`);
+    const hub = createGatewayHub({
+      verifyAuth: async () => ({ ok: true, principal: 'operator' }),
+      statePath: restored.paths.tier1Path, recoveryStatePath: restored.paths.recoveryStatePath,
+    });
+    try {
+      const restoredQueue = hub.agentQueueStore;
+      assert.deepEqual(restoredQueue.get(waiting.queueItemId), waiting);
+      const [unassigned] = restoredQueue.listUnassigned({ owner: 'operator' });
+      assert.equal(unassigned.queueItemId, returned.queueItemId);
+      assert.equal(unassigned.sessionId, null);
+      assert.deepEqual(unassigned.blockerInfo, blockerInfo);
+      assert.equal(restoredQueue.listEvents(returned.queueItemId)[0].eventType, 'orphaned-returned');
+    } finally { await hub.close(); }
   });
 
   test('[os-boundary] whole-system restore publishes Forum threads and Steering Cards beside Tier 1', async () => {

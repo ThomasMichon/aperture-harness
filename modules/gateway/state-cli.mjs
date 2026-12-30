@@ -45,6 +45,7 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
     }
     const output = restoreGatewayStateBackup({
       statePath: flags['state-file'], backupPath, agendaStorePath, forumStorePath: flags['forum-store-path'],
+      agentQueueStorePath: flags['agent-queue-store-path'],
       routinesStorePath: flags['routines-store-path'],
       forgeStorePath: flags['forge-store-path'],
       computePoolStorePath: flags['compute-pool-db'],
@@ -93,6 +94,7 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
         output = localStore
           ? localStore.createBackup(flags.reason || 'cli', {
             agendaStorePath: agendaStorePath ? resolve(agendaStorePath) : undefined, forumStorePath: flags['forum-store-path'],
+            agentQueueStorePath: flags['agent-queue-store-path'],
             routinesStorePath: flags['routines-store-path'] ? resolve(flags['routines-store-path']) : undefined,
             forgeStorePath: flags['forge-store-path'],
             computePoolStorePath: flags['compute-pool-db'] ? resolve(flags['compute-pool-db']) : undefined,
