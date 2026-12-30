@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { classifyAttachTurnBoundary, venueProjectionOptions } from './venue-projection.mjs';
+import { MAX_VENUE_FILE_REQUEST_BYTES } from './venue-file-contract.mjs';
 import { AgendaSchedulerError } from './agenda-scheduler.mjs';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
 import { runWithForgeRequestContext } from './forge-adapters.mjs';
@@ -23,10 +24,20 @@ import { ForumStoreError, forumArtifactScope } from './forum-store.mjs';
 
 export const GATEWAY_CONTROL_SERVICE = 'gateway-control';
 export const GATEWAY_CONTROL_PROTOCOL = 'gateway-control/1';
-export const MAX_CONTROL_RPC_BYTES = 512 * 1024;
+const MAX_STANDARD_CONTROL_RPC_BYTES = 512 * 1024;
+export const MAX_CONTROL_RPC_BYTES = MAX_VENUE_FILE_REQUEST_BYTES;
 export const MAX_CONTROL_REPLY_BYTES = 16 * 1024 * 1024;
 const MAX_VENUE_ATTACH_TARGETS = 16;
 const MUXED_EXECUTION_TIMEOUT_MS = 125_000;
+
+function controlRequestLimit(op, params) {
+  return op === 'venues.executeMuxed' && (params?.name === 'create' || params?.name === 'edit')
+    ? MAX_CONTROL_RPC_BYTES : MAX_STANDARD_CONTROL_RPC_BYTES;
+}
+
+function oversizedControlRequestMessage(limit) {
+  return `Gateway control request exceeds the encoded limit of ${limit} bytes`;
+}
 
 export const VENUE_ATTACH_SELECTION = {
   venueId: { type: 'string' },
@@ -9163,6 +9174,15 @@ export function createControlPlane({
           } catch {}
           return;
         }
+        const requestLimit = controlRequestLimit(req?.op, req?.params);
+        if (lineBuf.length > requestLimit) {
+          try {
+            sendData(Buffer.from(`${JSON.stringify({
+              ok: false, id: req?.id ?? null, code: 'frame-too-large', message: oversizedControlRequestMessage(requestLimit),
+            })}\n`, 'utf8'));
+          } catch {}
+          return;
+        }
         const isWait = ['prs.wait', 'prs.waitReconcile', 'venues.executeMuxed'].includes(req?.op);
         const limit = isWait ? MAX_CONCURRENT_STREAM_WAITS : MAX_QUEUED_STREAM_REQUESTS;
         if ((isWait ? waiting : queued) >= limit) {
@@ -9350,8 +9370,15 @@ export function createGatewayControlClient({
   }
 
   async function call(op, params = {}, callOpts = {}) {
-    const t = await ensureTransport();
     const id = randomUUID();
+    const payload = Buffer.from(`${JSON.stringify({ id, op, params })}\n`, 'utf8');
+    const requestLimit = controlRequestLimit(op, params);
+    if (payload.length - 1 > requestLimit) {
+      const error = new Error(oversizedControlRequestMessage(requestLimit));
+      error.code = 'frame-too-large';
+      throw error;
+    }
+    const t = await ensureTransport();
     // Provision retries and shared release can each make two serial provider calls.
     const defaultOpTimeout = op === 'venues.executeMuxed'
       ? Math.max(timeoutMs, MUXED_EXECUTION_TIMEOUT_MS * 2 + 5000)
@@ -9366,7 +9393,6 @@ export function createGatewayControlClient({
           : (['venues.attach', 'sessions.instantiate', 'sessions.stop', 'sessions.close', 'sessions.retireIdle'].includes(op)
             || (op === 'venues.detach' && params.disposeIfClean === true) ? Math.max(timeoutMs, 25_000) : timeoutMs);
     const effectiveTimeoutMs = Number.isFinite(callOpts.timeoutMs) ? callOpts.timeoutMs : defaultOpTimeout;
-    const payload = Buffer.from(`${JSON.stringify({ id, op, params })}\n`, 'utf8');
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(id);

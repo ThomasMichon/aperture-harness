@@ -3,8 +3,8 @@ import {
 } from 'node:fs';
 import { isAbsolute, matchesGlob, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { MAX_VENUE_FILE_BYTES as MAX_BYTES, MAX_VENUE_FILE_REQUEST_BYTES, MAX_VENUE_FILE_REPLY_BYTES } from '../gateway/venue-file-contract.mjs';
 
-const MAX_BYTES = 512 * 1024;
 const SENSITIVE = new Set(['.git', '.ssh', '.gnupg', '.aws', '.azure', '.kube', '.git-credentials', '.netrc', '.npmrc', '.pypirc']);
 const FILE_FLAGS = constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const DIR_FLAGS = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
@@ -52,9 +52,13 @@ function searchWorkspace(rootFd, name, segments, args, { rootSegments, readEntri
   const output = [];
   let visited = 0;
   let bytes = 0;
+  let truncatedReason = null;
   function walk(dir, base, depth) {
     for (const entry of readEntries(fdPath(dir), { withFileTypes: true })) {
-      if (++visited > 10_000 || output.length >= 100 || bytes >= 4 * MAX_BYTES) return;
+      if (++visited > 10_000) truncatedReason = '10,000 entries visited';
+      else if (output.length >= 100) truncatedReason = '100 matches returned';
+      else if (bytes >= 4 * MAX_BYTES) truncatedReason = '2 MiB of text scanned';
+      if (truncatedReason) return;
       const current = [...base, entry.name];
       try { checkSegments([...rootSegments, ...current]); } catch { continue; }
       const path = current.join('/');
@@ -69,6 +73,7 @@ function searchWorkspace(rootFd, name, segments, args, { rootSegments, readEntri
         } finally {
           if (next !== undefined) closeSync(next);
         }
+        if (truncatedReason) return;
       } else if (entry.isFile()) {
         if (name === 'glob') {
           if (matchesGlob(local, args.pattern)) output.push(path);
@@ -84,6 +89,7 @@ function searchWorkspace(rootFd, name, segments, args, { rootSegments, readEntri
   }
   const fd = openDirectory(rootFd, segments);
   try { walk(fd, segments, 0); } finally { if (fd !== rootFd) closeSync(fd); }
+  if (truncatedReason) output.push(`[truncated: search budget reached (${truncatedReason}); narrow path or pattern]`);
   return output.join('\n');
 }
 
@@ -228,7 +234,7 @@ export function createWorkspaceFileTools(workspace, boundary) {
     execute: createWorkspaceFileDispatcher(root, (name, segments, args) => {
       if (rootFd === null) throw new Error('Workspace file tools are closed');
       const input = JSON.stringify({ name, segments, args, rootSegments });
-      if (Buffer.byteLength(input) > 4 * MAX_BYTES) throw new Error('Workspace file request is too large');
+      if (Buffer.byteLength(input) > MAX_VENUE_FILE_REQUEST_BYTES) throw new Error('Workspace file request is too large');
       return new Promise((resolveTool, reject) => {
         const child = boundary.spawnContained(process.execPath, [helperPath, '--workspace-file-tool'], {
           env: {},
@@ -244,14 +250,14 @@ export function createWorkspaceFileTools(workspace, boundary) {
         timer?.unref();
         child.stdout.on('data', chunk => {
           size += chunk.length;
-          if (size <= 4 * MAX_BYTES) chunks.push(chunk);
+          if (size <= MAX_VENUE_FILE_REPLY_BYTES) chunks.push(chunk);
         });
         child.stdin.on('error', err => { childError = err; });
         child.once('error', err => { childError = err; });
         child.once('close', code => {
           clearTimeout(timer);
           if (childError) { reject(childError); return; }
-          if (code !== 0 || size > 4 * MAX_BYTES) { reject(new Error('Contained workspace file tool did not complete')); return; }
+          if (code !== 0 || size > MAX_VENUE_FILE_REPLY_BYTES) { reject(new Error('Contained workspace file tool did not complete')); return; }
           try {
             const result = JSON.parse(Buffer.concat(chunks).toString('utf8'));
             if (result.error) reject(new Error(result.error));
@@ -274,7 +280,7 @@ if (process.argv[1] === helperPath && process.argv[2] === '--workspace-file-tool
     let size = 0;
     for await (const chunk of process.stdin) {
       size += chunk.length;
-      if (size > 4 * MAX_BYTES) throw new Error('Workspace file request is too large');
+      if (size > MAX_VENUE_FILE_REQUEST_BYTES) throw new Error('Workspace file request is too large');
       chunks.push(chunk);
     }
     const { name, segments, args, rootSegments } = JSON.parse(Buffer.concat(chunks).toString('utf8'));

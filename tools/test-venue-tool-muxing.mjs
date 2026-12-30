@@ -6,11 +6,13 @@ import { test } from 'node:test';
 import { buildControlToolsForSession } from '../modules/ahp/host-runtime.mjs';
 import { createVenueToolExecution } from '../modules/ahp/venue-runtime.mjs';
 import { executeWorkspaceFileTool } from '../modules/ahp/workspace-file-tools.mjs';
+import { createInternalAhpRpcStreamHandler } from '../modules/ahp/worktree-allocator.mjs';
 import {
   CORE_MUXED_VENUE_TOOLS, CORE_VENUE_TOOL_SCHEMAS, VENUE_MUX_CAPABILITY,
   checkCoreToolSchemaCompatibility, classifyAttachTurnBoundary, createVenueToolMuxer, projectVenueTools,
 } from '../modules/ahp/venue-tool-muxer.mjs';
-import { createControlPlane } from '../modules/gateway/control-api.mjs';
+import { createControlPlane, createGatewayControlClient, MAX_CONTROL_RPC_BYTES } from '../modules/gateway/control-api.mjs';
+import { MAX_VENUE_FILE_BYTES } from '../modules/gateway/venue-file-contract.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 
 function native(schema) {
@@ -214,6 +216,28 @@ test('workspace searches and directory listings apply the credential boundary be
   }
 });
 
+test('workspace search reports exhausted visit, match, and text budgets', () => {
+  const file = name => ({ name, isDirectory: () => false, isFile: () => true });
+  const search = (name, pattern, entries, readText) => executeWorkspaceFileTool(-1, name, [], { pattern }, {
+    rootSegments: ['workspace'], readEntries: () => entries, readText,
+  });
+  const skipped = { name: 'not-a-file', isDirectory: () => false, isFile: () => false };
+  const empty = search('glob', '*.md', [...Array(10_000).fill(skipped), file('README.md')]);
+  assert.equal(empty, '[truncated: search budget reached (10,000 entries visited); narrow path or pattern]');
+
+  const matches = Array.from({ length: 101 }, (_, index) => file(`note-${index}.md`));
+  const limited = search('glob', '*.md', matches).split('\n');
+  assert.equal(limited.length, 101);
+  assert.equal(limited[99], 'note-99.md');
+  assert.match(limited[100], /truncated: .*100 matches/);
+  assert.equal(search('glob', '*.md', matches.slice(0, 100)).split('\n').at(-1), 'note-99.md');
+
+  const text = 'x'.repeat(MAX_VENUE_FILE_BYTES);
+  const grep = search('grep', 'needle', matches.slice(0, 5), (_fd, name) =>
+    name === 'note-4.md' ? 'needle' : text);
+  assert.equal(grep, '[truncated: search budget reached (2 MiB of text scanned); narrow path or pattern]');
+});
+
 function inProcessProvider(respondTo) {
   let respond;
   return { ok: true, stream: {
@@ -342,6 +366,78 @@ test('Gateway pins detach and both instantiation cleanup requests to the attache
       { op: 'venue.detach', provider: 'target', leaseId: rollbackLease },
     ]);
   } finally { store.close(); }
+});
+
+test('encoded muxed writes fit end to end and oversized requests leave other calls on the shared stream intact', async () => {
+  const store = createGatewayStateStore();
+  seed(store, [{ id: 'target' }]);
+  const reserved = store.attachVenue({ sessionId, hostId, venueId: 'target' });
+  store.confirmAttachment(reserved.attachmentId, { projectionMode: 'muxed', muxedTools: ['venue_create', 'venue_edit'] });
+  const route = { hostId, sessionId, attachmentId: reserved.attachmentId, leaseId: reserved.leaseId };
+  const quotes = '"'.repeat(300 * 1024);
+  const oldText = '\0'.repeat(MAX_VENUE_FILE_BYTES);
+  const newText = `${oldText.slice(0, -2)}é`;
+  const receivedEdit = Promise.withResolvers();
+  const finishEdit = Promise.withResolvers();
+  const provider = createInternalAhpRpcStreamHandler(async req => {
+    if (req.name === 'create') return { ok: true, result: req.arguments.file_text === quotes };
+    receivedEdit.resolve();
+    await finishEdit.promise;
+    return { ok: true, result: req.arguments.old_str === oldText && req.arguments.new_str === newText };
+  });
+  const api = createControlPlane({
+    stateStore: store,
+    openHubStream: async () => {
+      let toVenue, toGateway;
+      await provider({ onData: cb => { toVenue = cb; }, write: bytes => toGateway(bytes) }, { metadata: { via: 'hub-control' } });
+      return { ok: true, stream: {
+        onData: cb => { toGateway = cb; }, onClose() {}, end() {},
+        write(bytes) {
+          const split = bytes.indexOf(Buffer.from('é')) + 1;
+          if (split) {
+            toVenue(bytes.subarray(0, split));
+            toVenue(bytes.subarray(split));
+          } else {
+            toVenue(bytes);
+          }
+        },
+      } };
+    },
+  });
+  let writes = 0, streamOpenings = 0, serverCloses = 0;
+  const client = createGatewayControlClient({ connector: {
+    async openStream() {
+      let receive, closed;
+      streamOpenings++;
+      const gateway = api.createStreamSession({
+        actor, sendData: bytes => receive(bytes),
+        closeStream: () => { serverCloses++; closed(); },
+      });
+      return { stream: {
+        onData: cb => { receive = cb; }, onClose: cb => { closed = cb; }, end: gateway.onClose,
+        write(bytes) { writes++; gateway.onData(bytes); },
+      } };
+    },
+  } });
+  const call = (name, args, toolCallId) => client.call('venues.executeMuxed', { ...route, name, arguments: args, toolCallId });
+  try {
+    assert.equal(await call('create', { path: 'example.txt', file_text: quotes }, 'create'), true);
+    const pending = call('edit', { path: 'example.txt', old_str: oldText, new_str: newText }, 'edit');
+    await Promise.race([receivedEdit.promise, pending.then(() => assert.fail('Edit completed before the provider released it'))]);
+    const oversized = '€'.repeat(Math.ceil(MAX_CONTROL_RPC_BYTES / 3));
+    await assert.rejects(call('create', { path: 'example.txt', file_text: oversized }, 'oversized'),
+      { code: 'frame-too-large', message: /encoded limit/ });
+    assert.equal(writes, 2);
+    assert.equal(serverCloses, 0);
+    finishEdit.resolve();
+    assert.equal(await pending, true);
+    assert.equal((await client.call('venues.muxRoster', { hostId, sessionId })).length, 1);
+    assert.equal(streamOpenings, 1);
+  } finally {
+    finishEdit.resolve();
+    client.close();
+    store.close();
+  }
 });
 
 test('turn-boundary classification detects customizations and changes to existing definitions', () => {
