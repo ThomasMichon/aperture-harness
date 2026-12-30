@@ -339,7 +339,8 @@ test('dispatch leaves built-in work queued when the Gateway lacks Bridge stop re
 });
 
 test('ordinary dispatch accepts both new and existing sessions without verified containment', async t => {
-  const { state, actor, satellite, call } = statusFixture(t, () => {}, undefined, undefined, { verifiableStopBoundary: false });
+  const { state, actor, satellite, call } = statusFixture(t, () => ({ rootExited: true }),
+    undefined, undefined, { verifiableStopBoundary: false });
   assert.equal((await call('sessions.create', 'ordinary-dispatch')).ok, true);
   const tasks = [{ backend: 'test' }, { sessionId: 'ordinary-dispatch' }].map(payload =>
     state.createTask({ title: 'Run the task', targetMachineId: actor.machineId, createdBy: actor.principal, payload }));
@@ -348,6 +349,48 @@ test('ordinary dispatch accepts both new and existing sessions without verified 
   assert.deepEqual(tasks.map(task => state.getTask(task.taskId).status), ['completed', 'completed']);
   assert.equal(state.getSession(results[0].result.sessionId).bridgeExecutionEndConfirmed, undefined);
   assert.equal((await satellite.drain({ graceMs: 0 })).drained, true);
+});
+
+test('root-only Bridge stop requires explicit boolean exit confirmation', async t => {
+  let proof;
+  const reports = [];
+  const { state, satellite, call } = statusFixture(t, () => proof,
+    patch => reports.push(patch), undefined, { verifiableStopBoundary: false });
+  const id = 'root-only-stop';
+  assert.equal((await call('sessions.create', id)).ok, true);
+  assert.equal((await call('sessions.stop', id)).code, 'backend-stop-unconfirmed');
+  proof = { rootExited: 'yes' };
+  assert.equal((await call('sessions.stop', id)).code, 'backend-stop-unconfirmed');
+  assert.equal(satellite.hostedSessionCount, 1);
+  assert.equal(state.getSession(id).status, 'idle');
+  assert.deepEqual(reports, []);
+  proof = { rootExited: true };
+  assert.equal((await call('sessions.stop', id)).ok, true);
+  assert.equal(reports[0].bridgeWorkerExited, true);
+  assert.equal(satellite.hostedSessionCount, 0);
+});
+
+test('dispatch preserves completed results while a worker stop report awaits retry', async t => {
+  let onRegistered;
+  let lostTaskId;
+  let dropped = false;
+  const { state, actor, satellite } = statusFixture(t, () => {}, patch => {
+    if (patch.status === 'closed' && patch.activity === `task-finished:${lostTaskId}` && !dropped) {
+      dropped = true;
+      throw new BridgeError('stream-closed', 'Gateway stop reply lost');
+    }
+  }, undefined, { onRegistration(callback) { onRegistered = callback; } });
+  await satellite.start();
+  const ids = ['First task', 'Second task'].map(title =>
+    state.createTask({ title, targetMachineId: actor.machineId, createdBy: actor.principal }).taskId);
+  [lostTaskId] = ids;
+  const poll = await satellite.pollDispatchOnce({ actor });
+  assert.equal(poll.claimed, 2);
+  assert.deepEqual(new Map(poll.results.map(({ taskId, status }) => [taskId, status])),
+    new Map(ids.map(id => [id, 'completed'])));
+  assert.equal(satellite.hostedSessionCount, 1);
+  await onRegistered();
+  assert.equal(satellite.hostedSessionCount, 0);
 });
 
 test('command cancellation does not admit a different turn before the first child exits', async () => {

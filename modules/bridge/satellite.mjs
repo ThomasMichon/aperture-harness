@@ -332,7 +332,7 @@ export function createBridgeSatellite({
         function recordBackendExit({ boundaryConfirmed, rootExited, cleanupPending, unexpected }) {
           if (cleanupPending) return false;
           if (boundaryConfirmed === false || !entry.metadata.bridgeQueueStopVerifiable) {
-            if (!rootExited || entry.metadata.bridgeQueueStopVerifiable) return false;
+            if (rootExited !== true || entry.metadata.bridgeQueueStopVerifiable) return false;
             entry.backendExited = true;
           } else {
             entry.backendStopped = true;
@@ -733,7 +733,7 @@ export function createBridgeSatellite({
         try {
           const result = await entry.backend.close();
           if (!entry.backendStopped && (result?.cleanupPending || result?.boundaryConfirmed === false || !entry.metadata.bridgeQueueStopVerifiable)) {
-            if (result?.cleanupPending || result?.rootExited === false || entry.metadata.bridgeQueueStopVerifiable !== false) {
+            if (result?.cleanupPending || result?.rootExited !== true || entry.metadata.bridgeQueueStopVerifiable !== false) {
               throw new BridgeError('backend-stop-unconfirmed', 'The worker boundary is not confirmed empty');
             }
             entry.backendExited = true;
@@ -1131,7 +1131,8 @@ export function createBridgeSatellite({
       leaseTracker.operationFinished = true;
       activeTaskLeases.delete(taskId);
       if (ephemeralSession && !task.payload?.keepSession && hostedSessions.has(ephemeralSession.sessionId)) {
-        await stopHostedSession(ephemeralSession, { reason: `task-finished:${taskId}` });
+        // The stop path records the failure and keeps the worker tracked independently of the task result.
+        await stopHostedSession(ephemeralSession, { reason: `task-finished:${taskId}` }).catch(() => {});
       }
     }
   }
