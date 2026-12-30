@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { createControlMcpHandler } from '../modules/gateway/control-mcp.mjs';
-import { createWholeSystemBackup, restoreWholeSystemBackup } from '../modules/gateway/backup-archive.mjs';
+import { assertRoutingBackupCutUnchanged, createWholeSystemBackup, restoreWholeSystemBackup } from '../modules/gateway/backup-archive.mjs';
 import { openForumStore } from '../modules/gateway/forum-store.mjs';
 import { openRoutingIntakeStore, proposeRoute, snapshotRoutingIntakeDatabase } from '../modules/gateway/routing-intake.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
@@ -264,6 +264,25 @@ test('Tuning retains sanitized decisions, rates and a paginated confusion datase
   assert.ok(!exportedText.includes('requiredSpecialty":'));
 });
 
+test('UNC paths stay out of router prompts, decision excerpts, and feedback', async t => {
+  const intake = openRoutingIntakeStore();
+  t.after(() => intake.close());
+  const windowsPath = String.raw`\\example.invalid\team\workspace\private-note.txt`;
+  const forwardPath = '//example.invalid/team/workspace/forward-note.txt';
+  const paths = `${windowsPath}; ${forwardPath}`;
+  let prompt;
+  const item = await intake.submitIntake({
+    ...work, message: `${work.message}\n${paths}`, title: windowsPath, owner: 'operator',
+    router: { route(input) { prompt = input; return null; } },
+  });
+  intake.decideIntake({ intakeId: item.intakeId, actorPrincipal: item.owner, expectedRevision: 1, verdict: 'dismissed', feedback: paths });
+  const exported = intake.exportTuningDataset();
+  for (const data of [prompt.message, prompt.title, exported.decisions[0].messageExcerpt, exported.decisions[0].feedback]) {
+    assert.match(data, /\[REDACTED_PATH\]/u);
+    assert.doesNotMatch(data, /example\.invalid|private-note|forward-note/u);
+  }
+});
+
 test('Policy graduates only the requested category and keeps the confidence and approval gates', async t => {
   const { call, send, forum, events } = fixture(t);
   const policy = { routeKind: 'instant_answer', approvalMode: 'auto_route', minConfidence: 0.9, expectedRevision: 1 };
@@ -318,6 +337,70 @@ test('Owner, machine, and target authorization protect item, tuning, and event r
   assert.ok(!scopedEvents.some(event => event.intakeId === item.intakeId));
   const visible = await call('intake.submit', { ...question, machineId: 'machine-b' });
   assert.equal((await call('intake.get', { intakeId: visible.intakeId }, scoped)).owner, 'operator');
+});
+
+test('An inferred target binds machine scope before replies, tuning, or events can expose the item', async t => {
+  const { call, send, forum, control } = fixture(t);
+  const scopedA = { ...owner, allowedMachines: ['machine-a'] };
+  const scopedB = { ...admin, allowedMachines: ['machine-b'] };
+  const aEvents = [];
+  const bEvents = [];
+  t.after(control.subscribeEvents(event => aEvents.push(event), scopedA));
+  t.after(control.subscribeEvents(event => bEvents.push(event), scopedB));
+  const target = forum.createThread({ owner: owner.principal, title: 'Calendar maintenance', metadata: { machineId: 'machine-a' } });
+  const submission = { message: 'A new observation', requirements: { targetThreadId: target.threadId }, idempotencyKey: 'scoped-target' };
+  assert.equal((await send('intake.submit', submission, scopedB)).code, 'forbidden');
+  const item = await call('intake.submit', submission, scopedA);
+  assert.equal(item.machineId, 'machine-a');
+  const decide = { intakeId: item.intakeId, expectedRevision: item.revision, verdict: 'approved' };
+  assert.equal((await send('intake.decide', decide, scopedB)).code, 'forbidden');
+  assert.equal((await send('intake.submit', { ...submission, message: 'Changed payload' }, scopedB)).code, 'forbidden');
+  assert.equal((await call('intake.decide', decide, scopedA)).resultRef.threadId, target.threadId);
+  assert.equal((await send('intake.get', { intakeId: item.intakeId }, scopedB)).code, 'forbidden');
+  assert.deepEqual((await call('intake.list', {}, scopedB)).items, []);
+  assert.deepEqual((await call('intake.tuning.list', {}, scopedB)).decisions, []);
+  assert.equal((await call('intake.tuning.summary', {}, scopedB)).totalDecisions, 0);
+  assert.equal((await call('intake.tuning.export', {}, scopedB)).count, 0);
+  assert.equal((await call('intake.tuning.summary', {}, scopedA)).approved, 1);
+  assert.ok(aEvents.some(event => event.type === 'intake.submitted' && event.intakeId === item.intakeId));
+  assert.deepEqual(bEvents, []);
+});
+
+test('Candidate scope protects instant answers and follows live worker scope for legacy records', async t => {
+  const { call, send, forum, stateStore, intake } = fixture(t, { getStatelessRouter: () => ({ route: () => ({
+    routeKind: 'instant_answer', confidence: 0.9, rationale: 'Answer directly.',
+  }) }) });
+  const scopedA = { ...owner, allowedMachines: ['machine-a'] };
+  const scopedB = { ...owner, allowedMachines: ['machine-b'] };
+  stateStore.upsertSession({ sessionId: 'calendar-worker', machineId: 'machine-a' });
+  const target = forum.createThread({ owner: owner.principal, title: 'Calendar maintenance', mode: 'Autopilot' });
+  forum.admitExecutionContract({ threadId: target.threadId, activeSessionId: 'calendar-worker' });
+  const legacy = await intake.submitIntake({ owner: owner.principal, message: `See thread:${target.threadId}` });
+  assert.equal(legacy.machineId, null);
+  assert.equal((await send('intake.get', { intakeId: legacy.intakeId }, scopedB)).code, 'forbidden');
+  const item = await call('intake.submit', { message: 'Explain calendar maintenance?' }, scopedA);
+  assert.equal(item.proposedRoute.routeKind, 'instant_answer');
+  assert.deepEqual(item.machineScope, ['machine-a']);
+  const approved = await call('intake.decide', { intakeId: item.intakeId, expectedRevision: 1, verdict: 'approved' }, scopedA);
+  const finish = { intakeId: item.intakeId, expectedRevision: approved.revision, answerText: 'See the calendar settings.' };
+  assert.equal((await send('intake.completeAnswer', finish, scopedB)).code, 'forbidden');
+  stateStore.upsertSession({ sessionId: 'calendar-worker', machineId: 'machine-b' });
+  assert.equal((await send('intake.completeAnswer', finish, scopedA)).code, 'forbidden');
+  assert.equal((await send('intake.completeAnswer', finish, scopedB)).code, 'forbidden');
+  assert.equal((await call('intake.completeAnswer', finish, { ...owner, allowedMachines: ['machine-a', 'machine-b'] })).status, 'answered');
+});
+
+test('A dispatched result follows the scope of its newly bound Forum worker', async t => {
+  const { call, send, forum, stateStore } = fixture(t);
+  const pending = await call('intake.submit', work);
+  const task = await call('intake.decide', { intakeId: pending.intakeId, expectedRevision: 1, verdict: 'approved' });
+  assert.equal(task.machineId, null);
+  assert.equal(task.finalRoute.targetThreadId, null);
+  stateStore.upsertSession({ sessionId: 'new-worker', machineId: 'machine-a' });
+  forum.admitExecutionContract({ threadId: task.resultRef.threadId, activeSessionId: 'new-worker' });
+  const otherMachine = { ...owner, allowedMachines: ['machine-b'] };
+  assert.equal((await send('intake.get', { intakeId: task.intakeId }, otherMachine)).code, 'forbidden');
+  assert.equal((await call('intake.tuning.summary', {}, otherMachine)).totalDecisions, 0);
 });
 
 test('MCP lists and invokes intake operations from the same control schemas', async t => {
@@ -465,4 +548,17 @@ test('Whole-system restore preserves intake decisions, policy, and retry keys be
   const restored = await restoreWholeSystemBackup({ archiveBuffer: envelope, targetDir: join(dir, 'restored'), backupKey });
   assert.equal(restored.paths.routingIntakeStorePath, `${restored.paths.tier1Path}.intake.sqlite`);
   await assertBackupIntake(restored.paths.routingIntakeStorePath, original);
+});
+
+test('Archive cuts reject intake changes without Forum and changes to either database in a joint cut', () => {
+  const identity = { dev: 1n, ino: 2n };
+  const stable = { identity, version: 1, observe: () => ({ identity, version: 1 }) };
+  const updated = { ...stable, observe: () => ({ identity, version: 2 }) };
+  const replaced = { ...stable, observe: () => ({ identity: { dev: 1n, ino: 3n }, version: 1 }) };
+  const appeared = { identity: undefined, observe: stable.observe };
+  assert.doesNotThrow(() => assertRoutingBackupCutUnchanged({ forum: stable, intake: stable }));
+  assert.throws(() => assertRoutingBackupCutUnchanged({ intake: updated }), /routing intake SQLite changed/u);
+  assert.throws(() => assertRoutingBackupCutUnchanged({ forum: stable, intake: replaced }), /routing intake SQLite changed/u);
+  assert.throws(() => assertRoutingBackupCutUnchanged({ forum: updated, intake: stable }), /Forum SQLite changed/u);
+  assert.throws(() => assertRoutingBackupCutUnchanged({ forum: appeared, intake: stable }), /Forum SQLite changed/u);
 });

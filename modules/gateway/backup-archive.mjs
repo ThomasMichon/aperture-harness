@@ -954,6 +954,18 @@ function assertSeparateBackupOutput(outputPath, {
   }
 }
 
+export function assertRoutingBackupCutUnchanged({ forum, intake }) {
+  for (const [label, probe] of [['Forum', forum], ['routing intake', intake]]) {
+    if (!probe) continue;
+    const { identity, version } = probe.observe();
+    const before = probe.identity;
+    if (Boolean(identity) !== Boolean(before)
+      || (identity && (identity.dev !== before.dev || identity.ino !== before.ino || version !== probe.version))) {
+      throw new Error(`Consistent cross-tier backup cut aborted: ${label} SQLite changed during snapshot`);
+    }
+  }
+}
+
 /**
  * Captures a consistent encrypted backup of Tier 1 state, pinned CAS objects, the Working
  * Wiki, and Session Logging. Optionally writes to a separate path and ships to off-host sinks.
@@ -993,7 +1005,7 @@ export async function createWholeSystemBackup({
   const agendaSource = agendaPath && existsSync(agendaPath) ? agendaPath : null;
   if (agendaStorePath && !agendaSource) throw new Error('Configured Agenda SQLite database not found');
   const defaultForumPath = tier1?.statePath ? `${resolve(tier1.statePath)}.forum.sqlite` : null;
-  const forumSource = forumStorePath || (defaultForumPath && existsSync(defaultForumPath) ? defaultForumPath : null);
+  const forumPath = forumStorePath || defaultForumPath;
   const defaultRoutinesPath = tier1?.statePath ? `${resolve(tier1.statePath)}.routines.sqlite` : null;
   const routinesSource = routinesStorePath || (defaultRoutinesPath && existsSync(defaultRoutinesPath) ? defaultRoutinesPath : null);
   const intakePath = routingIntakeStorePath || (tier1?.statePath ? `${resolve(tier1.statePath)}.intake.sqlite` : null);
@@ -1048,7 +1060,7 @@ export async function createWholeSystemBackup({
   // Pin Tier 2 non-regenerable CAS objects BEFORE reading Tier 1 (preventing GC deletion) AND re-pin
   // AFTER reading Tier 1 so any artifact added right before Tier 1 was snapshotted is also captured!
   const hasOtherTiers = Boolean(artifactStoreDir || wikiRepoDir || sessionLogDbPath || agendaSource
-    || forumSource || routinesSource || (intakePath && existsSync(intakePath)) || forgeSource || computeSource || authoritySources.length);
+    || (forumPath && existsSync(forumPath)) || routinesSource || (intakePath && existsSync(intakePath)) || forgeSource || computeSource || authoritySources.length);
   if (
     tier1
     && (tier1.backendKind === 'sqlite' || tier1.backendKind === 'postgres')
@@ -1134,6 +1146,24 @@ export async function createWholeSystemBackup({
   let artPreRefs = [];
   let capturedWiki = null;
 
+  function routingCutProbe(path, identity, version, db) {
+    return {
+      identity, version,
+      observe() {
+        assertSafeDatabasePaths(path);
+        const latest = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+        return { identity: latest, version: latest && db?.prepare('PRAGMA data_version').get().data_version };
+      },
+    };
+  }
+
+  function assertRoutingCutUnchanged() {
+    assertRoutingBackupCutUnchanged({
+      forum: forumPath && (forumProbe || intakeProbe) ? routingCutProbe(forumPath, forumIdentity, forumVersion, forumProbe) : null,
+      intake: intakePath ? routingCutProbe(intakePath, intakeIdentity, intakeVersion, intakeProbe) : null,
+    });
+  }
+
   const captureCut = async () => {
     if (intakePath) {
       assertNoInterruptedRestore(intakePath);
@@ -1146,6 +1176,17 @@ export async function createWholeSystemBackup({
         intakeVersion = intakeProbe.prepare('PRAGMA data_version').get().data_version;
       } else if (routingIntakeStorePath) {
         throw new Error('Configured routing intake SQLite database not found');
+      }
+    }
+    if (forumPath) {
+      assertSafeDatabasePaths(forumPath);
+      forumIdentity = lstatSync(forumPath, { bigint: true, throwIfNoEntry: false });
+      if (!forumIdentity && forumStorePath) throw new Error('Configured Forum SQLite database not found');
+      if (forumIdentity && (artifactStoreDir || intakeProbe)) {
+        // Start both probes before either snapshot so a dispatch cannot straddle the cut.
+        const DatabaseSync = await getDatabaseSync();
+        forumProbe = new DatabaseSync(forumPath, { readOnly: true });
+        forumVersion = forumProbe.prepare('PRAGMA data_version').get().data_version;
       }
     }
     for (const { key, option } of authoritySources) {
@@ -1245,19 +1286,12 @@ export async function createWholeSystemBackup({
       }
     }
 
-    if (forumSource) {
-      const source = resolve(forumSource);
+    assertRoutingCutUnchanged();
+    if (forumIdentity) {
       const stageDir = packed ? null : mkdtempSync(join(tmpdir(), 'apbk-forum-'));
       try {
         const path = packed ? nextStageFile() : join(stageDir, 'snapshot.sqlite');
-        if (artifactStoreDir) {
-          assertSafeDatabasePaths(source);
-          forumIdentity = statSync(source, { bigint: true });
-          const DatabaseSync = await getDatabaseSync();
-          forumProbe = new DatabaseSync(source, { readOnly: true });
-          forumVersion = forumProbe.prepare('PRAGMA data_version').get().data_version;
-        }
-        snapshotForumDatabase(source, path);
+        snapshotForumDatabase(forumPath, path);
         const snapshot = packed ? fileSource(path) : readFileSync(path);
         forumMeta = describeSource(snapshot);
         forumPayloadB64 = storeBytes(snapshot);
@@ -1499,22 +1533,7 @@ export async function createWholeSystemBackup({
       }
     }
 
-    if (forumProbe) {
-      const latest = statSync(forumSource, { bigint: true });
-      if (latest.dev !== forumIdentity.dev || latest.ino !== forumIdentity.ino
-        || forumProbe.prepare('PRAGMA data_version').get().data_version !== forumVersion) {
-        throw new Error('Consistent cross-tier backup cut aborted: Forum SQLite changed during snapshot');
-      }
-      if (intakePath) {
-        assertSafeDatabasePaths(intakePath);
-        const latest = lstatSync(intakePath, { bigint: true, throwIfNoEntry: false });
-        if (Boolean(latest) !== Boolean(intakeIdentity)
-          || (latest && (latest.dev !== intakeIdentity.dev || latest.ino !== intakeIdentity.ino
-            || intakeProbe.prepare('PRAGMA data_version').get().data_version !== intakeVersion))) {
-          throw new Error('Consistent cross-tier backup cut aborted: routing intake SQLite changed during snapshot');
-        }
-      }
-    }
+    assertRoutingCutUnchanged();
     if (forgeProbe) {
       const latest = statSync(forgeSource, { bigint: true });
       if (latest.dev !== forgeIdentity.dev || latest.ino !== forgeIdentity.ino

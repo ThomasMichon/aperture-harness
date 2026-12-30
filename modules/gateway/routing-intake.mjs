@@ -41,7 +41,8 @@ const QUESTION = /^(?:what|why|how|where|when|is|does|can)\b/iu;
 const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const probability = value => Number.isFinite(value) && value >= 0 && value <= 1;
 const scrub = (value, limit) => scrubSessionExcerpt(value, 65_536, { redactEmail: true }).text
-  ?.replace(/(?:\b[a-z]:[\\/]|(?<![\w:/])\/(?=[^/\s]+\/))[^\r\n"'`{}[\],;]+/giu, '[REDACTED_PATH]')
+  ?.replace(/(^|[\s"'`(=])(?:\\{2,}[^\\/\s"']+\\+|\/\/[^/\s"']+\/)[^\r\n"'`{}[\],;]+/gu, '$1[REDACTED_PATH]')
+  .replace(/(?:\b[a-z]:[\\/]|(?<![\w:/])\/(?=[^/\s]+\/))[^\r\n"'`{}[\],;]+/giu, '[REDACTED_PATH]')
   .replace(/\p{Cc}/gu, ' ').slice(0, limit) ?? null;
 const datasetId = value => isSafeMetadataIdentifier(value) && !/[\/@]/u.test(value) ? value : null;
 const json = value => value == null ? null : JSON.stringify(value);
@@ -267,7 +268,8 @@ function prepareDatabasePath(path) {
 
 const itemFromRow = row => row ? {
   intakeId: row.intake_id, owner: row.owner, sourceKind: row.source_kind, message: row.message, title: row.title,
-  machineId: row.machine_id, requirements: parse(row.requirements_json), status: row.status,
+  machineId: row.machine_id, machineScope: parse(row.machine_scope_json) ?? [],
+  requirements: parse(row.requirements_json), status: row.status,
   proposedRoute: parse(row.proposed_route_json), finalRoute: parse(row.final_route_json), resultRef: parse(row.result_ref_json),
   idempotencyKey: row.idempotency_key, revision: row.revision, extra: parse(row.extra_json),
   autoRouted: row.auto_routed === 1, createdAt: row.created_at, updatedAt: row.updated_at,
@@ -299,15 +301,11 @@ function cursorRow(cursor) {
   return Number(cursor);
 }
 
-function itemScope({ owner, machineIds, unscopedOwner, deniedMachineIds }, conditions, args) {
+function itemScope({ owner, authorizeItem }, conditions, args) {
   if (owner != null) { conditions.push('i.owner = ?'); args.push(owner); }
-  if (machineIds) {
-    conditions.push(`(lower(i.machine_id) IN (SELECT value FROM json_each(?)) OR (i.machine_id IS NULL AND i.owner = ?))`);
-    args.push(JSON.stringify(machineIds), unscopedOwner ?? null);
-  }
-  if (deniedMachineIds?.length) {
-    conditions.push('(i.machine_id IS NULL OR lower(i.machine_id) NOT IN (SELECT value FROM json_each(?)))');
-    args.push(JSON.stringify(deniedMachineIds));
+  if (authorizeItem) {
+    conditions.push(`intake_can_read(i.owner, i.machine_id, i.machine_scope_json,
+      i.requirements_json, i.proposed_route_json, i.final_route_json, i.result_ref_json) = 1`);
   }
 }
 
@@ -349,10 +347,11 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
       PRAGMA foreign_keys = ON;
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = FULL;
+      BEGIN IMMEDIATE;
       CREATE TABLE IF NOT EXISTS intake_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS intake_items (
         intake_id TEXT PRIMARY KEY, owner TEXT NOT NULL, source_kind TEXT NOT NULL, message TEXT NOT NULL,
-        title TEXT, machine_id TEXT, requirements_json TEXT NOT NULL, status TEXT NOT NULL,
+        title TEXT, machine_id TEXT, machine_scope_json TEXT NOT NULL DEFAULT '[]', requirements_json TEXT NOT NULL, status TEXT NOT NULL,
         proposed_route_json TEXT, final_route_json TEXT, result_ref_json TEXT, idempotency_key TEXT,
         revision INTEGER NOT NULL DEFAULT 1, extra_json TEXT, auto_routed INTEGER NOT NULL DEFAULT 0, submission_hash TEXT,
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL
@@ -377,12 +376,37 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
         updated_by TEXT, updated_at TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1
       );
     `);
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('intake_items') WHERE name = 'machine_scope_json'").get()) {
+      db.exec("ALTER TABLE intake_items ADD COLUMN machine_scope_json TEXT NOT NULL DEFAULT '[]'");
+    }
     db.prepare("INSERT OR IGNORE INTO intake_meta VALUES ('schemaVersion', ?)").run(String(ROUTING_INTAKE_SCHEMA_VERSION));
     const insertPolicy = db.prepare("INSERT OR IGNORE INTO routing_policy (route_kind, approval_mode, updated_at) VALUES (?, 'require_approval', ?)");
     for (const routeKind of ROUTE_KINDS) insertPolicy.run(routeKind, nowIso());
+    db.exec('COMMIT');
   } catch (error) {
     db.close();
     throw error;
+  }
+
+  let canReadItem;
+  db.function('intake_can_read', { directOnly: true }, (owner, machineId, machineScope, requirements, proposal, final, result) =>
+    Number(Boolean(canReadItem?.({ owner, machineId, machineScope: parse(machineScope), requirements: parse(requirements),
+      proposedRoute: parse(proposal), finalRoute: parse(final), resultRef: parse(result) }))));
+
+  // Authorize in SQL, before pagination or aggregation can expose another scope.
+  function readRows(options, sql, args) {
+    const previous = canReadItem;
+    canReadItem = options.authorizeItem;
+    try { return db.prepare(sql).all(...args); }
+    finally { canReadItem = previous; }
+  }
+
+  function machineBinding(item, binding) {
+    const primary = item.machineId ?? binding?.machineId ?? null;
+    const machineId = primary === null ? null : id(primary, 'machineId').toLowerCase();
+    const machineScope = [...new Set([...(item.machineScope ?? []), ...(binding?.machineScope ?? []), machineId]
+      .filter(Boolean).map(machine => id(machine, 'machineId').toLowerCase()))].sort();
+    return [machineId, json(machineScope)];
   }
 
   function transaction(write) {
@@ -431,7 +455,7 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
   }
 
   async function submitIntake({ owner, sourceKind = 'operator', message, title, machineId, requirements = {},
-    openThreads, router, idempotencyKey, extra, answerText, beforeCommit } = {}) {
+    openThreads, router, idempotencyKey, extra, answerText, beforeCommit, authorizeReplay } = {}) {
     owner = boundedText(owner, 'owner', 256);
     enumValue(SOURCE_KINDS, sourceKind, 'sourceKind');
     message = boundedText(message, 'message', MAX_MESSAGE);
@@ -446,10 +470,13 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
     function replay() {
       if (!idempotencyKey) return null;
       const prior = db.prepare('SELECT * FROM intake_items WHERE owner = ? AND idempotency_key = ?').get(owner, idempotencyKey);
-      if (prior && prior.submission_hash !== submissionHash) {
+      if (!prior) return null;
+      const item = itemFromRow(prior);
+      authorizeReplay?.(item);
+      if (prior.submission_hash !== submissionHash) {
         throw makeError('idempotency-conflict', 'This submission key already belongs to a different request');
       }
-      return itemFromRow(prior);
+      return item;
     }
     const prior = replay();
     if (prior) return prior;
@@ -457,7 +484,8 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
     return transaction(() => {
       const existing = replay();
       if (existing) return existing;
-      beforeCommit?.(proposedRoute, { owner, machineId });
+      const pending = { owner, machineId, requirements, proposedRoute };
+      const [boundMachine, machineScope] = machineBinding(pending, beforeCommit?.(proposedRoute, pending));
       const policy = db.prepare('SELECT * FROM routing_policy WHERE route_kind = ?').get(proposedRoute.routeKind);
       const autoRouted = policy.approval_mode === 'auto_route' && proposedRoute.confidence >= policy.min_confidence && !requirements.requireApproval;
       if (answerText && !(autoRouted && proposedRoute.routeKind === 'instant_answer')) {
@@ -468,10 +496,10 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
       const createdAt = nowIso();
       const status = autoRouted ? 'auto_routed' : 'awaiting_approval';
       db.prepare(`
-        INSERT INTO intake_items (intake_id, owner, source_kind, message, title, machine_id, requirements_json, status,
+        INSERT INTO intake_items (intake_id, owner, source_kind, message, title, machine_id, machine_scope_json, requirements_json, status,
           proposed_route_json, final_route_json, result_ref_json, idempotency_key, extra_json, auto_routed, submission_hash, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(intakeId, owner, sourceKind, message, title, machineId, json(requirements), status, json(proposedRoute),
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(intakeId, owner, sourceKind, message, title, boundMachine, machineScope, json(requirements), status, json(proposedRoute),
         autoRouted ? json(proposedRoute) : null, json(resultRef), idempotencyKey, json(extra), Number(autoRouted), submissionHash, createdAt, createdAt);
       const item = getIntake(intakeId);
       if (autoRouted) recordDecision(item, { verdict: 'approved', chosen: proposedRoute, autoRouted, createdAt });
@@ -488,7 +516,7 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
     const cursor = cursorRow(options.cursor);
     if (cursor) { conditions.push('i.rowid < ?'); args.push(cursor); }
     const limit = boundedLimit(options.limit, 25, MAX_ITEM_PAGE);
-    const rows = db.prepare(`SELECT i.rowid AS cursor, i.* FROM intake_items i ${where(conditions)} ORDER BY i.rowid DESC LIMIT ?`).all(...args, limit + 1);
+    const rows = readRows(options, `SELECT i.rowid AS cursor, i.* FROM intake_items i ${where(conditions)} ORDER BY i.rowid DESC LIMIT ?`, [...args, limit + 1]);
     const items = rows.slice(0, limit).map(itemFromRow);
     return { items, nextCursor: rows.length > limit ? String(rows[limit - 1].cursor) : null };
   }
@@ -516,17 +544,18 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
       if (item.status !== 'awaiting_approval') throw makeError('invalid-status', 'Only items awaiting approval can be decided');
       const chosen = verdict === 'dismissed' ? null : verdict === 'approved' ? item.proposedRoute : overrideProposal(item, overrideRoute);
       if (answerText && chosen?.routeKind !== 'instant_answer') throw invalid('answerText requires an instant answer route');
-      beforeCommit?.(chosen, item);
+      const [boundMachine, machineScope] = machineBinding(item, beforeCommit?.(chosen, item));
       const createdAt = nowIso();
       const resultRef = chosen?.routeKind === 'instant_answer' ? { staysOutsideTasks: true, answerText } : null;
-      db.prepare(`UPDATE intake_items SET status = ?, final_route_json = ?, result_ref_json = ?, revision = revision + 1,
-        updated_at = ? WHERE intake_id = ?`).run(answerText ? 'answered' : verdict, json(chosen), json(resultRef), createdAt, item.intakeId);
+      db.prepare(`UPDATE intake_items SET status = ?, final_route_json = ?, result_ref_json = ?, machine_id = ?,
+        machine_scope_json = ?, revision = revision + 1, updated_at = ? WHERE intake_id = ?`)
+        .run(answerText ? 'answered' : verdict, json(chosen), json(resultRef), boundMachine, machineScope, createdAt, item.intakeId);
       recordDecision(item, { verdict, chosen, feedback, replayKey, requestHash, createdAt });
       return getIntake(item.intakeId);
     });
   }
 
-  function markDispatched({ intakeId, expectedRevision, status, resultRef } = {}) {
+  function markDispatched({ intakeId, expectedRevision, status, resultRef, binding } = {}) {
     if (!['dispatched', 'answered'].includes(status) || !isObject(resultRef)) throw invalid('Provide a dispatch status and resultRef');
     return transaction(() => {
       const item = requireItem(intakeId);
@@ -535,13 +564,15 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
       if (!READY.has(item.status) || (status === 'answered') !== (item.finalRoute?.routeKind === 'instant_answer')) {
         throw makeError('invalid-status', 'The item has no committed route for this result');
       }
-      db.prepare('UPDATE intake_items SET status = ?, result_ref_json = ?, revision = revision + 1, updated_at = ? WHERE intake_id = ?')
-        .run(status, json(resultRef), nowIso(), item.intakeId);
+      const [boundMachine, machineScope] = machineBinding(item, binding);
+      db.prepare(`UPDATE intake_items SET status = ?, result_ref_json = ?, machine_id = ?, machine_scope_json = ?,
+        revision = revision + 1, updated_at = ? WHERE intake_id = ?`)
+        .run(status, json(resultRef), boundMachine, machineScope, nowIso(), item.intakeId);
       return getIntake(item.intakeId);
     });
   }
 
-  function completeInstantAnswer({ intakeId, expectedRevision, answerText, actorPrincipal, idempotencyKey } = {}) {
+  function completeInstantAnswer({ intakeId, expectedRevision, answerText, actorPrincipal, idempotencyKey, binding } = {}) {
     actorPrincipal = boundedText(actorPrincipal, 'actorPrincipal', 256);
     answerText = boundedText(answerText, 'answerText', MAX_MESSAGE);
     idempotencyKey = idempotencyKey == null ? null : boundedText(idempotencyKey, 'idempotencyKey', 256);
@@ -561,8 +592,10 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
       if (!READY.has(item.status) || item.finalRoute?.routeKind !== 'instant_answer') {
         throw makeError('invalid-status', 'Only a committed instant answer can be completed');
       }
-      db.prepare(`UPDATE intake_items SET status = 'answered', result_ref_json = ?, revision = revision + 1,
-        updated_at = ? WHERE intake_id = ?`).run(json({ staysOutsideTasks: true, answerText }), nowIso(), item.intakeId);
+      const [boundMachine, machineScope] = machineBinding(item, binding);
+      db.prepare(`UPDATE intake_items SET status = 'answered', result_ref_json = ?, machine_id = ?,
+        machine_scope_json = ?, revision = revision + 1, updated_at = ? WHERE intake_id = ?`)
+        .run(json({ staysOutsideTasks: true, answerText }), boundMachine, machineScope, nowIso(), item.intakeId);
       if (replayKey) db.prepare('INSERT INTO intake_answer_replays VALUES (?, ?, ?)').run(item.intakeId, replayKey, requestHash);
       return getIntake(item.intakeId);
     });
@@ -573,7 +606,7 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
     const cursor = cursorRow(options.cursor);
     if (cursor) { conditions.push('d.rowid < ?'); args.push(cursor); }
     const limit = boundedLimit(options.limit, 50, MAX_PAGE);
-    const rows = db.prepare(`SELECT d.rowid AS cursor, d.* ${DECISION_ROWS} ${where(conditions)} ORDER BY d.rowid DESC LIMIT ?`).all(...args, limit + 1);
+    const rows = readRows(options, `SELECT d.rowid AS cursor, d.* ${DECISION_ROWS} ${where(conditions)} ORDER BY d.rowid DESC LIMIT ?`, [...args, limit + 1]);
     return { decisions: rows.slice(0, limit).map(decisionFromRow), nextCursor: rows.length > limit ? String(rows[limit - 1].cursor) : null };
   }
 
@@ -584,9 +617,9 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
     const byProposedRoute = Object.fromEntries([...ROUTE_KINDS].map(kind => [kind, counts()]));
     const confusionMatrix = Object.fromEntries([...ROUTE_KINDS].map(kind => [kind, Object.fromEntries([...ROUTE_KINDS].map(chosen => [chosen, 0]))]));
     const engineVersions = {};
-    for (const row of db.prepare(`SELECT d.proposed_route_kind AS proposed, d.chosen_route_kind AS chosen, d.verdict,
+    for (const row of readRows(options, `SELECT d.proposed_route_kind AS proposed, d.chosen_route_kind AS chosen, d.verdict,
       d.engine_version AS engine, COUNT(*) AS count, SUM(d.auto_routed) AS automated ${DECISION_ROWS} ${where(conditions)}
-      GROUP BY proposed, chosen, d.verdict, engine`).all(...args)) {
+      GROUP BY proposed, chosen, d.verdict, engine`, args)) {
       for (const group of [summary, byProposedRoute[row.proposed]]) {
         group.totalDecisions += row.count;
         group[row.verdict] += row.count;
@@ -606,7 +639,7 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
   function exportTuningDataset(options = {}) {
     const { conditions, args } = decisionFilters(options);
     const limit = boundedLimit(options.limit, 1000, MAX_EXPORT);
-    const decisions = db.prepare(`SELECT d.* ${DECISION_ROWS} ${where(conditions)} ORDER BY d.rowid DESC LIMIT ?`).all(...args, limit).map(decisionFromRow);
+    const decisions = readRows(options, `SELECT d.* ${DECISION_ROWS} ${where(conditions)} ORDER BY d.rowid DESC LIMIT ?`, [...args, limit]).map(decisionFromRow);
     return { schemaVersion: ROUTING_INTAKE_SCHEMA_VERSION, exportedAt: nowIso(), count: decisions.length, decisions };
   }
 
