@@ -1,5 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { canonicalizeJsonSchema, hashJsonSchema, projectVenueTools, CORE_VENUE_TOOL_SCHEMAS } from './venue-tool-muxer.mjs';
+import { isReservedMuxedVenuePrefix } from '../gateway/venue-projection.mjs';
 import { createServer as createHttpServer } from 'node:http';
 import { chmodSync, closeSync, constants, existsSync, fchownSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -833,7 +834,8 @@ export async function startVenueRuntime({
     desired.consecutiveFailures += 1;
     desired.lastError = errorMessage || 'Transport disconnected';
     desired.health = desired.consecutiveFailures >= 3 ? 'degraded' : 'reconnecting';
-    reportVenueHealthAndRenew(sessionId, desired).catch(() => {});
+    const needsPrefixConfirmation = controlClient && isReservedMuxedVenuePrefix(desired.req.prefix || prefix);
+    if (!needsPrefixConfirmation) reportVenueHealthAndRenew(sessionId, desired).catch(() => {});
 
     const delayMs = RECONNECT_BACKOFF_MS[Math.min(desired.consecutiveFailures - 1, RECONNECT_BACKOFF_MS.length - 1)];
     log({ event: 'venue-reconnect-scheduled', venueId, sessionId, attempt: desired.consecutiveFailures, delayMs, health: desired.health });
@@ -841,6 +843,12 @@ export async function startVenueRuntime({
       desired.retryTimer = null;
       if (desiredAttachments.get(sessionId) !== desired) return;
       try {
+        // A legacy prefix may no longer be valid if the Host upgraded while disconnected.
+        if (needsPrefixConfirmation && !await reportVenueHealthAndRenew(sessionId, desired)) {
+          scheduleDesiredReconnect(sessionId, desired, 'Could not confirm the legacy Venue prefix');
+          return;
+        }
+        if (desiredAttachments.get(sessionId) !== desired) return;
         await attach(desired.req, { isReconnect: true });
       } catch (err) {
         if (err.code === 'venue-attach-revoked' && isRevokedLease(sessionId, desired.leaseId)) {

@@ -184,9 +184,9 @@ test('shared Venue execution fences the call, runs SDK hooks, and deduplicates b
 const actor = { principal: 'operator@example.org', machineId: 'host-node' };
 const sessionId = 'test-session';
 const hostId = 'test-host';
-function seed(store, venues) {
+function seed(store, venues, { muxing = true } = {}) {
   store.upsertHost({ hostId, machineId: actor.machineId, service: 'ahp-host', owner: actor.principal,
-    capabilities: [VENUE_MUX_CAPABILITY], metadata: { venueCoreSchemas: CORE_VENUE_TOOL_SCHEMAS } });
+    ...(muxing ? { capabilities: [VENUE_MUX_CAPABILITY], metadata: { venueCoreSchemas: CORE_VENUE_TOOL_SCHEMAS } } : {}) });
   store.upsertSession({ sessionId, machineId: actor.machineId, provider: 'ahp', status: 'active', owner: actor.principal, metadata: { hostId } });
   for (const v of venues) {
     store.upsertVenue({ venueId: v.id, prefix: v.id, machineId: 'venue-node', workspace: '/workspace',
@@ -248,6 +248,82 @@ function inProcessProvider(respondTo) {
     },
   } };
 }
+
+test('muxed Hosts reject reserved prefixes for fresh, replayed, and pending Venue attachments', async () => {
+  const store = createGatewayStateStore();
+  try {
+    seed(store, [{ id: 'legacy_pending' }, { id: 'legacy_live' }, { id: 'safe' }, { id: 'venue' }], { muxing: false });
+    const reserve = (venueId, prefix) => store.attachVenue({ sessionId, hostId, venueId, prefix });
+    const pending = reserve('legacy_pending', 'venue');
+    const live = store.confirmAttachment(reserve('legacy_live', 'venue_read').attachmentId);
+    assert.equal(live.status, 'attached');
+
+    // The static names are reserved even when a Host has not published its schemas yet.
+    store.upsertHost({ hostId, machineId: actor.machineId, capabilities: [VENUE_MUX_CAPABILITY] });
+    const reservedPrefix = { code: 'invalid-input', message: /reserved for statically registered Venue tools/ };
+    for (const prefix of ['venue', 'venue_read']) {
+      assert.throws(() => reserve('safe', prefix), reservedPrefix);
+      assert.throws(() => projectVenueTools({ tools: [], prefix, projectionMode: 'muxed' }), /prefix.*reserved/);
+    }
+    assert.throws(() => reserve('legacy_live', 'safe_alias'), reservedPrefix);
+    assert.throws(() => store.confirmAttachment(pending.attachmentId), reservedPrefix);
+    assert.throws(() => store.renewAttachmentLease({ attachmentId: live.attachmentId, leaseId: live.leaseId }),
+      { ...reservedPrefix, code: 'conflict' });
+    assert.equal(reserve('safe', 'safe_alias').prefix, 'safe_alias');
+
+    let providerCalls = 0;
+    const api = createControlPlane({
+      stateStore: store, listLiveProviders: () => [{}],
+      openHubStream: async () => {
+        providerCalls++;
+        return inProcessProvider(req => ({ ok: true, sessionId: req.sessionId }));
+      },
+    });
+    const result = await api.dispatch({
+      op: 'sessions.instantiate', params: { hostId, sessionId: 'new-session', venueIds: ['venue'] },
+    }, actor);
+    assert.equal(result.code, reservedPrefix.code);
+    assert.match(result.message, reservedPrefix.message);
+    assert.equal(providerCalls, 0);
+  } finally { store.close(); }
+});
+
+test('muxed execution rejects unsupported records before opening a provider stream', async () => {
+  const store = createGatewayStateStore();
+  try {
+    seed(store, [{ id: 'target' }]);
+    const reserved = store.attachVenue({ sessionId, hostId, venueId: 'target' });
+    store.confirmAttachment(reserved.attachmentId, { projectionMode: 'muxed', muxedTools: ['venue_create'] });
+    let providerCalls = 0;
+    const api = createControlPlane({
+      stateStore: store,
+      openHubStream: async () => {
+        providerCalls++;
+        return inProcessProvider(() => ({ ok: true, result: { success: true } }));
+      },
+    });
+    const execute = () => api.dispatch({
+      op: 'venues.executeMuxed', params: { hostId, sessionId, attachmentId: reserved.attachmentId,
+        leaseId: reserved.leaseId, name: 'create', arguments: { path: 'example.md', file_text: 'sample' }, toolCallId: 'call' },
+    }, actor);
+    const records = [
+      ['Venue target', 'getVenue'], [`Session ${sessionId}`, 'getSession'],
+      [`Host ${hostId}`, 'getHost'], [`Attachment ${reserved.attachmentId}`, 'findAttachmentForDetach'],
+    ];
+    for (const [label, accessor] of records) {
+      const read = store[accessor];
+      store[accessor] = (...args) => ({ ...read(...args), schemaVersion: 2 });
+      try {
+        const reply = await execute();
+        assert.equal(reply.code, 'incompatible-schema', label);
+        assert.equal(reply.message, `${label} uses unsupported schemaVersion=2 and is write-blocked pending version-aware repair`);
+        assert.equal(providerCalls, 0);
+      } finally { store[accessor] = read; }
+    }
+    assert.deepEqual((await execute()).result, { success: true });
+    assert.equal(providerCalls, 1);
+  } finally { store.close(); }
+});
 
 test('Gateway batch attachment authorizes each Venue and Host schedules one handoff only when the catalog changes', async () => {
   const store = createGatewayStateStore();

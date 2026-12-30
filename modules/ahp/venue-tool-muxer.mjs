@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { WORKSPACE_FILE_TOOLS } from './workspace-file-tools.mjs';
+import { isReservedMuxedVenuePrefix } from '../gateway/venue-projection.mjs';
 export { classifyAttachTurnBoundary, VENUE_MUX_CAPABILITY, venueProjectionOptions } from '../gateway/venue-projection.mjs';
 
 const objectSchema = (properties, required = []) => ({ type: 'object', properties, required });
@@ -189,6 +190,9 @@ export function checkCoreToolSchemaCompatibility(hostCoreSchema, venueCoreSchema
 }
 
 export function projectVenueTools({ tools, prefix, projectionMode = 'prefixed', hostCoreSchemas = CORE_VENUE_TOOL_SCHEMAS }) {
+  if (projectionMode === 'muxed' && isReservedMuxedVenuePrefix(prefix)) {
+    throw new Error(`Venue prefix "${prefix}" is reserved for statically registered Venue tools; choose another prefix`);
+  }
   const muxedTools = [], fallbackTools = [], schemaDrift = [], projected = [];
   for (const { nativeName, definition, parameters } of tools) {
     const prefixed = `${prefix}_${nativeName}`;

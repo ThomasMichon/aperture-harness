@@ -4,8 +4,16 @@ export const VENUE_MUX_CAPABILITY = 'venue-core-mux/1';
 
 const isRecord = value => Boolean(value && typeof value === 'object' && !Array.isArray(value));
 
+export function supportsVenueMuxing(host) {
+  return host?.capabilities?.includes(VENUE_MUX_CAPABILITY) === true;
+}
+
+export function isReservedMuxedVenuePrefix(prefix) {
+  return prefix === 'venue' || prefix === 'venue_read';
+}
+
 export function venueProjectionOptions(host) {
-  return host?.capabilities?.includes(VENUE_MUX_CAPABILITY) && isRecord(host.metadata?.venueCoreSchemas)
+  return supportsVenueMuxing(host) && isRecord(host.metadata?.venueCoreSchemas)
     ? { projectionMode: 'muxed', hostCoreSchemas: host.metadata.venueCoreSchemas }
     : {};
 }

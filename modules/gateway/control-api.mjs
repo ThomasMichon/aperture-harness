@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { classifyAttachTurnBoundary, venueProjectionOptions } from './venue-projection.mjs';
+import { classifyAttachTurnBoundary, isReservedMuxedVenuePrefix, venueProjectionOptions } from './venue-projection.mjs';
 import { MAX_VENUE_FILE_REQUEST_BYTES } from './venue-file-contract.mjs';
 import { AgendaSchedulerError } from './agenda-scheduler.mjs';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
@@ -10,7 +10,7 @@ import { isForgePrClaimResourceId, MAX_PR_WAIT_EVENTS, resolvePrOwningThread } f
 import { assertCustodyOperatorId, normalizeResourceKey } from './resource-fence.mjs';
 import { evaluateRoutineEvidence, MAX_ROUTINE_EXIT_CRITERIA, queryEmptyInbox } from './routines-and-inbox.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
-import { assertValidVenuePrefix } from './state-ahp.mjs';
+import { assertCurrentAhpSchema, assertValidVenuePrefix } from './state-ahp.mjs';
 import { assertPublicSessionMetadata, configuredMachineOwnerAllows, isAdminActor } from './state-service.mjs';
 import { StateStoreError, createNdjsonLineParser } from './state-store.mjs';
 import {
@@ -2903,7 +2903,7 @@ export function createControlPlane({
       || (session.metadata?.pendingMigrationTargetHostId && session.metadata.pendingMigrationTargetHostId !== host.hostId)) {
       throw new StateStoreError('conflict', 'Session is not accepting Venue tool calls');
     }
-    return session;
+    return { session, host };
   }
 
   function venueCapability(store, attachment) {
@@ -4209,6 +4209,7 @@ export function createControlPlane({
               if (!v) throw new StateStoreError('not-found', `Venue not found: ${vid}`);
               assertMachineAuthorized(v.machineId, actor, admin);
               assertOwnedOrAdmin(v, actor, admin, `venue "${vid}"`);
+              assertValidVenuePrefix(v.prefix, StateStoreError, { host });
               if (v.state === 'draining') {
                 throw new StateStoreError('conflict', `Venue "${vid}" is draining and cannot be attached`);
               }
@@ -6815,6 +6816,7 @@ export function createControlPlane({
               || (typeof source.defaultPrefix === 'string' && source.defaultPrefix.trim() ? source.defaultPrefix.trim() : null);
 
             if (targetSession && requestedPrefix) {
+              assertValidVenuePrefix(requestedPrefix, StateStoreError, { host: resolvedHost });
               const activePrefixes = new Set(
                 store.listAttachments({ sessionId: targetSession.sessionId })
                   .filter(a => a.status === 'pending' || a.status === 'attached')
@@ -7164,9 +7166,6 @@ export function createControlPlane({
               assertOwnedOrAdmin(hostRec, actor, admin, `host "${effectiveHostId}"`);
             }
             const negotiation = venueProjectionOptions(hostRec);
-            if (negotiation.projectionMode && ['venue', 'venue_read'].includes(params.prefix || venue?.prefix)) {
-              throw new StateStoreError('invalid-input', 'This prefix is reserved for statically registered Venue tools; choose another prefix');
-            }
 
             // Never trust caller-supplied runtimeConfirmed: reserve as `pending` first, then confirm ONLY after provider ack!
             const reserved = attachVenueWithComputeGuard(store, {
@@ -7251,9 +7250,10 @@ export function createControlPlane({
           break;
         }
         case 'venues.muxRoster': {
-          const session = authorizedMuxSession(store, params, actor, admin);
+          const { session } = authorizedMuxSession(store, params, actor, admin);
           result = [];
           for (const att of store.listAttachments({ sessionId: session.sessionId, hostId: params.hostId, status: 'attached' })) {
+            if (isReservedMuxedVenuePrefix(att.prefix)) continue;
             const venue = store.getVenue(att.venueId);
             if (!venue || venue.state === 'draining') continue;
             try {
@@ -7280,16 +7280,22 @@ export function createControlPlane({
             throw new StateStoreError('invalid-input', 'Invalid muxed Venue tool execution request');
           }
           function currentRoute() {
-            const session = authorizedMuxSession(store, params, actor, admin);
+            const { session, host } = authorizedMuxSession(store, params, actor, admin);
+            assertCurrentAhpSchema(session, `Session ${session.sessionId}`, StateStoreError);
+            assertCurrentAhpSchema(host, `Host ${host.hostId}`, StateStoreError);
             const att = store.findAttachmentForDetach({ attachmentId: params.attachmentId });
-            if (!att || att.sessionId !== session.sessionId || att.hostId !== params.hostId
-              || (att.schemaVersion !== undefined && att.schemaVersion !== 1)
-              || att.status !== 'attached' || att.projectionMode !== 'muxed' || att.leaseId !== params.leaseId
+            if (!att || att.sessionId !== session.sessionId || att.hostId !== params.hostId) {
+              throw new StateStoreError('conflict', 'Venue attachment or muxed tool is no longer active');
+            }
+            assertCurrentAhpSchema(att, `Attachment ${att.attachmentId}`, StateStoreError);
+            assertValidVenuePrefix(att.prefix, StateStoreError, { host, reservedCode: 'conflict' });
+            if (att.status !== 'attached' || att.projectionMode !== 'muxed' || att.leaseId !== params.leaseId
               || !att.muxedTools?.includes(`venue_${params.name}`)
-              || !Object.hasOwn(store.getHost(params.hostId).metadata.venueCoreSchemas, params.name)) {
+              || !Object.hasOwn(host.metadata.venueCoreSchemas, params.name)) {
               throw new StateStoreError('conflict', 'Venue attachment or muxed tool is no longer active');
             }
             const venue = store.getVenue(att.venueId);
+            assertCurrentAhpSchema(venue, `Venue ${att.venueId}`, StateStoreError);
             if (!venue || venue.state === 'draining' || venue.lease?.leaseId !== att.leaseId
               || venue.lease?.sessionId !== session.sessionId || !(Date.parse(venue.lease.expiresAt) > Date.now())) {
               throw new StateStoreError('conflict', 'Venue lease has expired or been revoked');

@@ -2058,6 +2058,7 @@ export function createWorktreeAllocator({
       const hostRec = hostId ? hostsById.get(hostId) : null;
       const startDetachGen = venueDetachGen.get(v.venueId) || 0;
       try {
+        const attachmentPrefix = assertValidVenuePrefix(att.prefix || v.prefix, StateStoreError, { host: hostRec });
         const entry = await rehydrateVenue({
           venueId: v.venueId,
           sourceId: v.sourceId,
@@ -2087,7 +2088,7 @@ export function createWorktreeAllocator({
           sessionId: att.sessionId,
           ...venueProjectionOptions(hostRec),
           venueId: v.venueId,
-          prefix: att.prefix || v.prefix,
+          prefix: attachmentPrefix,
           leaseId: att.leaseId,
           expiresAt: att.leaseExpiresAt,
           hostId,
