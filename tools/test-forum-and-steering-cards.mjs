@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, describe, test } from 'node:test';
+import { Worker } from 'node:worker_threads';
 import { createHostSessionLifecycle, startProductionAhpHost } from '../modules/ahp/host-runtime.mjs';
 import { openArtifactStore } from '../modules/gateway/artifact-store.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
@@ -11,7 +12,8 @@ import { resolveForumStorePath } from '../modules/gateway/cli.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { CONTROL_OPERATIONS, createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { normalizePrId } from '../modules/gateway/forge-normalize.mjs';
-import { forumArtifactScope, openForumStore, sanitizeExecutionAttachment } from '../modules/gateway/forum-store.mjs';
+import { forumArtifactScope, makeSnapshotStagingPrivate, openForumStore, sanitizeExecutionAttachment, secureWindowsDatabasePaths } from '../modules/gateway/forum-store.mjs';
+import { shutdownWindowsAclHelper } from '../modules/gateway/windows-acl-helper.mjs';
 import { openRoutinesAndInboxStore } from '../modules/gateway/routines-and-inbox.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
@@ -1908,5 +1910,37 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
       await hub.close();
     }
     assert.deepEqual(readFileSync(forumPath), before);
+  });
+
+  test('[os-boundary] Windows ACL helper reuses worker, preserves unrelated Worker ports, and rejects shared directories', async () => {
+    const helperUrl = new URL('../modules/gateway/windows-acl-helper.mjs', import.meta.url).href;
+    const workerCode = `
+      import { parentPort } from 'node:worker_threads';
+      await import(${JSON.stringify(helperUrl)});
+      parentPort.once('message', msg => parentPort.postMessage({ echo: msg.ping }));
+    `;
+    const echoed = await new Promise((resolvePromise, rejectPromise) => {
+      const worker = new Worker(workerCode, { eval: true, execArgv: [] });
+      worker.once('error', rejectPromise);
+      worker.once('message', msg => {
+        worker.terminate().finally(() => resolvePromise(msg));
+      });
+      worker.postMessage({ ping: 'ok' });
+    });
+    assert.deepEqual(echoed, { echo: 'ok' });
+
+    if (process.platform !== 'win32') return;
+    const dir = makeTmp('win-acl-helper-caf\u00e9 ');
+    makeSnapshotStagingPrivate(dir);
+    const dbPath = join(dir, 'store.sqlite');
+    secureWindowsDatabasePaths(dbPath, undefined, { directoryOnly: true });
+    writeFileSync(dbPath, '');
+    secureWindowsDatabasePaths(dbPath);
+    shutdownWindowsAclHelper();
+    secureWindowsDatabasePaths(dbPath);
+
+    const shared = makeTmp('win-acl-shared-');
+    writeFileSync(join(shared, 'unrelated.txt'), 'keep');
+    assert.throws(() => secureWindowsDatabasePaths(join(shared, 'shared.sqlite')), { code: 'unsafe-path' });
   });
 });
