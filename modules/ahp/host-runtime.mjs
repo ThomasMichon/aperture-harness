@@ -1176,12 +1176,13 @@ export function buildControlToolsForSession({
         if (!currentSid || !session) return JSON.stringify({ ok: false, error: 'Session is not active' });
         if (!reloadControlClient) return JSON.stringify({ ok: false, error: 'Host reload control is unavailable' });
         if (!reloadQueue.has(currentSid)) {
+          const reloadKey = randomUUID();
           scheduleContinuation({
             session, sessionId: currentSid, pendingMap: reloadQueue.pending, onLog, onSettled: onContinuationSettled,
             prompt: 'Reload Host guidance',
             dispatchTurn: () => reloadQueue.run(currentSid, async () => {
               const result = await reloadControlClient.call('hosts.reload', {
-                sessionId: currentSid, sourceHostId: hostId, targetHostId: args.targetHostId, reason: args.reason,
+                sessionId: currentSid, sourceHostId: hostId, targetHostId: args.targetHostId, reason: args.reason, reloadKey,
               });
               if (result.continuationError) throw new Error(result.continuationError);
             }),

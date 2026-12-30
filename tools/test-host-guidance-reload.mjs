@@ -411,11 +411,21 @@ function reloadFixture(t, { status = 'active', legacySource = false, hostOwner =
     dispatch: (op, params = {}, who = actor) => control.dispatch({ op, params: { sessionId, ...params } }, who) };
 }
 
-test('a service-owned current Host can reload an operator session and direct only its own continuation', async t => {
+test('a delegated Host restores only the operator session’s saved custody and dispatches its continuation', async t => {
   const service = { principal: 'svc-host', machineId: 'machine-a', connectionId: 'host-old', roles: [] };
-  const { state, calls, dispatch } = reloadFixture(t, { hostOwner: service.principal });
-  state.upsertVenue({ venueId: 'worktree', machineId: service.machineId, kind: 'worktree', prefix: 'repo', owner: service.principal });
-  state.attachVenue({ sessionId, hostId: 'host-old', venueId: 'worktree', owner: service.principal, runtimeConfirmed: true });
+  const { state, calls, dispatch } = reloadFixture(t, { hostOwner: service.principal, onRequest(request) {
+    if (request.op === 'venue.attach') return { ok: true, projectionMode: 'muxed', muxedTools: ['venue_view'] };
+    if (request.op === 'venue.executeMuxed') return { ok: true, result: { success: true } };
+    return null;
+  } });
+  state.upsertVenue({ venueId: 'worktree', machineId: service.machineId, kind: 'worktree', prefix: 'repo', owner: actor.principal });
+  state.attachVenue({ sessionId, hostId: 'host-old', venueId: 'worktree', owner: actor.principal, runtimeConfirmed: true });
+  const claim = state.upsertClaim({
+    sessionId, owner: actor.principal, machineId: service.machineId,
+    resourceKind: 'worktree', resourceId: 'worktree', venueId: 'worktree', dirtyState: 'dirty',
+  });
+  state.upsertVenue({ venueId: 'unrelated', machineId: service.machineId, prefix: 'other', owner: actor.principal });
+  state.updateSessionStatus(sessionId, { status: 'active', metadata: { suspendedVenues: [{ venueId: 'unrelated', prefix: 'other' }] } });
   const params = { sourceHostId: 'host-old', targetHostId: 'host-new' };
   const replacement = { ...service, connectionId: 'host-new' };
   assert.equal((await dispatch('hosts.reload', params, { ...service, principal: 'unrelated' })).code, 'forbidden');
@@ -431,6 +441,8 @@ test('a service-owned current Host can reload an operator session and direct onl
     assert.equal(args.sourceHostId, 'host-old');
     const reply = await dispatch(op, { ...args, targetHostId: 'host-new' }, service);
     assert.equal(reply.ok, true, JSON.stringify(reply));
+    assert.deepEqual(reply.result.reattachedVenues.map(attachment => attachment.venueId), ['worktree']);
+    assert.deepEqual(reply.result.reattachErrors.map(({ venueId, code }) => [venueId, code]), [['unrelated', 'forbidden']]);
     return reply.result;
   } });
   await reload.queue();
@@ -442,11 +454,62 @@ test('a service-owned current Host can reload an operator session and direct onl
   const resumed = state.getSession(sessionId);
   assert.equal(resumed.owner, actor.principal);
   assert.equal(resumed.metadata.hostId, 'host-new');
+  assert.deepEqual(state.getClaim(claim.claimId), claim);
+  assert.equal(state.getVenue('worktree').owner, actor.principal);
+  assert.equal(state.getVenue('worktree').lease.owner, actor.principal);
+  assert.equal(state.getVenue('unrelated').lease ?? null, null);
   const roster = await dispatch('venues.muxRoster', { hostId: 'host-new', includeProjection: true }, replacement);
-  assert.equal(roster.result?.[0]?.venueId, 'worktree', JSON.stringify(roster));
+  assert.deepEqual(roster.result?.map(venue => venue.venueId), ['worktree'], JSON.stringify(roster));
+  const { attachmentId, leaseId } = roster.result[0];
+  assert.equal((await dispatch('venues.executeMuxed', {
+    hostId: 'host-new', attachmentId, leaseId, name: 'view', arguments: { path: 'example.md' }, toolCallId: 'restored-read',
+  }, replacement)).result?.success, true);
   assert.equal((await dispatch('venues.muxRoster', { hostId: 'host-new' }, service)).code, 'forbidden');
   assert.equal((await dispatch('sessions.send', { ...params, text: 'No reusable delegation' }, service)).code, 'forbidden');
   assert.equal((await dispatch('hosts.reload', params, service)).code, 'forbidden');
+});
+
+test('retrying one terminal reload keeps its continuation key and a later no-op reload gets a fresh key', async t => {
+  const service = { principal: 'svc-host', machineId: 'machine-a', connectionId: 'host-old', roles: [] };
+  const { state, calls, dispatch } = reloadFixture(t, { hostOwner: service.principal });
+  const originalGeneration = state.getSession(sessionId).lifecycleGeneration;
+  const keys = [];
+  const reload = scheduleReload({ async call(op, params) {
+    assert.equal(op, 'hosts.reload');
+    assert.ok(params.reloadKey);
+    keys.push(params.reloadKey);
+    const first = await dispatch(op, params, service);
+    assert.equal(first.result?.deduplicated, true, JSON.stringify(first));
+    if (keys.length === 1) {
+      const retry = await dispatch(op, params, service);
+      assert.equal(retry.result?.deduplicated, true, JSON.stringify(retry));
+    }
+    return first.result;
+  } });
+  await reload.queue();
+  await reload.start();
+  await reload.queue();
+  await reload.start();
+  const sends = calls.filter(request => request.op === 'session.send');
+  assert.equal(sends.length, 3);
+  assert.ok(sends[0].idempotencyKey);
+  assert.equal(sends[0].idempotencyKey, sends[1].idempotencyKey);
+  assert.notEqual(sends[0].idempotencyKey, sends[2].idempotencyKey);
+  assert.notEqual(keys[0], keys[1]);
+  assert.equal(state.getSession(sessionId).lifecycleGeneration, originalGeneration);
+});
+
+test('a Host drained while offline stays ineligible for new sessions after reconnecting', async t => {
+  const { state, dispatch } = reloadFixture(t);
+  state.upsertHost({ hostId: 'host-old', machineId: 'machine-a', status: 'offline' });
+  const drained = await dispatch('hosts.reload', { hostId: 'host-old', sessionId: undefined });
+  assert.equal(drained.result?.host.status, 'offline', JSON.stringify(drained));
+  assert.equal(drained.result.host.guidanceDraining, true);
+  assert.equal(state.getHost('host-old').guidanceDraining, true);
+  const reconnected = state.upsertHost({ hostId: 'host-old', machineId: 'machine-a', status: 'online' });
+  assert.equal(reconnected.guidanceDraining, true);
+  assert.equal(reconnected.status, 'draining');
+  assert.equal((await dispatch('sessions.instantiate', { hostId: 'host-old' })).code, 'conflict');
 });
 
 test('delegated reload recovers the source or fenced replacement and sends the failure turn there', async t => {

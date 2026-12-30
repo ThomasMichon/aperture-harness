@@ -182,6 +182,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
     inputSchema: { type: 'object', properties: {
       hostId: { type: 'string' }, sessionId: { type: 'string' }, targetHostId: { type: 'string' }, reason: { type: 'string' },
       sourceHostId: { type: 'string', description: 'For the authenticated current Host: reload and dispatch the continuation in one operation.' },
+      reloadKey: { type: 'string', maxLength: 128, description: 'Retry key for one Host reload continuation.' },
     } },
   },
   {
@@ -3144,7 +3145,7 @@ export function createControlPlane({
       });
   }
 
-  function authorizedMuxSession(store, params, actor, admin, { readRoster = false } = {}) {
+  function authorizedMuxSession(store, params, actor, admin) {
     const session = typeof params.sessionId === 'string' && store.getSession(params.sessionId);
     if (!session) throw new StateStoreError('not-found', 'Session not found');
     const host = typeof params.hostId === 'string' && store.getHost(params.hostId);
@@ -3154,13 +3155,19 @@ export function createControlPlane({
     }
     assertMachineAuthorized(session.machineId, actor, admin);
     assertOwnedOrAdmin(host, actor, admin, 'Host');
-    if (!(readRoster && isAuthenticatedCurrentHost(host, session, actor))) assertOwnedOrAdmin(session, actor, admin, 'session');
+    const authenticatedHost = isAuthenticatedCurrentHost(host, session, actor);
+    if (!authenticatedHost) assertOwnedOrAdmin(session, actor, admin, 'session');
     assertForumWorkerAuthority(session.sessionId);
     if (['closed', 'draining', 'suspended'].includes(session.status) || session.metadata?.hostClosePending === true
       || (session.metadata?.pendingMigrationTargetHostId && session.metadata.pendingMigrationTargetHostId !== host.hostId)) {
       throw new StateStoreError('conflict', 'Session is not accepting Venue tool calls');
     }
-    return { session, host };
+    return { session, host, authenticatedHost };
+  }
+
+  function hasOperatorAttachmentAuthority(authenticatedHost, session, attachment, venue) {
+    return authenticatedHost && Boolean(session.owner) && attachment.owner === session.owner && venue.owner === session.owner
+      && !isHomeVenue(venue) && venue.lease?.sessionId === session.sessionId && venue.lease?.leaseId === attachment.leaseId;
   }
 
   function venueCapability(store, attachment, toolNamesByPrefix) {
@@ -4327,6 +4334,10 @@ export function createControlPlane({
             throw new StateStoreError('invalid-input', 'hosts.reload requires exactly one of sessionId or hostId');
           }
           const reason = typeof params.reason === 'string' ? params.reason.trim().slice(0, 256) : 'guidance-reload';
+          if (params.reloadKey !== undefined && (params.sourceHostId === undefined || typeof params.reloadKey !== 'string'
+            || !params.reloadKey.trim() || params.reloadKey.length > 128)) {
+            throw new StateStoreError('invalid-input', 'reloadKey requires a sourceHostId and must be a non-empty string of at most 128 characters');
+          }
           if (params.hostId !== undefined) {
             if (params.targetHostId !== undefined || params.sourceHostId !== undefined) {
               throw new StateStoreError('invalid-input', 'targetHostId and sourceHostId require a sessionId');
@@ -4343,6 +4354,7 @@ export function createControlPlane({
             if (!session) throw new StateStoreError('not-found', `Session not found: ${sid}`);
             assertMachineAuthorized(session.machineId, actor, admin);
             const delegated = params.sourceHostId !== undefined;
+            const continuationKey = `guidance-reload:${params.reloadKey?.trim() ?? randomUUID()}`;
             if (!delegated) assertOwnedOrAdmin(session, actor, admin, `session "${sid}"`);
             assertCurrentAhpSchema(session, `Session "${sid}"`, StateStoreError);
             const source = authorizeHost(session.metadata?.hostId);
@@ -4425,7 +4437,8 @@ export function createControlPlane({
                     throw new StateStoreError('conflict', 'Reload session changed Host');
                   }
                   await invoke('sessions.send', {
-                    text: `[Aperture Host] Guidance reload did not complete: ${error.message}`.slice(0, 4000), flushProjection: true,
+                    text: `[Aperture Host] Guidance reload did not complete: ${error.message}`.slice(0, 4000),
+                    flushProjection: true, idempotencyKey: continuationKey,
                   }, currentHostId);
                 } catch (recoveryError) {
                   throw new StateStoreError(error.code || 'host-reload-failed', error.message, { recoveryError: recoveryError.message });
@@ -4440,7 +4453,7 @@ export function createControlPlane({
                 await invoke('sessions.send', {
                   text: `[Aperture Host] Active guidance fingerprint: ${digest}.${failed ? ` ${failed} Venue attachment(s) need attention.` : ''} Continue fulfilling the user's request.`,
                   flushProjection: true,
-                  idempotencyKey: `guidance-reload:${outcome.targetHostId}:${digest}:${outcome.session.lifecycleGeneration ?? ''}`,
+                  idempotencyKey: continuationKey,
                 }, outcome.targetHostId);
               } catch (error) {
                 outcome.continuationError = error.message;
@@ -5541,6 +5554,7 @@ export function createControlPlane({
                 });
 
             const shouldReattach = params.reattachVenues !== false;
+            const restoreOwner = hasReloadSessionAuthority(reloadScope, sess) ? reloadScope.sessionOwner : null;
             const savedSpecsMap = new Map();
             if (Array.isArray(latestBeforeWrite.metadata?.suspendedVenues)) {
               for (const entry of latestBeforeWrite.metadata.suspendedVenues) {
@@ -5561,6 +5575,16 @@ export function createControlPlane({
             const selectedIds = Array.isArray(params.venueIds) ? new Set(params.venueIds.map(String)) : null;
             const skipVenueIds = new Set();
             const isSelected = vid => selectedIds ? selectedIds.has(vid) : shouldReattach;
+            const latestAttachments = new Map();
+            if (restoreOwner) {
+              for (const attachment of store.listAttachments({ sessionId: sid })) {
+                const prior = latestAttachments.get(attachment.venueId);
+                if (!prior || (attachment.lifecycleSequence ?? 0) > (prior.lifecycleSequence ?? 0)) {
+                  latestAttachments.set(attachment.venueId, attachment);
+                }
+              }
+            }
+            const savedOperatorClaims = new Set();
             const reportReprovision = descriptor => {
               if (descriptor.repoKey && descriptor.ref) cleanDescriptors.push(descriptor);
               else reattachErrors.push({ venueId: descriptor.venueId, descriptorId: descriptor.descriptorId, code: 'missing-reprovision-ref' });
@@ -5584,8 +5608,16 @@ export function createControlPlane({
                   if (!holdsCustody || !isOpenClaim(claim)) {
                     throw new StateStoreError('claim-unavailable', `Saved custody claim "${descriptor.claimId}" is no longer held by this session or its Thread`);
                   }
-                  assertClaimAuthorized(store, claim, actor, admin);
-                  vid = claimVenueId(store, claim) || vid;
+                  const claimedVenueId = claimVenueId(store, claim);
+                  if (restoreOwner && claim.owner === restoreOwner && claimedVenueId
+                    && (!descriptor.venueId || descriptor.venueId === claimedVenueId)
+                    && (!claim.threadId || store.getThread(claim.threadId)?.owner === restoreOwner)) {
+                    assertMachineAuthorized(claim.machineId, actor, admin);
+                    savedOperatorClaims.add(claimedVenueId);
+                  } else {
+                    assertClaimAuthorized(store, claim, actor, admin);
+                  }
+                  vid = claimedVenueId || vid;
                 }
                 if (!vid) throw new StateStoreError('not-found', 'Saved descriptor does not identify a preserved Venue');
                 if (descriptor.venueId && descriptor.venueId !== vid) skipVenueIds.add(descriptor.venueId);
@@ -5614,7 +5646,14 @@ export function createControlPlane({
                   const v = store.getVenue(vid);
                   if (!v) throw new StateStoreError('not-found', `Venue not found: ${vid}`);
                   assertMachineAuthorized(v.machineId, actor, admin);
-                  assertOwnedOrAdmin(v, actor, admin, `venue "${vid}"`);
+                  // A saved descriptor alone is not authority: require the session's attachment or current custody claim.
+                  const prior = latestAttachments.get(vid);
+                  const savedOperatorAttachment = prior && prior.owner === restoreOwner && (!spec.prefix || spec.prefix === prior.prefix)
+                    && (prior.status === 'attached' || prior.status === 'pending'
+                      || (prior.detachReason === 'session-suspended' && isConfirmedDeliberateDetach(prior)));
+                  const restoreSavedOperatorVenue = restoreOwner && v.owner === restoreOwner && savedSpecsMap.has(vid) && !isHomeVenue(v)
+                    && (savedOperatorAttachment || savedOperatorClaims.has(vid));
+                  if (!restoreSavedOperatorVenue) assertOwnedOrAdmin(v, actor, admin, `venue "${vid}"`);
                   assertForumWorkerAuthority(sid, { resume: true });
                   if (v.metadata?.disposedClean === true) {
                     reportReprovision({
@@ -5631,7 +5670,7 @@ export function createControlPlane({
                     hostId: hostRec.hostId,
                     venueId: vid,
                     prefix: spec.prefix || null,
-                    owner: actor.principal,
+                    owner: restoreSavedOperatorVenue ? restoreOwner : actor.principal,
                     ttlSec: params.ttlSec || 14400,
                     runtimeConfirmed: false,
                   });
@@ -7848,7 +7887,7 @@ export function createControlPlane({
           break;
         }
         case 'venues.muxRoster': {
-          const { session } = authorizedMuxSession(store, params, actor, admin, { readRoster: true });
+          const { session, authenticatedHost } = authorizedMuxSession(store, params, actor, admin);
           result = [];
           const eligible = [];
           for (const att of store.listAttachments({ sessionId: session.sessionId, hostId: params.hostId, status: 'attached' })) {
@@ -7857,8 +7896,10 @@ export function createControlPlane({
             if (!venue || venue.state === 'draining') continue;
             try {
               assertMachineAuthorized(venue.machineId, actor, admin);
-              assertOwnedOrAdmin(venue, actor, admin, 'Venue');
-              assertOwnedOrAdmin(att, actor, admin, 'Venue attachment');
+              if (!hasOperatorAttachmentAuthority(authenticatedHost, session, att, venue)) {
+                assertOwnedOrAdmin(venue, actor, admin, 'Venue');
+                assertOwnedOrAdmin(att, actor, admin, 'Venue attachment');
+              }
             } catch (err) {
               if (err.code === 'forbidden') continue;
               throw err;
@@ -7897,7 +7938,7 @@ export function createControlPlane({
             throw new StateStoreError('invalid-input', 'Invalid projected Venue request');
           }
           function currentRoute() {
-            const { session, host } = authorizedMuxSession(store, params, actor, admin);
+            const { session, host, authenticatedHost } = authorizedMuxSession(store, params, actor, admin);
             assertCurrentAhpSchema(session, `Session ${session.sessionId}`, StateStoreError);
             assertCurrentAhpSchema(host, `Host ${host.hostId}`, StateStoreError);
             const att = store.findAttachmentForDetach({ attachmentId: params.attachmentId });
@@ -7921,8 +7962,11 @@ export function createControlPlane({
               throw new StateStoreError('conflict', 'Venue lease has expired or been revoked');
             }
             assertMachineAuthorized(venue.machineId, actor, admin);
-            assertOwnedOrAdmin(venue, actor, admin, 'Venue');
-            assertOwnedOrAdmin(att, actor, admin, 'Venue attachment');
+            if (!hasOperatorAttachmentAuthority(authenticatedHost, session, att, venue)) {
+              assertOwnedOrAdmin(session, actor, admin, 'session');
+              assertOwnedOrAdmin(venue, actor, admin, 'Venue');
+              assertOwnedOrAdmin(att, actor, admin, 'Venue attachment');
+            }
             if (resource) {
               try { resolveVenueResourceUri(att.venueId, att.customizations ?? [], params.params.namespacedUri); }
               catch { throw new StateStoreError('forbidden', 'Resource URI was not published by this Venue'); }

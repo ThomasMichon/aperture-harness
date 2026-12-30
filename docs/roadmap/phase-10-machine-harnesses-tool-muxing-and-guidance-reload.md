@@ -142,7 +142,7 @@ Point `aperture ahp host --available-guidance-provenance` at the provenance file
 
 Register the replacement with a new `hostId`. `hosts.reload` with `sessionId` selects a live Host that already mounts the reported guidance. Use `targetHostId` to select an authorized Host explicitly when multiple Hosts qualify. If the session is busy, wait for the current turn to finish and retry. If a Venue cannot confirm detachment after the session stops, Gateway leaves the session suspended and saves its Venue and claim information for recovery. `hosts.reload` with `hostId` instead stops that Host from accepting new sessions without suspending its existing sessions.
 
-The terminal Host tool supplies `sourceHostId`. Gateway verifies that connection is the registered current Host, then handles the handover, any recovery, and the continuation for that session. This delegation ends with the request and does not change session ownership or Venue permissions.
+The terminal Host tool supplies `sourceHostId` and a `reloadKey` unique to that invocation. Gateway verifies that connection is the registered current Host, then handles the handover, any recovery, and the continuation for that session. A retry reuses the continuation key. Delegation restores only saved Venue attachments and claims that Gateway can verify. It does not change their ownership or give the Host access to unrelated Venues.
 
 ---
 

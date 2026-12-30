@@ -197,10 +197,13 @@ export function createAhpControlOps({
     const host = getHost(hostId);
     if (!host) throw new StateStoreError('not-found', `AHP Host not found: ${hostId}`);
     assertCurrentAhpSchema(host, `Host "${hostId}"`, StateStoreError);
-    if (host.guidanceDraining || host.status === 'offline') return host;
+    if (host.guidanceDraining) return host;
     const hosts = ensureCollection('hosts');
     const previous = hosts[hostId];
-    hosts[hostId] = { ...host, status: 'draining', guidanceDraining: true, updatedAt: currentIso(), revision: host.revision + 1 };
+    hosts[hostId] = {
+      ...host, status: host.status === 'offline' ? 'offline' : 'draining',
+      guidanceDraining: true, updatedAt: currentIso(), revision: host.revision + 1,
+    };
     commitMutation(() => { hosts[hostId] = previous; });
     return structuredClone(hosts[hostId]);
   }
