@@ -11,12 +11,12 @@
   "manifestDir": "manifest",
   "release": {
     "version": "0.4.0",
-    "promotedAt": "2026-12-30T02:41:31.844Z"
+    "promotedAt": "2026-12-30T03:42:56.914Z"
   },
   "budgets": {
     "maxFileCount": 500,
-    "totalBytes": 3958363,
-    "fileCount": 115
+    "totalBytes": 4084040,
+    "fileCount": 116
   },
   "resources": {
     "stateDirs": [
@@ -242,7 +242,7 @@
       "job": {
         "intervalSec": 300,
         "overlap": "skip",
-        "timeoutSec": 120
+        "timeoutSec": 300
       }
     }
   ]

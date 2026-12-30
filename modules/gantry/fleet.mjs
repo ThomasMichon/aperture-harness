@@ -6,6 +6,7 @@ import { dirname, join, posix as posixPath, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertContainerName, buildCleanEnv } from '../containers/manager.mjs';
 import { assertValidName } from '../gateway/protocol.mjs';
+import { readVersionedState } from '../state-contract.mjs';
 import { deploySatelliteRole, SATELLITE_SPECS } from './satellites.mjs';
 
 // Citadel Core: Kubernetes-esque Multi-Machine + Container Fleet Manager & Auto-Deployer.
@@ -730,10 +731,13 @@ export function defaultSwitchframeConfigPath() {
   if (process.platform === 'win32') {
     return join(process.env.LOCALAPPDATA || homedir(), '.aperture', 'switchframe', 'config.json');
   }
-  const primary = join(homedir(), '.aperture', 'switchframe', 'config.json');
-  if (existsSync(primary)) return primary;
-  const legacy = join(homedir(), '.local', 'share', 'aperture', 'switchframe', 'config.json');
-  return existsSync(legacy) ? legacy : primary;
+  const xdgData = process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share');
+  const candidates = [
+    join(xdgData, '.aperture', 'switchframe', 'config.json'),
+    join(homedir(), '.aperture', 'switchframe', 'config.json'),
+    join(homedir(), '.local', 'share', 'aperture', 'switchframe', 'config.json'),
+  ];
+  return candidates.find(p => existsSync(p)) || candidates[0];
 }
 
 // Opportunistically discovers companion suite overlays (`gantry-drivers.json`, with legacy
@@ -743,15 +747,16 @@ export function defaultSwitchframeConfigPath() {
 // Switchframe-registered suite's active slot (`current.json`).
 export function discoverSwitchframeSuiteOverlays({ switchframeConfigPath = null } = {}) {
   const sfCfgPath = switchframeConfigPath || defaultSwitchframeConfigPath();
-  if (!existsSync(sfCfgPath)) return { drivers: {}, containerPolicy: null };
+  if (!existsSync(sfCfgPath)) return { drivers: {}, containerEngines: {}, containerPolicy: null };
   let sfCfg;
   try { sfCfg = JSON.parse(readFileSync(sfCfgPath, 'utf8')); }
-  catch { return { drivers: {}, containerPolicy: null }; }
+  catch { return { drivers: {}, containerEngines: {}, containerPolicy: null }; }
 
   const suites = Array.isArray(sfCfg.suites)
     ? sfCfg.suites
     : (sfCfg.suites && typeof sfCfg.suites === 'object' ? Object.entries(sfCfg.suites).map(([id, s]) => ({ suiteId: id, ...s })) : []);
   const drivers = {};
+  const containerEngines = {};
   let containerPolicy = null;
   for (const s of suites) {
     const suiteId = s.suiteId || s.id;
@@ -768,6 +773,52 @@ export function discoverSwitchframeSuiteOverlays({ switchframeConfigPath = null 
       || (cur.slotId ? join(suiteRoot, cur.slotLayout || 'v', cur.slotId) : null)
       || (cur.slot ? join(suiteRoot, 'slots', cur.slot) : null);
     if (!slotDir) continue;
+
+    const registerEngineMap = entries => {
+      if (!entries || typeof entries !== 'object') return;
+      for (const [engId, spec] of Object.entries(entries)) {
+        if (!spec || typeof spec !== 'object') continue;
+        let command = spec.command || null;
+        if (!command && typeof spec.binCommand === 'string' && spec.binCommand) {
+          const ext = process.platform === 'win32' ? '.cmd' : '';
+          command = join(suiteRoot, 'bin', `${spec.binCommand}${ext}`);
+        } else if (!command && typeof spec.scriptRelPath === 'string' && spec.scriptRelPath) {
+          command = process.execPath;
+          const absSlot = resolve(slotDir);
+          const resolvedScript = resolve(absSlot, spec.scriptRelPath);
+          const relScript = resolvedScript.slice(absSlot.length);
+          const sep = process.platform === 'win32' ? '\\' : '/';
+          if (!resolvedScript.startsWith(absSlot + sep) || relScript.includes('..')) continue;
+          containerEngines[engId] = {
+            command,
+            prefixArgs: [resolvedScript, ...(Array.isArray(spec.prefixArgs) ? spec.prefixArgs.map(String) : [])],
+            sourceSuite: suiteId,
+            sourceSlot: slotDir,
+          };
+          continue;
+        }
+        if (command) {
+          containerEngines[engId] = {
+            command,
+            prefixArgs: Array.isArray(spec.prefixArgs) ? spec.prefixArgs.map(String) : [],
+            sourceSuite: suiteId,
+            sourceSlot: slotDir,
+          };
+        }
+      }
+    };
+
+    const standaloneEngines = [
+      join(slotDir, 'container-engines.json'),
+      join(slotDir, 'suite', 'container-engines.json'),
+    ].find(p => existsSync(p));
+    if (standaloneEngines) {
+      try {
+        const parsedEng = readVersionedState(standaloneEngines, { label: standaloneEngines });
+        registerEngineMap(parsedEng?.containerEngines || parsedEng?.engines || {});
+      } catch { /* Skip malformed or unsupported-version container-engines manifest without breaking other suites. */ }
+    }
+
     const drvManifest = [
       join(slotDir, 'gantry-drivers.json'),
       join(slotDir, 'suite', 'gantry-drivers.json'),
@@ -776,7 +827,7 @@ export function discoverSwitchframeSuiteOverlays({ switchframeConfigPath = null 
     ].find(p => existsSync(p)) || join(slotDir, 'gantry-drivers.json');
     if (!existsSync(drvManifest)) continue;
     try {
-      const parsed = JSON.parse(readFileSync(drvManifest, 'utf8'));
+      const parsed = readVersionedState(drvManifest, { label: drvManifest });
       const entries = parsed?.drivers && typeof parsed.drivers === 'object' ? parsed.drivers : {};
       for (const [drvId, spec] of Object.entries(entries)) {
         if (!spec || typeof spec !== 'object') continue;
@@ -794,6 +845,7 @@ export function discoverSwitchframeSuiteOverlays({ switchframeConfigPath = null 
           };
         }
       }
+      registerEngineMap(parsed?.containerEngines);
       if (parsed?.containerPolicy && typeof parsed.containerPolicy === 'object') {
         const cp = parsed.containerPolicy;
         const allowed = Array.isArray(cp.allowedEngines) ? cp.allowedEngines.map(String) : null;
@@ -818,7 +870,21 @@ export function discoverSwitchframeSuiteOverlays({ switchframeConfigPath = null 
       }
     } catch { /* Skip malformed suite manifest without breaking other suites. */ }
   }
-  return { drivers, containerPolicy };
+  return { drivers, containerEngines, containerPolicy };
+}
+
+export function discoverSwitchframeSuiteContainerEngines({ switchframeConfigPath = null } = {}) {
+  return discoverSwitchframeSuiteOverlays({ switchframeConfigPath }).containerEngines;
+}
+
+export function loadExternalContainerEngineConfig(configPath = null, { switchframeConfigPath = null } = {}) {
+  const fromSuites = discoverSwitchframeSuiteContainerEngines({ switchframeConfigPath });
+  const defaultPath = join(homedir(), '.aperture', 'container-engines.json');
+  const path = configPath || defaultPath;
+  if (!existsSync(path)) return fromSuites;
+  const parsed = readVersionedState(path, { label: path });
+  const localEngines = parsed?.containerEngines || parsed?.engines || {};
+  return { ...fromSuites, ...localEngines };
 }
 
 export function discoverSwitchframeSuiteDrivers({ switchframeConfigPath = null } = {}) {
