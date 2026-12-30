@@ -25,7 +25,7 @@ Every repository—whether pre-declared in a project or resolved ad hoc from an 
 | `locus` & `delegate` | Where work runs (`worktree-root`, `singleton-repo`, `static-dir`, `container-template`, `codespace`) and whether an external venue owns mutations. |
 | `prProfile` | Normalized review, merge-strategy, required-check, attribution, and self-merge/consent policy derived from layered config and live forge policy inspection. |
 
-Blueprint source lookup and the Forge registry use the same repository identity. Normalization removes a clone suffix only from remote inputs; a canonical key preserves a repository name that ends in `.git`.
+Blueprint source lookup and the Forge registry use the same repository identity. Normalization removes a clone suffix only from GitHub and Gitea remotes. Azure DevOps remotes, canonical keys, and descriptors preserve `.git` as part of the repository name.
 Only fleet-wide administrators can register repositories or change their visibility, Vault binding, or merge policy.
 
 ### Zero Ambient Auth Switching
@@ -74,7 +74,7 @@ Aperture models **Pull Requests as first-class normalized conversations** manage
 
 Every agent, MCP tool, CLI command, and Web Workbench view speaks one forge-agnostic API:
 
-- **`prs.open` / `prs.update`:** Create or revise a PR from an owned worktree branch, automatically applying canonical AI-attribution and sanitization checks, linking the PR into `gateway-state`, and recording a durable `pr` ownership claim (`visions/ownership-and-topology.md`) bound to the owning **Thread** (surviving ephemeral Worker Session retirement). An incomplete update response must not replace the recorded revision or its checks.
+- **`prs.open` / `prs.update`:** Create or revise a PR from an owned worktree branch, automatically applying canonical AI-attribution and sanitization checks, linking the PR into `gateway-state`, and recording a durable `pr` ownership claim (`visions/ownership-and-topology.md`) bound to the owning **Thread** (surviving ephemeral Worker Session retirement). Generic claim writes cannot create or modify claims in the Forge namespace. An incomplete update response must not replace the recorded revision or its checks.
 - **`prs.list` / `prs.get`:** Read normalized PR snapshots (metadata, head/base SHA, mergeability, required check rollup, normalized review verdicts, unresolved thread count, and owning Thread/claim) without redundant forge API calls. Malformed reviewer lists or votes must not replace the last valid review state.
 - **`prs.threads` / `prs.reply` / `prs.resolve`:** Read and participate in inline and top-level review conversations uniformly—distinguishing human/maintainer feedback from automated review bots, preserving exact file/line anchors, and supporting deterministic thread resolution. Native resolution must confirm both the requested thread and its new state.
 - **`prs.review`:** Submit structured review verdicts (`approve`, `comment`, `request-changes`) with inline comments (enforcing no self-approval and target-repo review gates).

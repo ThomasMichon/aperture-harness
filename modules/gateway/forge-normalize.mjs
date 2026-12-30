@@ -54,9 +54,8 @@ function assertSafeRepoSegment(val, label) {
   return val;
 }
 
-function assertSafeAdoSegment(val, label, { stripGit = false } = {}) {
-  const raw = safeDecodeSegment(val, label);
-  const decoded = stripGit ? raw.replace(/\.git$/iu, '') : raw;
+function assertSafeAdoSegment(val, label) {
+  const decoded = safeDecodeSegment(val, label);
   if (!SAFE_ADO_SEGMENT_RE.test(decoded) || decoded === '.' || decoded === '..' || decoded.includes('..') || /[/\\:#?%]/u.test(decoded)) {
     throw new Error(`Invalid ${label} path segment`);
   }
@@ -119,7 +118,7 @@ function normalizeTransportScheme(rawScheme, fallback = 'https') {
  * case-sensitive instances never collide. Scheme-default ports (`:443` for https, `:80` for http,
  * `:22` for ssh) are omitted while all non-default ports are retained. Embedded URL credentials
  * are always stripped from `cloneUrl` and `repoKey`. Strip a trailing `.git` only from
- * remote inputs; a canonical key or descriptor can name a repository that ends in `.git`.
+ * GitHub and Gitea remotes. Azure DevOps remotes, canonical keys, and descriptors preserve it as part of the name.
  */
 export function normalizeForgeRepo(input, options) {
   return normalizeRepo(input, options);
@@ -164,7 +163,7 @@ function normalizeRepo(input, {
     if (forgeKind === 'ado') {
       const org = assertSafeSegment(safeDecodeSegment(String(input.org || input.owner || '').trim(), 'ado org'), 'ado org').toLowerCase();
       const project = assertSafeAdoSegment(String(input.project || '').trim(), 'ado project').toLowerCase();
-      const repo = assertSafeAdoSegment(String(input.repo || '').trim(), 'ado repo', { stripGit: stripCloneSuffix }).toLowerCase();
+      const repo = assertSafeAdoSegment(String(input.repo || '').trim(), 'ado repo').toLowerCase();
       const instance = hostPort;
       const slug = `${encodeURIComponent(org)}/${encodeURIComponent(project)}/${encodeURIComponent(repo)}`;
       const repoKey = `ado:${instance}/${slug}`;

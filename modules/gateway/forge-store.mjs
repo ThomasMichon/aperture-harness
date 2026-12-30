@@ -36,6 +36,10 @@ const PR_POLL_INTERVAL_MS = 60_000;
 const CREDENTIAL_POLL_INTERVAL_MS = 15_000;
 export const MAX_PR_WAIT_EVENTS = 100;
 
+export function isForgePrClaimResourceId(resourceId) {
+  return typeof resourceId === 'string' && /^pr:[a-f0-9]{64}$/iu.test(resourceId);
+}
+
 export function resolvePrOwningThread(threadId, { state, forum, ownerType } = {}) {
   if (typeof threadId !== 'string' || !/^[a-z0-9][a-z0-9._:-]{0,127}$/iu.test(threadId)) return null;
   const thread = ownerType !== 'session' ? forum?.getThread(threadId) : null;
@@ -1003,8 +1007,8 @@ export function openForgeStore(dbPath = ':memory:', {
         repo: repoKey,
         status: 'requires-settlement',
         owner: ownerThread.owner || getForgeRequestContext().actor?.principal || null,
-        metadata: { prId, ownerKind: 'thread' },
-      }));
+        metadata: { prId, ownerKind: 'thread', forgeManagedPr: true },
+      }, { forgeManagedPr: true }));
     }
     const existing = db.prepare('SELECT * FROM pr_claims WHERE pr_id = ?').get(prId);
     if (existing) {
@@ -1085,7 +1089,7 @@ export function openForgeStore(dbPath = ':memory:', {
   function getPrClaim(prId) {
     if (gatewayState) {
       const matches = gatewayState.listClaims({ resourceKind: 'pr', resourceId: prClaimResourceId(prId) });
-      return centralClaimView(matches.reduce(preferCurrentClaim, null));
+      return centralClaimView(selectForgePrClaim(prId, matches));
     }
     const r = db.prepare('SELECT * FROM pr_claims WHERE pr_id = ?').get(prId);
     if (!r) return null;
@@ -1104,12 +1108,14 @@ export function openForgeStore(dbPath = ':memory:', {
 
   function listPrClaims({ status = null, threadId = null } = {}) {
     if (gatewayState) {
-      const currentByPr = new Map();
+      const byPr = new Map();
       for (const claim of gatewayState.listClaims({ resourceKind: 'pr' })) {
         const prId = claim.metadata?.prId;
-        if (prId) currentByPr.set(prId, preferCurrentClaim(currentByPr.get(prId), claim));
+        if (typeof prId !== 'string' || !isForgePrClaimResourceId(claim.resourceId)) continue;
+        if (!byPr.has(prId)) byPr.set(prId, []);
+        byPr.get(prId).push(claim);
       }
-      return [...currentByPr.values()].filter(Boolean).map(centralClaimView)
+      return [...byPr].map(([prId, claims]) => selectForgePrClaim(prId, claims)).filter(Boolean).map(centralClaimView)
         .filter(c => (!threadId || c.ownerId === threadId) && (!status || c.status === status));
     }
     const clauses = [];
@@ -1140,6 +1146,34 @@ export function openForgeStore(dbPath = ':memory:', {
 
   function prClaimResourceId(prId) {
     return `pr:${createHash('sha256').update(prId, 'utf8').digest('hex')}`;
+  }
+
+  function selectForgePrClaim(prId, claims) {
+    const resourceId = prClaimResourceId(prId);
+    const candidates = claims.filter(c => c.resourceId === resourceId && c.metadata?.prId === prId);
+    const managed = candidates.filter(c => c.forgeManagedPr === true);
+    if (managed.length || !candidates.length) return managed.reduce(preferCurrentClaim, null);
+
+    // Older Forge claims lack the trusted marker. Require the recorded PR owner or a
+    // transfer chain written by the state store; client-supplied metadata is not authority.
+    const snapshot = db.prepare('SELECT repo_key, thread_id FROM prs WHERE pr_id = ?').get(prId);
+    if (!snapshot?.thread_id) return null;
+    const legacy = candidates.filter(c => c.repo === snapshot.repo_key && c.metadata?.ownerKind === 'thread');
+    const byId = new Map(legacy.map(c => [c.claimId, c]));
+    const forumOwned = legacy.some(c => c.forumThreadId === snapshot.thread_id)
+      || Boolean(getForumStore()?.getThread(snapshot.thread_id));
+    const hasSnapshotOwner = claim => {
+      const seen = new Set();
+      while (claim && !seen.has(claim.claimId)) {
+        if ((forumOwned ? claim.forumThreadId : claim.sessionId) === snapshot.thread_id) return true;
+        seen.add(claim.claimId);
+        const previous = byId.get(claim.metadata?.transferredFromClaimId);
+        if (previous?.status !== 'transferred' || previous.transferredToClaimId !== claim.claimId) return false;
+        claim = previous;
+      }
+      return false;
+    };
+    return legacy.filter(c => c.status !== 'transferred' && hasSnapshotOwner(c)).reduce(preferCurrentClaim, null);
   }
 
   function centralClaimView(record) {
@@ -1208,13 +1242,14 @@ export function openForgeStore(dbPath = ':memory:', {
     });
     const escapePattern = value => decodeReference(value).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
     const foldPattern = value => escapePattern(value).replace(/[a-z]/giu, letter => `[${letter.toLowerCase()}${letter.toUpperCase()}]`);
-    const end = '(?:\\.[gG][iI][tT])?(?=$|[^A-Za-z0-9_.-]|\\.(?=\\s|$))';
+    const endBoundary = '(?=$|[^A-Za-z0-9_.-]|\\.(?=\\s|$))';
     const scheme = '(?:(?:[A-Za-z][A-Za-z0-9+.-]*:)?//)?';
     const bareContent = content.map(text => text.replace(
       /(?:(?:[a-z][a-z0-9+.-]*:)?\/\/|(?:github|ado|gitea):|[a-z0-9_.-]+\.[a-z]{2,}[:/])[^\s<>"'`()[\]]+/giu, ' ',
     ));
     for (const { doc_json: json } of db.prepare("SELECT doc_json FROM repos WHERE visibility <> 'public'").iterate()) {
       const { forgeKind, host, port, basePath, org, project, repo, slug, scheme: repoScheme } = JSON.parse(json);
+      const end = forgeKind === 'ado' ? endBoundary : `(?:\\.[gG][iI][tT])?${endBoundary}`;
       const hostPort = port ? `${host}:${port}` : host;
       const mount = escapePattern(basePath || '');
       const slugPattern = foldPattern(slug);
@@ -1497,7 +1532,7 @@ export function openForgeStore(dbPath = ':memory:', {
           headSha: headSha || `sha-${randomUUID().slice(0, 8)}`,
           baseRef: safeBase,
           baseSha: '',
-          url: `${desc.cloneUrl.replace(/\.git$/u, '')}/pull/${nextNum}`,
+          url: publicationBaseUrl(desc, { number: nextNum }).href,
           mergeable: true,
           reviewDecision: 'REVIEW_REQUIRED',
           checks: [],
@@ -2300,7 +2335,8 @@ export function openForgeStore(dbPath = ':memory:', {
         const row = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(parsed.prId);
         if (!row) throw makeError('not-found', `PR not found: ${parsed.prId}`);
         let pr = JSON.parse(String(row.doc_json));
-        authorizeClaim?.(getPrClaim(parsed.prId));
+        const authorizeOwner = () => authorizeClaim?.(getPrClaim(parsed.prId) || (pr.threadId ? { ownerId: pr.threadId } : null));
+        authorizeOwner();
         const readRepoPolicy = () => {
           const descriptor = getRepo(pr.repoKey);
           if (!descriptor) {
@@ -2322,7 +2358,7 @@ export function openForgeStore(dbPath = ':memory:', {
         const repoDesc = readRepoPolicy();
 
         if (pr.state === 'merged') {
-          authorizeClaim?.(getPrClaim(parsed.prId));
+          authorizeOwner();
           const claim = settleThreadPrClaim(parsed.prId, 'pr-merged');
           const cursor = Number(db.prepare('SELECT COALESCE(MAX(cursor), 0) AS c FROM pr_events WHERE pr_id = ?').get(parsed.prId).c);
           return { merged: true, alreadyMerged: true, pr, claim, cursor };
@@ -2384,7 +2420,7 @@ export function openForgeStore(dbPath = ':memory:', {
 
         let mergeResult = { merged: true, sha: pr.headSha || null, message: 'merged' };
         if (adapterRegistry) {
-          authorizeClaim?.(getPrClaim(parsed.prId));
+          authorizeOwner();
           const adapter = adapterRegistry.getAdapter(repoDesc);
           const mergeTitle = commitTitle || `${pr.title} (#${pr.number})`;
           assertOutgoingVisibility(repoDesc, [mergeTitle], [], pr);
@@ -2395,7 +2431,7 @@ export function openForgeStore(dbPath = ':memory:', {
             if (policyKey(currentRepo) !== evaluatedPolicy) {
               throw makeError('conflict', 'Repository merge policy changed before dispatch; retry the merge with current policy');
             }
-            authorizeClaim?.(getPrClaim(parsed.prId));
+            authorizeOwner();
             assertOutgoingVisibility(currentRepo, [mergeTitle], [], pr);
           };
           mergeResult = await runWithForgeRequestContext({ ...getForgeRequestContext(), beforeWrite }, () => adapter.mergePr(repoDesc, parsed.number, {
@@ -2420,7 +2456,7 @@ export function openForgeStore(dbPath = ':memory:', {
           updatedAt: currentIso(),
         }, { threadId: pr.threadId }, 'pr.merged', pr => ({ mergeSha: pr.mergeSha, mergedBy: pr.mergedBy }));
         try {
-          authorizeClaim?.(getPrClaim(parsed.prId));
+          authorizeOwner();
           const settledClaim = settleThreadPrClaim(saved.prId, 'pr-merged');
           touchRepoActivity(repoDesc.repoKey, { weight: 3 });
           return { merged: true, pr: saved, claim: settledClaim, cursor: event.cursor };

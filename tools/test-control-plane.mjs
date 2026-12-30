@@ -455,6 +455,57 @@ test('prs.merge returns the merged PR and settled claim with or without a resour
   }
 });
 
+test('generic claim writes reserve Forge PR identities and support legacy claims', async t => {
+  const state = createGatewayStateStore({ statePath: null });
+  const forge = openForgeStore(':memory:', { allowOfflineSimulation: true });
+  forge.bindGatewayState(state);
+  t.after(() => { forge.close(); state.close(); });
+  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], getForgeStore: () => forge });
+  const sessionId = 'thread-1';
+  const actor = { principal: 'writer' };
+  const dispatch = (op, params) => control.dispatch({ op, params }, actor);
+  state.upsertSession({ sessionId, machineId: 'example-node', owner: actor.principal });
+  const { repoKey } = forge.upsertRepo({ repoKey: 'github:github.com/example/app' });
+  const opened = await dispatch('prs.open', { repo: repoKey, title: 'Feature', headRef: 'feature', threadId: sessionId });
+  assert.equal(opened.ok, true, opened.message);
+  const { claim, pr } = opened.result;
+  const { resourceId } = state.getClaim(claim.claimId);
+  for (const params of [
+    { resourceKind: 'pr', resourceId },
+    { resourceKind: 'worktree', resourceId },
+    { resourceKind: 'worktree', resourceId: 'workspace', metadata: { forgeManagedPr: true } },
+    { claimId: claim.claimId, resourceKind: 'worktree', resourceId: 'workspace' },
+  ]) {
+    const denied = await dispatch('claims.upsert', { sessionId, ...params });
+    assert.equal(denied.code, 'forbidden');
+    assert.equal(denied.message, 'Manage Forge PR claims through prs.open or prs.update');
+  }
+  for (const [resourceKind, id] of [['pr', 'pr:example/app#123'], ['worktree', 'example-worktree']]) {
+    const reply = await dispatch('claims.upsert', { sessionId, resourceKind, resourceId: id });
+    assert.equal(reply.ok, true, reply.message);
+    assert.equal(reply.result.resourceId, id);
+  }
+  // Simulate older generic claim data, which did not reserve the Forge namespace.
+  state.upsertSession({ sessionId: 'legacy-thread', machineId: 'example-node', owner: actor.principal });
+  state.upsertClaim({
+    sessionId: 'legacy-thread', resourceKind: 'pr', resourceId, repo: repoKey,
+    metadata: { prId: pr.prId, forgeManagedPr: true },
+  });
+  assert.deepEqual(forge.getPrClaim(pr.prId), claim);
+  assert.deepEqual(forge.listPrClaims({ threadId: 'legacy-thread' }), []);
+
+  const legacyState = createGatewayStateStore({ statePath: null });
+  t.after(() => legacyState.close());
+  for (const id of [sessionId, 'next-thread']) legacyState.upsertSession({ sessionId: id, machineId: 'example-node', owner: actor.principal });
+  const oldForgeClaim = legacyState.upsertClaim({
+    sessionId, resourceKind: 'pr', resourceId, repo: repoKey, metadata: { prId: pr.prId, ownerKind: 'thread' },
+  });
+  forge.bindGatewayState(legacyState);
+  assert.equal(forge.getPrClaim(pr.prId)?.claimId, oldForgeClaim.claimId);
+  const transferred = legacyState.transferClaim(oldForgeClaim.claimId, { toSessionId: 'next-thread' });
+  assert.equal(forge.getPrClaim(pr.prId)?.claimId, transferred.claim.claimId);
+});
+
 test('repository policy updates require fleet-wide admin authority', async t => {
   const state = createGatewayStateStore({ statePath: null });
   const forge = openForgeStore(':memory:');

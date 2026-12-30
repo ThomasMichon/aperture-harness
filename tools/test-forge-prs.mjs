@@ -57,16 +57,21 @@ test('repository URL errors never echo credentials and Vault IDs retain case', (
   assert.throws(() => assertSafeVaultBindingId('vault:GitHub/Personal'), /binding identifier/u);
 });
 
-test('encoded clone suffixes normalize before binding and repository identity are selected', () => {
-  for (const url of [
-    'https://github.com/example/App',
-    'https://dev.azure.com/example/project/_git/App',
-  ]) {
-    const expected = normalizeForgeRepo(url);
-    assert.equal(normalizeForgeRepo(`${url}.git`).repoKey, expected.repoKey);
-    assert.equal(normalizeForgeRepo(`${url}%2Egit/`).cloneUrl, expected.cloneUrl);
-    assert.throws(() => normalizeForgeRepo(`${url}%2Fother%2Egit`), /path segment/u);
+test('clone suffix normalization preserves literal Azure DevOps names', () => {
+  const githubUrl = 'https://github.com/example/App';
+  const githubRepo = normalizeForgeRepo(githubUrl);
+  assert.equal(normalizeForgeRepo(`${githubUrl}.git`).repoKey, githubRepo.repoKey);
+  assert.equal(normalizeForgeRepo(`${githubUrl}%2Egit/`).cloneUrl, githubRepo.cloneUrl);
+  assert.throws(() => normalizeForgeRepo(`${githubUrl}%2Fother%2Egit`), /path segment/u);
+  const adoUrl = 'https://dev.azure.com/example/project/_git/App';
+  const expected = 'ado:dev.azure.com/example/project/app.git';
+  for (const remote of [`${adoUrl}.git`, `${adoUrl}%2Egit/`, 'ssh://ssh.dev.azure.com/v3/example/project/App.git',
+    'https://example.visualstudio.com/project/_git/App.git']) {
+    const repo = normalizeForgeRepo(remote);
+    assert.equal(repo.repoKey, expected);
+    assert.equal(normalizeForgeRepo(repo.cloneUrl).repoKey, expected);
   }
+  assert.throws(() => normalizeForgeRepo(`${adoUrl}%2Fother%2Egit`), /path segment/u);
 });
 
 test('repository names ending in .git round-trip through registry keys and descriptors', () => {
@@ -77,12 +82,13 @@ test('repository names ending in .git round-trip through registry keys and descr
       ['github', 'https://github.com/example/app', 'github:github.com/example/app.git'],
       ['gitea', 'https://code.example.org/Forge/example/app', 'gitea:code.example.org/Forge/example/app.git'],
     ]) {
-      const { repoKey: plainKey } = store.upsertRepo({ cloneUrl: `${url}.git`, forgeKind });
-      const remote = `${url}.git.git`;
+      const { repoKey: plainKey } = store.upsertRepo({ cloneUrl: url, forgeKind });
+      const remote = `${url}${forgeKind === 'ado' ? '.git' : '.git.git'}`;
       const entry = store.upsertRepo({ cloneUrl: remote, forgeKind, visibility: 'public' });
       assert.equal(entry?.repoKey, key);
       assert.equal(entry.repo, 'app.git');
       assert.equal(normalizeForgeRepo(entry).repoKey, key);
+      assert.equal(normalizeForgeRepo(entry.cloneUrl, { defaultForgeKind: forgeKind }).repoKey, key);
       assert.equal(normalizeForgeRepo(key.replace(/\.git$/u, '%2Egit')).repoKey, key);
       for (const spec of [key, remote, entry]) assert.equal(store.getRepo(spec, { defaultForgeKind: forgeKind })?.repoKey, key);
       assert.equal(store.getRepo(plainKey).visibility, 'private');
@@ -143,6 +149,8 @@ test('public PRs reject private canonical PR IDs and bare ADO slugs without conf
   try {
     store.upsertRepo({ ...github, visibility: 'public' });
     store.upsertRepo({ ...privateAdo, visibility: 'private' });
+    store.upsertRepo({ cloneUrl: 'https://dev.azure.com/example/web/_git/another.git', visibility: 'private' });
+    store.upsertRepo({ cloneUrl: 'https://dev.azure.com/example/web/_git/private-app.git', visibility: 'public' });
     store.upsertRepo({ cloneUrl: 'https://dev.azure.com/example/web/_git/public-app', visibility: 'public' });
     store.upsertRepo({ ...upperMount, visibility: 'private' });
     store.upsertRepo({ ...lowerMount, visibility: 'public' });
@@ -152,7 +160,7 @@ test('public PRs reject private canonical PR IDs and bare ADO slugs without conf
       'https://example.visualstudio.com/DefaultCollection/web/_git/private-app',
       'https://example.visualstudio.com/Team%20Collection/web/_git/private-app/pullrequest/88',
       ['git', 'ssh.dev.azure.com:v3/example/web/private-app'].join('@'),
-      ['git', 'SSH.dev.azure.com:V3/Example/Web/Private-App%2Egit'].join('@'),
+      ['git', 'SSH.dev.azure.com:V3/Example/Web/Another%2Egit'].join('@'),
       normalizePrId(upperMount, 2).prId, upperMount.repoKey,
       'https://FORGE.example.org/ForgeA/TEAM/Service%2Egit',
       'forge.example.org:ForgeA/TEAM/Service',
@@ -161,6 +169,7 @@ test('public PRs reject private canonical PR IDs and bare ADO slugs without conf
     }
     const publicRefs = [
       'https://example.visualstudio.com/DefaultCollection/web/_git/public-app',
+      'https://dev.azure.com/example/web/_git/private-app.git',
       ['git', 'ssh.dev.azure.com:v3/example/web/public-app'].join('@'),
       normalizePrId(lowerMount, 3).prId, lowerMount.repoKey,
       'https://FORGE.example.org/forgea/TEAM/Service',

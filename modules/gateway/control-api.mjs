@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { AgendaSchedulerError } from './agenda-scheduler.mjs';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
 import { runWithForgeRequestContext } from './forge-adapters.mjs';
-import { MAX_PR_WAIT_EVENTS, resolvePrOwningThread } from './forge-store.mjs';
+import { isForgePrClaimResourceId, MAX_PR_WAIT_EVENTS, resolvePrOwningThread } from './forge-store.mjs';
 import { assertCustodyOperatorId, normalizeResourceKey } from './resource-fence.mjs';
 import { evaluateRoutineEvidence, MAX_ROUTINE_EXIT_CRITERIA, queryEmptyInbox } from './routines-and-inbox.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
@@ -6625,10 +6625,18 @@ export function createControlPlane({
           result = store.listClaims(params);
           break;
         case 'claims.upsert': {
+          const assertUnreservedClaim = claim => {
+            if (isForgePrClaimResourceId(claim?.resourceId) || claim?.forgeManagedPr === true
+                || Object.hasOwn(claim?.metadata ?? {}, 'forgeManagedPr')) {
+              throw new StateStoreError('forbidden', 'Manage Forge PR claims through prs.open or prs.update');
+            }
+          };
+          assertUnreservedClaim(params);
           if (params.forumThreadId != null) {
             throw new StateStoreError('forbidden', 'Create Forum PR claims through prs.open or prs.update');
           }
           const upsert = (existing, owner, sessionId = params.sessionId) => {
+            assertUnreservedClaim(existing);
             assertClaimAuthorized(store, existing, actor, admin);
             if (params.threadId) {
               const thr = typeof params.threadId === 'string' ? store.getThread(params.threadId) : null;

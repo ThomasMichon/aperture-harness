@@ -1269,7 +1269,7 @@ export function createAhpControlOps({
     status = undefined,
     owner = null,
     metadata = undefined,
-  }) {
+  }, { forgeManagedPr = false } = {}) {
     assertWritable();
     if (forumThreadId !== null) {
       assertValidId(forumThreadId, 'forumThreadId');
@@ -1283,7 +1283,9 @@ export function createAhpControlOps({
     if (threadId) assertValidId(threadId, 'threadId');
     if (sessionId) assertValidId(sessionId, 'sessionId');
     assertValidEnum(resourceKind, CLAIM_RESOURCE_KINDS, 'claim resourceKind');
-    assertValidId(resourceId, 'resourceId');
+    const humanReadablePrId = resourceKind === 'pr' && typeof resourceId === 'string' && resourceId.length <= 128
+      && /^pr:[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*#[1-9]\d*$/iu.test(resourceId);
+    if (!humanReadablePrId) assertValidId(resourceId, 'resourceId');
     assertValidEnum(dirtyState, CLAIM_DIRTY_STATES, 'claim dirtyState');
     if (machineId) assertValidName(machineId, 'machineId');
 
@@ -1350,6 +1352,7 @@ export function createAhpControlOps({
       sessionId: effectiveSessionId,
       resourceKind,
       resourceId,
+      ...(forgeManagedPr ? { forgeManagedPr: true } : {}),
       ...(machineId !== null ? { machineId } : {}),
       ...(repo !== null ? { repo: String(repo) } : {}),
       ...(branch !== null ? { branch: String(branch) } : {}),
@@ -1519,6 +1522,7 @@ export function createAhpControlOps({
       sessionId: toSessionId || targetThread?.activeSessionId || null,
       resourceKind: existing.resourceKind,
       resourceId: existing.resourceId,
+      ...(existing.forgeManagedPr === true ? { forgeManagedPr: true } : {}),
       machineId: existing.machineId || null,
       repo: existing.repo || null,
       branch: existing.branch || null,

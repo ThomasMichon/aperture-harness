@@ -74,7 +74,7 @@ describe('Phase 8.1 Declarative Knowledge Repo Blueprint & One-Call Commissionin
   test('Blueprint preserves literal .git in canonical repository keys and descriptors', () => {
     for (const [repoKey, remote, forgeKind] of [
       ['github:github.com/example/app.git', 'https://github.com/example/app.git.git', 'github'],
-      ['ado:dev.azure.com/example/project/app.git', 'https://dev.azure.com/example/project/_git/app.git.git', 'ado'],
+      ['ado:dev.azure.com/example/project/app.git', 'https://dev.azure.com/example/project/_git/app.git', 'ado'],
       ['gitea:code.example.org/Forge/example/app.git', 'https://code.example.org/Forge/example/app.git.git', 'gitea'],
     ]) {
       const settings = { defaultForgeKind: forgeKind };
