@@ -542,8 +542,14 @@ function validateGitHubStylePrRead(forge, number, pr) {
   });
 }
 
+const ADO_REVIEW_VOTES = new Set([-10, -5, 0, 5, 10]);
+
 function readAdoReviewers(pr) {
-  return pr?.reviewers === undefined ? [] : requireForgeList(pr.reviewers, 'Azure DevOps reviewers');
+  const reviewers = pr?.reviewers === undefined ? [] : requireForgeList(pr.reviewers, 'Azure DevOps reviewers');
+  if (reviewers.some(r => !r || typeof r !== 'object' || Array.isArray(r) || !ADO_REVIEW_VOTES.has(r.vote))) {
+    throw Object.assign(new Error('Azure DevOps returned a malformed reviewer entry or vote'), { code: 'forge-malformed-response' });
+  }
+  return reviewers;
 }
 
 function validateAdoPrRead(number, pr) {
@@ -1236,12 +1242,12 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
         };
       });
     const reviews = readAdoReviewers(raw)
-      .filter(r => r.isContainer !== true && Number(r.vote || 0) !== 0)
+      .filter(r => r.isContainer !== true && r.vote !== 0)
       .map(r => ({
         reviewId: `ado-rev-${r.id}`,
         author: r.uniqueName || r.displayName || 'unknown',
         isBot: Boolean(r.isContainer),
-        verdict: Number(r.vote) >= 5 ? 'approve' : (Number(r.vote) <= -5 ? 'request-changes' : 'comment'),
+        verdict: r.vote > 0 ? 'approve' : 'request-changes',
         commitSha: null,
         body: '',
         submittedAt: raw.closedDate || raw.creationDate,

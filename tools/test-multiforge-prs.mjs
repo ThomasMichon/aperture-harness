@@ -1204,9 +1204,9 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
     } finally { store.close(); }
   });
 
-  test('malformed Azure DevOps reviewer collections cannot clear a cached changes-requested vote', async () => {
+  test('malformed Azure DevOps reviewers cannot clear a cached changes-requested vote', async () => {
     const repo = normalizeForgeRepo('ado:dev.azure.com/example/project/app');
-    const validReviewers = [{ id: 'reviewer-id', uniqueName: 'reviewer', vote: -10 }];
+    const validReviewers = [{ id: 'reviewer-id', uniqueName: 'reviewer', vote: -5 }];
     let reviewers = validReviewers;
     let mergeWrites = 0;
     const adapterRegistry = createForgeAdapterRegistry({
@@ -1226,11 +1226,15 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
       const cached = await store.getPr(prId, { refresh: true });
       assert.equal(cached.pr.reviewDecision, 'CHANGES_REQUESTED');
       assert.equal(cached.pr.reviews.length, 1);
-      for (const invalid of [{}, null, 'invalid']) {
+      const invalidVotes = ['not-a-vote', '-10', null, {}, 6, 2.5].map(vote => [{ ...validReviewers[0], vote }]);
+      for (const [invalid, code] of [
+        ...[{}, null, 'invalid'].map(collection => [collection, 'forge-invalid-response']),
+        ...[...invalidVotes, [null], [[]], [{}]].map(collection => [collection, 'forge-malformed-response']),
+      ]) {
         reviewers = invalid;
-        await assert.rejects(store.getPr(prId, { refresh: true }), { code: 'forge-invalid-response' });
-        await assert.rejects(store.updatePr({ prId, title: 'Renamed' }), { code: 'forge-invalid-response' });
-        await assert.rejects(store.mergePr({ prId }), { code: 'forge-invalid-response' });
+        await assert.rejects(store.getPr(prId, { refresh: true }), { code });
+        await assert.rejects(store.updatePr({ prId, title: 'Renamed' }), { code });
+        await assert.rejects(store.mergePr({ prId }), { code });
         assert.deepEqual(await store.getPr(prId), cached);
       }
       reviewers = validReviewers;
