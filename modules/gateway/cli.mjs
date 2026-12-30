@@ -4,7 +4,7 @@ import {
   findAuthorityRecoveryState, gatewayAuthorityStorePaths, readRecoveryState, restoredAuthorityAdmission, UNREADABLE_RECOVERY_STATE,
 } from './authority-store-paths.mjs';
 export { gatewayAuthorityStorePaths } from './authority-store-paths.mjs';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1282,6 +1282,24 @@ export async function main(argv) {
     // Only unlink THIS generation's own generation-specific pointer (`active-connectors/g<gen>/<ns>.json`).
     // Because each generation owns a disjoint filename, pruning never races with or deletes a successor's pointer!
     const ownedGenPointerFiles = new Set();
+    const pruneEmptySupersededGenDirs = () => {
+      if (!runtimeDir) return;
+      const genRoot = join(runtimeDir, 'active-connectors');
+      try {
+        const rootSt = lstatSync(genRoot, { throwIfNoEntry: false });
+        if (!rootSt || !rootSt.isDirectory() || rootSt.isSymbolicLink()) return;
+        for (const entry of readdirSync(genRoot, { withFileTypes: true })) {
+          if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+          const m = /^g(\d+)$/u.exec(entry.name);
+          if (!m) continue;
+          const oldGen = Number(m[1]);
+          if (!Number.isSafeInteger(oldGen) || oldGen >= generation) continue;
+          // rmdirSync only succeeds when the superseded generation directory is completely empty.
+          try { rmdirSync(join(genRoot, entry.name)); } catch {}
+        }
+      } catch {}
+    };
+    pruneEmptySupersededGenDirs();
     const pruneOwnedGenPointersExcept = keepSet => {
       for (const oldPtr of [...ownedGenPointerFiles]) {
         if (!keepSet.has(oldPtr)) {
@@ -1289,6 +1307,10 @@ export async function main(argv) {
           ownedGenPointerFiles.delete(oldPtr);
         }
       }
+      if (keepSet.size === 0 && runtimeDir) {
+        try { rmdirSync(join(runtimeDir, 'active-connectors', `g${generation}`)); } catch {}
+      }
+      pruneEmptySupersededGenDirs();
     };
 
     const hashOptionalFile = p => {
