@@ -1517,14 +1517,22 @@ export function openForgeStore(dbPath = ':memory:', {
           const current = JSON.parse(String(row.doc_json));
           const claim = getPrClaim(current.prId);
           const owner = current.threadId ?? row.thread_id;
-          if (!claim && current.state === 'open' && threadId && (!owner || owner === threadId)) {
-            if (!owner) {
-              if (gatewayState) requireEligibleThread(threadId);
-              current.threadId = threadId;
-              runWrite('UPDATE prs SET thread_id = ?, doc_json = ? WHERE pr_id = ?', threadId, JSON.stringify(current), current.prId);
-            }
-            ensureThreadPrClaim(current.prId, current.repoKey, threadId);
+          const needsClaim = !claim && current.state === 'open' && threadId && (!owner || owner === threadId);
+          const newThreadId = needsClaim && !owner ? threadId : null;
+          const restoreProfile = prProfile && current.prProfileOverride == null;
+          if (newThreadId) {
+            if (gatewayState) requireEligibleThread(newThreadId);
+            current.threadId = newThreadId;
           }
+          if (restoreProfile) {
+            current.prProfileOverride = prProfile;
+            current.prProfile = strengthenPrProfile(getRepo(current.repoKey)?.prProfile ?? desc.prProfile ?? {}, prProfile);
+          }
+          if (newThreadId || restoreProfile) {
+            runWrite('UPDATE prs SET thread_id = ?, doc_json = ? WHERE pr_id = ?',
+              newThreadId ?? row.thread_id, JSON.stringify(current), current.prId);
+          }
+          if (needsClaim) ensureThreadPrClaim(current.prId, current.repoKey, threadId);
           const cursor = Number(db.prepare('SELECT COALESCE(MAX(cursor), 0) AS c FROM pr_events WHERE pr_id = ?').get(current.prId).c);
           return complete({ ...withPrClaim(current), cursor });
         }

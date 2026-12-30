@@ -632,6 +632,7 @@ test('literal and encoded token authorization headers never reach public PR writ
     for (const body of [
       ['Authorization:', 'token', fixture].join(' '),
       ['AuThOrIzAtIoN&#58;', 'ToKeN', fixture].join(' '),
+      ['Authorization:', 'token', 'abc123'].join(' '),
     ]) {
       assert.equal(containsForgeCredential(body), true);
       const blocked = { code: 'credential-in-content' };
@@ -1523,11 +1524,13 @@ test('an unfinished PR create retry preserves a newer snapshot and settled claim
   }
 });
 
-test('a Thread-bound create retry claims an unowned refreshed PR without replacing its snapshot', async () => {
+test('a Thread-bound create retry preserves the refreshed PR and restores its required checks', async () => {
   for (const owner of [null, 'thread-2']) {
     const identity = normalizePrId(github, 1);
     const { prId } = identity;
     let posts = 0;
+    let merges = 0;
+    let createCheckPassed = false;
     let writesUntilSnapshotFailure = 0;
     const adapter = {
       async openPr() {
@@ -1539,8 +1542,13 @@ test('a Thread-bound create retry claims an unowned refreshed PR without replaci
         return {
           ...identity, state: 'open', title: 'Feature after refresh', headSha: 'new-head',
           reviews: [{ reviewId: '4', author: 'reviewer', verdict: 'approve' }],
+          checks: [
+            { name: 'repo-ci', status: 'success' },
+            ...(createCheckPassed ? [{ name: 'create-ci', status: 'success' }] : []),
+          ],
         };
       },
+      async mergePr() { merges++; return { merged: true }; },
     };
     const state = createGatewayStateStore({ statePath: null });
     const store = openForgeStore(':memory:', { adapterRegistry: { getAdapter: () => adapter } });
@@ -1563,8 +1571,9 @@ test('a Thread-bound create retry claims an unowned refreshed PR without replaci
     };
     try {
       for (const sessionId of ['thread-1', 'thread-2']) state.upsertSession({ sessionId, machineId: 'example-machine', owner: 'writer' });
-      store.upsertRepo(github);
-      const args = { repo: github.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1', idempotencyKey: 'same-open' };
+      store.upsertRepo({ ...github, prProfile: { mergePolicy: 'self-merge', requiredChecks: ['repo-ci'] } });
+      const prProfile = { requiredChecks: ['create-ci'] };
+      const args = { repo: github.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1', idempotencyKey: 'same-open', prProfile };
       const failed = await control.dispatch({ op: 'prs.open', params: args }, { principal: 'writer' });
       assert.equal(failed.code, 'concurrent-writer');
       assert.equal(store.hasPendingThreadCreate('thread-1'), true);
@@ -1572,16 +1581,26 @@ test('a Thread-bound create retry claims an unowned refreshed PR without replaci
       const refreshed = await call('prs.get', { prId, refresh: true });
       assert.equal(refreshed.pr.threadId, null);
       assert.equal(refreshed.claim, null);
+      assert.equal(refreshed.pr.prProfileOverride, null);
       const prior = owner ? await call('prs.update', { prId, threadId: owner }) : refreshed;
       const retried = await call('prs.open', args);
       const expectedOwner = owner ?? args.threadId;
-      assert.deepEqual(retried.pr, { ...prior.pr, threadId: expectedOwner });
+      assert.deepEqual(retried.pr, {
+        ...prior.pr, threadId: expectedOwner, prProfileOverride: prProfile,
+        prProfile: { ...prior.pr.prProfile, requiredChecks: ['repo-ci', 'create-ci'] },
+      });
       assert.equal(retried.claim?.ownerId, expectedOwner);
       assert.equal(retried.claim?.status, 'active');
       if (owner) assert.deepEqual(retried.claim, prior.claim);
       assert.equal(store.hasPendingThreadCreate('thread-1'), false);
       assert.deepEqual(await call('prs.get', { prId }), { pr: retried.pr, claim: retried.claim });
       assert.equal(posts, 1);
+      const blocked = await control.dispatch({ op: 'prs.merge', params: { prId } }, { principal: 'writer' });
+      assert.equal(blocked.code, 'merge-blocked');
+      assert.match(blocked.message, /create-ci.*missing/u);
+      assert.equal(merges, 0);
+      createCheckPassed = true;
+      assert.equal((await call('prs.merge', { prId })).merged, true);
     } finally {
       store.close();
       state.close();
