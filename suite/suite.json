@@ -236,7 +236,7 @@
       "job": {
         "intervalSec": 300,
         "overlap": "skip",
-        "timeoutSec": 120
+        "timeoutSec": 300
       }
     }
   ]

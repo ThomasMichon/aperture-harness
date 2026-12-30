@@ -2014,10 +2014,11 @@ export async function main(argv) {
     }
     const pipePath = resolveClientPipe(flags, runtimeDir);
     const params = typeof flags.params === 'string' ? JSON.parse(flags.params) : {};
+    const rpcTimeoutMs = flags['timeout-ms'] !== undefined ? Number(flags['timeout-ms']) : undefined;
     const { createGatewayControlClient } = await import('./control-api.mjs');
     const client = createGatewayControlClient({ pipePath });
     try {
-      const result = await client.call(op, params);
+      const result = await client.call(op, params, Number.isFinite(rpcTimeoutMs) && rpcTimeoutMs > 0 ? { timeoutMs: rpcTimeoutMs } : undefined);
       console.log(JSON.stringify({ ok: true, op, result }, null, 2));
     } finally {
       client.close();
