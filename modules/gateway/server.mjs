@@ -17,7 +17,7 @@ import {
 import {
   GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, configuredMachineOwnerAllows, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
-import { createGatewayStateStore, StateStoreError } from './state-store.mjs';
+import { createGatewayStateStore, isGatewayStateId, StateStoreError } from './state-store.mjs';
 import { createForgeAdapterRegistry } from './forge-adapters.mjs';
 import { openForgeStore } from './forge-store.mjs';
 import { readRecoveryState, UNREADABLE_RECOVERY_STATE } from './authority-store-paths.mjs';
@@ -1924,8 +1924,18 @@ export function createGatewayHub({
             }));
             return;
           }
-          if (controlPlane && activeStateStore && !activeStateStore.closed) {
-            const matchedHostCtrl = activeStateStore.listHosts({ machineId: providerReg.machineId }).find(
+          const resolvedHostId = msg.providerHostId || providerReg.metadata?.hostId;
+          const hasHostIdentity = msg.providerHostId != null || providerReg.metadata?.hostId != null;
+          const hostStateAvailable = controlPlane && activeStateStore && !activeStateStore.closed;
+          if (hasHostIdentity && (!hostStateAvailable || !isGatewayStateId(resolvedHostId))) {
+            conn.sendFrame(encodeControl({
+              op: 'open-err', streamId: consumerStreamId, code: 'forbidden', message: 'Cannot verify the selected Host identity',
+            }));
+            return;
+          }
+          if (hostStateAvailable) {
+            const machineHosts = activeStateStore.listHosts({ machineId: providerReg.machineId });
+            const matchedHostCtrl = machineHosts.find(
               h => typeof h.metadata?.controlService === 'string' && h.metadata.controlService === providerReg.service && h.role === providerReg.role,
             );
             const matchedAllocator = activeStateStore.listVenueSources({ machineId: providerReg.machineId }).find(
@@ -1943,9 +1953,26 @@ export function createGatewayHub({
               }));
               return;
             }
-            const matchedHost = activeStateStore.listHosts({ machineId: providerReg.machineId }).find(
-              h => h.service === providerReg.service && h.role === providerReg.role,
-            );
+            let matchedHost;
+            if (hasHostIdentity) {
+              const exact = activeStateStore.getHost(resolvedHostId);
+              if (!exact || !matchesFilter(exact, providerReg)) {
+                conn.sendFrame(encodeControl({
+                  op: 'open-err', streamId: consumerStreamId, code: 'forbidden', message: 'Cannot verify the selected Host identity',
+                }));
+                return;
+              }
+              matchedHost = exact;
+            } else {
+              const legacyHosts = machineHosts.filter(host => matchesFilter(host, providerReg));
+              if (legacyHosts.length > 1) {
+                conn.sendFrame(encodeControl({
+                  op: 'open-err', streamId: consumerStreamId, code: 'forbidden', message: 'Multiple Hosts share this route; select a Host explicitly',
+                }));
+                return;
+              }
+              [matchedHost] = legacyHosts;
+            }
             if (matchedHost) {
               const tunnelActor = {
                 principal: conn.principal,
