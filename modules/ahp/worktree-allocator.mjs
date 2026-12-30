@@ -1938,7 +1938,8 @@ export function createWorktreeAllocator({
       if (status.attachedSessions?.length || Object.keys(status.connectivity || {}).length) {
         return retain(['venue-still-in-use']);
       }
-      if (typeof entry.runtime.verifyQuiescent === 'function' && await entry.runtime.verifyQuiescent() !== true) {
+      const allowTerminatedShellBoundary = entry.processBoundary?.containmentKind === 'cgroup';
+      if (typeof entry.runtime.verifyQuiescent === 'function' && await entry.runtime.verifyQuiescent({ allowTerminatedShellBoundary }) !== true) {
         return retain(['writers-not-stopped']);
       }
       if (entry.cleanupPending || !makeCustodyValidator(entry.custody)()) return retain(['custody-unavailable']);
