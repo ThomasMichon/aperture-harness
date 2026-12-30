@@ -724,6 +724,17 @@ function openGuardedWriteBroker(dbPath, {
     return { revoked: true, grantId };
   }
 
+  function hasUnsettledWriteAuthority(actors) {
+    const principals = [...new Set(actors.map(actor => assertPrincipal(actor, 'actor')))];
+    if (brokerClosed || dbClosed || !principals.length) throw new Error('Cannot verify current write broker authority');
+    const persisted = readPersistedIncarnation();
+    assertHandleCurrent(persisted, handleIncarnation);
+    const placeholders = principals.map(() => '?').join(', ');
+    return Boolean(db.prepare(`SELECT 1 FROM grants WHERE actor IN (${placeholders})
+      AND authority_incarnation = ? AND revoked = 0 AND expires_at > ?
+      UNION ALL SELECT 1 FROM write_intents WHERE actor IN (${placeholders}) AND status = 'pending' LIMIT 1`)
+      .get(...principals, persisted, currentIso(), ...principals));
+  }
   /**
    * Transitions abandoned `pending` intents whose owning executor is known stopped into
    * `outcome-unknown`, enabling explicit reconciliation via `reconcileUnknownOutcome` without resending.
@@ -1055,6 +1066,7 @@ function openGuardedWriteBroker(dbPath, {
     advanceIncarnation,
     issueGrant,
     revokeGrant,
+    hasUnsettledWriteAuthority,
     recoverAbandonedIntents,
     recoverStoppedExecutors,
     submitExternalWrite,

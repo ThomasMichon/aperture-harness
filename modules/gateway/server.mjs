@@ -1418,6 +1418,7 @@ export function createGatewayHub({
     getResourceFence: () => activeResourceFence,
     requireQueueResourceFence: Boolean(resourceFence || resourceFencePath),
     getWriteBroker: () => activeWriteBroker,
+    requireQueueWriteBroker: Boolean(writeBroker || writeBrokerPath),
     isAuthorityRestricted,
     hasBrokerExecutor,
     executeBrokerWrite: runBrokerProviderWrite,
@@ -3192,6 +3193,9 @@ export function createGatewayHub({
     }
     runComputeProvisionalReconciliation();
     if (agentQueueOpenRetry || scanQueueOrphans || pendingQueueReclaims.size) getAgentQueueStore({ create: false });
+    if (activeAgentQueueStore && !isStateRestricted()) {
+      controlPlane?.reconcileQueueHostClaims(activeAgentQueueStore)?.catch(err => reportStateError(err, { op: 'agents.queue.settleHost' }));
+    }
     if (canRunMaintenance()) {
       try {
         const routines = getRoutinesStore(false);

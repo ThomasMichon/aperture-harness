@@ -28,7 +28,20 @@ function assertSafeSessionDirId(sessionId) {
   if (!SAFE_SESSION_DIR_RE.test(sid) || sid === '.' || sid === '..' || sid.includes('..')) {
     throw new Error(`Invalid sessionId for state transfer: "${String(sessionId)}"`);
   }
+
   return sid;
+}
+
+export async function confirmMissingHostSession(baseDir, sessionId, listSessions) {
+  try {
+    const sid = assertSafeSessionDirId(sessionId);
+    const root = resolve(baseDir, 'session-state');
+    const stat = lstatSync(root);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+    const sessions = await listSessions();
+    return Array.isArray(sessions) && sessions.every(entry => typeof entry?.sessionId === 'string' && entry.sessionId !== sid)
+      && !lstatSync(join(root, sid), { throwIfNoEntry: false });
+  } catch { return false; }
 }
 
 function assertNotSymlinkIfExists(targetPath, label) {
@@ -1732,6 +1745,7 @@ export async function startProductionAhpHost({
   let tokenExpiresAtMs = 0;
   let hostStatus = 'starting';
   let initPromise = null;
+  let providersReady = false;
 
   const controlClient = createGatewayControlClient({ connector });
   const muxer = createVenueToolMuxer({
@@ -1785,6 +1799,7 @@ export async function startProductionAhpHost({
   const effectiveHarnessMode = harnessMode || (pluginDir ? 'ro-slot' : 'checkout-free');
   const approveAll = async () => ({ kind: 'approved' });
   const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session, published }
+  const queueAdmissionInstanceId = randomUUID();
   let hostDisposing = false;
   const { refresh: refreshVenueProjection, close: closeVenueProjection, closeAll: closeVenueProjections } = createHostVenueProjectionLifecycle({
     canRefresh: sessionId => !hostDisposing && Boolean(host?.url) && sessionCache.has(sessionId) && !closingSessions.has(sessionId),
@@ -2211,10 +2226,13 @@ export async function startProductionAhpHost({
     const candidates = (Array.isArray(sessions) ? sessions : []).filter(isActiveOnHost);
     let restored = 0;
     for (const s of candidates) {
+      let checkedSession;
       try {
         const record = await sessionLifecycle.rehydrate(s.sessionId, async sid => {
-          if (!isActiveOnHost(await stateClient.getSession(sid))) return false;
+          const current = await stateClient.getSession(sid);
+          if (!isActiveOnHost(current)) return false;
           await assertRawRestoreAuthority(sid);
+          checkedSession = current;
           return true;
         });
         if (!record) continue;
@@ -2223,6 +2241,19 @@ export async function startProductionAhpHost({
         log({ event: 'host-session-rehydrated', hostId, sessionId: s.sessionId, sessionUri: record.sessionUri });
       } catch (err) {
         log({ event: 'host-session-rehydrate-skipped', hostId, sessionId: s.sessionId, reason: err?.message || String(err) });
+        if (checkedSession?.metadata?.hostId === hostId && ['active', 'idle'].includes(checkedSession.status)
+          && !checkedSession.metadata.pendingMigrationTargetHostId && !sessionCache.has(s.sessionId)
+          && await confirmMissingHostSession(absBaseDir, s.sessionId, () => client.listSessions())
+          && !sessionCache.has(s.sessionId)) {
+          try {
+            await lifecycleAuthorityClient.call('sessions.reportUnrecoverable', {
+              hostId, hostGeneration: generation, sessionId: s.sessionId,
+              expectedRevision: checkedSession.revision, reason: 'durable-session-missing',
+            });
+          } catch (reportError) {
+            log({ event: 'host-session-loss-report-failed', hostId, sessionId: s.sessionId, code: reportError.code || 'report-failed' });
+          }
+        }
       }
     }
     const upgradePaused = (Array.isArray(sessions) ? sessions : []).filter(s =>
@@ -2391,7 +2422,7 @@ export async function startProductionAhpHost({
         model,
       });
       // Rehydrate any previously active durable sessions from /state on every successful Host boot (including dormant recovery).
-      reconcileActiveSessions().catch(err => {
+      if (providersReady) reconcileActiveSessions().catch(err => {
         log({ event: 'host-reconcile-failed', hostId, error: err?.message || String(err) });
       });
     })();
@@ -2463,8 +2494,9 @@ export async function startProductionAhpHost({
         }
         const rec = sessionCache.get(req.sessionId);
         if (req.op === 'session.finishQueueAdmission') {
-          rec?.queueAdmission?.finish(req.claimId);
-          return { ok: true, sessionId: req.sessionId, claimId: req.claimId };
+          if (typeof req.committed !== 'boolean') return { ok: false, code: 'invalid-input', message: 'Queue settlement requires a commit outcome' };
+          rec?.queueAdmission?.finish(req.claimId, req.committed);
+          return { ok: true, sessionId: req.sessionId, claimId: req.claimId, committed: req.committed };
         }
         const claimed = !hostDraining && !hostDisposing && !closingSessions.has(req.sessionId)
           && rec?.queueAdmission?.claim(req.claimId, () => {
@@ -3038,7 +3070,7 @@ export async function startProductionAhpHost({
     role,
     generation,
     capabilities: ['ahp-host-control/1', 'ahp-host-decision/1', 'ahp-host-queue-admission/1'],
-    metadata: { hostId, ahpService: service },
+    metadata: { hostId, ahpService: service, queueAdmissionInstanceId },
     async onStream(gwStream, streamMeta) {
       if (streamMeta?.metadata?.via !== 'hub-control') {
         return { ok: false, code: 'forbidden', message: 'Host control provider requires Hub gateway-control/1 mediation' };
@@ -3092,6 +3124,10 @@ export async function startProductionAhpHost({
   }) : null;
   void watcher?.refresh();
 
+  providersReady = true;
+  reconcileActiveSessions().catch(err => {
+    log({ event: 'host-reconcile-failed', hostId, error: err?.message || String(err) });
+  });
   return {
     hostId,
     machineId,

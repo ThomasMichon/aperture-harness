@@ -212,7 +212,7 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
         CREATE TABLE IF NOT EXISTS agent_queue_next_requests (
           session_id TEXT NOT NULL, actor TEXT NOT NULL, idempotency_key TEXT NOT NULL,
           fingerprint TEXT NOT NULL, result_json TEXT NOT NULL,
-          expires_at TEXT,
+          expires_at TEXT, host_claim_id TEXT,
           PRIMARY KEY (session_id, actor, idempotency_key)
         );
         CREATE TABLE IF NOT EXISTS agent_queue_handoff_requests (
@@ -221,12 +221,24 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
           PRIMARY KEY (session_id, actor, idempotency_key)
         );
         CREATE TABLE IF NOT EXISTS agent_queue_session_starts (session_id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS agent_queue_host_claims (
+          claim_id TEXT PRIMARY KEY, source_session_id TEXT NOT NULL, actor TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+          successor_session_id TEXT NOT NULL, route_json TEXT NOT NULL, committed INTEGER NOT NULL DEFAULT 0,
+          retry_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+          UNIQUE(source_session_id, actor, idempotency_key)
+        );
         INSERT OR IGNORE INTO agent_queue_meta VALUES ('schemaVersion', '${AGENT_QUEUE_SCHEMA_VERSION}');
         COMMIT;
       `);
-      if (!opened.prepare('PRAGMA table_info(agent_queue_next_requests)').all().some(column => column.name === 'expires_at')) {
+      const requestColumns = new Set(opened.prepare('PRAGMA table_info(agent_queue_next_requests)').all().map(column => column.name));
+      if (!requestColumns.has('expires_at')) {
         opened.exec('ALTER TABLE agent_queue_next_requests ADD COLUMN expires_at TEXT');
       }
+      if (!requestColumns.has('host_claim_id')) {
+        opened.exec('ALTER TABLE agent_queue_next_requests ADD COLUMN host_claim_id TEXT');
+      }
+      opened.exec(`CREATE INDEX IF NOT EXISTS agent_queue_host_claim_receipt
+        ON agent_queue_next_requests(host_claim_id) WHERE host_claim_id IS NOT NULL`);
       for (const table of ['agent_queue_next_requests', 'agent_queue_handoff_requests']) {
         opened.exec(`CREATE INDEX IF NOT EXISTS ${table}_expiry ON ${table}(expires_at) WHERE result_json != ''`);
       }
@@ -444,7 +456,7 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
     });
   }
   function transfer(rows, toSessionId, { machineId, actor, reason, activeId, fresh = false }) {
-    if (!rows.length) return [];
+    if (!rows.length) return;
     const destination = rowsForSession(toSessionId);
     if (fresh && destination.length) throw error('task-switch-isolation-required', 'The successor session must have an empty queue');
     const positions = new Set(destination.map(row => row.position));
@@ -455,22 +467,22 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
     const time = at();
     const write = db.prepare(`UPDATE agent_queue_items SET session_id = ?, machine_id = ?, status = ?, blocker_json = ?,
       revision = revision + 1, updated_at = ? WHERE queue_item_id = ?`);
-    return rows.map(row => {
+    for (const row of rows) {
       const activate = row.queue_item_id === activeId;
       write.run(toSessionId, machineId ?? null, activate ? 'active' : row.status,
         activate ? null : row.blocker_json, time, row.queue_item_id);
       audit(row, 'successor-handoff', actor, time, toSessionId, { reason, activated: activate });
-      return get(row.queue_item_id);
-    });
+    }
   }
   function receipt(kind, sessionId, actor, key, payload) {
     if (key === null) return { lookup: () => null, remember: result => result };
     const table = kind === 'next' ? 'agent_queue_next_requests' : 'agent_queue_handoff_requests';
     const keyArgs = [sessionId, actor, text(key, 'idempotencyKey', 256)];
     const digest = fingerprint(payload);
+    const claimColumn = kind === 'next' ? 'host_claim_id' : 'NULL';
     return {
       lookup() {
-        const prior = db.prepare(`SELECT fingerprint, result_json, expires_at FROM ${table}
+        const prior = db.prepare(`SELECT fingerprint, result_json, expires_at, ${claimColumn} AS host_claim_id FROM ${table}
           WHERE session_id = ? AND actor = ? AND idempotency_key = ?`).get(...keyArgs);
         if (!prior) return null;
         if (!prior.result_json || prior.expires_at <= at()) {
@@ -479,7 +491,7 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
         if (prior.fingerprint !== digest) {
           throw error('idempotency-conflict', 'This key was already used with a different queue request');
         }
-        return { result: JSON.parse(prior.result_json) };
+        return { result: JSON.parse(prior.result_json), hostClaimId: prior.host_claim_id };
       },
       remember(result) {
         // Keep only a compact key tombstone after the replay window; an old retry must never run again.
@@ -496,8 +508,42 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       },
     };
   }
+  function projectHostClaim(row) {
+    return row ? {
+      claimId: row.claim_id, sourceSessionId: row.source_session_id, successorSessionId: row.successor_session_id,
+      actor: row.actor, route: decode(row.route_json), committed: Boolean(row.committed),
+    } : null;
+  }
+  function recordHostClaim({ claimId, sourceSessionId, actor, idempotencyKey, successorSessionId, route }) {
+    return transaction(() => {
+      const result = db.prepare(`INSERT INTO agent_queue_host_claims
+        (claim_id, source_session_id, actor, idempotency_key, successor_session_id, route_json, retry_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source_session_id, actor, idempotency_key) DO NOTHING`)
+        .run(claimId, sourceSessionId, actor, idempotencyKey, successorSessionId, jsonObject(route, 'Host route'), at());
+      if (!result.changes) throw error('queue-admission-pending', 'A previous Host reservation has not settled');
+      return getHostClaim(claimId);
+    });
+  }
+  function getHostClaim(claimId) {
+    return projectHostClaim(db.prepare('SELECT * FROM agent_queue_host_claims WHERE claim_id = ?').get(claimId));
+  }
+  function deferHostClaim(claimId) {
+    return transaction(() => {
+      const row = db.prepare('SELECT attempts FROM agent_queue_host_claims WHERE claim_id = ?').get(claimId);
+      if (!row) return;
+      const delay = Math.min(250 * 2 ** Math.min(row.attempts, 7), 30_000);
+      db.prepare('UPDATE agent_queue_host_claims SET retry_at = ?, attempts = attempts + 1 WHERE claim_id = ?')
+        .run(new Date(new Date(now()).getTime() + delay).toISOString(), claimId);
+    });
+  }
+  function acknowledgeHostClaim(claimId) {
+    return transaction(() => {
+      db.prepare('UPDATE agent_queue_next_requests SET host_claim_id = NULL WHERE host_claim_id = ?').run(claimId);
+      db.prepare('DELETE FROM agent_queue_host_claims WHERE claim_id = ?').run(claimId);
+    });
+  }
   function next({ sessionId, currentThreadId, taskSwitchVerified, successorSessionId, machineId, actor, authorize,
-    authorizeSuccessor, authorizeTransfer, verifyCurrent, authorizeReplay, idempotencyKey = null }) {
+    authorizeSuccessor, authorizeTransfer, verifyCurrent, authorizeReplay, idempotencyKey = null, hostClaimId = null }) {
     id(sessionId, 'sessionId');
     id(currentThreadId, 'currentThreadId');
     actor = text(actor, 'actor', 1024);
@@ -508,7 +554,7 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       if (prior) {
         const replay = prior.result;
         if (replay) {
-          authorizeReplay?.(replay);
+          authorizeReplay?.(replay, prior.hostClaimId);
           const current = get(replay.queueItemId);
           if (current) authorize?.(current);
         }
@@ -548,9 +594,21 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       for (const item of rows) authorize?.(project(item));
       const successorMachine = authorizeSuccessor ? authorizeSuccessor(successorSessionId, project(row)) : machineId;
       for (const item of rows) authorizeTransfer?.(project(item));
-      return remember(transfer(rows, successorSessionId, {
+      transfer(rows, successorSessionId, {
         machineId: successorMachine, actor, reason: 'task-switch', activeId: row.queue_item_id, fresh: true,
-      }).find(item => item.queueItemId === row.queue_item_id));
+      });
+      const activation = remember(get(row.queue_item_id));
+      if (hostClaimId) {
+        const claim = db.prepare(`UPDATE agent_queue_host_claims SET committed = 1
+          WHERE claim_id = ? AND source_session_id = ? AND successor_session_id = ?
+            AND actor = ? AND idempotency_key = ? AND committed = 0`)
+          .run(hostClaimId, sessionId, successorSessionId, actor, idempotencyKey);
+        const saved = db.prepare(`UPDATE agent_queue_next_requests SET host_claim_id = ?
+          WHERE session_id = ? AND actor = ? AND idempotency_key = ?`)
+          .run(hostClaimId, sessionId, actor, idempotencyKey);
+        if (!claim.changes || !saved.changes) throw error('queue-admission-pending', 'The Host reservation could not be committed');
+      }
+      return activation;
     });
   }
   function handoffToSuccessor({ fromSessionId, toSessionId, machineId, actor, reason = null, authorize, verifyHandoff,
@@ -562,25 +620,28 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
     actor = text(actor, 'actor', 1024);
     if (reason !== null) reason = text(reason, 'reason', 500);
     const replayReceipt = receipt('handoff', fromSessionId, actor, idempotencyKey, { toSessionId, reason });
+    const summarize = (count, activeItemId = null) => ({
+      fromSessionId, toSessionId, transferredCount: count, activeItemId, idempotencyKey,
+    });
     return transaction(() => {
       const prior = replayReceipt.lookup();
       if (prior) {
-        authorizeReplay?.(prior.result);
-        for (const item of prior.result.items) {
-          authorize?.(item);
-          const current = get(item.queueItemId);
-          if (current) authorize?.(current);
-        }
-        return prior.result;
+        const oldItems = prior.result.items;
+        const result = Array.isArray(oldItems)
+          ? summarize(oldItems.length, oldItems.find(item => item.status === 'active')?.queueItemId)
+          : prior.result;
+        authorizeReplay?.(result);
+        return result;
       }
       const rows = rowsForSession(fromSessionId);
       for (const row of rows) authorize?.(project(row));
       verifyHandoff?.(rows.map(project));
-      const items = transfer(rows, toSessionId, { machineId, actor, reason });
-      if (items.some(item => item.status === 'active')) {
+      transfer(rows, toSessionId, { machineId, actor, reason });
+      const activeId = rows.find(row => row.status === 'active')?.queue_item_id;
+      if (activeId) {
         db.prepare('INSERT OR IGNORE INTO agent_queue_session_starts VALUES (?)').run(toSessionId);
       }
-      return replayReceipt.remember({ transferredCount: items.length, items });
+      return replayReceipt.remember(summarize(rows.length, activeId));
     });
   }
   function reclaimOrphaned({ sessionId, actor, reason = null, machineId, authorize }) {
@@ -625,6 +686,9 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
     dbPath, enqueue, get, list, listUnassigned: ({ owner, limit } = {}) => list({ owner, status: 'returned', limit }),
     listBoundSessionIds: () => db.prepare(`SELECT DISTINCT session_id FROM agent_queue_items WHERE ${LIVE_SQL}
       AND session_id IS NOT NULL ORDER BY session_id`).all().map(row => row.session_id),
+    recordHostClaim, getHostClaim, deferHostClaim, acknowledgeHostClaim,
+    listDueHostClaims: () => db.prepare(`SELECT * FROM agent_queue_host_claims WHERE retry_at <= ?
+      ORDER BY retry_at, claim_id LIMIT 8`).all(at()).map(projectHostClaim),
     reorder, reassign, updateStatus, remove, next, handoffToSuccessor, reclaimOrphaned, listEvents,
     snapshot: destination => snapshot(db, destination),
     close: () => db.close(),

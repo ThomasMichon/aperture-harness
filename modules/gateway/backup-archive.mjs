@@ -1513,6 +1513,8 @@ export async function createWholeSystemBackup({
         || queueProbe.prepare('PRAGMA data_version').get().data_version !== queueVersion) {
         throw new Error('Consistent cross-tier backup cut aborted: agent queue SQLite changed during snapshot');
       }
+    } else if (queuePath && lstatSync(queuePath, { throwIfNoEntry: false })) {
+      throw new Error('Consistent cross-tier backup cut aborted: agent queue SQLite appeared during snapshot');
     }
     if (forgeProbe) {
       const latest = statSync(forgeSource, { bigint: true });

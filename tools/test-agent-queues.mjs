@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createQueueTurnAdmission, fenceQueueSessionSends } from '../modules/ahp/queue-turn-admission.mjs';
+import { confirmMissingHostSession } from '../modules/ahp/host-runtime.mjs';
 import { randomBytes } from 'node:crypto';
 import { checkAgentQueueSchema, openAgentQueueStore, snapshotAgentQueueDatabase } from '../modules/gateway/agent-queues.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
@@ -14,7 +15,8 @@ import { createControlMcpHandler } from '../modules/gateway/control-mcp.mjs';
 import { openForumStore } from '../modules/gateway/forum-store.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
-import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
+import { createGatewayStateStore, restoreGatewayStateBackup } from '../modules/gateway/state-store.mjs';
+import { openWriteBroker } from '../modules/gateway/write-broker.mjs';
 import { resolveAgentQueueConfigPath } from '../modules/gateway/authority-store-paths.mjs';
 import { runGatewayStateCli } from '../modules/gateway/state-cli.mjs';
 
@@ -32,8 +34,8 @@ const setStatus = (queue, item, status, extra = {}) => queue.updateStatus({
 });
 const keys = items => items.map(item => item.queueItemId);
 
-function fixture(t) {
-  const queue = openAgentQueueStore(':memory:', { now: () => 1_800_000_000_000 });
+function fixture(t, now = () => 1_800_000_000_000) {
+  const queue = openAgentQueueStore(':memory:', { now });
   t.after(() => queue.close());
   return queue;
 }
@@ -45,7 +47,7 @@ function directory(t) {
 }
 
 function controlFixture(t, options, hostRequest = () => true) {
-  const queue = fixture(t);
+  const queue = fixture(t, () => Date.now());
   const state = createGatewayStateStore({ statePath: null });
   t.after(() => state.close());
   for (const [sessionId, machineId, sessionOwner] of [
@@ -57,23 +59,28 @@ function controlFixture(t, options, hostRequest = () => true) {
   ]) {
     state.upsertSession({ sessionId, machineId, owner: sessionOwner, status: 'idle', provider: 'ahp' });
   }
-  state.upsertHost({ hostId: 'queue-host', machineId: 'node-a', service: 'ahp-host', role: 'provider', status: 'online' });
+  state.upsertHost({ hostId: 'queue-host', machineId: 'node-a', service: 'ahp-host', role: 'provider', status: 'online',
+    metadata: { hostGeneration: 1 } });
   const provider = { machineId: 'node-a', service: 'ahp-host', role: 'provider', generation: 1,
-    registrationId: 'queue-provider', capabilities: ['ahp-host-queue-admission/1'] };
+    registrationId: 'queue-provider', capabilities: ['ahp-host-queue-admission/1'],
+    metadata: { hostId: 'queue-host', queueAdmissionInstanceId: 'queue-instance' }, available: true };
   const events = [];
   const control = createControlPlane({
-    stateStore: state, agentQueueStore: queue, listLiveProviders: () => [provider], onEvent: event => events.push(event),
+    stateStore: state, agentQueueStore: queue, listLiveProviders: () => provider.available ? [provider] : [], onEvent: event => events.push(event),
     openHubStream: async () => {
       let receive;
+      let disconnect;
       return {
         ok: true, providerRegistrationId: provider.registrationId, providerMachineId: provider.machineId,
         providerRole: provider.role, providerGeneration: provider.generation,
         stream: {
-          onData: fn => { receive = fn; }, onClose() {}, end() {},
+          onData: fn => { receive = fn; }, onClose: fn => { disconnect = fn; }, end() {},
           write(data) {
             const request = JSON.parse(data.toString('utf8'));
-            const reply = { ok: hostRequest(request), sessionId: request.sessionId, claimId: request.claimId };
-            queueMicrotask(() => receive(Buffer.from(`${JSON.stringify(reply)}\n`)));
+            const response = hostRequest(request);
+            const reply = { ok: response === true, sessionId: request.sessionId, claimId: request.claimId,
+              committed: request.committed, ...(response && typeof response === 'object' ? response : {}) };
+            queueMicrotask(() => response === 'disconnect' ? disconnect() : receive(Buffer.from(`${JSON.stringify(reply)}\n`)));
           },
         },
       };
@@ -81,7 +88,7 @@ function controlFixture(t, options, hostRequest = () => true) {
     ...options,
   });
   const dispatch = (op, params, actor = operator) => control.dispatch({ op, params }, actor);
-  return { queue, state, events, dispatch, control };
+  return { queue, state, events, dispatch, control, provider };
 }
 
 function bindFreshSuccessor(state, sessionId) {
@@ -90,6 +97,15 @@ function bindFreshSuccessor(state, sessionId) {
 
 function releaseThread(state, lease) {
   state.upsertThread({ threadId: lease.threadId, activeSessionId: null, expectedRevision: lease.revision });
+}
+
+function planSwitch(state, queue) {
+  const item = add(queue, { threadId: 'task-b' });
+  releaseThread(state, state.upsertThread({ threadId: 'task-a', activeSessionId: item.sessionId }));
+  state.upsertThread({ threadId: item.threadId, activeSessionId: 'session-d' });
+  bindFreshSuccessor(state, 'session-d');
+  return { item, params: { sessionId: item.sessionId, successorSessionId: 'session-d',
+    currentThreadId: 'task-a', idempotencyKey: 'next-b', taskSwitchVerified: proof } };
 }
 
 test('orders by priority then position, pages stably, and rejects a stale reorder atomically', t => {
@@ -244,7 +260,9 @@ test('handoff transfers active and waiting items before close; orphan recovery r
   assert.throws(() => queue.handoffToSuccessor({ ...handoff, toSessionId: a.sessionId }), { code: 'invalid-input' });
   const moved = queue.handoffToSuccessor(handoff);
   assert.equal(moved.transferredCount, 3);
-  assert.deepEqual(moved.items.map(item => [item.status, item.position, item.agentKey]), [
+  assert.equal(moved.activeItemId, a.queueItemId);
+  assert.equal(Object.hasOwn(moved, 'items'), false);
+  assert.deepEqual([a, b, c].map(item => find(queue, item)).map(item => [item.status, item.position, item.agentKey]), [
     ['active', 0, 'session-a'], ['waiting', 1, 'session-a'], ['queued', 2, 'session-a'],
   ]);
   assert.equal(queue.reclaimOrphaned({ sessionId: a.sessionId, actor: owner }).reclaimedCount, 0);
@@ -368,6 +386,49 @@ test('a stale revision refuses a live close but replays an already-completed ter
   assert.deepEqual(replay.result, first.result);
 });
 
+for (const force of [false, true]) {
+  test(`an accepted close revision can finish cleanup after a ${force ? 'closed' : 'draining'} retry`, async t => {
+    let hostAvailable = false;
+    let hostCalls = 0;
+    const { state, dispatch } = controlFixture(t, {}, request => {
+      if (request.op !== 'session.close') return false;
+      hostCalls += 1;
+      return hostAvailable ? { ok: true, closed: true } : { ok: false, code: 'host-unreachable' };
+    });
+    const sessionId = 'session-a';
+    bindFreshSuccessor(state, sessionId);
+    const initialRevision = state.getSession(sessionId).revision;
+    const close = expectedRevision => dispatch('sessions.close', {
+      sessionId, expectedRevision, ...(force ? { force: true, reason: 'Finish terminal cleanup' } : {}),
+    }, force ? admin : operator);
+    const first = await close(initialRevision);
+    assert.equal(first.ok, force, first.message);
+    assert.equal(state.getSession(sessionId).status, force ? 'closed' : 'draining');
+    assert.equal(state.getSession(sessionId).closeAcceptedRevision, initialRevision);
+    if (!force) assert.equal((await close(initialRevision - 1)).code, 'stale-revision');
+    hostAvailable = true;
+    const retry = await close(initialRevision);
+    assert.equal(retry.ok, true, retry.message);
+    assert.equal(retry.result.hostClosed, true);
+    assert.equal(hostCalls, 2);
+  });
+}
+
+test('upsert cannot recreate a missing Session while orphan return is pending', t => {
+  let pending = true;
+  const { queue, state, control } = controlFixture(t, { hasPendingQueueReclaim: id => pending && id === 'missing' });
+  const item = add(queue, { sessionId: 'missing' });
+  const upsert = () => dispatchStateRpc(state, {
+    op: 'sessions.upsert', params: { sessionId: 'missing', machineId: 'node-a', status: 'idle' },
+  }, operator, {}, { onSessionReuse: (session, caller) => control.assertSessionQueueReusable(session, caller.principal) });
+  assert.equal(upsert().code, 'queue-reclaim-pending');
+  assert.equal(find(queue, item).status, 'queued');
+  control.reclaimSessionQueue({ sessionId: 'missing' }, owner);
+  pending = false;
+  assert.equal(upsert().ok, true);
+  assert.equal(find(queue, item).status, 'returned');
+});
+
 test('a terminal status RPC can outlast the default control timeout and still return success', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let onData;
@@ -399,9 +460,9 @@ test('native SDK sends consume freshness and cannot start while Gateway holds a 
   assert.equal(fresh.claim('request-b', () => true), true);
   assert.equal(fresh.claim('request-c', () => true), false);
   await assert.rejects(successor.send(), { code: 'queue-admission-pending' });
-  fresh.finish('request-c');
+  fresh.finish('request-c', false);
   await assert.rejects(successor.send(), { code: 'queue-admission-pending' });
-  fresh.finish('request-b');
+  fresh.finish('request-b', true);
   assert.equal(await successor.send(), 'turn started');
   assert.equal(fresh.claim('request-b', () => true), false);
 });
@@ -496,12 +557,14 @@ test('requires a current Thread lease for same-session activation and rejects am
   assert.equal((await next(lease.threadId)).result.status, 'active');
 });
 
-test('verifies Host admission and cleared predecessor custody, then replays after close', async t => {
+test('verifies Host admission and cleared predecessor custody, then replays even with the Host offline', async t => {
   const hostOps = [];
+  let time = Date.now();
+  t.mock.method(Date, 'now', () => time);
   let allowHostClaim = false;
   let allowHostFinish = true;
   let restrictAuthority = false;
-  const { state, dispatch, queue, events } = controlFixture(t, { isAuthorityRestricted: () => restrictAuthority }, request => {
+  const { state, dispatch, queue, events, provider, control } = controlFixture(t, { isAuthorityRestricted: () => restrictAuthority }, request => {
     hostOps.push(request.op);
     return request.op === 'session.finishQueueAdmission' ? allowHostFinish : allowHostClaim;
   });
@@ -520,7 +583,7 @@ test('verifies Host admission and cleared predecessor custody, then replays afte
   restrictAuthority = false;
   assert.equal(hostOps.length, 0);
   assert.equal((await callNext()).code, 'task-switch-isolation-required');
-  assert.deepEqual(hostOps, ['session.claimQueueAdmission']);
+  assert.deepEqual(hostOps, ['session.claimQueueAdmission', 'session.finishQueueAdmission']);
   allowHostClaim = true;
   state.updateSessionStatus('session-d', { status: 'idle' }, { freshQueueAdmission: false });
   assert.equal((await callNext()).code, 'task-switch-isolation-required');
@@ -539,6 +602,10 @@ test('verifies Host admission and cleared predecessor custody, then replays afte
   assert.equal((await callNext()).code, 'queue-admission-pending');
   assert.equal(find(queue, item).status, 'active');
   allowHostFinish = true;
+  time += 1000;
+  await control.reconcileQueueHostClaims(queue);
+  const beforeOfflineReplay = hostOps.length;
+  provider.available = false;
   const activation = await callNext();
   assert.equal(activation.ok, true, activation.message);
   assert.deepEqual(hostOps.slice(-3), ['session.claimQueueAdmission', 'session.finishQueueAdmission', 'session.finishQueueAdmission']);
@@ -546,9 +613,120 @@ test('verifies Host admission and cleared predecessor custody, then replays afte
   assert.equal((await dispatch('agents.queue.enqueue', enqueue)).result.queueItemId, item.queueItemId);
   setStatus(queue, activation.result, 'done');
   assert.deepEqual((await callNext()).result, activation.result);
+  assert.equal(hostOps.length, beforeOfflineReplay);
   assert.equal((await callNext({ successorSessionId: 'session-e' })).code, 'idempotency-conflict');
   assert.equal(events.filter(event => event.type === 'agents.queue_handoff').length, 1);
   assert.equal((await dispatch('agents.queue.enqueue', { ...enqueue, idempotencyKey: 'no-replay' })).code, 'invalid-state');
+});
+
+test('an active principal-bound broker grant prevents a cross-Task activation until revoked', async t => {
+  const broker = openWriteBroker(':memory:');
+  t.after(() => broker.close());
+  const grant = broker.issueGrant({ actor: owner, repo: 'example/project' });
+  let available = true;
+  const { state, queue, dispatch } = controlFixture(t, { getWriteBroker: () => available ? broker : null });
+  const { item, params } = planSwitch(state, queue);
+  const next = () => dispatch('agents.queue.next', params);
+  available = false;
+  assert.match((await next()).message, /cannot verify.*write-broker/u);
+  available = true;
+  assert.match((await next()).message, /active broker grants/u);
+  assert.equal(find(queue, item).status, 'queued');
+  broker.revokeGrant(grant.grantId);
+  const activated = await next();
+  assert.equal(activated.result.status, 'active', activated.message);
+});
+
+test('a lost claim reply is reconciled on the reconnected original Host without a client retry', async t => {
+  let time = Date.now();
+  t.mock.method(Date, 'now', () => time);
+  const gate = createQueueTurnAdmission();
+  let canSettle = false;
+  let attempts = 0;
+  const { state, queue, dispatch, control, provider } = controlFixture(t, {}, request => {
+    if (request.op === 'session.claimQueueAdmission') {
+      assert.equal(gate.claim(request.claimId, () => true), true);
+      return 'disconnect';
+    }
+    if (!canSettle) return 'disconnect';
+    attempts += 1;
+    gate.finish(request.claimId, request.committed);
+    assert.equal(request.committed, false);
+    return true;
+  });
+  const { item, params } = planSwitch(state, queue);
+  assert.equal((await dispatch('agents.queue.next', params)).code, 'task-switch-isolation-required');
+  assert.throws(() => gate.admitTurn(), { code: 'queue-admission-pending' });
+  assert.equal(find(queue, item).status, 'queued');
+  canSettle = true;
+  const original = provider.metadata.queueAdmissionInstanceId;
+  provider.metadata.queueAdmissionInstanceId = 'replacement-instance';
+  time += 1000;
+  await control.reconcileQueueHostClaims(queue);
+  assert.equal(attempts, 0);
+  provider.metadata.queueAdmissionInstanceId = original;
+  provider.registrationId = 'reconnected-provider';
+  time += 1000;
+  await control.reconcileQueueHostClaims(queue);
+  assert.equal(attempts, 1);
+  assert.equal(gate.claim('a-new-request', () => true), true);
+  assert.equal(find(queue, item).status, 'queued');
+});
+
+test('an aborted reservation retains freshness and rejects the late claim ID after a stale queue revision', async t => {
+  const gate = createQueueTurnAdmission();
+  let disrupted = false;
+  const claims = [];
+  const { state, queue, dispatch } = controlFixture(t, {}, request => {
+    if (request.op === 'session.claimQueueAdmission') {
+      claims.push(request.claimId);
+      assert.equal(gate.claim(request.claimId, () => true), true);
+      if (!disrupted) {
+        disrupted = true;
+        add(queue, { threadId: 'task-b', priority: 100 });
+      }
+    } else {
+      gate.finish(request.claimId, request.committed);
+    }
+    return true;
+  });
+  const { item, params } = planSwitch(state, queue);
+  assert.equal((await dispatch('agents.queue.next', params)).code, 'stale-revision');
+  assert.equal(find(queue, item).status, 'queued');
+  assert.equal(gate.claim(claims[0], () => true), false);
+  const retry = await dispatch('agents.queue.next', params);
+  assert.equal(retry.result.status, 'active', retry.message);
+  assert.notEqual(claims[0], claims[1]);
+});
+
+test('only an authenticated current Host can return a permanently unrecoverable Session’s queue', async t => {
+  const { state, queue, dispatch } = controlFixture(t, { isAuthenticatedProviderPrincipal: args => args.principal === 'host-provider' });
+  const waiting = setStatus(queue, add(queue), 'waiting', { blockerInfo });
+  bindFreshSuccessor(state, waiting.sessionId);
+  const params = { sessionId: waiting.sessionId, hostId: 'queue-host', hostGeneration: 1,
+    expectedRevision: state.getSession(waiting.sessionId).revision, reason: 'durable-session-missing' };
+  const hostActor = { principal: 'host-provider', machineId: 'node-a' };
+  const report = (override, actor = hostActor) => dispatch('sessions.reportUnrecoverable', { ...params, ...override }, actor);
+  assert.equal((await report({ reason: 'network-disconnect' })).code, 'invalid-input');
+  assert.equal((await report({}, operator)).code, 'forbidden');
+  assert.equal((await report({ hostGeneration: 2 })).code, 'forbidden');
+  assert.equal((await report({ expectedRevision: params.expectedRevision - 1 })).code, 'conflict');
+  assert.equal(find(queue, waiting).status, 'waiting');
+  assert.equal((await report({})).result.status, 'closed');
+  assert.equal(find(queue, waiting).status, 'returned');
+  assert.deepEqual(find(queue, waiting).blockerInfo, blockerInfo);
+});
+
+test('Host inventory and durable directory must both confirm missing Session state', async t => {
+  const base = directory(t);
+  const root = join(base, 'session-state');
+  assert.equal(await confirmMissingHostSession(base, 'session-a', async () => []), false);
+  mkdirSync(root);
+  assert.equal(await confirmMissingHostSession(base, 'session-a', async () => { throw new Error('SDK unavailable'); }), false);
+  assert.equal(await confirmMissingHostSession(base, 'session-a', async () => [{ sessionId: 'session-a' }]), false);
+  assert.equal(await confirmMissingHostSession(base, 'session-a', async () => []), true);
+  mkdirSync(join(root, 'session-a'));
+  assert.equal(await confirmMissingHostSession(base, 'session-a', async () => []), false);
 });
 
 test('explicit handoff preserves active work only after the same Task lease moves', async t => {
@@ -564,7 +742,10 @@ test('explicit handoff preserves active work only after the same Task lease move
   state.upsertThread({ threadId: claim.threadId, activeSessionId: 'session-d', expectedRevision: claim.revision });
   const reply = await handoff('session-d');
   assert.equal(reply.ok, true, reply.message);
-  assert.equal(reply.result.items[0].status, 'active');
+  assert.deepEqual(reply.result, {
+    fromSessionId: active.sessionId, toSessionId: 'session-d', transferredCount: 1,
+    activeItemId: active.queueItemId, idempotencyKey: 'handoff-a',
+  });
   assert.equal(find(queue, active).sessionId, 'session-d');
 });
 
@@ -635,6 +816,33 @@ test('SQLite safe start clears fresh admission only on supported session records
     assert.deepEqual(records.map(record => [record.record_id, JSON.parse(record.payload).freshQueueAdmission]),
       [['future', true], ['supported', false]]);
   } finally { db.close(); }
+});
+
+test('offline JSON restore preserves fresh admission on unsupported Session schemas', t => {
+  const dir = directory(t);
+  const backupPath = join(dir, 'backup.json');
+  const statePath = join(dir, 'restored.json');
+  writeFileSync(backupPath, JSON.stringify({
+    schemaVersion: 1, revision: 1, sessions: {
+      supported: { schemaVersion: 1, sessionId: 'supported', freshQueueAdmission: true },
+      future: { schemaVersion: 99, sessionId: 'future', freshQueueAdmission: true },
+    },
+  }));
+  restoreGatewayStateBackup({ backupPath, statePath });
+  const restored = JSON.parse(readFileSync(statePath, 'utf8'));
+  assert.equal(restored.sessions.supported.freshQueueAdmission, false);
+  assert.equal(restored.sessions.future.freshQueueAdmission, true);
+});
+
+test('whole-system backup rejects a queue database that appears during an otherwise queue-free cut', async t => {
+  const statePath = join(directory(t), 'state.sqlite');
+  await assert.rejects(createWholeSystemBackup({
+    backupKey: randomBytes(32),
+    tier1: { backendKind: 'postgres', statePath, quiesced: true, pgDumpFn: () => {
+      writeFileSync(`${statePath}.agent-queues.sqlite`, '');
+      return Buffer.from('fixture-dump');
+    } },
+  }), /agent queue SQLite appeared during snapshot/u);
 });
 
 test('without a Forum store, whole-system backup refuses an agent queue change during the cut', {

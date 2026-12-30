@@ -144,6 +144,16 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'sessions.reportUnrecoverable',
+    mutating: true,
+    description: 'Record a current Host’s confirmation that a previously active Session has no recoverable state.',
+    inputSchema: {
+      type: 'object', required: ['sessionId', 'hostId', 'hostGeneration', 'expectedRevision', 'reason'],
+      properties: { sessionId: queueId, hostId: queueId, hostGeneration: queueRevision, expectedRevision: queueRevision,
+        reason: { const: 'durable-session-missing' } },
+    },
+  },
+  {
     op: 'sessions.checkRestoreAuthority',
     mcpName: 'aperture_sessions_check_restore_authority',
     mutating: false,
@@ -2290,6 +2300,7 @@ export function createControlPlane({
   getResourceFence = null,
   requireQueueResourceFence = Boolean(getResourceFence),
   getWriteBroker = null,
+  requireQueueWriteBroker = Boolean(getWriteBroker),
   isAuthorityRestricted = null,
   hasBrokerExecutor = null,
   executeBrokerWrite = null,
@@ -2901,10 +2912,73 @@ export function createControlPlane({
     }
     assertMachineAuthorized(host.machineId, actor, admin);
     const provider = findHostProvider(host);
-    if (!provider?.registrationId || !provider.capabilities?.includes('ahp-host-queue-admission/1')) {
+    const admissionInstance = provider?.metadata?.queueAdmissionInstanceId;
+    if (!provider?.registrationId || !provider.capabilities?.includes('ahp-host-queue-admission/1')
+      || typeof admissionInstance !== 'string' || !admissionInstance) {
       throw new StateStoreError('task-switch-isolation-required', 'The successor Host cannot verify queue admission');
     }
-    return { ...hostRpcRoute(host), registrationId: provider.registrationId };
+    return { ...hostRpcRoute(host), registrationId: provider.registrationId, admissionInstance,
+      admissionPrincipal: provider.principal ?? null };
+  }
+
+  function assertQueueBrokerAuthorityFenced(store, predecessor, threadId) {
+    const broker = getWriteBroker?.();
+    if (!broker && !requireQueueWriteBroker) return;
+    const host = predecessor.metadata?.hostId ? store.getHost(predecessor.metadata.hostId) : null;
+    const principals = [predecessor.owner, predecessor.sessionId, predecessor.agendaProvenance?.agentPrincipal,
+      store.getThread(threadId)?.owner, getForumStore?.()?.getThread?.(threadId)?.owner,
+      host?.owner, host && findHostProvider(host)?.principal].filter(Boolean);
+    let active;
+    try { active = broker?.hasUnsettledWriteAuthority?.(principals); }
+    catch { /* Treat an unreadable or stale broker as unverifiable authority. */ }
+    if (active !== false) {
+      throw new StateStoreError('task-switch-isolation-required', active === true
+        ? 'Revoke the predecessor’s active broker grants and settle pending writes before switching Tasks'
+        : 'Gateway cannot verify the predecessor’s write-broker authority');
+    }
+  }
+
+  const activeQueueHostClaims = new Set();
+  let queueHostSweep = null;
+  async function settleQueueHostClaim(queue, claimId) {
+    const claim = queue.getHostClaim(claimId);
+    if (!claim) return true;
+    const { route } = claim;
+    const provider = listLiveProviders?.({ service: route.service, role: route.role, machineId: route.machineId })
+      ?.find(candidate => candidate.metadata?.hostId === route.providerHostId
+        && candidate.metadata?.queueAdmissionInstanceId === route.admissionInstance
+        && (candidate.principal ?? null) === route.admissionPrincipal && candidate.registrationId);
+    if (provider) {
+      const reply = await requestProviderJsonRpc({
+        ...route, registrationId: provider.registrationId, actor: { principal: claim.actor },
+        request: { op: 'session.finishQueueAdmission', sessionId: claim.successorSessionId, claimId, committed: claim.committed },
+      });
+      if (reply.ok && reply.sessionId === claim.successorSessionId && reply.claimId === claimId && reply.committed === claim.committed) {
+        queue.acknowledgeHostClaim(claimId);
+        return true;
+      }
+    }
+    queue.deferHostClaim(claimId);
+    return false;
+  }
+
+  function reconcileQueueHostClaims(queue) {
+    if (!queue || controlDraining || queueHostSweep) return queueHostSweep;
+    const sweep = Promise.resolve().then(async () => {
+      const due = queue.listDueHostClaims().filter(claim => !activeQueueHostClaims.has(claim.claimId));
+      const results = await Promise.allSettled(due.map(async ({ claimId }) => {
+        activeQueueHostClaims.add(claimId);
+        try { await settleQueueHostClaim(queue, claimId); }
+        finally { activeQueueHostClaims.delete(claimId); }
+      }));
+      const failure = results.find(result => result.status === 'rejected');
+      if (failure) throw failure.reason;
+    });
+    queueHostSweep = sweep;
+    activeDispatches.add(sweep);
+    const clear = () => { queueHostSweep = null; activeDispatches.delete(sweep); };
+    void sweep.then(clear, clear);
+    return sweep;
   }
 
   async function runQueueOperation(op, store, params, actor, admin) {
@@ -3010,11 +3084,17 @@ export function createControlPlane({
         session(params.sessionId);
         const needsClaim = Symbol('queue-host-admission');
         let planned;
-        let claimed = false;
+        let hostClaimId = null;
+        let replayClaimId = null;
         let successor;
         let replayed = false;
-        const run = () => queue.next({ ...args, idempotencyKey: key, machineId: null,
-          authorizeReplay: replay => { replayed = true; session(replay.sessionId); authorize(replay); },
+        const run = () => queue.next({ ...args, idempotencyKey: key, machineId: null, hostClaimId,
+          authorizeReplay: (replay, claimId) => {
+            replayed = true;
+            replayClaimId = claimId;
+            session(replay.sessionId);
+            authorize(replay);
+          },
           verifyCurrent: candidate => {
             const predecessor = session(params.sessionId);
             assertQueueSessionLive(predecessor);
@@ -3043,6 +3123,7 @@ export function createControlPlane({
             assertQueueTargetOwner(predecessor.owner, successor);
             assertQueueTargetOwner(candidate.owner, successor);
             assertQueueSessionHasNoWork(store, predecessor.sessionId);
+            assertQueueBrokerAuthorityFenced(store, predecessor, params.currentThreadId);
             const forum = getForumStore?.();
             const prior = forum?.getWorkerBinding?.(predecessor.sessionId);
             const priorThread = prior && forum.getThread(prior.threadId);
@@ -3058,7 +3139,7 @@ export function createControlPlane({
             assertForumWorkerAuthority(successor.sessionId);
             assertQueueSessionHasNoWork(store, successor.sessionId);
             const route = queueAdmissionRoute(store, successor, actor, admin);
-            if (!claimed) {
+            if (!hostClaimId) {
               planned = { item: candidate, targetRevision: successor.revision, route };
               throw needsClaim;
             }
@@ -3069,16 +3150,6 @@ export function createControlPlane({
           },
           authorizeTransfer: item => assertQueueTargetOwner(item.owner, successor),
         });
-        const claimIdFor = id => createHash('sha256').update(JSON.stringify([actor.principal, params.sessionId, id, key])).digest('hex');
-        const hostRequest = (route, op, sessionId) => requestProviderJsonRpc({
-          ...route, actor, request: { op, sessionId, claimId: claimIdFor(sessionId) },
-        });
-        async function finishClaim(route, sessionId) {
-          const reply = await hostRequest(route, 'session.finishQueueAdmission', sessionId);
-          if (!reply.ok || reply.sessionId !== sessionId || reply.claimId !== claimIdFor(sessionId)) {
-            throw new StateStoreError('queue-admission-pending', 'Host admission is not settled; retry next with the same idempotencyKey');
-          }
-        }
         function notifyActivation(item) {
           if (replayed || !item) return;
           if (item.sessionId === params.sessionId) updated({ sessionId: item.sessionId, queueItemId: item.queueItemId });
@@ -3092,22 +3163,38 @@ export function createControlPlane({
         } catch (err) {
           if (err !== needsClaim) throw err;
           const sid = successor.sessionId;
-          const reply = await hostRequest(planned.route, 'session.claimQueueAdmission', sid);
-          if (!reply.ok || reply.sessionId !== sid || reply.claimId !== claimIdFor(sid)) {
-            throw new StateStoreError('task-switch-isolation-required', 'The successor Host did not claim a fresh turn boundary');
-          }
-          claimed = true;
+          hostClaimId = createHash('sha256').update(randomUUID()).digest('hex');
+          queue.recordHostClaim({ claimId: hostClaimId, sourceSessionId: params.sessionId, successorSessionId: sid,
+            actor: actor.principal, idempotencyKey: key, route: planned.route });
+          activeQueueHostClaims.add(hostClaimId);
           try {
+            const reply = await requestProviderJsonRpc({ ...planned.route, actor,
+              request: { op: 'session.claimQueueAdmission', sessionId: sid, claimId: hostClaimId } });
+            if (!reply.ok || reply.sessionId !== sid || reply.claimId !== hostClaimId) {
+              throw new StateStoreError('task-switch-isolation-required', 'The successor Host did not claim a fresh turn boundary');
+            }
             item = run();
             notifyActivation(item);
+          } finally {
+            let settled = false;
+            try { settled = await settleQueueHostClaim(queue, hostClaimId); }
+            finally { activeQueueHostClaims.delete(hostClaimId); }
+            if (item && !settled) {
+              throw new StateStoreError('queue-admission-pending', 'Host admission was committed; acknowledgement is pending');
+            }
           }
-          finally { await finishClaim(planned.route, sid); }
         }
-        if (replayed && !claimed && item && item.sessionId !== params.sessionId) {
-          const current = store.getSession(item.sessionId);
-          if (current && !['closed', 'failed', 'error'].includes(current.status)) {
-            await finishClaim(queueAdmissionRoute(store, current, actor, admin), current.sessionId);
+        if (replayClaimId && !hostClaimId) {
+          if (activeQueueHostClaims.has(replayClaimId)) {
+            throw new StateStoreError('queue-admission-pending', 'Host admission was committed; acknowledgement is pending');
           }
+          activeQueueHostClaims.add(replayClaimId);
+          try {
+            if (!await settleQueueHostClaim(queue, replayClaimId)) {
+              throw new StateStoreError('queue-admission-pending', 'Host admission was committed; acknowledgement is pending');
+            }
+          }
+          finally { activeQueueHostClaims.delete(replayClaimId); }
         }
         return item;
       }
@@ -4716,6 +4803,40 @@ export function createControlPlane({
               },
             });
             return { sessionId: session.sessionId };
+          });
+          break;
+        }
+        case 'sessions.reportUnrecoverable': {
+          if (!isGatewayStateId(params.sessionId) || !isGatewayStateId(params.hostId)
+            || params.reason !== 'durable-session-missing' || !Number.isSafeInteger(params.expectedRevision)
+            || !Number.isSafeInteger(params.hostGeneration) || params.hostGeneration < 1) {
+            throw new StateStoreError('invalid-input', 'A permanent Session loss report requires a Host, Session and current revision');
+          }
+          result = await withSessionLifecycleLock(params.sessionId, () => {
+            const sess = store.getSession(params.sessionId);
+            const host = store.getHost(params.hostId);
+            if (!sess || !host) throw new StateStoreError('not-found', 'Session or Host not found');
+            assertMachineAuthorized(sess.machineId, actor, admin);
+            if (!isAuthenticatedCurrentHost(host, sess, actor) || host.metadata?.hostGeneration !== params.hostGeneration) {
+              throw new StateStoreError('forbidden', 'Only the current authenticated Host may confirm permanent Session loss');
+            }
+            if (sess.status === 'closed' && sess.metadata?.closeReason === params.reason) {
+              reclaimSessionQueue(sess, actor.principal);
+              return sess;
+            }
+            if (sess.revision !== params.expectedRevision || !['active', 'idle'].includes(sess.status)
+              || sess.metadata?.hostClosePending === true || sess.metadata?.pendingMigrationTargetHostId
+              || sessionProvisionLocks.has(sess.sessionId) || admittedSessionSends.has(sess.sessionId)) {
+              throw new StateStoreError('conflict', 'Session state changed during Host rehydration');
+            }
+            // End the execution context, but do not infer that any Venue or resource custody was settled.
+            const closed = store.updateSessionStatus(sess.sessionId, {
+              status: 'closed', expectedRevision: sess.revision,
+              metadata: { closeReason: params.reason, closedAt: new Date().toISOString() },
+            }, { hostClosed: true });
+            reclaimSessionQueue(closed, actor.principal, params.reason);
+            emitChange('session.closed', { sessionId: closed.sessionId, reason: params.reason });
+            return closed;
           });
           break;
         }
@@ -6407,8 +6528,12 @@ export function createControlPlane({
               && findAgendaAssignment(sess)) {
               throw new StateStoreError('agenda-completion-required', `Session "${sid}" belongs to a live Agenda assignment; use agenda.complete`);
             }
+            const staleCloseRevision = params.expectedRevision !== undefined && params.expectedRevision !== sess.revision;
+            const continuingClose = params.expectedRevision === sess.closeAcceptedRevision
+              && Number.isSafeInteger(sess.closeAcceptedRevision)
+              && (['draining', 'closed'].includes(sess.status) || sess.metadata?.hostClosePending === true);
             if (sess.status === 'closed' && (!requireHostConfirmation || sess.hostCloseConfirmed === true)) {
-              if (params.expectedRevision !== undefined && params.expectedRevision !== sess.revision) {
+              if (staleCloseRevision && !continuingClose) {
                 return { session: sess, hostClosed: sess.hostCloseConfirmed === true || sess.hostClosedRevision === sess.revision,
                   closed: true, deduplicated: true, releasedClaims: [], detachedVenueIds: [] };
               }
@@ -6417,7 +6542,7 @@ export function createControlPlane({
                 : await reconcileClosedHosts(store, sess, actor, admin, params.terminalBoundary);
               return { ...reconciled, closed: true, deduplicated: true, releasedClaims: [], detachedVenueIds: [] };
             }
-            if (params.expectedRevision !== undefined && params.expectedRevision !== sess.revision) {
+            if (staleCloseRevision && !continuingClose) {
               throw new StateStoreError('stale-revision', 'Session revision changed');
             }
             if (routineCaller) assertMachineAuthorized(sess.machineId, routineCaller, true);
@@ -6469,7 +6594,10 @@ export function createControlPlane({
             // Agenda completion validates and settles its own Forum worker binding.
             const forumLease = requireHostConfirmation && findAgendaAssignment(sess) ? null : closeForumLease(sess);
             const retryingClose = sess.status === 'draining' || sess.metadata?.hostClosePending === true;
-            if (!retryingClose && !requireHostConfirmation) store.updateSessionStatus(sid, { status: 'draining', expectedRevision: sess.revision });
+            if (!retryingClose || !Number.isSafeInteger(sess.closeAcceptedRevision)) {
+              store.updateSessionStatus(sid, { status: requireHostConfirmation ? sess.status : 'draining', expectedRevision: sess.revision },
+                { closeAcceptedRevision: sess.revision });
+            }
             const detachedVenueIds = [];
             let closingHosts = false;
             let knownOpen = false;
@@ -6563,7 +6691,7 @@ export function createControlPlane({
                 && store.getSession(sid)?.status === 'draining') {
                 store.updateSessionStatus(sid, { status: sess.status, metadata: {
                   hostClosePending: false, hostCloseForumLease: null, terminalLoggingHostId: null,
-                } });
+                } }, { closeAcceptedRevision: null });
               }
               throw err;
             }
@@ -10497,6 +10625,7 @@ export function createControlPlane({
     createStreamSession,
     subscribeEvents,
     reclaimSessionQueue,
+    reconcileQueueHostClaims,
     assertSessionQueueReusable,
     runModeratorSweep,
     processIdleDistillation,

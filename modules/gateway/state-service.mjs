@@ -332,7 +332,9 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
         if (!admin && params.metadata?.hostId !== undefined && params.metadata.hostId !== existing?.metadata?.hostId) {
           throw new StateStoreError('forbidden', 'Session Host binding is controlled by Gateway');
         }
-        if (existing?.status === 'closed' && !terminal) onSessionReuse?.(existing, actor);
+        if (!terminal && (!existing || existing.status === 'closed')) {
+          onSessionReuse?.(existing ?? { sessionId: params.sessionId, machineId }, actor);
+        }
         const updated = stateStore.upsertSession({
           ...params,
           ...(existing?.agendaAssignmentId && { status: existing.status }),

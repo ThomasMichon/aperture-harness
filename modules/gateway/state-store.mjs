@@ -44,7 +44,9 @@ export function restoreGatewayStateBackup({ backupPath, statePath, agendaStorePa
   }
   const { gatewayBackup, agendaSnapshotRequired, ...restored } = doc;
   for (const session of Object.values(restored.sessions ?? {})) {
-    if (session?.freshQueueAdmission === true) session.freshQueueAdmission = false;
+    if (session?.freshQueueAdmission === true && (session.schemaVersion === undefined || Number(session.schemaVersion) === 1)) {
+      session.freshQueueAdmission = false;
+    }
   }
   const forumSource = `${source}.forum.sqlite`;
   const queueSource = resolveAgentQueueStorePath(source);
@@ -1506,6 +1508,7 @@ export function createGatewayStateStore({
       ) ? { freshQueueAdmission: false } : {}),
       ...(owner !== null ? { owner: String(owner) } : {}),
       ...(existing?.hostCloseConfirmed === true && status !== 'closed' ? { hostCloseConfirmed: false } : {}),
+      ...(existing?.status === 'closed' && status !== 'closed' ? { closeAcceptedRevision: null } : {}),
       ...(title !== undefined ? { title: String(title) } : {}),
       ...(activity !== undefined ? { activity: activity === null ? null : String(activity) } : {}),
       ...(worktreeAssetId !== undefined ? { worktreeAssetId: worktreeAssetId === null ? null : assertValidId(worktreeAssetId, 'worktreeAssetId') } : {}),
@@ -1575,7 +1578,7 @@ export function createGatewayStateStore({
     agendaAssignmentId = undefined,
     expectedRevision = undefined,
   }, { forumBound, hostClosed = false, pendingHostCloseIds, compensatedInstantiation = false, guidanceReloadReceipt,
-    freshQueueAdmission } = {}) {
+    freshQueueAdmission, closeAcceptedRevision } = {}) {
     assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidEnum(status, SESSION_STATUSES, 'session status');
@@ -1588,6 +1591,8 @@ export function createGatewayStateStore({
     const patch = {
       status,
       ...(forumBound !== undefined ? { forumBound } : {}),
+      ...(closeAcceptedRevision !== undefined ? { closeAcceptedRevision }
+        : existing.status === 'closed' && status !== 'closed' ? { closeAcceptedRevision: null } : {}),
       ...(freshQueueAdmission !== undefined ? { freshQueueAdmission: freshQueueAdmission === true }
         : existing.freshQueueAdmission && (['draining', 'closed'].includes(status) || lifecycleGeneration !== undefined)
           ? { freshQueueAdmission: false } : {}),

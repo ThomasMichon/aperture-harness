@@ -1,6 +1,7 @@
 export function createQueueTurnAdmission() {
   let state = 'fresh';
   let claimId = null;
+  const canceled = new Set();
   return {
     admitTurn() {
       if (state === 'reserved') {
@@ -11,13 +12,20 @@ export function createQueueTurnAdmission() {
     },
     claim(id, isQuiet) {
       if (state === 'reserved') return claimId === id;
-      if (state !== 'fresh' || !isQuiet()) return false;
+      if (state !== 'fresh' || canceled.has(id) || !isQuiet()) return false;
       state = 'reserved';
       claimId = id;
       return true;
     },
-    finish(id) {
-      if (state === 'reserved' && claimId === id) state = 'used';
+    finish(id, committed) {
+      if (!committed && canceled.size < 256) canceled.add(id);
+      if (state === 'reserved' && claimId === id) {
+        state = committed ? 'used' : 'fresh';
+        claimId = null;
+      }
+      // Remember aborted IDs even when the cancellation arrives before the claim request.
+      if (state === 'fresh' && canceled.size >= 256) state = 'used';
+      if (state === 'used') canceled.clear();
     },
   };
 }
