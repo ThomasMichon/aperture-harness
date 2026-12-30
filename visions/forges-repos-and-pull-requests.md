@@ -26,6 +26,7 @@ Every repository—whether pre-declared in a project or resolved ad hoc from an 
 | `prProfile` | Normalized review, merge-strategy, required-check, attribution, and self-merge/consent policy derived from layered config and live forge policy inspection. |
 
 Blueprint source lookup and the Forge registry use the same repository identity. Normalization removes a clone suffix only from remote inputs; a canonical key preserves a repository name that ends in `.git`.
+Only fleet-wide administrators can register repositories or change their visibility, Vault binding, or merge policy.
 
 ### Zero Ambient Auth Switching
 

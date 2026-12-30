@@ -420,6 +420,27 @@ test('background PR reopening waits for Host teardown and cannot restore a claim
   }
 });
 
+test('repository policy updates require fleet-wide admin authority', async t => {
+  const state = createGatewayStateStore({ statePath: null });
+  const forge = openForgeStore(':memory:');
+  t.after(() => { forge.close(); state.close(); });
+  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], getForgeStore: () => forge });
+  const repoKey = 'github:github.com/example/app';
+  const update = (params, actor) => control.dispatch({ op: 'repos.upsert', params: { repoKey, ...params } }, actor);
+  const admin = { principal: 'operator', roles: ['admin'] };
+  const registered = await update({ visibility: 'private', prProfile: { mergePolicy: 'human-only' } }, admin);
+  assert.equal(registered.ok, true, registered.message);
+
+  const denied = await update(
+    { visibility: 'public', prProfile: { mergePolicy: 'self-merge' } },
+    { ...admin, allowedMachines: ['node-a'] },
+  );
+  assert.equal(denied.code, 'forbidden');
+  assert.match(denied.message, /fleet-wide operator\/admin authority/u);
+  assert.equal(forge.getRepo(repoKey).visibility, 'private');
+  assert.equal(forge.getRepo(repoKey).prProfile.mergePolicy, 'human-only');
+});
+
 test('repository registration rejects an invalid account binding without exposing it over RPC', async () => {
   const state = createGatewayStateStore({ statePath: null });
   const forge = openForgeStore(':memory:', { allowOfflineSimulation: true });

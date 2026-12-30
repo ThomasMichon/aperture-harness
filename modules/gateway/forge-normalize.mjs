@@ -439,6 +439,7 @@ export function containsForgeCredential(text, baseUrl = null) {
   };
   const scan = value => RAW_SECRET_RE.test(value)
     || hasBasicAuth(value)
+    || /\bauthorization\s*[:=]\s*token\s+[^\s"'`<>]{8,}/iu.test(value)
     || URL_USERINFO_RE.test(value)
     || SECRET_URL_PARAM_RE.test(value)
     || /\b(?:pat|personal access token)\s*[:=]\s*[a-z0-9_-]{20,}\b/iu.test(value)

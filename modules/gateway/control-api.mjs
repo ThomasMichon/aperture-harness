@@ -7194,9 +7194,7 @@ export function createControlPlane({
           if (store.readOnly || store.standby) {
             throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
           }
-          if (!admin) {
-            throw new StateStoreError('forbidden', 'Operator/admin authorization is required to register or modify repository descriptors, Vault bindings, visibility, or merge policies');
-          }
+          assertFleetAdmin(actor, admin, op);
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
           result = forge.upsertRepo(params);

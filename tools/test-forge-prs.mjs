@@ -11,7 +11,7 @@ import { makeSnapshotStagingPrivate, snapshotSqliteDatabase } from '../modules/g
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createForgeAdapterRegistry, runWithForgeRequestContext } from '../modules/gateway/forge-adapters.mjs';
-import { assertSafeVaultBindingId, extractForgeLinkUrls, normalizeForgeRepo, normalizePrId, strengthenPrProfile } from '../modules/gateway/forge-normalize.mjs';
+import { assertSafeVaultBindingId, containsForgeCredential, extractForgeLinkUrls, normalizeForgeRepo, normalizePrId, strengthenPrProfile } from '../modules/gateway/forge-normalize.mjs';
 import { openForgeStore } from '../modules/gateway/forge-store.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateStore, restoreGatewayStateBackup } from '../modules/gateway/state-store.mjs';
@@ -581,6 +581,32 @@ test('outgoing writes reject recognizable credentials even for private repositor
       prId, reviewer: 'other', verdict: 'comment', body: ['-----BEGIN', 'ENCRYPTED', 'PRIVATE', 'KEY-----'].join(' '),
     }), blocked);
     await assert.rejects(store.mergePr({ prId, commitTitle: 'https://example.org/project#client_secret=fixture' }), blocked);
+    assert.equal(writes, 1);
+  } finally { store.close(); }
+});
+
+test('literal and encoded token authorization headers never reach public PR writes', async () => {
+  let writes = 0;
+  const adapterRegistry = registry(gitea, async () => {
+    writes++;
+    return response(prPayload);
+  });
+  const store = openForgeStore(':memory:', { adapterRegistry });
+  try {
+    store.upsertRepo({ ...gitea, visibility: 'public' });
+    const args = { repo: gitea.repoKey, title: 'Feature', headRef: 'feature' };
+    const { pr: { prId } } = await store.openPr({ ...args, body: 'The service uses the token authorization scheme.' });
+    const fixture = 'a1'.repeat(20);
+    for (const body of [
+      ['Authorization:', 'token', fixture].join(' '),
+      ['AuThOrIzAtIoN&#58;', 'ToKeN', fixture].join(' '),
+    ]) {
+      assert.equal(containsForgeCredential(body), true);
+      const blocked = { code: 'credential-in-content' };
+      await assert.rejects(store.openPr({ ...args, body }), blocked);
+      await assert.rejects(store.replyToPrThread({ prId, body }), blocked);
+      await assert.rejects(store.submitPrReview({ prId, reviewer: 'other', verdict: 'comment', body }), blocked);
+    }
     assert.equal(writes, 1);
   } finally { store.close(); }
 });
