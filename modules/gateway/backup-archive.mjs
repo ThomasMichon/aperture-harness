@@ -18,7 +18,8 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import { AGENDA_SCHEMA_VERSION, snapshotAgendaFile, validateAgendaAssignments } from './agenda-scheduler.mjs';
 import { DEFAULT_MAX_OBJECT_BYTES, DEFAULT_STORE_BUDGET_BYTES, openArtifactStore } from './artifact-store.mjs';
 import { openWorkingWiki } from './working-wiki.mjs';
-import { assertSafeDatabasePaths, FORUM_STORE_SCHEMA_VERSION, secureWindowsDatabasePaths, snapshotForumDatabase } from './forum-store.mjs';
+import { assertSafeDatabasePaths, FORUM_STORE_SCHEMA_VERSION, secureWindowsDatabasePaths, snapshotForumDatabase, snapshotSqliteDatabase } from './forum-store.mjs';
+import { FORGE_SCHEMA_VERSION } from './forge-normalize.mjs';
 import { openRoutinesAndInboxStore, snapshotRoutinesDatabase } from './routines-and-inbox.mjs';
 import { openComputeSnapshotSource, snapshotComputeConnection, validateComputeSnapshot } from './compute-snapshot.mjs';
 import { acquireGatewayFileLock, assertNoInterruptedRestore, resumeGuardPath } from './state-store.mjs';
@@ -911,7 +912,7 @@ function agendaSessionsForSnapshot(state, snapshot) {
 
 function assertSeparateBackupOutput(outputPath, {
   tier1, artifactStoreDir, wikiRepoDir, sessionLogDbPath, sessionLogBlobDir, sessionLogSpoolDir,
-  agendaStorePath, forumStorePath, routinesStorePath, computePoolStorePath, authorityPaths, recoveryStatePath,
+  agendaStorePath, forumStorePath, routinesStorePath, forgeStorePath, computePoolStorePath, authorityPaths, recoveryStatePath,
 }) {
   if (!outputPath) return;
   const outputs = pathAliases(outputPath);
@@ -925,7 +926,7 @@ function assertSeparateBackupOutput(outputPath, {
       for (const suffix of ['', '.lock', '.lock.reclaim', '.resume-guard']) files.add(`${path}${suffix}`);
     }
   }
-  for (const dbPath of [tier1?.sqlitePath, sessionLogDbPath, agendaStorePath, forumStorePath, routinesStorePath,
+  for (const dbPath of [tier1?.sqlitePath, sessionLogDbPath, agendaStorePath, forumStorePath, routinesStorePath, forgeStorePath,
     computePoolStorePath, ...authorityPaths].filter(Boolean)) {
     for (const path of pathAliases(dbPath)) {
       for (const suffix of ['', '-wal', '-shm', '-journal']) files.add(`${path}${suffix}`);
@@ -961,6 +962,7 @@ export async function createWholeSystemBackup({
   agendaStorePath = null,
   forumStorePath = null,
   routinesStorePath = null,
+  forgeStorePath = null,
   resourceFencePath = null,
   writeBrokerPath = null,
   computePoolStorePath = null,
@@ -992,6 +994,8 @@ export async function createWholeSystemBackup({
   const forumSource = forumStorePath || (defaultForumPath && existsSync(defaultForumPath) ? defaultForumPath : null);
   const defaultRoutinesPath = tier1?.statePath ? `${resolve(tier1.statePath)}.routines.sqlite` : null;
   const routinesSource = routinesStorePath || (defaultRoutinesPath && existsSync(defaultRoutinesPath) ? defaultRoutinesPath : null);
+  const defaultForgePath = tier1?.statePath ? `${resolve(tier1.statePath)}.forges.sqlite` : null;
+  const forgeSource = forgeStorePath || (defaultForgePath && existsSync(defaultForgePath) ? defaultForgePath : null);
   const stateSource = tier1?.statePath || tier1?.sqlitePath;
   const recoveryStatePath = findAuthorityRecoveryState(stateSource);
   const authorityPaths = gatewayAuthorityStorePaths({
@@ -1013,12 +1017,14 @@ export async function createWholeSystemBackup({
     tier1, artifactStoreDir, wikiRepoDir, sessionLogDbPath, sessionLogBlobDir, sessionLogSpoolDir,
     agendaStorePath: agendaPath,
     forumStorePath: forumStorePath || defaultForumPath, routinesStorePath: routinesStorePath || defaultRoutinesPath,
+    forgeStorePath: forgeStorePath || defaultForgePath,
     recoveryStatePath,
     authorityPaths: [...Object.values(authorityPaths), executorGuardPath, ...Object.values(authorityPaths)
       .filter(Boolean).map(path => join(dirname(path), AUTHORITY_RESTORE_GUARD_FILENAME))],
     computePoolStorePath: computeSource || defaultComputePath,
   });
   if (forumStorePath && !existsSync(forumStorePath)) throw new Error('Configured Forum SQLite database not found');
+  if (forgeStorePath && !existsSync(forgeStorePath)) throw new Error('Configured Forge SQLite database not found');
   const safeKeyId = assertValidKeyId(keyId);
   const createdAt = new Date(nowMs).toISOString();
   const archiveId = `bk-${createdAt.replace(/[-:.TZ]/gu, '').slice(0, 14)}-${randomBytes(4).toString('hex')}`;
@@ -1039,7 +1045,7 @@ export async function createWholeSystemBackup({
   // Pin Tier 2 non-regenerable CAS objects BEFORE reading Tier 1 (preventing GC deletion) AND re-pin
   // AFTER reading Tier 1 so any artifact added right before Tier 1 was snapshotted is also captured!
   const hasOtherTiers = Boolean(artifactStoreDir || wikiRepoDir || sessionLogDbPath || agendaSource
-    || forumSource || routinesSource || computeSource || authoritySources.length);
+    || forumSource || routinesSource || forgeSource || computeSource || authoritySources.length);
   if (
     tier1
     && (tier1.backendKind === 'sqlite' || tier1.backendKind === 'postgres')
@@ -1093,6 +1099,11 @@ export async function createWholeSystemBackup({
   let agendaSessions;
   let routinesMeta = null;
   let routinesPayloadB64 = null;
+  let forgeMeta = null;
+  let forgePayloadB64 = null;
+  let forgeProbe = null;
+  let forgeVersion;
+  let forgeIdentity;
   const authoritySnapshots = {};
   const authorityPayloads = {};
   const authorityProbes = [];
@@ -1219,6 +1230,7 @@ export async function createWholeSystemBackup({
       try {
         const path = packed ? nextStageFile() : join(stageDir, 'snapshot.sqlite');
         if (artifactStoreDir) {
+          assertSafeDatabasePaths(source);
           forumIdentity = statSync(source, { bigint: true });
           const DatabaseSync = await getDatabaseSync();
           forumProbe = new DatabaseSync(source, { readOnly: true });
@@ -1375,6 +1387,25 @@ export async function createWholeSystemBackup({
       sessionLogSqliteB64 = storeBytes(slBytes);
     }
 
+    if (forgeSource) {
+      const source = resolve(forgeSource);
+      const stageDir = packed ? null : mkdtempSync(join(tmpdir(), 'apbk-forge-'));
+      try {
+        const path = packed ? nextStageFile() : join(stageDir, 'snapshot.sqlite');
+        const { DatabaseSync } = await import('node:sqlite');
+        assertSafeDatabasePaths(source);
+        forgeIdentity = statSync(source, { bigint: true });
+        forgeProbe = new DatabaseSync(source, { readOnly: true });
+        forgeVersion = forgeProbe.prepare('PRAGMA data_version').get().data_version;
+        snapshotSqliteDatabase(source, path);
+        const snapshot = packed ? fileSource(path) : readFileSync(path);
+        forgeMeta = describeSource(snapshot);
+        forgePayloadB64 = storeBytes(snapshot);
+      } finally {
+        if (stageDir) rmSync(stageDir, { recursive: true, force: true });
+      }
+    }
+
     if (routinesSource) {
       const auxiliaryStage = packed ? null : mkdtempSync(join(tmpdir(), 'apbk-routines-'));
       try {
@@ -1441,6 +1472,13 @@ export async function createWholeSystemBackup({
         throw new Error('Consistent cross-tier backup cut aborted: Forum SQLite changed during snapshot');
       }
     }
+    if (forgeProbe) {
+      const latest = statSync(forgeSource, { bigint: true });
+      if (latest.dev !== forgeIdentity.dev || latest.ino !== forgeIdentity.ino
+        || forgeProbe.prepare('PRAGMA data_version').get().data_version !== forgeVersion) {
+        throw new Error('Consistent cross-tier backup cut aborted: Forge SQLite changed during snapshot');
+      }
+    }
 
     // Recheck the Wiki after all catalog cuts: the bundle pins bytes, not the live branch tip.
     if (capturedWiki) {
@@ -1479,6 +1517,7 @@ export async function createWholeSystemBackup({
     jsonCutLock?.release();
     agendaProbe?.close();
     forumProbe?.close();
+    forgeProbe?.close();
     for (const { db } of authorityProbes) db.close();
     computeProbe?.close();
     if (artStore) {
@@ -1498,6 +1537,7 @@ export async function createWholeSystemBackup({
     ...(agendaMeta ? { agenda: agendaMeta } : {}),
     ...(forumMeta ? { forum: forumMeta } : {}),
     ...(routinesMeta ? { routines: routinesMeta } : {}),
+    ...(forgeMeta ? { forge: forgeMeta } : {}),
     ...(authoritySources.length ? { authorityStores: authoritySnapshots } : {}),
     ...(computeMeta ? { compute: computeMeta } : {}),
     tier2: tier2Meta,
@@ -1512,6 +1552,7 @@ export async function createWholeSystemBackup({
       ...(agendaMeta ? { agendaSqliteB64: agendaPayloadB64 } : {}),
       ...(forumMeta ? { forumSqliteB64: forumPayloadB64 } : {}),
       ...(routinesMeta ? { routinesSqliteB64: routinesPayloadB64 } : {}),
+      ...(forgeMeta ? { forgeSqliteB64: forgePayloadB64 } : {}),
       ...(authoritySources.length ? { authoritySqlite: authorityPayloads } : {}),
       ...(computeMeta ? { computeSqliteB64: computePayloadB64 } : {}),
       tier2BlobsB64,
@@ -1756,7 +1797,7 @@ async function stageRestoredAuthorityDatabase(path, key, incarnation) {
 }
 
 function reclaimAbandonedRestoreStages(targetDir) {
-  const stageFile = /^\.restore-(?:t1-[0-9a-f]{8}\.(?:json|sqlite)|(?:agenda|forum|routines|authority|compute|sl|sl-q)-[0-9a-f]{8}\.sqlite|recovery-[0-9a-f]{8}\.json)(?:-(?:wal|shm|journal)|\.tmp-\d+-[0-9a-f]{12})?$/u;
+  const stageFile = /^\.restore-(?:t1-[0-9a-f]{8}\.(?:json|sqlite)|(?:agenda|forum|routines|authority|compute|forge|sl|sl-q)-[0-9a-f]{8}\.sqlite|recovery-[0-9a-f]{8}\.json)(?:-(?:wal|shm|journal)|\.tmp-\d+-[0-9a-f]{12})?$/u;
   const stageDir = /^\.restore-(?:(?:artifacts|wiki-repo|sl-(?:spool|blobs|cursors|batches))-[0-9a-f]{8}|wiki-bundle-[a-zA-Z0-9]{6})$/u;
   for (const entry of readdirSync(targetDir, { withFileTypes: true })) {
     if ((entry.isFile() && (stageFile.test(entry.name) || /^\.restore-transition\.json\.tmp-\d+-[0-9a-f]{12}$/u.test(entry.name)))
@@ -1779,7 +1820,7 @@ function assertCleanTargetDir(abs, { allowOverwrite = false } = {}) {
   if (allowOverwrite) {
     const managed = new Set([
       ...JSON_TIER1_NAMES, ...JSON_TIER1_NAMES.map(resumeGuardPath), 'gateway-state.sqlite',
-      ...JSON_TIER1_NAMES.flatMap(name => ['agenda', 'forum', 'routines', 'compute-pools'].flatMap(kind =>
+      ...JSON_TIER1_NAMES.flatMap(name => ['agenda', 'forum', 'routines', 'compute-pools', 'forges'].flatMap(kind =>
         ['', '-wal', '-shm', '-journal'].map(suffix => `${name}.${kind}.sqlite${suffix}`))),
       'gateway-state.sqlite-wal', 'gateway-state.sqlite-shm', 'gateway-state.sqlite-journal',
       'recovery-state.json', '.resume-transition.json', 'backups', 'artifacts', 'working-wiki.git',
@@ -1805,6 +1846,7 @@ if (!isMainThread && workerData?.backupRestoreStage) {
       case 'sqlite-tier1': value = await applySafeStartToSqliteTier1(options.path, options); break;
       case 'artifacts': value = restoreArchivedArtifacts(options); break;
       case 'wiki': value = restoreArchivedWiki(options); break;
+      case 'forge': value = await validateArchivedForge(options.path); break;
       case 'authority': value = await stageRestoredAuthorityDatabase(options.path, options.key, options.incarnation); break;
       case 'agenda': value = await validateArchivedStore(options.path, 'agenda', AGENDA_SCHEMA_VERSION, options.sessions); break;
       case 'forum': value = await validateArchivedStore(options.path, 'forum', FORUM_STORE_SCHEMA_VERSION); break;
@@ -1949,6 +1991,101 @@ async function validateArchivedStore(path, kind, schemaVersion, sessions) {
   } finally { db.close(); }
 }
 
+async function validateArchivedForge(path) {
+  const DatabaseSync = await getDatabaseSync();
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const version = db.prepare("SELECT value FROM meta WHERE key = 'schemaVersion'").get()?.value;
+    if (version !== String(FORGE_SCHEMA_VERSION)) throw new Error('Unsupported archived Forge SQLite schema version');
+    const checks = db.prepare('PRAGMA quick_check').all();
+    if (checks.length !== 1 || checks[0].quick_check !== 'ok') throw new Error('Archived Forge SQLite integrity check failed');
+    const openPrs = db.prepare("SELECT pr_id, repo_key, number, doc_json FROM prs WHERE state = 'open' ORDER BY pr_id").all()
+      .map(row => ({
+        itemId: row.pr_id,
+        kind: 'pr',
+        repo: row.repo_key,
+        prNumber: row.number,
+        expectedHeadSha: JSON.parse(row.doc_json).headSha || null,
+        status: 'pending-reconciliation',
+      }));
+    const pendingCreates = db.prepare(`
+      SELECT principal, idempotency_key, request_hash,
+        json_type(response_json, '$._progress.open') = 'object' AS acknowledged,
+        json_extract(response_json, '$._progress.open.headSha') AS archived_head_sha,
+        json_extract(response_json, '$._progress.open.state') AS archived_state
+      FROM pr_idempotency
+      WHERE op = 'prs.open' AND (json_type(response_json, '$._pending.open') IS NOT NULL
+        OR json_type(response_json, '$._progress.open') IS NOT NULL)
+      ORDER BY principal, idempotency_key
+    `);
+    return [...openPrs, ...Array.from(pendingCreates.iterate(), row => ({
+      itemId: forgeCreateItemId(row), kind: 'pr-create', status: 'pending-reconciliation',
+      ...(row.acknowledged ? {
+        archivedCreateBaseline: { headSha: row.archived_head_sha || null, state: row.archived_state || 'open' },
+      } : {}),
+    }))];
+  } finally { db.close(); }
+}
+
+function forgeCreateItemId(row) {
+  return `pr-create:${sha256Hex(JSON.stringify([row.principal, row.idempotency_key, row.request_hash]))}`;
+}
+
+function pendingForgeCreateDelta(ref) {
+  return {
+    deltaId: `forge:${ref.itemId}`, scope: 'forge', kind: 'forge-pr-create-unconfirmed', itemId: ref.itemId,
+    detail: ref.archivedCreateBaseline
+      ? 'An archived PR create has no confirmed local result. Reconcile it using the original request and idempotency key, or explicitly triage it.'
+      : 'The backup has no confirmed PR create baseline. Replay can identify the PR, but explicit operator triage is required.',
+  };
+}
+
+async function reconcileForgeCreates(state, recoveryDir) {
+  const pending = new Map((state.externalRefs || []).filter(ref =>
+    ref.kind === 'pr-create' && ref.status === 'pending-reconciliation' && ref.archivedCreateBaseline).map(ref => [ref.itemId, ref]));
+  if (!pending.size || !JSON_TIER1_NAMES.some(name => state.forgeStoreFile === `${name}.forges.sqlite`)) return;
+  const path = join(recoveryDir, state.forgeStoreFile);
+  assertSafeDatabasePaths(path);
+  if (!existsSync(path)) return;
+  const DatabaseSync = await getDatabaseSync();
+  assertSafeDatabasePaths(path);
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    // Replay identifies the PR but may return a snapshot refreshed after the backup.
+    const completed = db.prepare(`
+      SELECT idem.principal, idem.idempotency_key, idem.request_hash, prs.pr_id, prs.repo_key, prs.number
+      FROM pr_idempotency AS idem
+      JOIN prs ON prs.pr_id = json_extract(idem.response_json, '$.pr.prId')
+      WHERE idem.op = 'prs.open' AND json_type(idem.response_json, '$._pending') IS NULL
+        AND json_type(idem.response_json, '$._progress') IS NULL
+    `);
+    for (const row of completed.iterate()) {
+      const itemId = forgeCreateItemId(row);
+      const ref = pending.get(itemId);
+      if (ref) {
+        const baseline = ref.archivedCreateBaseline;
+        Object.assign(ref, {
+          itemId: row.pr_id,
+          kind: 'pr',
+          repo: row.repo_key,
+          prNumber: row.number,
+          expectedHeadSha: baseline.headSha,
+          expectedState: baseline.state,
+          status: 'pending-reconciliation',
+        });
+        pending.delete(itemId);
+        if (!pending.size) break;
+      }
+    }
+  } finally { db.close(); }
+}
+
+function forgeRefsReconciled(state) {
+  return (state.externalRefs || []).every(ref => ref.kind === 'pr-create'
+    ? ['reconciled-clean', 'operator-overridden'].includes(ref.status)
+    : ['reconciled-clean', 'ambiguous-delta', 'skipped-closed', 'skipped-already-merged'].includes(ref.status));
+}
+
 function verifyRestoredBundleChecksums(bundle) {
   if (!bundle || typeof bundle !== 'object' || !bundle.manifest || !bundle.payloads) {
     throw new Error('Malformed backup archive bundle: missing manifest or payloads');
@@ -1966,6 +2103,7 @@ function verifyRestoredBundleChecksums(bundle) {
   if (manifest.agenda) verify(manifest.agenda, payloads.agendaSqliteB64, 'Agenda SQLite snapshot');
   if (manifest.forum) verify(manifest.forum, payloads.forumSqliteB64, 'Forum SQLite snapshot');
   if (manifest.routines) verify(manifest.routines, payloads.routinesSqliteB64, 'Routines SQLite snapshot');
+  if (manifest.forge) verify(manifest.forge, payloads.forgeSqliteB64, 'Forge SQLite snapshot');
   if (manifest.schemaVersion >= 2 && !AUTHORITY_STORES.some(({ key }) => manifest.authorityStores?.[key])) {
     throw new Error('Backup manifest is missing authority SQLite snapshots');
   }
@@ -2585,9 +2723,10 @@ async function restoreVerifiedWholeSystemBackup({
   }
   ensurePrivateDir(absTarget);
   const jsonPaths = JSON_TIER1_NAMES.map(name => join(absTarget, name));
-  if (manifest.compute) {
-    const base = jsonPaths.find(path => existsSync(`${path}.compute-pools.sqlite`)) || jsonPaths[0];
-    secureWindowsDatabasePaths(`${base}.compute-pools.sqlite`, undefined, { directoryOnly: true });
+  for (const [entry, suffix] of [['compute', '.compute-pools.sqlite'], ['forge', '.forges.sqlite']]) {
+    if (!manifest[entry]) continue;
+    const base = jsonPaths.find(path => existsSync(`${path}${suffix}`)) || jsonPaths[0];
+    secureWindowsDatabasePaths(`${base}${suffix}`, undefined, { directoryOnly: true });
   }
   const restoreLocks = [];
   let jsonTier1Path = jsonPaths[0];
@@ -2679,6 +2818,8 @@ async function restoreVerifiedWholeSystemBackup({
         included: Boolean(manifest.forum), label: 'Forum SQLite' },
       { present: jsonPaths.some(path => ['', '-wal', '-shm', '-journal'].some(suffix => existsSync(`${path}.routines.sqlite${suffix}`))),
         included: Boolean(manifest.routines), label: 'Routines SQLite' },
+      { present: jsonPaths.some(path => ['', '-wal', '-shm', '-journal'].some(suffix => existsSync(`${path}.forges.sqlite${suffix}`))),
+        included: Boolean(manifest.forge), label: 'Forge SQLite' },
       { present: jsonPaths.some(path => ['', '-wal', '-shm', '-journal'].some(suffix => existsSync(`${path}.compute-pools.sqlite${suffix}`))),
         included: Boolean(manifest.compute), label: 'Compute SQLite' },
       { present: existsSync(join(absTarget, 'artifacts')), included: Boolean(manifest.tier2?.included), label: 'Tier 2 artifacts' },
@@ -2730,6 +2871,9 @@ async function restoreVerifiedWholeSystemBackup({
     }
     if (jsonPaths.some(path => path !== jsonTier1Path && existsSync(`${path}.routines.sqlite`))) {
       throw new Error('Refusing overwrite restore: Routines SQLite path does not match the incumbent Tier 1 filename');
+    }
+    if (jsonPaths.some(path => path !== jsonTier1Path && existsSync(`${path}.forges.sqlite`))) {
+      throw new Error('Refusing overwrite restore: Forge SQLite path does not match the incumbent Tier 1 filename');
     }
     if (jsonPaths.some(path => path !== jsonTier1Path && existsSync(`${path}.compute-pools.sqlite`))) {
       throw new Error('Refusing overwrite restore: compute SQLite path does not match the incumbent Tier 1 filename');
@@ -2797,6 +2941,7 @@ async function restoreVerifiedWholeSystemBackup({
     agendaStorePath: null,
     forumStorePath: null,
     routinesStorePath: null,
+    forgeStorePath: null,
     resourceFencePath: null,
     writeBrokerPath: null,
     computePoolStorePath: null,
@@ -3026,6 +3171,19 @@ async function restoreVerifiedWholeSystemBackup({
       sidecarTargets: ['-wal', '-shm', '-journal'].map(suffix => `${computeOut}${suffix}`),
     });
     restoredPaths.computePoolStorePath = computeOut;
+  }
+
+  if (manifest.forge) {
+    const forgeOut = `${jsonTier1Path}.forges.sqlite`;
+    const path = join(absTarget, `.restore-forge-${randomBytes(4).toString('hex')}.sqlite`);
+    stagedTempFiles.push(path);
+    await writeSourceAsync(path, payloadSource(payloads.forgeSqliteB64));
+    openExternalRefs.push(...await runRestoreStage('forge', { path }));
+    stagedPublications.push({
+      stagePath: path, targetPath: forgeOut,
+      sidecarTargets: ['-wal', '-shm', '-journal'].map(suffix => `${forgeOut}${suffix}`),
+    });
+    restoredPaths.forgeStorePath = forgeOut;
   }
 
   const restoredAuthorityStores = {};
@@ -3320,6 +3478,7 @@ async function restoreVerifiedWholeSystemBackup({
     tier1Path: manifest.tier1?.backendKind === 'json' ? basename(jsonTier1Path)
       : (manifest.tier1?.backendKind === 'sqlite' ? 'gateway-state.sqlite' : restoredPaths.tier1Path),
     tier1BackendKind: restoredPaths.tier1BackendKind,
+    ...(restoredPaths.forgeStorePath && { forgeStoreFile: basename(restoredPaths.forgeStorePath) }),
     filesRestored: true,
     gatewayStarted: false,
     interactiveReady: false,
@@ -3336,7 +3495,7 @@ async function restoreVerifiedWholeSystemBackup({
     externalRefs: openExternalRefs,
     diskAssets: trackedDiskAssets,
     incompatibleRecords,
-    triageDeltas: initialSchemaDeltas,
+    triageDeltas: [...initialSchemaDeltas, ...openExternalRefs.filter(ref => ref.kind === 'pr-create').map(pendingForgeCreateDelta)],
     operatorOverrides: [],
     tier2RestoredCount,
     tier3RestoredHead,
@@ -3499,12 +3658,17 @@ export async function reconcileRestoredGateway({
     state.priorIncarnationGrantsRevoked = verdict?.grantsRevoked === true;
   }
 
-  // 2. Reconcile restored forge PR references against live forge state (only mark checked when probed).
+  // Replay identifies the PR. Compare live state to the archived baseline when one was recorded.
+  await reconcileForgeCreates(state, dirname(absPath));
   let forgeProbed = false;
   if (typeof probeForgeState === 'function') {
     forgeProbed = true;
     for (const ref of (state.externalRefs || [])) {
+      if (ref.kind === 'pr-create') continue;
       const live = await probeForgeState({ repo: ref.repo, prNumber: ref.prNumber });
+      delete ref.liveState;
+      delete ref.liveHeadSha;
+      const liveState = live?.merged === true ? 'merged' : live?.state;
       if (!live) {
         ref.status = 'ambiguous-delta';
         nextForgeDeltas.push({
@@ -3516,7 +3680,6 @@ export async function reconcileRestoredGateway({
         });
       } else if (!['open', 'closed', 'merged'].includes(live.state)) {
         ref.status = 'ambiguous-delta';
-        delete ref.liveState;
         nextForgeDeltas.push({
           deltaId: `forge:${ref.repo}#${ref.prNumber}`,
           scope: 'forge',
@@ -3524,21 +3687,28 @@ export async function reconcileRestoredGateway({
           itemId: ref.itemId,
           detail: `Live forge did not report open, closed, or merged for ${ref.repo}#${ref.prNumber}`,
         });
-      } else if (live.state === 'merged' || live.merged === true) {
-        ref.status = 'skipped-already-merged';
-        ref.liveState = 'merged';
-      } else if (live.state === 'closed') {
-        ref.status = 'skipped-closed';
-        ref.liveState = 'closed';
+      } else if (ref.expectedState && liveState !== ref.expectedState) {
+        ref.status = 'ambiguous-delta';
+        ref.liveState = liveState;
+        nextForgeDeltas.push({
+          deltaId: `forge:${ref.repo}#${ref.prNumber}`,
+          scope: 'forge',
+          kind: 'forge-state-diverged',
+          itemId: ref.itemId,
+          detail: `PR ${ref.repo}#${ref.prNumber} changed state since creation (${ref.expectedState} -> ${liveState})`,
+        });
+      } else if (!ref.expectedState && liveState !== 'open') {
+        ref.status = liveState === 'merged' ? 'skipped-already-merged' : 'skipped-closed';
+        ref.liveState = liveState;
       } else if (typeof ref.expectedHeadSha !== 'string' || !ref.expectedHeadSha.trim()) {
         ref.status = 'ambiguous-delta';
-        ref.liveState = 'open';
+        ref.liveState = liveState;
         nextForgeDeltas.push({
           deltaId: `forge:${ref.repo}#${ref.prNumber}`,
           scope: 'forge',
           kind: 'forge-head-baseline-missing',
           itemId: ref.itemId,
-          detail: `Open PR ${ref.repo}#${ref.prNumber} has no archived head SHA for comparison`,
+          detail: `PR ${ref.repo}#${ref.prNumber} has no archived head SHA for comparison`,
         });
       } else if (!live.headSha) {
         ref.status = 'ambiguous-delta';
@@ -3560,12 +3730,14 @@ export async function reconcileRestoredGateway({
           detail: `PR ${ref.repo}#${ref.prNumber} head advanced post-backup (${ref.expectedHeadSha} -> ${live.headSha})`,
         });
       } else {
-        ref.status = 'reconciled-clean';
-        ref.liveState = 'open';
+        ref.status = liveState === 'open' ? 'reconciled-clean' : (liveState === 'merged' ? 'skipped-already-merged' : 'skipped-closed');
+        ref.liveState = liveState;
       }
     }
-    state.forgeReconciliationCompleted = true;
   }
+  const createDeltas = (state.externalRefs || [])
+    .filter(ref => ref.kind === 'pr-create' && ref.status === 'pending-reconciliation').map(pendingForgeCreateDelta);
+  state.forgeReconciliationCompleted = forgeRefsReconciled(state);
 
   // 3. Reconcile restored machine disk worktrees/assets using case-preserving POSIX canonical keys.
   let diskProbed = false;
@@ -3677,11 +3849,12 @@ export async function reconcileRestoredGateway({
   );
   const keptForgeDeltas = forgeProbed
     ? nextForgeDeltas
-    : existingDeltas.filter(d => d.scope === 'forge' || String(d.deltaId).startsWith('forge:'));
+    : existingDeltas.filter(d => d.kind !== 'forge-pr-create-unconfirmed'
+      && (d.scope === 'forge' || String(d.deltaId).startsWith('forge:')));
   const keptDiskDeltas = diskProbed
     ? nextDiskDeltas
     : existingDeltas.filter(d => d.scope === 'disk' || String(d.deltaId).startsWith('disk-'));
-  const deltas = [...keptOtherDeltas, ...keptForgeDeltas, ...keptDiskDeltas];
+  const deltas = [...keptOtherDeltas, ...keptForgeDeltas, ...createDeltas, ...keptDiskDeltas];
 
   const forgeComplete = (state.externalRefs || []).length === 0 || state.forgeReconciliationCompleted === true;
   const diskComplete = (state.diskAssets || []).length === 0 || state.diskReconciliationCompleted === true;
@@ -3781,7 +3954,17 @@ export async function resumeRestoredAutonomy({
       'Cannot resume unattended autonomy: prior Gateway instance is not confirmed stopped/fenced with prior-incarnation grants revoked',
     );
   }
-  if (!state.reconciliationCompleted) {
+  let triagedCreate = false;
+  const externalRefs = (state.externalRefs || []).map(ref => {
+    if (ref.kind !== 'pr-create' || ref.status !== 'pending-reconciliation'
+      || !overrideSet.has(pendingForgeCreateDelta(ref).deltaId)) return ref;
+    triagedCreate = true;
+    return { ...ref, status: 'operator-overridden' };
+  });
+  const triagedForgeComplete = triagedCreate && forgeRefsReconciled({ externalRefs });
+  const triagedReconciliationComplete = triagedForgeComplete
+    && (!(state.diskAssets || []).length || state.diskReconciliationCompleted === true);
+  if (!state.reconciliationCompleted && !triagedReconciliationComplete) {
     throw new Error('Cannot resume unattended autonomy: host disk and forge PR reconciliation has not completed');
   }
 
@@ -3797,6 +3980,7 @@ export async function resumeRestoredAutonomy({
   const resumedAtIso = new Date(nowMs).toISOString();
   const nextRecoveryState = {
     ...state,
+    ...(triagedReconciliationComplete && { externalRefs, forgeReconciliationCompleted: true, reconciliationCompleted: true }),
     unattendedAutonomyPaused: false,
     mode: 'active',
     recoveryRevision: startRevision + 1,

@@ -359,6 +359,13 @@ async function main() {
         const parsed = JSON.parse(body || '{}');
         res.writeHead(200, { 'content-type': 'application/json' });
         if (parsed.op === 'observatory.snapshot') res.end(JSON.stringify({ ok: true, result: FIXTURE_SNAPSHOT }));
+        else if (parsed.op === 'prs.list') res.end(JSON.stringify({ ok: true, result: {
+          prs: Array.from({ length: 25 }, (_, index) => ({
+            prId: `github:github.com:example/app#${index + 1}`, number: index + 1,
+            title: `Pull request ${index + 1}`, forgeKind: 'github',
+          })),
+        } }));
+        else if (parsed.op === 'prs.wait') res.end(JSON.stringify({ ok: false, message: 'No live forge in layout fixture' }));
         else res.end(JSON.stringify({ ok: true, result: { checks: [{ target: 'gateway-hub', ok: true, detail: 'Live' }] } }));
       });
       return;
@@ -472,6 +479,29 @@ async function main() {
           if (shotDir && (vp.name === '1280x800' || vp.name === '390x844')) {
             await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-chat.png`) });
           }
+          await page.click('#pr-conversations-drawer summary');
+          await page.waitForFunction(() => document.querySelector('#pr-conversations-list')?.children.length === 25);
+          const expanded = await auditPage(page, `${bName}/${vp.name}/workbench-pr-drawer`);
+          const drawerLayout = await page.evaluate(() => {
+            const list = document.querySelector('#pr-conversations-list');
+            const transcript = document.querySelector('#chat-transcript');
+            const composer = document.querySelector('#form-chat-send').getBoundingClientRect();
+            list.scrollTop = list.scrollHeight;
+            return {
+              scrollable: list.clientHeight > 0 && list.scrollTop > 0,
+              transcriptHeight: transcript.getBoundingClientRect().height,
+              composerVisible: composer.bottom <= innerHeight + 1,
+            };
+          });
+          if (!drawerLayout.scrollable || drawerLayout.transcriptHeight <= 48 || !drawerLayout.composerVisible) {
+            expanded.issues.push({ kind: 'pr-drawer-constrains-chat', ...drawerLayout });
+            expanded.issueCount++;
+          }
+          report.push(expanded);
+          if (shotDir && (vp.name === '1280x800' || vp.name === '390x844')) {
+            await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-pr-drawer.png`) });
+          }
+          await page.click('#pr-conversations-drawer summary');
 
           // 4. Topology tab (Modes B, A, C)
           await page.click('#tab-topology');

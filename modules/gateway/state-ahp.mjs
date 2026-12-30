@@ -1254,6 +1254,7 @@ export function createAhpControlOps({
 
   function upsertClaim({
     claimId = null,
+    forumThreadId = null,
     threadId = null,
     sessionId = null,
     ownerKind = undefined,
@@ -1268,26 +1269,48 @@ export function createAhpControlOps({
     status = undefined,
     owner = null,
     metadata = undefined,
-  }) {
+  }, { forgeManagedPr = false, forgeBranch = null } = {}) {
     assertWritable();
-    if (!threadId && !sessionId) {
+    if (forumThreadId !== null) {
+      assertValidId(forumThreadId, 'forumThreadId');
+      if (resourceKind !== 'pr' || sessionId !== null || (threadId !== null && threadId !== forumThreadId)) {
+        throw new StateStoreError('invalid-input', 'A Forum-owned claim must be a PR claim without a session owner');
+      }
+    }
+    if (!forumThreadId && !threadId && !sessionId) {
       throw new StateStoreError('invalid-input', 'upsertClaim requires threadId or sessionId');
     }
     if (threadId) assertValidId(threadId, 'threadId');
     if (sessionId) assertValidId(sessionId, 'sessionId');
     assertValidEnum(resourceKind, CLAIM_RESOURCE_KINDS, 'claim resourceKind');
-    assertValidId(resourceId, 'resourceId');
+    const humanReadablePrId = resourceKind === 'pr' && typeof resourceId === 'string' && resourceId.length <= 128
+      && /^pr:[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*#[1-9]\d*$/iu.test(resourceId);
+    if (!humanReadablePrId) assertValidId(resourceId, 'resourceId');
     assertValidEnum(dirtyState, CLAIM_DIRTY_STATES, 'claim dirtyState');
     if (machineId) assertValidName(machineId, 'machineId');
 
     const claims = ensureCollection('claims');
-    const existing = findClaimForUpsert({ claimId, threadId, sessionId, resourceKind, resourceId });
+    const existing = findClaimForUpsert({ claimId, threadId, sessionId, forumThreadId, resourceKind, resourceId });
+    if (existing && (existing.forumThreadId || null) !== forumThreadId) {
+      throw new StateStoreError('forbidden', 'Cannot overwrite a claim with a different Forum owner');
+    }
 
-    const effectiveThreadId = threadId || existing?.threadId || null;
+    const effectiveThreadId = forumThreadId || threadId || existing?.threadId || null;
     const effectiveSessionId = sessionId || existing?.sessionId || null;
     const effectiveOwnerKind = ownerKind !== undefined
       ? (assertValidEnum(ownerKind, CLAIM_OWNER_KINDS, 'claim ownerKind'), ownerKind)
       : (effectiveThreadId ? 'thread' : (existing?.ownerKind || 'session'));
+    if (existing?.forgeBranch && !forgeBranch && (
+      !['active', 'requires-settlement'].includes(existing.status)
+      || existing.resourceKind !== resourceKind || existing.resourceId !== resourceId
+      || existing.ownerKind !== effectiveOwnerKind || existing.threadId !== effectiveThreadId || existing.sessionId !== effectiveSessionId
+      || (owner !== null && owner !== existing.owner)
+      || (repo !== null && repo !== existing.repo) || (branch !== null && branch !== existing.branch)
+      || (machineId !== null && machineId !== existing.machineId)
+      || (venueId !== null && venueId !== existing.venueId) || (path !== null && path !== existing.path)
+    )) {
+      throw new StateStoreError('forbidden', 'Verified worktree claim custody must be changed through the worktree lifecycle');
+    }
     if (effectiveOwnerKind === 'thread' && !effectiveThreadId) {
       throw new StateStoreError('invalid-input', 'ownerKind="thread" requires a non-empty threadId');
     }
@@ -1314,6 +1337,7 @@ export function createAhpControlOps({
 
     const base = existing || {
       claimId: id,
+      ...(forumThreadId !== null ? { forumThreadId } : {}),
       ownerKind: effectiveOwnerKind,
       threadId: effectiveThreadId,
       sessionId: effectiveSessionId,
@@ -1339,6 +1363,8 @@ export function createAhpControlOps({
       sessionId: effectiveSessionId,
       resourceKind,
       resourceId,
+      ...(forgeManagedPr ? { forgeManagedPr: true } : {}),
+      ...(forgeBranch ? { forgeBranch } : {}),
       ...(machineId !== null ? { machineId } : {}),
       ...(repo !== null ? { repo: String(repo) } : {}),
       ...(branch !== null ? { branch: String(branch) } : {}),
@@ -1360,14 +1386,15 @@ export function createAhpControlOps({
     return structuredClone(claims[id]);
   }
 
-  function findClaimForUpsert({ claimId, threadId, sessionId, resourceKind = 'worktree', resourceId }) {
+  function findClaimForUpsert({ claimId, threadId, sessionId, forumThreadId, resourceKind = 'worktree', resourceId }) {
     assertOpen();
     const claims = ensureCollection('claims');
     if (claimId) {
       assertValidId(claimId, 'claimId');
       return Object.hasOwn(claims, claimId) ? structuredClone(claims[claimId]) : null;
     }
-    const match = Object.values(claims).find(c => (threadId ? c.threadId === threadId : c.sessionId === sessionId)
+    const match = Object.values(claims).find(c => (forumThreadId ? c.forumThreadId === forumThreadId
+      : threadId ? (c.threadId || c.forumThreadId) === threadId : c.sessionId === sessionId)
       && c.resourceKind === resourceKind && c.resourceId === resourceId
       && (c.status === 'active' || c.status === 'requires-settlement'));
     return match ? structuredClone(match) : null;
@@ -1385,9 +1412,11 @@ export function createAhpControlOps({
     const claims = ensureCollection('claims');
     const out = [];
     for (const c of Object.values(claims)) {
-      if (filter.threadId && c.threadId !== filter.threadId) continue;
-      if (filter.ownerKind && (c.ownerKind || (c.threadId ? 'thread' : 'session')) !== filter.ownerKind) continue;
+      const threadId = c.threadId || c.forumThreadId;
+      if (filter.threadId && threadId !== filter.threadId) continue;
+      if (filter.ownerKind && (c.ownerKind || (threadId ? 'thread' : 'session')) !== filter.ownerKind) continue;
       if (filter.sessionId && c.sessionId !== filter.sessionId) continue;
+      if (filter.forumThreadId && c.forumThreadId !== filter.forumThreadId) continue;
       if (filter.machineId && c.machineId !== filter.machineId) continue;
       if (filter.resourceKind && c.resourceKind !== filter.resourceKind) continue;
       if (filter.resourceId && c.resourceId !== filter.resourceId) continue;
@@ -1476,6 +1505,9 @@ export function createAhpControlOps({
     const existing = claims[claimId];
     if (!existing) throw new StateStoreError('not-found', `Claim not found: ${claimId}`);
     assertCompatibleAhpSchema(existing, `Claim ${claimId}`);
+    if (existing.forumThreadId) {
+      throw new StateStoreError('invalid-state', 'Forum PR custody cannot be transferred to a session');
+    }
     if (existing.status === 'released' || existing.status === 'transferred') {
       throw new StateStoreError('conflict', `Claim "${claimId}" is already "${existing.status}" and cannot be transferred`);
     }
@@ -1502,6 +1534,8 @@ export function createAhpControlOps({
       sessionId: toSessionId || targetThread?.activeSessionId || null,
       resourceKind: existing.resourceKind,
       resourceId: existing.resourceId,
+      ...(existing.forgeManagedPr === true ? { forgeManagedPr: true } : {}),
+      ...(existing.forgeBranch ? { forgeBranch: existing.forgeBranch } : {}),
       machineId: existing.machineId || null,
       repo: existing.repo || null,
       branch: existing.branch || null,

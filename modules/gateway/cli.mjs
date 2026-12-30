@@ -837,6 +837,17 @@ export async function main(argv) {
               throw new Error('gateway-hub artifactStoreDir must be a non-empty string');
             }
           }
+          if (c.forges !== undefined && c.forges !== null) {
+            if (typeof c.forges !== 'object' || Array.isArray(c.forges)) {
+              throw new Error('gateway-hub forges must be an object { enabled?, storePath?, accountBindings?, vaultService?, vaultRole?, vaultMachineId? }');
+            }
+            if (c.forges.storePath !== undefined && c.forges.storePath !== null && (typeof c.forges.storePath !== 'string' || !c.forges.storePath.trim())) {
+              throw new Error('gateway-hub forges.storePath must be a non-empty string');
+            }
+            if (c.forges.accountBindings !== undefined && c.forges.accountBindings !== null && (typeof c.forges.accountBindings !== 'object' || Array.isArray(c.forges.accountBindings))) {
+              throw new Error('gateway-hub forges.accountBindings must be an object mapping repo rules to Vault binding IDs');
+            }
+          }
           if (c.computePoolStorePath !== undefined && c.computePoolStorePath !== null) {
             if (typeof c.computePoolStorePath !== 'string' || !c.computePoolStorePath.trim()) {
               throw new Error('gateway-hub computePoolStorePath must be a non-empty string');
@@ -877,6 +888,11 @@ export async function main(argv) {
         ? { path: cfg.state }
         : (cfg.state && typeof cfg.state === 'object' ? cfg.state : null);
       const statePath = flags['state-file'] || stateCfg?.path || null;
+      const forgeCfg = cfg.forges || null;
+      const forgeStorePath = flags['forge-store-file']
+        ? resolve(flags['forge-store-file'])
+        : (forgeCfg?.enabled === false ? null : forgeCfg?.storePath
+          ? resolve(forgeCfg.storePath) : statePath ? `${resolve(statePath)}.forges.sqlite` : null);
       const stateBackupDir = flags['backup-dir'] || stateCfg?.backupDir || null;
       const artifactStoreDir = flags['artifact-store-dir']
         ? resolve(flags['artifact-store-dir'])
@@ -894,7 +910,7 @@ export async function main(argv) {
       const postgresRecovery = Boolean(configuredRecoveryPath && relPg && !stateIdentity);
       const { assertNoInterruptedRestore } = await import('./state-store.mjs');
       assertNoInterruptedRestore(statePath, relSqlitePath, recoveryStatePath, artifactStoreDir, workingWikiDir,
-        forumStorePath, routinesStorePath, agendaStorePath, computePoolStorePath);
+        forumStorePath, routinesStorePath, agendaStorePath, forgeStorePath, computePoolStorePath);
       let authorityPaths = null;
       try {
         authorityPaths = gatewayAuthorityStorePaths({
@@ -911,13 +927,21 @@ export async function main(argv) {
       }
       const { resourceFencePath = null, writeBrokerPath = null } = authorityPaths ?? {};
       assertNoInterruptedRestore(resourceFencePath, writeBrokerPath);
-      if (process.platform === 'win32' && computePoolStorePath && existsSync(dirname(computePoolStorePath))) {
-        // Secure an empty default state directory before the other stores create their files.
-        try {
-          const { secureWindowsDatabasePaths } = await import('./forum-store.mjs');
-          secureWindowsDatabasePaths(computePoolStorePath, undefined, { directoryOnly: true });
-        } catch {
-          // The Hub reports compute as unavailable if the configured storage is not private.
+      if (process.platform === 'win32') {
+        // Secure the SQLite state directory before other stores create their files.
+        for (const dbPath of [computePoolStorePath, forgeStorePath].filter(Boolean)) {
+          try {
+            const { assertSafeDatabasePaths, secureWindowsDatabasePaths } = await import('./forum-store.mjs');
+            const dir = dirname(dbPath);
+            if (!existsSync(dir)) {
+              if (!statePath || dirname(resolve(statePath)) !== dir) continue;
+              assertSafeDatabasePaths(dbPath);
+              mkdirSync(dir, { recursive: true, mode: 0o700 });
+            }
+            secureWindowsDatabasePaths(dbPath, undefined, { directoryOnly: true });
+          } catch {
+            // The Hub reports an unavailable store if its storage cannot be secured.
+          }
         }
       }
       let stateStore = null;
@@ -992,6 +1016,11 @@ export async function main(argv) {
         stateStore,
         agendaStorePath,
         artifactStoreDir,
+        forgeStorePath,
+        forgeAccountBindings: forgeCfg?.accountBindings || {},
+        forgeVaultService: forgeCfg?.vaultService || 'vault',
+        forgeVaultRole: forgeCfg?.vaultRole || null,
+        forgeVaultMachineId: forgeCfg?.vaultMachineId || null,
         computePoolStorePath,
         recoveryStatePath,
         workingWikiDir,

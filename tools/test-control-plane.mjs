@@ -17,6 +17,10 @@ import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { CONTROL_OPERATIONS, createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { createControlMcpHandler, listControlMcpTools } from '../modules/gateway/control-mcp.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
+import { openForgeStore } from '../modules/gateway/forge-store.mjs';
+import { openResourceFence } from '../modules/gateway/resource-fence.mjs';
+import { normalizePrId } from '../modules/gateway/forge-normalize.mjs';
+import { createForgeAdapterRegistry, getForgeRequestContext } from '../modules/gateway/forge-adapters.mjs';
 import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
 import { createGatewayStateStore, StateStoreError } from '../modules/gateway/state-store.mjs';
 import { createKnowledgeDistiller, createModeratorCoordinator } from '../modules/gateway/router-moderator-distiller.mjs';
@@ -24,6 +28,13 @@ import { renderObservatoryHtml, startLocalUiProxy } from '../modules/gateway/web
 
 function makeTempDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function seedPrBranch(state, repoKey, sessionId, branch = 'feature') {
+  const { machineId, owner } = state.getSession(sessionId);
+  return state.upsertClaim({
+    sessionId, machineId, owner, resourceKind: 'worktree', resourceId: `worktree-${sessionId}-${branch}`, repo: repoKey, branch,
+  }, { forgeBranch: { repoKey, branch } });
 }
 
 function makeJsonRpcProviderHandler(responder) {
@@ -62,6 +73,641 @@ async function startFixtureHub(tmp, options = {}) {
   const addr = await hub.listen(0, '127.0.0.1');
   return { hub, wsUrl: `ws://127.0.0.1:${addr.port}/gw` };
 }
+
+test('venue.commission accepts the repos.resolve key for new and previously stored GitHub SSH aliases', async t => {
+  const state = createGatewayStateStore({ statePath: null });
+  const forge = openForgeStore(':memory:');
+  t.after(() => { forge.close(); state.close(); });
+  const control = createControlPlane({
+    stateStore: state,
+    getForgeStore: () => forge,
+    listLiveProviders: ({ machineId }) => [{ machineId, service: 'venue-allocator', role: 'provider' }],
+    openHubStream: async ({ machineId }) => {
+      let onData;
+      return {
+        ok: true, providerMachineId: machineId, providerRole: 'provider', providerGeneration: 1,
+        stream: {
+          onData(callback) { onData = callback; },
+          onClose() {},
+          end() {},
+          write() {
+            queueMicrotask(() => onData(Buffer.from(`${JSON.stringify({
+              ok: true, venueId: `v-${machineId}`, prefix: 'demo', workspace: '/workspace/example', tools: [],
+            })}\n`)));
+          },
+        },
+      };
+    },
+  });
+  const dispatch = (op, params) => control.dispatch({ op, params }, { principal: 'operator', roles: ['admin'] });
+  const sshUrl = new URL('ssh://ssh.github.com:443/example/app.git');
+  sshUrl.username = 'git';
+  const remote = sshUrl.href;
+  const declared = await dispatch('blueprint.reconcile', {
+    blueprint: { schemaVersion: 1, machines: [{ machineId: 'new-node' }],
+      venueSources: [{ sourceId: 'new-src', machineId: 'new-node', repo: remote, defaultPrefix: 'demo' }] },
+  });
+  assert.equal(declared.ok, true, declared.message);
+  state.upsertVenueSource({
+    sourceId: 'old-src', machineId: 'old-node', kind: 'worktree-root', repo: 'example/app', defaultPrefix: 'demo',
+    metadata: { blueprintManaged: true, repoKey: 'github:ssh.github.com:443/example/app', role: 'writable' },
+  });
+  const { result: { repoKey } } = await dispatch('repos.resolve', { repo: remote });
+  assert.equal(state.getVenueSource('new-src').metadata.repoKey, repoKey);
+  for (const machineId of ['new-node', 'old-node']) {
+    const commissioned = await dispatch('venue.commission', { repoKey, machineId });
+    assert.equal(commissioned.ok, true, commissioned.message);
+    assert.equal(commissioned.result.status, 'ready');
+    assert.equal(commissioned.result.sourceId, machineId.replace('-node', '-src'));
+  }
+});
+
+test('venue.commission does not use a Blueprint source for a different .git repository name', async t => {
+  const state = createGatewayStateStore({ statePath: null });
+  const forge = openForgeStore(':memory:');
+  t.after(() => { forge.close(); state.close(); });
+  const control = createControlPlane({
+    stateStore: state, getForgeStore: () => forge, listLiveProviders: () => [],
+  });
+  const dispatch = (op, params) => control.dispatch({ op, params }, { principal: 'operator', roles: ['admin'] });
+  const machineId = 'example-node';
+  const machine = { machineId };
+  const source = { sourceId: 'plain-app', machineId, repo: 'example/app', defaultPrefix: 'demo' };
+  const applySources = venueSources => dispatch('blueprint.reconcile', {
+    blueprint: { schemaVersion: 1, machines: [machine], venueSources },
+  });
+  const declared = await applySources([source]);
+  assert.equal(declared.ok, true, declared.message);
+  const { result: { repoKey } } = await dispatch('repos.resolve', { repo: 'https://github.com/example/app.git.git' });
+  assert.equal(repoKey, 'github:github.com/example/app.git');
+  const undeclared = await dispatch('venue.commission', { repoKey, machineId });
+  assert.equal(undeclared.result?.status, 'scope-expansion-required', undeclared.message);
+  assert.equal(undeclared.result.proposedSource.repoKey, repoKey);
+
+  const literal = { ...source, sourceId: 'literal-app', repoKey };
+  const both = await applySources([source, literal]);
+  assert.equal(both.ok, true, both.message);
+  assert.equal(state.getVenueSource('plain-app').metadata.repoKey, 'github:github.com/example/app');
+  assert.equal(state.getVenueSource('literal-app').metadata.repoKey, repoKey);
+});
+
+test('pending PR waits do not delay replies and resolutions on the same control stream', { timeout: 2000 }, async () => {
+  const state = createGatewayStateStore({ statePath: null });
+  const forge = openForgeStore(':memory:', { allowOfflineSimulation: true });
+  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], getForgeStore: () => forge });
+  const replies = new Map();
+  const pending = new Map();
+  const stream = control.createStreamSession({
+    actor: { principal: 'writer' },
+    sendData(chunk) {
+      const reply = JSON.parse(chunk.toString('utf8'));
+      replies.set(reply.id, reply);
+      pending.get(reply.id)?.(reply);
+    },
+    closeStream() {},
+  });
+  const send = (id, op, params) => stream.onData(Buffer.from(`${JSON.stringify({ id, op, params })}\n`));
+  const response = id => replies.has(id) ? Promise.resolve(replies.get(id)) : new Promise(resolveReply => pending.set(id, resolveReply));
+  try {
+    const repo = forge.upsertRepo({ repoKey: 'github:github.com/example/app' });
+    const { pr: { prId }, cursor } = await forge.openPr({ repo: repo.repoKey, title: 'Feature', headRef: 'feature' });
+    for (const op of ['prs.wait', 'prs.waitReconcile']) {
+      send(op, op, { prId, sinceCursor: cursor, until: 'pr.closed', timeoutMs: 60_000 });
+    }
+    send('reply', 'prs.reply', { prId, body: 'First comment' });
+    const reply = await response('reply');
+    assert.equal(reply.ok, true, reply.message);
+    send('resolve', 'prs.resolve', { prId, threadId: reply.result.thread.threadId });
+    assert.equal((await response('resolve')).result.thread.resolved, true);
+    assert.equal(replies.has('prs.wait'), false);
+    assert.equal(replies.has('prs.waitReconcile'), false);
+    send('close', 'prs.update', { prId, state: 'closed' });
+    for (const id of ['prs.wait', 'prs.waitReconcile']) {
+      assert.equal((await response(id)).result.events[0].eventType, 'pr.closed');
+    }
+  } finally {
+    stream.onClose();
+    forge.close();
+    state.close();
+  }
+});
+
+test('Thread-bound PR creation and Thread closure use the same lifecycle lock', async () => {
+  const state = createGatewayStateStore({ statePath: null });
+  let finishForgeWrite;
+  const pendingWrite = new Promise(resolveWrite => { finishForgeWrite = resolveWrite; });
+  let markStarted;
+  const started = new Promise(resolveStarted => { markStarted = resolveStarted; });
+  let attempts = 0;
+  const adapter = {
+    async openPr(repo) {
+      attempts++;
+      markStarted();
+      await pendingWrite;
+      return { ...normalizePrId(repo, 1), state: 'open' };
+    },
+  };
+  const forge = openForgeStore(':memory:', { adapterRegistry: { getAdapter: () => adapter } });
+  forge.bindGatewayState(state);
+  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], getForgeStore: () => forge });
+  const actor = { principal: 'writer' };
+  const dispatch = (op, params) => control.dispatch({ op, params }, actor);
+  try {
+    const repo = forge.upsertRepo({ repoKey: 'github:github.com/example/app' });
+    state.upsertSession({ sessionId: 'thread-1', machineId: 'work-node', owner: actor.principal });
+    state.upsertSession({ sessionId: 'thread-2', machineId: 'work-node', owner: actor.principal });
+    seedPrBranch(state, repo.repoKey, 'thread-1');
+    const options = { repo: repo.repoKey, title: 'Feature', headRef: 'feature' };
+    const opening = dispatch('prs.open', { ...options, threadId: 'thread-1' });
+    await started;
+    const closing = dispatch('sessions.close', { sessionId: 'thread-1' });
+    await new Promise(resolveTurn => setImmediate(resolveTurn));
+    assert.notEqual(state.getSession('thread-1').status, 'closed');
+    finishForgeWrite();
+    const opened = await opening;
+    assert.equal(opened.ok, true, opened.message);
+    assert.equal(opened.result.claim.ownerId, 'thread-1');
+    assert.equal((await closing).code, 'requires-settlement');
+    const closedFirst = dispatch('sessions.close', { sessionId: 'thread-2' });
+    const openedSecond = dispatch('prs.open', { ...options, threadId: 'thread-2' });
+    const closed = await closedFirst;
+    assert.equal(closed.ok, true, closed.message);
+    assert.equal((await openedSecond).code, 'invalid-state');
+    assert.equal(attempts, 1);
+  } finally {
+    finishForgeWrite();
+    forge.close();
+    state.close();
+  }
+});
+
+test('an unconfirmed PR create blocks Thread closure until it can be reconciled', async () => {
+  for (const key of [undefined, 'open-request']) {
+    const stateStore = createGatewayStateStore({ statePath: null });
+    let markedBody;
+    let posts = 0;
+    const adapterRegistry = createForgeAdapterRegistry({
+      accountBindings: { default: 'example-github' },
+      resolveVaultCredential: async () => ({ token: 'fixture-token' }),
+      async fetchFn(url, { method, body }) {
+        if (method === 'POST') {
+          markedBody = JSON.parse(body).body;
+          posts++;
+          throw new Error('Lost confirmation');
+        }
+        assert.equal(new URL(url).searchParams.get('state'), 'all');
+        return Response.json([{ number: 1, state: 'closed', body: markedBody }]);
+      },
+    });
+    const store = openForgeStore(':memory:', { adapterRegistry });
+    store.bindGatewayState(stateStore);
+    const control = createControlPlane({ stateStore, listLiveProviders: () => [], getForgeStore: () => store });
+    const dispatch = (op, params) => control.dispatch({ op, params }, { principal: 'writer' });
+    try {
+      stateStore.upsertSession({ sessionId: 'thread-1', machineId: 'example-machine', owner: 'writer' });
+      const { repoKey } = store.upsertRepo({ repoKey: 'github:github.com/example/app' });
+      const branchClaim = seedPrBranch(stateStore, repoKey, 'thread-1');
+      const args = { repo: repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1', idempotencyKey: key };
+      assert.match((await dispatch('prs.open', args)).message, /Lost confirmation/u);
+      const closing = { sessionId: 'thread-1', force: true, reason: 'Operator requested close' };
+      assert.equal((await dispatch('sessions.close', closing)).code, 'requires-settlement');
+      stateStore.releaseClaim(branchClaim.claimId);
+      const recovered = await dispatch('prs.open', args);
+      assert.equal(recovered.result.pr.state, 'closed');
+      assert.equal((await dispatch('sessions.close', closing)).result.session.status, 'closed');
+      assert.equal(posts, 1);
+    } finally {
+      store.close();
+      stateStore.close();
+    }
+  }
+});
+
+test('an authorized original PR open replays after Thread closure without permitting new work', async () => {
+  const state = createGatewayStateStore({ statePath: null });
+  const forge = openForgeStore(':memory:', { allowOfflineSimulation: true });
+  forge.bindGatewayState(state);
+  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], getForgeStore: () => forge });
+  const dispatch = (op, params, actor = { principal: 'writer' }) => control.dispatch({ op, params }, actor);
+  try {
+    state.upsertSession({ sessionId: 'thread-1', machineId: 'example-machine', owner: 'writer' });
+    const repo = forge.upsertRepo({ repoKey: 'github:github.com/example/app' }).repoKey;
+    seedPrBranch(state, repo, 'thread-1');
+    const args = { repo, title: 'Feature', headRef: 'feature', threadId: 'thread-1', idempotencyKey: 'original' };
+    const opened = await dispatch('prs.open', args);
+    assert.equal(opened.ok, true, opened.message);
+    assert.equal((await dispatch('prs.update', { prId: opened.result.pr.prId, state: 'closed' })).ok, true);
+    assert.equal((await dispatch('sessions.close', { sessionId: 'thread-1' })).ok, true);
+    assert.deepEqual((await dispatch('prs.open', args)).result, opened.result);
+    assert.equal((await dispatch('prs.open', { ...args, idempotencyKey: 'new' })).code, 'invalid-state');
+    assert.equal((await dispatch('prs.open', args, { principal: 'other' })).code, 'forbidden');
+    assert.equal((await dispatch('prs.open', args, { principal: 'writer', allowedMachines: ['other-machine'] })).code, 'forbidden');
+  } finally {
+    forge.close();
+    state.close();
+  }
+});
+
+test('PR reopening holds the previous or replacement Thread lifecycle lock through claim restoration', async () => {
+  for (const replaceOwner of [false, true]) {
+    const state = createGatewayStateStore({ statePath: null });
+    let startWrite;
+    let finishWrite;
+    const writing = new Promise(resolveWrite => { startWrite = resolveWrite; });
+    const gate = new Promise(resolveWrite => { finishWrite = resolveWrite; });
+    const adapter = {
+      async openPr(repo) { return { ...normalizePrId(repo, 1), state: 'open' }; },
+      async updatePr(repo, number, { state: prState }) {
+        if (prState === 'open') {
+          startWrite();
+          await gate;
+        }
+        return { ...normalizePrId(repo, number), state: prState, headSha: 'head-sha', baseRef: 'main' };
+      },
+    };
+    const forge = openForgeStore(':memory:', { adapterRegistry: { getAdapter: () => adapter } });
+    forge.bindGatewayState(state);
+    const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], getForgeStore: () => forge });
+    const actor = { principal: 'writer' };
+    const dispatch = (op, params) => control.dispatch({ op, params }, actor);
+    const expectedOwner = replaceOwner ? 'thread-2' : 'thread-1';
+    try {
+      const repo = forge.upsertRepo({ repoKey: 'github:github.com/example/app' });
+      for (const sessionId of ['thread-1', 'thread-2']) {
+        state.upsertSession({ sessionId, machineId: 'work-node', owner: actor.principal });
+      }
+      seedPrBranch(state, repo.repoKey, 'thread-1');
+      const opened = await dispatch('prs.open', { repo: repo.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1' });
+      assert.equal(opened.ok, true, opened.message);
+      const { prId } = opened.result.pr;
+      assert.equal((await dispatch('prs.update', { prId, state: 'closed' })).result.claim.status, 'settled');
+      const reopening = dispatch('prs.update', { prId, state: 'open', ...(replaceOwner ? { threadId: expectedOwner } : {}) });
+      await Promise.race([writing, reopening.then(reply => assert.fail(`Reopening did not reach the forge: ${reply.message}`))]);
+      const closing = dispatch('sessions.close', { sessionId: expectedOwner });
+      await new Promise(resolveTurn => setImmediate(resolveTurn));
+      assert.notEqual(state.getSession(expectedOwner).status, 'closed');
+      finishWrite();
+      const reopened = await reopening;
+      assert.equal(reopened.ok, true, reopened.message);
+      assert.equal(reopened.result.claim.ownerId, expectedOwner);
+      assert.equal(reopened.result.claim.status, 'active');
+      assert.equal((await closing).code, 'requires-settlement');
+    } finally {
+      finishWrite();
+      forge.close();
+      state.close();
+    }
+  }
+});
+
+test('background PR reopening waits for Host teardown and cannot restore a claim to the closed Thread', { timeout: 2000 }, async () => {
+  const state = createGatewayStateStore({ statePath: null });
+  const actor = { principal: 'writer' };
+  let finishHostClose;
+  let markClosing;
+  let markRefreshing;
+  const hostClose = new Promise(resolveClose => { finishHostClose = resolveClose; });
+  const closingHost = new Promise(resolveStarted => { markClosing = resolveStarted; });
+  const refreshing = new Promise(resolveRefreshed => { markRefreshing = resolveRefreshed; });
+  const adapter = {
+    async openPr(repo) { return { ...normalizePrId(repo, 1), state: 'open' }; },
+    async updatePr(repo, number) { return { ...normalizePrId(repo, number), state: 'closed', headSha: 'head-sha', baseRef: 'main' }; },
+    async getPr(repo, number) {
+      markRefreshing();
+      return { ...normalizePrId(repo, number), state: 'open' };
+    },
+  };
+  const forge = openForgeStore(':memory:', { adapterRegistry: { getAdapter: () => adapter } });
+  forge.bindGatewayState(state);
+  const control = createControlPlane({
+    stateStore: state,
+    listLiveProviders: ({ service } = {}) => service === 'ahp-host' ? [{ registrationId: 'host-provider', generation: 1 }] : [],
+    getForgeStore: () => forge,
+    async openHubStream({ registrationId }) {
+      assert.equal(registrationId, 'host-provider');
+      markClosing();
+      await hostClose;
+      let onData;
+      return {
+        ok: true,
+        stream: {
+          onData(callback) { onData = callback; },
+          onClose() {},
+          end() {},
+          write(buffer) {
+            const request = JSON.parse(buffer.toString('utf8'));
+            assert.equal(request.op, 'session.close');
+            queueMicrotask(() => onData(Buffer.from(`${JSON.stringify({ ok: true, closed: true, sessionId: request.sessionId })}\n`)));
+          },
+        },
+      };
+    },
+  });
+  const dispatch = (op, params) => control.dispatch({ op, params }, actor);
+  try {
+    state.upsertHost({ hostId: 'host-1', machineId: 'work-node', service: 'ahp-host', owner: actor.principal });
+    state.upsertSession({ sessionId: 'thread-1', machineId: 'work-node', owner: actor.principal, metadata: { hostId: 'host-1' } });
+    const repo = forge.upsertRepo({ repoKey: 'github:github.com/example/app' });
+    seedPrBranch(state, repo.repoKey, 'thread-1');
+    const opened = await dispatch('prs.open', { repo: repo.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1' });
+    assert.equal(opened.ok, true, opened.message);
+    const { prId } = opened.result.pr;
+    const closedPr = await dispatch('prs.update', { prId, state: 'closed' });
+    assert.equal(closedPr.result.claim.status, 'settled');
+    const closing = dispatch('sessions.close', { sessionId: 'thread-1' });
+    await Promise.race([closingHost, closing.then(reply => assert.fail(`Host teardown was not reached: ${reply.message}`))]);
+    const poll = dispatch('prs.waitReconcile', { prId, sinceCursor: closedPr.result.cursor, until: 'pr.claim_required', timeoutMs: 1000 });
+    await Promise.race([refreshing, poll.then(reply => assert.fail(`Forge refresh was not reached: ${reply.message}`))]);
+    await new Promise(resolveTurn => setImmediate(resolveTurn));
+    assert.equal(forge.getPrClaim(prId).status, 'settled');
+    finishHostClose();
+    const closedSession = await closing;
+    assert.equal(closedSession.ok, true, closedSession.message);
+    assert.equal(closedSession.result.session.status, 'closed');
+    const observed = await poll;
+    assert.equal(observed.result.events[0].eventType, 'pr.claim_required');
+    assert.equal(forge.getPrClaim(prId).status, 'settled');
+  } finally {
+    finishHostClose();
+    forge.close();
+    state.close();
+  }
+});
+
+test('prs.merge returns the merged PR and settled claim with or without a resource fence', async () => {
+  for (const withFence of [false, true]) {
+    const state = createGatewayStateStore({ statePath: null });
+    const forge = openForgeStore(':memory:', { allowOfflineSimulation: true });
+    const fence = withFence ? openResourceFence(':memory:') : null;
+    forge.bindGatewayState(state);
+    const control = createControlPlane({
+      stateStore: state, listLiveProviders: () => [], getForgeStore: () => forge, getResourceFence: () => fence,
+    });
+    const dispatch = (op, params) => control.dispatch({ op, params }, { principal: 'writer' });
+    try {
+      state.upsertSession({ sessionId: 'thread-1', machineId: 'example-node', owner: 'writer' });
+      const { repoKey } = forge.upsertRepo({
+        repoKey: 'github:github.com/example/app', prProfile: { mergePolicy: 'self-merge', requiredApprovals: 0 },
+      });
+      seedPrBranch(state, repoKey, 'thread-1');
+      const opened = await dispatch('prs.open', { repo: repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1' });
+      assert.equal(opened.ok, true, opened.message);
+      const { pr: { prId }, claim } = opened.result;
+      const merged = await dispatch('prs.merge', { prId });
+      assert.equal(merged.ok, true, merged.message);
+      assert.equal(merged.result.merged, true);
+      assert.equal(merged.result.pr.prId, prId);
+      assert.equal(merged.result.pr.state, 'merged');
+      assert.equal(merged.result.claim.claimId, claim.claimId);
+      assert.equal(merged.result.claim.status, 'settled');
+      assert.equal(merged.result.claim.settledReason, 'pr-merged');
+    } finally {
+      fence?.close();
+      forge.close();
+      state.close();
+    }
+  }
+});
+
+test('Safe-Start blocks agent PR merges at entry and before dispatch but allows create recovery', async t => {
+  const state = createGatewayStateStore({ statePath: null });
+  const repoKey = 'github:github.com/example/app';
+  const raw = { number: 1, title: 'Feature', state: 'open', head: { ref: 'feature', sha: 'head-sha' }, base: { ref: 'main' } };
+  let paused = false;
+  let pauseAtWrite = false;
+  let markedBody;
+  let creates = 0;
+  let mergeCredentials = 0;
+  let merges = 0;
+  const adapterRegistry = createForgeAdapterRegistry({
+    accountBindings: { [repoKey]: 'example-forge' },
+    async resolveVaultCredential({ targetUrl }) {
+      if (targetUrl.endsWith('/merge')) {
+        mergeCredentials++;
+        if (pauseAtWrite) paused = true;
+      }
+      return { token: 'fixture-token' };
+    },
+    async fetchFn(url, { method, body }) {
+      const path = new URL(url).pathname;
+      if (path.endsWith('/pulls')) {
+        if (method === 'POST') {
+          creates++;
+          markedBody = JSON.parse(body).body;
+          return new Response(null, { status: 204 });
+        }
+        return Response.json([{ ...raw, body: markedBody }]);
+      }
+      if (path.endsWith('/merge')) {
+        merges++;
+        return Response.json({ merged: true, sha: 'merge-sha' });
+      }
+      if (path === '/graphql') {
+        return Response.json({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: {}, nodes: [] } } } } });
+      }
+      if (path.endsWith('/check-runs')) return Response.json({ check_runs: [] });
+      if (path.endsWith('/status')) return Response.json({ statuses: [] });
+      if (/\/(branches|rules)\//u.test(path)) return Response.json({}, { status: 404 });
+      if (path.endsWith('/reviews') || path.endsWith('/comments')) return Response.json([]);
+      return Response.json(raw);
+    },
+  });
+  const forge = openForgeStore(':memory:', { adapterRegistry });
+  forge.bindGatewayState(state);
+  t.after(() => { forge.close(); state.close(); });
+  state.upsertSession({ sessionId: 'thread-1', machineId: 'example-node', owner: 'writer' });
+  forge.upsertRepo({ repoKey, prProfile: { mergePolicy: 'self-merge', requiredApprovals: 0 } });
+  seedPrBranch(state, repoKey, 'thread-1');
+  const control = createControlPlane({
+    stateStore: state, listLiveProviders: () => [], getForgeStore: () => forge,
+    getRecoveryState: () => ({ unattendedAutonomyPaused: paused }),
+  });
+  const dispatch = (op, params) => control.dispatch({ op, params }, { principal: 'writer' });
+  const open = { repo: repoKey, title: raw.title, headRef: raw.head.ref, threadId: 'thread-1', idempotencyKey: 'restore-create' };
+  assert.equal((await dispatch('prs.open', open)).code, 'forge-write-unconfirmed');
+  paused = true;
+  const recovered = await dispatch('prs.open', open);
+  assert.equal(recovered.ok, true, recovered.message);
+  const { pr: { prId }, claim } = recovered.result;
+  assert.equal(creates, 1);
+  assert.equal((await dispatch('prs.get', { prId, refresh: true })).result.pr.state, 'open');
+  assert.equal((await dispatch('prs.list', {})).result.prs.length, 1);
+
+  assert.equal((await dispatch('prs.merge', { prId })).code, 'recovery-paused');
+  assert.equal(mergeCredentials, 0);
+  paused = false;
+  pauseAtWrite = true;
+  assert.equal((await dispatch('prs.merge', { prId })).code, 'recovery-paused');
+  assert.equal(mergeCredentials, 1, 'The second request reached the forge credential boundary');
+  assert.equal(merges, 0);
+  assert.equal(forge.getPrClaim(prId).claimId, claim.claimId);
+  assert.equal(forge.getPrClaim(prId).status, 'active');
+  paused = false;
+  pauseAtWrite = false;
+  assert.equal((await dispatch('prs.merge', { prId })).result.merged, true);
+  assert.equal(merges, 1);
+});
+
+test('prs.open requires verified branch custody or explicit fleet operator authorization', async t => {
+  const state = createGatewayStateStore({ statePath: null });
+  let posts = 0;
+  let atWriteBoundary;
+  const adapter = {
+    async openPr(repo) {
+      atWriteBoundary?.();
+      getForgeRequestContext().beforeWrite?.();
+      return { ...normalizePrId(repo, ++posts), state: 'open' };
+    },
+  };
+  const forge = openForgeStore(':memory:', { adapterRegistry: { getAdapter: () => adapter } });
+  forge.bindGatewayState(state);
+  t.after(() => { forge.close(); state.close(); });
+  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], getForgeStore: () => forge });
+  const repoKey = 'github:github.com/example/app';
+  const otherRepoKey = 'gitea:code.example.org/example/app';
+  forge.upsertRepo({ repoKey });
+  forge.upsertRepo({ repoKey: otherRepoKey });
+  state.upsertSession({ sessionId: 'thread-1', machineId: 'example-node', owner: 'writer' });
+  state.upsertSession({ sessionId: 'thread-2', machineId: 'example-node', owner: 'other' });
+  const ownedClaim = seedPrBranch(state, repoKey, 'thread-1', 'owned');
+  const movingClaim = seedPrBranch(state, repoKey, 'thread-1', 'moving');
+  seedPrBranch(state, repoKey, 'thread-2', 'other');
+  const dispatch = (op, params, actor = { principal: 'writer' }) => control.dispatch({ op, params }, actor);
+  const open = (params, actor) => dispatch('prs.open', { repo: repoKey, title: 'Feature', ...params }, actor);
+  const asserted = await dispatch('claims.upsert', {
+    sessionId: 'thread-1', resourceKind: 'worktree', resourceId: 'workspace', repo: repoKey, branch: 'unverified',
+    forgeBranch: { repoKey, branch: 'unverified' },
+  });
+  assert.equal(asserted.ok, true, asserted.message);
+  const changed = await dispatch('claims.upsert', {
+    claimId: ownedClaim.claimId, sessionId: 'thread-1',
+    resourceKind: 'worktree', resourceId: ownedClaim.resourceId, repo: repoKey, branch: 'unverified',
+  });
+  assert.equal(changed.code, 'forbidden');
+  for (const headRef of ['unclaimed', 'other', 'unverified']) {
+    assert.equal((await open({ headRef, threadId: 'thread-1' })).code, 'forbidden');
+  }
+  assert.equal((await open({ repo: otherRepoKey, headRef: 'owned', threadId: 'thread-1' })).code, 'forbidden');
+  assert.equal((await open({ headRef: 'unclaimed', operatorManagedBranch: true })).code, 'forbidden');
+  assert.equal((await open({ headRef: 'unclaimed', operatorManagedBranch: true }, {
+    principal: 'operator', roles: ['admin'], allowedMachines: ['example-node'],
+  })).code, 'forbidden');
+  const operator = { principal: 'operator', roles: ['admin'] };
+  assert.equal((await open({ headRef: 'other', operatorManagedBranch: true }, operator)).code, 'forbidden');
+  atWriteBoundary = () => state.transferClaim(movingClaim.claimId, { toSessionId: 'thread-2' });
+  assert.equal((await open({ headRef: 'moving', threadId: 'thread-1' })).code, 'forbidden');
+  atWriteBoundary = null;
+  assert.equal(posts, 0);
+  const owned = await open({ headRef: 'owned', threadId: 'thread-1' });
+  assert.equal(owned.ok, true, owned.message);
+  assert.equal(owned.result.claim.ownerId, 'thread-1');
+  const manual = await open({ headRef: 'unclaimed', operatorManagedBranch: true }, operator);
+  assert.equal(manual.ok, true, manual.message);
+  assert.equal(posts, 2);
+});
+
+test('generic claim writes reserve Forge PR identities and support legacy claims', async t => {
+  const state = createGatewayStateStore({ statePath: null });
+  const forge = openForgeStore(':memory:', { allowOfflineSimulation: true });
+  forge.bindGatewayState(state);
+  t.after(() => { forge.close(); state.close(); });
+  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], getForgeStore: () => forge });
+  const sessionId = 'thread-1';
+  const actor = { principal: 'writer' };
+  const dispatch = (op, params) => control.dispatch({ op, params }, actor);
+  state.upsertSession({ sessionId, machineId: 'example-node', owner: actor.principal });
+  const { repoKey } = forge.upsertRepo({ repoKey: 'github:github.com/example/app' });
+  seedPrBranch(state, repoKey, sessionId);
+  const opened = await dispatch('prs.open', { repo: repoKey, title: 'Feature', headRef: 'feature', threadId: sessionId });
+  assert.equal(opened.ok, true, opened.message);
+  const { claim, pr } = opened.result;
+  const { resourceId } = state.getClaim(claim.claimId);
+  for (const params of [
+    { resourceKind: 'pr', resourceId },
+    { resourceKind: 'worktree', resourceId },
+    { resourceKind: 'worktree', resourceId: 'workspace', metadata: { forgeManagedPr: true } },
+    { claimId: claim.claimId, resourceKind: 'worktree', resourceId: 'workspace' },
+  ]) {
+    const denied = await dispatch('claims.upsert', { sessionId, ...params });
+    assert.equal(denied.code, 'forbidden');
+    assert.equal(denied.message, 'Manage Forge PR claims through prs.open or prs.update');
+  }
+  const release = await dispatch('claims.release', { claimId: claim.claimId, force: true });
+  assert.equal(release.code, 'forbidden');
+  assert.equal(release.message, 'Manage Forge PR claims through prs.open or prs.update');
+  assert.deepEqual(forge.getPrClaim(pr.prId), claim);
+  for (const [resourceKind, id] of [['pr', 'pr:example/app#123'], ['worktree', 'example-worktree']]) {
+    const reply = await dispatch('claims.upsert', { sessionId, resourceKind, resourceId: id });
+    assert.equal(reply.ok, true, reply.message);
+    assert.equal(reply.result.resourceId, id);
+    const released = await dispatch('claims.release', { claimId: reply.result.claimId, force: true });
+    assert.equal(released.ok, true, released.message);
+    assert.equal(released.result.status, 'released');
+  }
+  // Simulate older generic claim data, which did not reserve the Forge namespace.
+  state.upsertSession({ sessionId: 'legacy-thread', machineId: 'example-node', owner: actor.principal });
+  state.upsertClaim({
+    sessionId: 'legacy-thread', resourceKind: 'pr', resourceId, repo: repoKey,
+    metadata: { prId: pr.prId, forgeManagedPr: true },
+  });
+  assert.deepEqual(forge.getPrClaim(pr.prId), claim);
+  assert.deepEqual(forge.listPrClaims({ threadId: 'legacy-thread' }), []);
+  const closed = await dispatch('sessions.close', { sessionId, force: true, reason: 'Close the session but keep the PR open' });
+  assert.equal(closed.ok, true, closed.message);
+  assert.ok(closed.result.preservedThreadClaims.some(c => c.claimId === claim.claimId));
+  assert.deepEqual(forge.getPrClaim(pr.prId), claim);
+
+  const legacyState = createGatewayStateStore({ statePath: null });
+  t.after(() => legacyState.close());
+  for (const id of [sessionId, 'next-thread']) legacyState.upsertSession({ sessionId: id, machineId: 'example-node', owner: actor.principal });
+  const oldForgeClaim = legacyState.upsertClaim({
+    sessionId, resourceKind: 'pr', resourceId, repo: repoKey, metadata: { prId: pr.prId, ownerKind: 'thread' },
+  });
+  forge.bindGatewayState(legacyState);
+  assert.equal(forge.getPrClaim(pr.prId)?.claimId, oldForgeClaim.claimId);
+  const transferred = legacyState.transferClaim(oldForgeClaim.claimId, { toSessionId: 'next-thread' });
+  assert.equal(forge.getPrClaim(pr.prId)?.claimId, transferred.claim.claimId);
+});
+
+test('repository policy updates require fleet-wide admin authority', async t => {
+  const state = createGatewayStateStore({ statePath: null });
+  const forge = openForgeStore(':memory:');
+  t.after(() => { forge.close(); state.close(); });
+  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], getForgeStore: () => forge });
+  const repoKey = 'github:github.com/example/app';
+  const update = (params, actor) => control.dispatch({ op: 'repos.upsert', params: { repoKey, ...params } }, actor);
+  const admin = { principal: 'operator', roles: ['admin'] };
+  const registered = await update({ visibility: 'private', prProfile: { mergePolicy: 'human-only' } }, admin);
+  assert.equal(registered.ok, true, registered.message);
+
+  const denied = await update(
+    { visibility: 'public', prProfile: { mergePolicy: 'self-merge' } },
+    { ...admin, allowedMachines: ['node-a'] },
+  );
+  assert.equal(denied.code, 'forbidden');
+  assert.match(denied.message, /fleet-wide operator\/admin authority/u);
+  assert.equal(forge.getRepo(repoKey).visibility, 'private');
+  assert.equal(forge.getRepo(repoKey).prProfile.mergePolicy, 'human-only');
+});
+
+test('repository registration rejects an invalid account binding without exposing it over RPC', async () => {
+  const state = createGatewayStateStore({ statePath: null });
+  const forge = openForgeStore(':memory:', { allowOfflineSimulation: true });
+  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], getForgeStore: () => forge });
+  try {
+    const userinfo = ['fixture-user', 'fixture-value'].join(':');
+    const reply = await control.dispatch({
+      op: 'repos.upsert',
+      params: { repoKey: 'github:github.com/example/app', accountBinding: `https://${userinfo}@example.org/project` },
+    }, { principal: 'writer', roles: ['admin'] });
+    assert.equal(reply.ok, false);
+    assert.match(reply.message, /expected a Vault binding identifier/u);
+    assert.doesNotMatch(JSON.stringify(reply), /fixture-user|fixture-value|example\.org/u);
+  } finally {
+    forge.close();
+    state.close();
+  }
+});
 
 test('[os-boundary] default Agenda proposals reject without creating any work; validation errors keep their RPC codes', async () => {
   const tmp = makeTempDir('ap-ctrl-agenda-');
@@ -2005,6 +2651,7 @@ test('[os-boundary] Session lifecycle (stop/resume/close with claim gate), fuzzy
   // Full Gateway integration: fuzzy venueSources.list, Stop -> Resume -> Close claim gate, and Allocator restart continuity
   const tmp = makeTempDir('ap-ctrl-lifecycle-');
   const repoAnchor = join(tmp, 'repo-demo');
+  const repoKey = 'github:github.com/org/demo-repo';
   const worktreesRoot = join(tmp, 'worktrees');
   mkdirSync(repoAnchor, { recursive: true });
   mkdirSync(worktreesRoot, { recursive: true });
@@ -2056,7 +2703,7 @@ test('[os-boundary] Session lifecycle (stop/resume/close with claim gate), fuzzy
       machineId: 'alloc-lc',
       worktreesRoot,
       hostFenceDir: join(worktreesRoot, '.host-locks'),
-      sources: [{ sourceId: 'demo-repo', repo: 'org/demo-repo', path: repoAnchor, kind: 'worktree-root', defaultPrefix: 'demo_repo' }],
+      sources: [{ sourceId: 'demo-repo', repo: 'org/demo-repo', repoKey, path: repoAnchor, kind: 'worktree-root', defaultPrefix: 'demo_repo' }],
       gitRunner: fakeGit,
       launchVenue: makeFakeVenue,
     });
@@ -2079,6 +2726,7 @@ test('[os-boundary] Session lifecycle (stop/resume/close with claim gate), fuzzy
     assert.equal(prov.attachment.status, 'attached');
     assert.equal(prov.attachment.prefix, 'custom_demo');
     assert.equal(prov.claim.status, 'active');
+    assert.deepEqual(prov.claim.forgeBranch, { repoKey, branch: prov.claim.branch });
 
     // Simulate Allocator restart (version update) -> new instance has empty managedVenues, reconciles automatically!
     await alloc1.disposeAll();
@@ -2091,7 +2739,7 @@ test('[os-boundary] Session lifecycle (stop/resume/close with claim gate), fuzzy
       machineId: 'alloc-lc',
       worktreesRoot,
       hostFenceDir: join(worktreesRoot, '.host-locks'),
-      sources: [{ sourceId: 'demo-repo', repo: 'org/demo-repo', path: repoAnchor, kind: 'worktree-root', defaultPrefix: 'demo_repo' }],
+      sources: [{ sourceId: 'demo-repo', repo: 'org/demo-repo', repoKey, path: repoAnchor, kind: 'worktree-root', defaultPrefix: 'demo_repo' }],
       gitRunner: fakeGit,
       launchVenue: makeFakeVenue,
     });

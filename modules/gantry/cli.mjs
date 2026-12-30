@@ -542,6 +542,10 @@ export async function main(argv, { drivers = null, platform = process.platform }
       if (routinesStorePath !== null && (typeof routinesStorePath !== 'string' || !routinesStorePath.trim())) {
         throw new Error('--routines-store-path expects a Routines SQLite path');
       }
+      const forgeStorePath = flags['forge-store-path'] ?? null;
+      if (forgeStorePath !== null && (typeof forgeStorePath !== 'string' || !forgeStorePath.trim())) {
+        throw new Error('--forge-store-path expects a Forge SQLite path');
+      }
       const resourceFencePath = flags['resource-fence-db'] ?? null;
       const writeBrokerPath = flags['write-broker-db'] ?? null;
       for (const [flag, path] of [['resource-fence-db', resourceFencePath], ['write-broker-db', writeBrokerPath]]) {
@@ -556,14 +560,15 @@ export async function main(argv, { drivers = null, platform = process.platform }
         throw new Error('--session-log-retention-days expects a positive number of days');
       }
       if (!tier1 && !artifactStoreDir && !wikiRepoDir && !sessionLogDbPath && !agendaStorePath
-          && !forumStorePath && !routinesStorePath && !resourceFencePath && !writeBrokerPath && !computePoolStorePath) {
-        throw new Error('gantry gateway backup requires at least one source (--state, --agenda-store-path, --forum-store, --routines-store-path, --resource-fence-db, --write-broker-db, --compute-pool-db, --artifacts-dir, --wiki-dir, or --session-log-db)');
+          && !forumStorePath && !routinesStorePath && !forgeStorePath && !resourceFencePath && !writeBrokerPath && !computePoolStorePath) {
+        throw new Error('gantry gateway backup requires at least one source (--state, --agenda-store-path, --forum-store, --routines-store-path, --forge-store-path, --resource-fence-db, --write-broker-db, --compute-pool-db, --artifacts-dir, --wiki-dir, or --session-log-db)');
       }
       const res = await createWholeSystemBackup({
         tier1,
         forumStorePath: forumStorePath ? resolve(forumStorePath.trim()) : null,
         agendaStorePath: agendaStorePath ? resolve(agendaStorePath.trim()) : null,
         routinesStorePath: routinesStorePath ? resolve(routinesStorePath.trim()) : null,
+        forgeStorePath: forgeStorePath ? resolve(forgeStorePath.trim()) : null,
         resourceFencePath: resourceFencePath ? resolve(resourceFencePath.trim()) : null,
         writeBrokerPath: writeBrokerPath ? resolve(writeBrokerPath.trim()) : null,
         computePoolStorePath: computePoolStorePath ? resolve(computePoolStorePath.trim()) : null,

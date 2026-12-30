@@ -47,6 +47,9 @@ const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-fencing-and-broker.mjs'),
   join(REPO_ROOT, 'tools', 'test-session-logging.mjs'),
   join(REPO_ROOT, 'tools', 'test-telemetry-pod.mjs'),
+  join(REPO_ROOT, 'tools', 'test-multiforge-prs.mjs'),
+  join(REPO_ROOT, 'tools', 'test-forge-prs.mjs'),
+  join(REPO_ROOT, 'tools', 'test-gateway-web-ui.mjs'),
   join(REPO_ROOT, 'tools', 'test-compute-pools.mjs'),
 ];
 const CONTAINER_FILES = [join(REPO_ROOT, 'tools', 'test-venue-process-boundary-container.mjs')];

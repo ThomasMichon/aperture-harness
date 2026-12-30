@@ -201,7 +201,7 @@ On shutdown or configuration reload, the Gateway stops accepting connections and
 
 ### Back up and restore Gateway state
 
-`aperture gateway state backup` returns a JSON `backupPath` and the available SQLite companions: `agendaBackupPath`, `forumBackupPath`, and `routinesBackupPath`. Run it on the active Gateway writer, not a standby. Keep the files together with their original names. The SQLite snapshots include committed updates; you do not need the live databases' WAL files. If the Gateway state contains assigned Agenda sessions, backup refuses to proceed without the Agenda database. Supply `--agenda-store-path` for an offline backup when Agenda uses a custom path.
+`aperture gateway state backup` returns a JSON `backupPath` and the available SQLite companions: `agendaBackupPath`, `forumBackupPath`, `routinesBackupPath`, `forgeBackupPath`, and `computeBackupPath`. Run it on the active Gateway writer, not a standby. Keep the files together with their original names. The SQLite snapshots include committed updates; you do not need the live databases' WAL files. If the Gateway state contains assigned Agenda sessions, backup refuses to proceed without the Agenda database. Supply `--agenda-store-path` for an offline backup when Agenda uses a custom path.
 
 Restore offline to unused state paths. The destination must not contain SQLite sidecar files (`-wal`, `-shm`, or `-journal`).
 
@@ -210,6 +210,10 @@ aperture gateway state restore <backup.json> --state-file <new-state.json>
 ```
 
 For non-default Forum, Routines, or compute database paths, pass `--forum-store-path <forum.sqlite>`, `--routines-store-path <routines.sqlite>`, or `--compute-pool-db <compute.sqlite>` to state restore and offline state backups. To start the Hub on the restored files, set `forumStorePath`, `routinesStorePath`, and `computePoolStorePath` in its config, or use the corresponding `gateway serve` flags (`--forum-store`, `--routines-store-path`, and `--compute-pool-db`). State restore publishes the SQLite companions before Gateway state; it does not copy the separate Tier 2 object store. Encrypted whole-system backups also include the default compute database when it exists; use `--compute-pool-db` for a custom source. Whole-system restore writes it alongside the restored Gateway state so provisioning can recover its original intents and leases.
+
+For a non-default Forge database, use `--forge-store-path` for restore and offline backups. To start the Hub on the restored database, set `forges.storePath` in its config or pass `--forge-store-file` to `gateway serve`.
+
+On Windows, store Forge SQLite in a dedicated directory or an existing owner-only state directory. Gateway refuses to open Forge SQLite in a shared directory if securing it would change permissions on unrelated files.
 
 Use a real directory for the compute SQLite database. Gateway rejects symbolic links for the database, its containing directory, and its SQLite sidecars during startup and backup.
 
