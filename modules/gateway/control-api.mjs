@@ -4513,6 +4513,7 @@ export function createControlPlane({
             try {
               outcome = await handover();
             } catch (error) {
+              if (['session-not-idle', 'not-idle'].includes(error.code)) throw error;
               if (delegated) {
                 try {
                   let current = store.getSession(sid);
@@ -4543,6 +4544,7 @@ export function createControlPlane({
                 } catch (recoveryError) {
                   throw new StateStoreError(error.code || 'host-reload-failed', error.message, { recoveryError: recoveryError.message });
                 }
+                throw new StateStoreError(error.code || 'host-reload-failed', error.message, { ...error.detail, sourceRecoveryNoticeSent: true });
               }
               throw error;
             }

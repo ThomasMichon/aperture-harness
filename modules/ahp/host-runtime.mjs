@@ -5,6 +5,7 @@ import { hostname } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { consumeRecordedGuidanceNotice, createGuidanceSourceWatcher, createStaleGuidanceTracker, readProjectedGuidanceFingerprint } from './guidance-reload.mjs';
 import { StringDecoder } from 'node:string_decoder';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { createGatewayControlClient, VENUE_ATTACH_SELECTION } from '../gateway/control-api.mjs';
 import { CORE_MUXED_VENUE_TOOLS, CORE_VENUE_TOOL_SCHEMAS, createVenueToolMuxer, VENUE_MUX_CAPABILITY } from './venue-tool-muxer.mjs';
 import { connectAhpVenueProjection } from './ahp-muxer.mjs';
@@ -1138,16 +1139,20 @@ export function schedulePostIdleContinuation({
 
 export function createHostReloadQueue() {
   const pending = new Map();
-  const active = new Set();
+  const active = new Map();
   return {
     pending,
-    cancel: id => pending.get(id)?.cancel?.(),
+    cancel(id) {
+      pending.get(id)?.cancel?.();
+      active.get(id)?.abort();
+    },
     has: id => pending.has(id) || active.has(id),
     isActive: id => active.has(id),
     get size() { return pending.size + active.size; },
     async run(id, work) {
-      active.add(id);
-      try { return await work(); }
+      const controller = new AbortController();
+      active.set(id, controller);
+      try { return await work(controller.signal); }
       finally { active.delete(id); }
     },
   };
@@ -1176,7 +1181,7 @@ export function buildControlToolsForSession({
   onContinuationSettled = null,
   scheduleContinuation = schedulePostIdleContinuation,
   reloadQueue = createHostReloadQueue(),
-  reloadRetryDelay = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  reloadRetryDelay = (ms, options) => sleep(ms, undefined, options),
 }) {
   const controlTools = AGENT_TOOL_OPS.map(spec => defineTool(spec.name, {
     description: spec.description,
@@ -1200,28 +1205,49 @@ export function buildControlToolsForSession({
           scheduleContinuation({
             session, sessionId: currentSid, pendingMap: reloadQueue.pending, onLog, onSettled: onContinuationSettled, keepQueued: true,
             prompt: 'Reload Host guidance',
-            dispatchTurn: () => reloadQueue.run(currentSid, async () => {
+            dispatchTurn: () => reloadQueue.run(currentSid, async signal => {
               const request = {
                 sessionId: currentSid, sourceHostId: hostId, targetHostId: args.targetHostId, reason: args.reason, reloadKey,
               };
               let continuationPending = false;
               let failure;
-              for (const delay of [0, 100, 400]) {
-                if (delay) await reloadRetryDelay(delay);
+              let quietRetries = 0;
+              let continuationRetries = 0;
+              const notifySourceFailure = async () => {
+                if (failure.detail?.sourceRecoveryNoticeSent) return;
+                if (!dispatchContinuation) throw failure;
+                await dispatchContinuation(currentSid, `[Aperture Host] Guidance reload did not complete: ${failure.message}`.slice(0, 4000));
+              };
+              for (;;) {
                 try {
                   const result = await reloadControlClient.call('hosts.reload', request);
                   if (!result.continuationError) return;
                   continuationPending = true;
                   failure = new Error(result.continuationError);
                 } catch (error) {
-                  if (!continuationPending && error.code) throw error;
                   failure = error;
+                  if (['session-not-idle', 'not-idle'].includes(error.code)) {
+                    const retrySignal = continuationPending ? undefined : signal;
+                    if (retrySignal?.aborted) return;
+                    // Allow a 125 s Venue call to settle, without delaying a short turn unnecessarily.
+                    if (quietRetries >= 28) break;
+                    try { await reloadRetryDelay(Math.min(100 * 4 ** quietRetries++, 5000), { signal: retrySignal }); }
+                    catch (err) { if (!retrySignal?.aborted) throw err; }
+                    if (retrySignal?.aborted) return;
+                    continue;
+                  }
+                  if (!continuationPending && error.code) break;
                 }
+                const delay = [100, 400][continuationRetries++];
+                if (!delay) break;
+                await reloadRetryDelay(delay);
               }
+              if (!continuationPending && failure?.code) return notifySourceFailure();
               try {
                 const report = await reloadControlClient.call('hosts.reload', { ...request, reportContinuationFailure: true });
                 if (report.continuationError) throw new Error(report.continuationError);
               } catch (error) {
+                if (!continuationPending && !signal.aborted && dispatchContinuation) return notifySourceFailure();
                 throw new Error(`Could not deliver the reload continuation or failure notice: ${error.message}`, { cause: failure });
               }
             }),

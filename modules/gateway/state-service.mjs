@@ -253,7 +253,8 @@ function assertPublicSessionLifecycle(existing, params, machineId = existing?.ma
 
 export function dispatchStateRpc(stateStore, request, actor, policy = {}, options = {}) {
   try {
-    const { isAutonomyPaused = null, ...backupOptions } = typeof options === 'function' ? {} : options;
+    const { isAutonomyPaused = null, isAuthenticatedProviderPrincipal = null, ...backupOptions } =
+      typeof options === 'function' ? {} : options;
     if (!isPlainObject(request)) {
       throw new StateStoreError('invalid-input', 'Request must be a JSON object');
     }
@@ -264,6 +265,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
     }
 
     const { admin } = authorizeStateRequest({ op, params, actor, policy });
+    const projectSession = session => redactSessionGuidance(stateStore, session, actor, policy, admin, isAuthenticatedProviderPrincipal);
     let result;
 
     switch (op) {
@@ -299,12 +301,10 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
       }
 
       case 'sessions.list':
-        result = stateStore.listSessions(params.filter || params)
-          .map(session => redactSessionGuidance(stateStore, session, actor, policy, admin, options.isAuthenticatedProviderPrincipal));
+        result = stateStore.listSessions(params.filter || params).map(projectSession);
         break;
       case 'sessions.get':
-        result = redactSessionGuidance(stateStore, stateStore.getSession(params.sessionId),
-          actor, policy, admin, options.isAuthenticatedProviderPrincipal);
+        result = projectSession(stateStore.getSession(params.sessionId));
         break;
       case 'sessions.upsert': {
         const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
@@ -318,12 +318,12 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
         if (!admin && params.metadata?.hostId !== undefined && params.metadata.hostId !== existing?.metadata?.hostId) {
           throw new StateStoreError('forbidden', 'Session Host binding is controlled by Gateway');
         }
-        result = stateStore.upsertSession({
+        result = projectSession(stateStore.upsertSession({
           ...params,
           ...(existing?.agendaAssignmentId && { status: existing.status }),
           machineId,
           owner: resolvePrincipalField(params.owner, actor, admin),
-        });
+        }));
         break;
       }
       case 'sessions.updateStatus': {
@@ -349,10 +349,10 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
           );
         }
         assertPublicSessionLifecycle(existing, params);
-        result = stateStore.updateSessionStatus(params.sessionId, {
+        result = projectSession(stateStore.updateSessionStatus(params.sessionId, {
           ...params, hostCloseConfirmed: false, retirementNeedsSettlement: undefined,
           lifecycleGeneration: undefined, agendaAssignmentId: undefined, settlementRecoveryActive: undefined,
-        });
+        }));
         break;
       }
 

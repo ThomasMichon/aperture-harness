@@ -142,12 +142,13 @@ function fakeStream(provider, replyTo) {
   };
 }
 
-function scheduleReload({ reloadQueue, call, rosterClient, reloadRetryDelay }) {
+function scheduleReload({ reloadQueue, call, rosterClient, reloadRetryDelay, dispatchContinuation }) {
   let scheduled;
   const tool = buildControlToolsForSession({
     hostId: 'host-old',
     reloadQueue,
     reloadRetryDelay,
+    dispatchContinuation,
     defineTool: (name, spec) => ({ name, ...spec }),
     controlClient: rosterClient ?? { call() { assert.fail('Reload RPC must not use the Venue control client'); } },
     reloadControlClient: { call },
@@ -248,6 +249,106 @@ test('terminal reload retries the same key and reports an exhausted continuation
   assert.equal(new Set(calls.map(call => call.reloadKey)).size, 1);
   assert.deepEqual(calls.slice(0, 3), [calls[0], calls[0], calls[0]]);
   assert.deepEqual(calls[3], { ...calls[0], reportContinuationFailure: true });
+});
+
+test('terminal reload keeps its key and drain slot until background work becomes quiet', async () => {
+  const rejected = ['session-not-idle', 'not-idle'];
+  const requests = [];
+  const reloadQueue = createHostReloadQueue();
+  const waiting = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const reload = scheduleReload({
+    reloadQueue,
+    reloadRetryDelay() { waiting.resolve(); return release.promise; },
+    dispatchContinuation() { assert.fail('A transient rejection must not send a failure notice'); },
+    async call(op, request) {
+      assert.equal(op, 'hosts.reload');
+      requests.push(request);
+      if (rejected.length) throw Object.assign(new Error('Fixture background work is still running'), { code: rejected.shift() });
+      return { loadedDigest: 'updated', targetHostId: 'host-new' };
+    },
+  });
+  await reload.queue();
+  const work = reload.start();
+  await Promise.race([waiting.promise, work.then(() => assert.fail('Reload dropped before retry'))]);
+  assert.equal(reloadQueue.has(sessionId), true);
+  assert.equal(requests.length, 1);
+  await reload.queue();
+  release.resolve();
+  await work;
+  assert.equal(reloadQueue.has(sessionId), false);
+  assert.deepEqual(requests, [requests[0], requests[0], requests[0]]);
+  assert.ok(requests[0].reloadKey);
+});
+
+test('terminal reload reports one failure when quiet retries run out or the rejection is not transient', async () => {
+  for (const code of ['session-not-idle', 'forbidden']) {
+    const calls = [];
+    const notices = [];
+    const reload = scheduleReload({
+      reloadRetryDelay: async () => {},
+      dispatchContinuation: async (...args) => { notices.push(args); },
+      async call(op, request) {
+        assert.equal(op, 'hosts.reload');
+        assert.equal(request.reportContinuationFailure, undefined);
+        calls.push(request);
+        assert.ok(calls.length < 40, 'Reload retries must be bounded');
+        throw Object.assign(new Error(`Fixture ${code}`), { code });
+      },
+    });
+    await reload.queue();
+    await reload.start();
+    if (code === 'session-not-idle') assert.ok(calls.length > 1);
+    else assert.equal(calls.length, 1);
+    assert.equal(new Set(calls.map(request => request.reloadKey)).size, 1);
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0][0], sessionId);
+    assert.match(notices[0][1], new RegExp(`^\\[Aperture Host\\].*Fixture ${code}`, 'u'));
+  }
+});
+
+test('closing a session cancels its pending quiet retry without dispatching a notice', async () => {
+  const reloadQueue = createHostReloadQueue();
+  const waiting = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let calls = 0;
+  const reload = scheduleReload({
+    reloadQueue,
+    reloadRetryDelay(ms, { signal }) { waiting.resolve(signal); return release.promise; },
+    dispatchContinuation() { assert.fail('Cannot send a failure notice to a closed session'); },
+    async call() {
+      calls++;
+      throw Object.assign(new Error('Fixture busy'), { code: 'session-not-idle' });
+    },
+  });
+  await reload.queue();
+  const work = reload.start();
+  const signal = await Promise.race([waiting.promise, work.then(() => assert.fail('Reload dropped before retry'))]);
+  reloadQueue.cancel(sessionId);
+  assert.equal(signal.aborted, true);
+  release.resolve();
+  await work;
+  assert.equal(calls, 1);
+  assert.equal(reloadQueue.has(sessionId), false);
+});
+
+test('terminal reload can report transport failure on the source when Gateway cannot report it', async () => {
+  const notices = [];
+  let busy = true;
+  const reload = scheduleReload({
+    reloadRetryDelay: async () => {},
+    dispatchContinuation: async (id, message) => { notices.push({ id, message }); },
+    async call() {
+      if (busy) {
+        busy = false;
+        throw Object.assign(new Error('Fixture busy'), { code: 'session-not-idle' });
+      }
+      throw new Error('Fixture connection lost');
+    },
+  });
+  await reload.queue();
+  await reload.start();
+  assert.deepEqual(notices, [{ id: sessionId, message: '[Aperture Host] Guidance reload did not complete: Fixture connection lost' }]);
 });
 
 test('terminal reload can wait for source Venue cleanup without occupying the roster stream', async () => {
@@ -484,7 +585,7 @@ test('Host routing rejects unauthorized registrations and rechecks the owner whe
   const register = (conn, hostId, service, generation = 1) => conn.registerProvider({
     service, role: 'provider', generation, metadata: { hostId },
     onStream(stream) {
-      delivered.push([hostId, service]);
+      delivered.push([hostId, service, conn === trusted]);
       stream.onData(bytes => {
         const request = JSON.parse(String(bytes));
         assert.equal(request.op, 'session.resume');
@@ -502,10 +603,15 @@ test('Host routing rejects unauthorized registrations and rechecks the owner whe
   await register(other, 'provisional-host', 'ahp-host', 99);
   state.upsertHost({ hostId: 'provisional-host', machineId, owner });
   await assert.rejects(() => trusted.openStream({ service: 'ahp-host', machineId, providerHostId: 'provisional-host' }), /provider-not-found/u);
+  await register(trusted, 'provisional-host', 'ahp-host');
+  const replacement = await trusted.openStream({ service: 'ahp-host', machineId, providerHostId: 'provisional-host' });
+  replacement.stream.end();
   const tunnel = await trusted.openStream({ service: 'ahp-host', machineId, providerHostId: 'bound-host' });
   tunnel.stream.end();
   assert.equal((await control.call('sessions.resume', { sessionId })).session.status, 'active');
-  assert.deepEqual(delivered, [['bound-host', 'ahp-host'], ['bound-host', 'ahp-host-control']]);
+  assert.deepEqual(delivered, [
+    ['provisional-host', 'ahp-host', true], ['bound-host', 'ahp-host', true], ['bound-host', 'ahp-host-control', true],
+  ]);
 });
 
 test('turn notice consumption forgets current, stale, and failed tracker entries', () => {
@@ -869,7 +975,9 @@ test('a source recovery turn does not consume the success continuation key on a 
     return null;
   } });
   const args = { sourceHostId: 'host-old', targetHostId: 'host-new', reloadKey: 'fixture-retry' };
-  assert.match((await dispatch('hosts.reload', args, service)).message, /Fixture handover interrupted/u);
+  const failed = await dispatch('hosts.reload', args, service);
+  assert.match(failed.message, /Fixture handover interrupted/u);
+  assert.equal(failed.detail?.sourceRecoveryNoticeSent, true);
   assert.equal((await dispatch('hosts.reload', args, service)).result?.targetHostId, 'host-new');
   const sends = calls.filter(request => request.op === 'session.send');
   assert.deepEqual(sends.map(request => request.registrationId), ['host-old', 'host-new']);
@@ -900,7 +1008,7 @@ test('a source recovery turn does not consume the replacement recovery key on re
   assert.match(sends[1].text, /recovered on the replacement Host/u);
 });
 
-test('gateway-state keeps guidance private to the in-scope owner, authenticated Host, and admin', t => {
+test('gateway-state keeps guidance private in session reads and writes', t => {
   const hostActor = { principal: 'svc-host', machineId: 'machine-a', connectionId: 'host-old', roles: [] };
   const { state } = reloadFixture(t, { hostOwner: hostActor.principal });
   const available = fingerprints('next');
@@ -908,7 +1016,7 @@ test('gateway-state keeps guidance private to the in-scope owner, authenticated 
   state.acknowledgeGuidanceNotice('host-old', sessionId, available.digest, 'routine');
   const receipt = { previousDigest: fingerprints().digest, reason: 'fixture private reason' };
   state.migrateSessionHost(sessionId, { machineId: 'machine-a', status: 'active' }, { guidanceReloadReceipt: receipt });
-  const read = (who, op, params) => {
+  const project = (who, op, params) => {
     let reply;
     const stream = createGatewayStateStreamSession({
       stateStore: state, actor: who,
@@ -931,18 +1039,27 @@ test('gateway-state keeps guidance private to the in-scope owner, authenticated 
       { ...hostActor, connectionId: 'host-new' },
       { ...hostActor, allowedMachines: ['machine-b'] },
     ]) {
-      const session = read(who, op, params);
+      const session = project(who, op, params);
       assert.equal(session.metadata.hostId, 'host-old');
       assert.deepEqual(Object.keys(session).filter(key => /guidance/iu.test(key)), []);
     }
     for (const who of [{ ...actor, roles: ['state-reader'] }, hostActor, actor]) {
-      const session = read(who, op, params);
+      const session = project(who, op, params);
       assert.equal(session.guidanceStatus, 'stale');
       assert.equal(session.loadedGuidanceFingerprint.digest, fingerprints().digest);
       assert.equal(session.availableGuidanceFingerprint.digest, available.digest);
       assert.equal(session.lastGuidanceNotifiedDigest, available.digest);
       assert.deepEqual(session.guidanceReloadReceipt, receipt);
     }
+  }
+  for (const [op, params] of [
+    ['sessions.upsert', { sessionId, machineId: 'machine-a', title: 'Updated session' }],
+    ['sessions.updateStatus', { sessionId, status: 'idle' }],
+  ]) {
+    const session = project({ ...actor, allowedMachines: ['machine-b'] }, op, params);
+    assert.equal(session.sessionId, sessionId);
+    assert.deepEqual(Object.keys(session).filter(key => /guidance/iu.test(key)), []);
+    assert.deepEqual(project(actor, op, params).guidanceReloadReceipt, receipt);
   }
 });
 
@@ -1139,20 +1256,22 @@ test('reload still verifies quiet when Gateway suspended state is unconfirmed, i
   assert.equal(coldAck.ahpIdle, true);
   assert.equal(coldAck.queuedTurns, 0);
   let busy = true;
+  const service = { principal: 'svc-host', machineId: 'machine-a', connectionId: 'host-old' };
   const { calls, dispatch } = reloadFixture(t, {
-    status: 'suspended',
+    status: 'suspended', hostOwner: service.principal,
     onRequest(request) {
       if (request.op !== 'session.suspend' || request.requireQuiet !== true) return null;
       return busy ? { ok: false, code: 'session-not-idle', ahpIdle: false, queuedTurns: 1 } : coldAck;
     },
   });
-  assert.equal((await dispatch('hosts.reload', { targetHostId: 'host-new' })).code, 'session-not-idle');
+  const args = { sourceHostId: 'host-old', targetHostId: 'host-new', reloadKey: 'fixture-quiet-retry' };
+  assert.equal((await dispatch('hosts.reload', args, service)).code, 'session-not-idle');
   assert.deepEqual(calls.map(request => [request.op, request.requireQuiet]), [['session.suspend', true]]);
   calls.length = 0;
   busy = false;
-  const reply = await dispatch('hosts.reload', { targetHostId: 'host-new' });
+  const reply = await dispatch('hosts.reload', args, service);
   assert.equal(reply.result?.targetHostId, 'host-new', JSON.stringify(reply));
-  assert.deepEqual(calls.map(request => request.op), ['session.suspend', 'session.state.export', 'session.state.import', 'session.resume']);
+  assert.deepEqual(calls.map(request => request.op), ['session.suspend', 'session.state.export', 'session.state.import', 'session.resume', 'session.send']);
 });
 
 test('a failed Venue detach leaves a flushed suspended session with its attachment and dirty custody saved', async t => {

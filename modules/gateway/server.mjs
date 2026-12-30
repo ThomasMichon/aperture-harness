@@ -1817,7 +1817,8 @@ export function createGatewayHub({
               for (const live of registrations.values()) {
                 const other = connections.get(live.connId);
                 if (other?.authenticated && other.principal !== conn.principal && live.machineId === machineId
-                  && live.service === service && live.metadata?.hostId === hostId) {
+                  && live.service === service && live.metadata?.hostId === hostId
+                  && (!host || authorizeRegisteredHostProvider(host, live))) {
                   throw new Error(`Host "${hostId}" is already registered by another principal on this route`);
                 }
               }
