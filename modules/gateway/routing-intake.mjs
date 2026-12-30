@@ -99,6 +99,11 @@ function normalizeRequirements(input) {
   return requirements;
 }
 
+function hasWorkRequirements(requirements) {
+  return Boolean(requirements.dedicatedAgent || requirements.exitCriteria?.length || requirements.mode
+    || requirements.requiredSpecialty?.length || requirements.priority != null || requirements.targetThreadId);
+}
+
 function tokens(text) {
   return new Set((text.toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).filter(word => !STOP_WORDS.has(word)));
 }
@@ -175,7 +180,7 @@ export function proposeRoute({ message, title = null, sourceKind = 'operator', r
       return route('continue_task', 0.75 + 0.2 * top.score, 'The message overlaps with an existing thread.', { targetThreadId: top.threadId });
     }
     if (message.length <= 240 && (features.hasQuestionMark || QUESTION.test(message)) && !BUILD.test(intent)
-      && !Object.keys(requirements).some(key => key !== 'requireApproval')) {
+      && !hasWorkRequirements(requirements)) {
       return route('instant_answer', 0.78, 'The message is a short question with no work requirements.');
     }
     return route('new_task', BUILD.test(intent) ? 0.9 : 0.7, 'The message does not match an existing thread or a direct question.');
@@ -183,7 +188,7 @@ export function proposeRoute({ message, title = null, sourceKind = 'operator', r
 
   function fromRouter(decision) {
     if (!isIntakeRouterDecision(decision, candidates)
-      || (decision.routeKind === 'instant_answer' && (requirements.dedicatedAgent || requirements.exitCriteria?.length))) return fallback();
+      || (decision.routeKind === 'instant_answer' && hasWorkRequirements(requirements))) return fallback();
     return route(decision.routeKind, decision.confidence, scrub(decision.rationale, 1000), {
       targetThreadId: decision.targetThreadId, mode: decision.proposedMode, assignmentMode: decision.proposedAssignmentMode,
       engineVersion: 'router-v1',

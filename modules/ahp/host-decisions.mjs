@@ -98,7 +98,9 @@ export async function askHostDecision(req, getDecisions) {
     }
     result[question.name] = question.kind === 'boolean' ? probability > 0.5 : answer.value;
     if (question.name === 'domainShard' || question.name === 'routeKind') result.confidence = probability;
-    if (question.name === 'targetThreadId') result.confidence = Math.min(result.confidence, probability);
+    if (['targetThreadId', 'proposedMode', 'proposedAssignmentMode'].includes(question.name)) {
+      result.confidence = Math.min(result.confidence, probability);
+    }
   }
   if (req.task === 'intake-routing') result.rationale = ({
     instant_answer: 'The message can be answered without starting work.',

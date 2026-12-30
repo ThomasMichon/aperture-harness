@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { askHostDecision } from '../modules/ahp/host-decisions.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { createControlMcpHandler } from '../modules/gateway/control-mcp.mjs';
 import { assertRoutingBackupCutUnchanged, createWholeSystemBackup, restoreWholeSystemBackup } from '../modules/gateway/backup-archive.mjs';
@@ -84,6 +85,38 @@ test('Optional stateless routing can select candidates but cannot invent targets
     assert.equal(result.engineVersion, 'deterministic-v1');
     assert.notEqual(result.targetThreadId, decision.targetThreadId);
   }
+});
+
+test('New-task confidence cannot exceed the confidence of any required choice', async () => {
+  const request = { task: 'intake-routing', stateless: true, transcript: [], payload: work };
+  for (const [route, mode, assignment] of [[0.99, 0.05, 0.96], [0.98, 0.95, 0.2], [0.8, 0.99, 0.98]]) {
+    const reply = await askHostDecision(request, async () => ({
+      ask: async () => ({ answers: [
+        { kind: 'choice', name: 'routeKind', value: 'new_task', confidence: route },
+        { kind: 'choice', name: 'proposedMode', value: 'Autopilot', confidence: mode },
+        { kind: 'choice', name: 'proposedAssignmentMode', value: 'dedicated', confidence: assignment },
+      ] }),
+    }));
+    assert.equal(reply.ok, true, reply.message);
+    assert.equal(reply.result.confidence, Math.min(route, mode, assignment));
+  }
+});
+
+test('Instant answers never discard explicit work requirements', () => {
+  const answer = { routeKind: 'instant_answer', confidence: 0.99, rationale: 'Direct answer.' };
+  const router = { route: () => answer };
+  for (const requirements of [
+    { mode: 'Autopilot' }, { mode: 'Plan' }, { requiredSpecialty: ['calendar'] }, { priority: 0 },
+    { dedicatedAgent: true }, { exitCriteria: ['Results verified'] },
+  ]) {
+    const deterministic = proposeRoute({ ...question, requirements });
+    const model = proposeRoute({ ...question, requirements, router });
+    assert.equal(deterministic.routeKind, 'new_task');
+    assert.deepEqual(model, deterministic);
+  }
+  const targeted = proposeRoute({ ...question, requirements: { targetThreadId: thread.threadId }, router, openThreads: [thread] });
+  assert.equal(targeted.routeKind, 'continue_task');
+  assert.equal(proposeRoute({ ...question, requirements: { requireApproval: true }, router }).engineVersion, 'router-v1');
 });
 
 test('Explicit operator targets and automated read-only modes survive Forum dispatch', async t => {
