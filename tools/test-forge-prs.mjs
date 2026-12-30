@@ -1822,6 +1822,49 @@ test('shared permanent poll errors reach every same-PR subscriber but authorizat
   }
 });
 
+test('prs.waitReconcile reports an unavailable Vault provider only to the affected requester', { timeout: 5000 }, async () => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const adapterRegistry = registry(gitea, async (url, { method }) => {
+    if (method === 'POST') return response(prPayload);
+    if (new URL(url).pathname.endsWith('/pulls/1')) return response({ ...prPayload, state: 'closed' });
+    return response([]);
+  }, async ({ actor }) => {
+    if (actor?.principal === 'unavailable') {
+      started.resolve();
+      await release.promise;
+      throw Object.assign(new Error('Vault credential provider is unavailable'), { code: 'provider_unavailable' });
+    }
+    return { token: 'fixture-token' };
+  });
+  const state = createGatewayStateStore({ statePath: null });
+  const store = openForgeStore(':memory:', { adapterRegistry });
+  const control = createControlPlane({ stateStore: state, getForgeStore: () => store, listLiveProviders: () => [] });
+  const keepAlive = setInterval(() => {}, 100);
+  try {
+    store.upsertRepo(gitea);
+    const { pr: { prId }, cursor } = await store.openPr({ repo: gitea.repoKey, title: 'Feature', headRef: 'feature' });
+    const wait = principal => control.dispatch({
+      op: 'prs.waitReconcile', params: { prId, sinceCursor: cursor, until: 'pr.closed', timeoutMs: 500 },
+    }, { principal });
+    const first = wait('unavailable');
+    await started.promise;
+    const second = wait('healthy');
+    release.resolve();
+    const refusal = await first;
+    assert.equal(refusal.code, 'provider_unavailable');
+    assert.match(refusal.message, /Vault credential provider is unavailable/u);
+    const healthy = await second;
+    assert.equal(healthy.ok, true, healthy.message);
+    assert.equal(healthy.result.events[0]?.eventType, 'pr.closed');
+  } finally {
+    release.resolve();
+    clearInterval(keepAlive);
+    store.close();
+    state.close();
+  }
+});
+
 test('a long forge cooldown survives waiter turnover', async () => {
   let now = Date.now();
   let attempts = 0;

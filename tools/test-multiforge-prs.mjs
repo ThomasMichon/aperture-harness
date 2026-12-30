@@ -1512,6 +1512,46 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
     } finally { store.close(); }
   });
 
+  test('PR creates without a native number give same-key retry guidance and recover without another POST', async () => {
+    for (const repoKey of ['github:github.com/example/app', 'ado:dev.azure.com/example/project/app', 'gitea:code.example.org/example/app']) {
+      const repo = normalizeForgeRepo(repoKey);
+      const ado = repo.forgeKind === 'ado';
+      let raw;
+      let posts = 0;
+      const adapterRegistry = createForgeAdapterRegistry({
+        accountBindings: { [repoKey]: 'example-forge' },
+        resolveVaultCredential: async () => ({ token: 'fixture-token' }),
+        async fetchFn(url, { method, body }) {
+          if (method === 'POST') {
+            posts++;
+            const marked = JSON.parse(body);
+            raw = ado
+              ? { ...marked, pullRequestId: 1, status: 'active' }
+              : { ...marked, number: 1, state: 'open' };
+            return makeJsonResponse(201, { title: marked.title, id: 100 });
+          }
+          const path = new URL(url).pathname;
+          if (ado && path.endsWith('/pullrequests/1')) return makeJsonResponse(200, raw);
+          assert.ok(path.endsWith(ado ? '/pullrequests' : '/pulls'));
+          return makeJsonResponse(200, ado ? { value: [{ pullRequestId: 1 }] } : [raw]);
+        },
+      });
+      const store = openForgeStore(':memory:', { adapterRegistry });
+      try {
+        store.upsertRepo(repo);
+        const args = { repo: repoKey, title: 'Feature', body: 'Description', headRef: 'feature', idempotencyKey: 'same-create' };
+        await assert.rejects(store.openPr(args), { code: 'forge-write-unconfirmed', message: /retry with the same key/u });
+        const { prId } = normalizePrId(repo, 1);
+        assert.equal(await store.getPr(prId), null);
+        const recovered = await store.openPr(args);
+        assert.equal(recovered.pr.prId, prId);
+        assert.equal(recovered.pr.body, args.body);
+        assert.deepEqual(await store.openPr(args), recovered);
+        assert.equal(posts, 1);
+      } finally { store.close(); }
+    }
+  });
+
   test('incomplete replies and reviews stay pending until recovery finds native IDs', async () => {
     for (const kind of ['github', 'gitea', 'ado']) {
       const repo = normalizeForgeRepo({

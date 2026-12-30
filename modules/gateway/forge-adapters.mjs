@@ -886,6 +886,7 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
         method: 'POST',
         headers,
         body: { title, body, head: safeHead, base: safeBase, draft: Boolean(draft) },
+        acknowledges: data => hasNativeNumericId(data?.number),
       });
       return mapPrPayload(repo, data, { prProfile });
     },
@@ -1279,6 +1280,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
           targetRefName: `refs/heads/${safeBase}`,
           isDraft: Boolean(draft),
         },
+        acknowledges: data => hasNativeNumericId(data?.pullRequestId),
       });
       return mapAdoPr(repo, data, { prProfile });
     },
@@ -1648,6 +1650,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
         method: 'POST',
         headers,
         body: { title: effectiveTitle, body, head: safeHead, base: safeBase },
+        acknowledges: data => hasNativeNumericId(data?.number),
       });
       const mapped = mapGiteaPr(repo, data, { prProfile });
       if (draft && !mapped.draft) {

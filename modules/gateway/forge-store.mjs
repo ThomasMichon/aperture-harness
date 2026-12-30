@@ -1995,6 +1995,7 @@ export function openForgeStore(dbPath = ':memory:', {
   ]);
   const ACTOR_WAIT_ERROR_CODES = new Set([
     'vault-credential-unavailable',
+    'provider_unavailable',
     'policy_denied',
     'sign_in_required',
     'forge-auth-failed',
