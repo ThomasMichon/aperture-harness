@@ -389,12 +389,12 @@ test('Gateway batch attachment authorizes each Venue and Host schedules one hand
   } finally { store.close(); }
 });
 
-test('Gateway pins detach and both instantiation cleanup requests to the attached standalone provider', async () => {
+test('Gateway pins detach and instantiation cleanup to the attached standalone provider', async () => {
   const store = createGatewayStateStore();
   const metadata = { service: 'venue', role: 'provider', standaloneProvider: true };
   seed(store, [{ id: 'target', metadata }, { id: 'sibling', metadata }]);
   const routes = ['sibling', 'target'].map(venueId => ({
-    service: 'venue', role: 'provider', machineId: 'venue-node', metadata: { venueId },
+    service: 'venue', role: 'provider', machineId: 'venue-node', metadata: { venueId }, registrationId: `${venueId}-registration`,
   }));
   let targetOnline = true;
   const requests = [];
@@ -404,13 +404,22 @@ test('Gateway pins detach and both instantiation cleanup requests to the attache
       (targetOnline || provider.metadata.venueId !== 'target')
       && (!service || provider.service === service) && (!role || provider.role === role)
       && (!machineId || provider.machineId === machineId)),
-    openHubStream: async ({ service, providerVenueId }) => inProcessProvider(req => {
-      if (service === 'venue') {
-        const provider = routes.find(candidate => !providerVenueId || candidate.metadata.venueId === providerVenueId);
-        requests.push({ op: req.op, provider: provider?.metadata.venueId, leaseId: req.leaseId });
+    openHubStream: async ({ service, providerVenueId, registrationId }) => {
+      const provider = routes.find(candidate => candidate.service === service
+        && (!providerVenueId || candidate.metadata.venueId === providerVenueId)
+        && (!registrationId || candidate.registrationId === registrationId));
+      if (service === 'venue' && (!provider || (!targetOnline && provider.metadata.venueId === 'target'))) {
+        return { ok: false, code: 'provider-not-found' };
       }
-      return { ok: true, sessionId: req.sessionId, closed: req.op === 'session.close' };
-    }),
+      return {
+        ...inProcessProvider(req => {
+          if (service === 'venue') requests.push({ op: req.op, provider: provider.metadata.venueId, leaseId: req.leaseId });
+          return { ok: true, sessionId: req.sessionId, closed: req.op === 'session.close' };
+        }),
+        providerRegistrationId: provider?.registrationId,
+        providerVenueId: provider?.metadata.venueId,
+      };
+    },
   });
   const dispatch = (op, params) => api.dispatch({ op, params }, actor);
   try {
@@ -438,7 +447,6 @@ test('Gateway pins detach and both instantiation cleanup requests to the attache
     assert.ok(rollbackLease);
     assert.deepEqual(requests, [
       { op: 'venue.attach', provider: 'target', leaseId: rollbackLease },
-      { op: 'venue.detach', provider: 'target', leaseId: rollbackLease },
       { op: 'venue.detach', provider: 'target', leaseId: rollbackLease },
     ]);
   } finally { store.close(); }

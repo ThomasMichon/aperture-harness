@@ -25,10 +25,11 @@ async function callOp(dispatcher, op, params, actor) {
 }
 
 function mockProvider(handle) {
-  return async () => {
+  return async ({ service, machineId } = {}) => {
     let reply;
     return {
       ok: true,
+      providerRegistrationId: service === 'venue' ? `${service}-${machineId}` : undefined,
       stream: {
         onData(callback) { reply = callback; },
         onClose() {},

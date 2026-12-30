@@ -381,6 +381,16 @@ const AGENT_TOOL_OPS = [
     },
   },
   {
+    name: 'aperture_venues_refresh',
+    op: 'venues.refresh',
+    description: 'Refresh the read-only projection of a Machine Venue or Knowledge mirror. Update a writable Venue in its own worktree instead.',
+    parameters: {
+      type: 'object',
+      required: ['venueId'],
+      properties: { venueId: { type: 'string' } },
+    },
+  },
+  {
     name: 'aperture_venues_detach',
     op: 'venues.detach',
     defaultSessionId: true,

@@ -140,9 +140,9 @@ test('Gateway batches projection refresh and fences tool and resource calls by t
     listLiveProviders: ({ service }) => [{
       registrationId: service === 'ahp-host-control' ? 'host-route' : 'venue-route', generation: 1,
     }],
-    openHubStream: async () => {
+    openHubStream: async ({ registrationId, service }) => {
       let receive;
-      return { ok: true, stream: {
+      return { ok: true, providerRegistrationId: registrationId ?? `${service}-route`, stream: {
         onData: cb => { receive = cb; }, onClose() {}, end() {},
         write(bytes) {
           const req = JSON.parse(bytes.toString());
@@ -191,6 +191,109 @@ test('Gateway batches projection refresh and fences tool and resource calls by t
     assert.equal((await rpc('venues.readCustomizationResource', { ...route(alpha), ...resource })).code, 'conflict');
   } finally { store.close(); }
 });
+
+for (const op of ['venues.attach', 'venues.provision', 'sessions.resume']) {
+  for (const cleanupConfirmed of [true, false]) {
+    test(`${op} compensates catalog rejection with ${cleanupConfirmed ? 'confirmed' : 'unconfirmed'} cleanup`, async () => {
+      const store = createGatewayStateStore();
+      const actor = { principal: 'operator@example.org', machineId: 'host-node' };
+      const sessionId = 'test-session', hostId = 'test-host', venueId = 'candidate';
+      const original = 'venue-original', replacement = 'venue-replacement';
+      const requests = [];
+      let liveRegistration = original;
+      const api = createControlPlane({
+        stateStore: store,
+        listLiveProviders: ({ service }) => [{
+          registrationId: service === 'venue' ? liveRegistration : `${service}-registration`,
+          ...(service === 'venue' ? { metadata: { venueId } } : {}),
+        }],
+        async openHubStream({ service, registrationId, providerVenueId }) {
+          const selected = registrationId ?? (service === 'venue' ? liveRegistration : `${service}-registration`);
+          let receive;
+          return {
+            ok: true, providerRegistrationId: selected, providerVenueId: service === 'venue' ? venueId : null,
+            stream: {
+              onData: cb => { receive = cb; }, onClose() {}, end() {},
+              write(bytes) {
+                const request = JSON.parse(bytes.toString());
+                requests.push({ ...request, registrationId, providerVenueId });
+                let reply = { ok: true };
+                if (request.op === 'venue.provision') {
+                  reply = { ok: true, venueId, prefix: request.prefix, service: 'venue' };
+                } else if (request.op === 'venue.attach') {
+                  liveRegistration = replacement;
+                  reply = {
+                    ok: true, providerRegistrationId: replacement,
+                    projectionMode: 'muxed', projectionClientId: 'candidate-client',
+                    nonCoreTools: [tool('query')], projectedTools: [], fallbackTools: [],
+                  };
+                } else if (request.op === 'venue.detach') {
+                  assert.equal(store.getVenue(venueId).lease.leaseId, request.leaseId);
+                  assert.equal(store.listAttachments({ venueId })[0].status, 'pending');
+                  reply = { ok: cleanupConfirmed };
+                }
+                queueMicrotask(() => receive(Buffer.from(`${JSON.stringify(reply)}\n`)));
+              },
+            },
+          };
+        },
+      });
+      const rpc = (operation, params = {}) => api.dispatch({ op: operation, params: { sessionId, ...params } }, actor);
+      try {
+        store.upsertHost({
+          hostId, machineId: actor.machineId, service: 'ahp-host', owner: actor.principal, status: 'online',
+          capabilities: [VENUE_MUX_CAPABILITY, AHP_NON_CORE_MUX_CAPABILITY],
+          metadata: { venueCoreSchemas: CORE_VENUE_TOOL_SCHEMAS, controlService: 'ahp-host-control' },
+        });
+        store.upsertSession({ sessionId, machineId: actor.machineId, provider: 'ahp', status: 'active',
+          owner: actor.principal, metadata: { hostId } });
+        store.upsertVenue({ venueId: 'existing', prefix: 'team', machineId: actor.machineId, owner: actor.principal });
+        const existing = store.attachVenue({ sessionId, hostId, venueId: 'existing', owner: actor.principal });
+        store.confirmAttachment(existing.attachmentId, {
+          projectionMode: 'muxed', projectionClientId: 'existing-client', nonCoreTools: [tool('tools_query')], projectedTools: [],
+        });
+        if (op === 'venues.provision') {
+          store.upsertVenueSource({ sourceId: 'test-source', kind: 'static-dir', machineId: actor.machineId,
+            path: '/workspace', defaultPrefix: 'team_tools', owner: actor.principal });
+        } else {
+          store.upsertVenue({ venueId, prefix: 'team_tools', machineId: actor.machineId,
+            owner: actor.principal, metadata: { service: 'venue', standaloneProvider: true } });
+          if (op === 'sessions.resume') {
+            store.upsertSession({ sessionId, machineId: actor.machineId, owner: actor.principal, status: 'suspended',
+              metadata: { hostId, suspendedVenueIds: [venueId] } });
+          }
+        }
+        const params = op === 'venues.provision' ? { sourceId: 'test-source', prefix: 'team_tools' }
+          : op === 'venues.attach' ? { venueIds: [venueId] } : {};
+        const result = await rpc(op, params);
+        const failure = op === 'sessions.resume' ? result.result?.reattachErrors?.[0]
+          : op === 'venues.attach' ? result.result?.attachments?.[0] : result;
+        const venueRequests = requests.filter(req => ['venue.attach', 'venue.detach'].includes(req.op));
+        assert.deepEqual(venueRequests.map(req => [req.op, req.registrationId, req.providerVenueId]), [
+          ['venue.attach', original, venueId], ['venue.detach', original, venueId],
+        ], JSON.stringify(result));
+        assert.equal(failure?.code, cleanupConfirmed ? 'venue-projection-conflict' : 'venue-attach-uncertain');
+        assert.match(failure.message ?? failure.error, /team_tools_query.*collides/u);
+        if (op === 'venues.attach') assert.equal(result.result.requiresTurnBoundary, !cleanupConfirmed);
+        const leaseId = venueRequests[0].leaseId;
+        assert.equal(venueRequests[1].leaseId, leaseId);
+        const [reservation] = store.listAttachments({ venueId });
+        assert.equal(reservation.status, cleanupConfirmed ? 'detached' : 'pending');
+        assert.equal(store.getVenue(venueId).state, cleanupConfirmed ? 'available' : 'draining');
+        assert.equal(store.getVenue(venueId).lease?.leaseId, cleanupConfirmed ? undefined : leaseId);
+        const corrected = await rpc('venues.attach', { venueId, prefix: 'corrected' });
+        if (cleanupConfirmed) {
+          assert.equal(corrected.result?.status, 'attached', JSON.stringify(corrected));
+          assert.notEqual(corrected.result.leaseId, leaseId);
+          assert.equal(requests.filter(req => req.op === 'venue.attach').at(-1).registrationId, replacement);
+        } else {
+          assert.equal(corrected.code, 'conflict');
+          assert.equal(requests.filter(req => req.op === 'venue.attach').length, 1);
+        }
+      } finally { store.close(); }
+    });
+  }
+}
 
 test('identical customizations have isolated resource trees and rehydrate with the same or updated nonce', async t => {
   const { mux, snapshots } = fixture(t);

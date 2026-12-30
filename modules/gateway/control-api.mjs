@@ -8,12 +8,13 @@ import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
 import { runWithForgeRequestContext } from './forge-adapters.mjs';
 import { assertValidBranchName, normalizeForgeRepo } from './forge-normalize.mjs';
 import { isForgePrClaimResourceId, MAX_PR_WAIT_EVENTS, resolvePrOwningThread } from './forge-store.mjs';
+import { isHomeWorkspace } from './projection-policy.mjs';
 import { assertCustodyOperatorId, normalizeResourceKey } from './resource-fence.mjs';
 import { evaluateRoutineEvidence, MAX_ROUTINE_EXIT_CRITERIA, queryEmptyInbox } from './routines-and-inbox.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
-import { assertCurrentAhpSchema, assertValidVenuePrefix } from './state-ahp.mjs';
-import { assertPublicSessionMetadata, configuredMachineOwnerAllows, isAdminActor } from './state-service.mjs';
-import { StateStoreError, createNdjsonLineParser } from './state-store.mjs';
+import { assertCurrentAhpSchema, assertValidVenuePrefix, PROJECTED_VENUE_KINDS, VENUE_KINDS } from './state-ahp.mjs';
+import { assertPublicSessionMetadata, configuredMachineOwnerAllows, isAdminActor, redactMachineVenuePolicy } from './state-service.mjs';
+import { applyPagination, StateStoreError, createNdjsonLineParser } from './state-store.mjs';
 import {
   evaluateHostStateReclamation,
   evaluateIdleSessionRetirement,
@@ -115,6 +116,13 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'machines.get',
+    mcpName: 'aperture_machines_get',
+    mutating: false,
+    description: 'Read one fleet machine. Machine Venue policy is visible only to authorized principals.',
+    inputSchema: { type: 'object', required: ['machineId'], properties: { machineId: { type: 'string' } } },
+  },
+  {
     op: 'roles.list',
     mcpName: 'aperture_roles_list',
     mutating: false,
@@ -213,7 +221,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
       properties: {
         machineId: { type: 'string' },
         sourceId: { type: 'string' },
-        kind: { type: 'string', enum: ['static', 'dynamic'] },
+        kind: { type: 'string', enum: [...VENUE_KINDS] },
         state: { type: 'string', enum: ['available', 'assigned', 'claimed', 'proved-usable', 'draining'] },
       },
     },
@@ -230,13 +238,18 @@ export const CONTROL_OPERATIONS = Object.freeze([
         venueId: { type: 'string' },
         sourceId: { type: 'string' },
         machineId: { type: 'string' },
-        kind: { type: 'string', enum: ['static', 'dynamic'] },
+        kind: { type: 'string', enum: [...VENUE_KINDS] },
         prefix: { type: 'string' },
         platform: { type: 'string' },
         workspace: { type: 'string' },
         tools: { type: 'array', items: { type: 'string' } },
         state: { type: 'string', enum: ['available', 'assigned', 'claimed', 'proved-usable', 'draining'] },
         venueModelRequests: { type: 'integer' },
+        operatorApproved: { type: 'boolean', description: 'Explicit admin operator approval for a policy-enabled home escape hatch.' },
+        projectionDigest: { type: 'string' },
+        customizationNonce: { type: 'string' },
+        provenanceSummary: { type: 'object' },
+        authorizedPaths: { type: 'array', items: { type: 'string' } },
         metadata: { type: 'object' },
       },
     },
@@ -255,6 +268,17 @@ export const CONTROL_OPERATIONS = Object.freeze([
         sessionId: { type: 'string' },
         ttlSec: { type: 'integer' },
       },
+    },
+  },
+  {
+    op: 'venues.refresh',
+    mcpName: 'aperture_venues_refresh',
+    mutating: true,
+    description: 'Refresh a read-only Machine Venue or Knowledge mirror. Update a writable Venue in its own worktree instead.',
+    inputSchema: {
+      type: 'object',
+      required: ['venueId'],
+      properties: { venueId: { type: 'string' } },
     },
   },
   {
@@ -513,6 +537,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         hostId: { type: 'string' },
         idempotencyKey: { type: 'string' },
         ttlSec: { type: 'integer' },
+        operatorApproved: { type: 'boolean', description: 'Explicit admin operator approval for a policy-enabled home escape hatch.' },
         metadata: { type: 'object' },
       },
     },
@@ -2146,6 +2171,7 @@ export function createControlPlane({
   onRecoveryResume = null,
   statePolicy = {},
   onEvent = null,
+  refreshProjectedVenue = null,
   getForgeStore = null,
   getResourceFence = null,
   getWriteBroker = null,
@@ -2244,7 +2270,7 @@ export function createControlPlane({
     return withKeyedLock(venueLocks, typeof venueId === 'string' ? venueId.trim() : venueId, fn);
   }
 
-  function attachVenueWithComputeGuard(store, params) {
+  function attachVenueWithComputeGuard(store, params, approval) {
     const computeManaged = Boolean(store.getVenue(params.venueId)?.metadata?.computeInstanceId);
     let pools;
     try {
@@ -2258,7 +2284,9 @@ export function createControlPlane({
     if (pools?.hasExclusiveVenueLease(params.venueId)) {
       throw new StateStoreError('exclusive-lease-held', `Venue "${params.venueId}" is held by an exclusive compute lease`);
     }
-    return store.attachVenue(params);
+    let createdByCurrentAttempt = false;
+    const attachment = store.attachVenue(params, { ...approval, onCreated: () => { createdByCurrentAttempt = true; } });
+    return { attachment, createdByCurrentAttempt };
   }
 
   function withSessionProvisionLock(sessionId, fn) {
@@ -2550,6 +2578,35 @@ export function createControlPlane({
     }
   }
 
+  function canReadVenue(venue, actor, admin) {
+    if (!PROJECTED_VENUE_KINDS.has(venue.kind) && !isHomeVenue(venue)) return true;
+    if (!actor) return false;
+    try {
+      assertMachineAuthorized(venue.machineId, actor, admin);
+      assertOwnedOrAdmin(venue, actor, admin, `venue "${venue.venueId}"`);
+      return true;
+    } catch (err) {
+      if (err?.code !== 'forbidden') throw err;
+      return false;
+    }
+  }
+
+  function visibleVenueAttachments(store, filter, actor, admin) {
+    const visibility = new Map();
+    return store.listAttachments(filter).filter(({ venueId }) => {
+      if (!visibility.has(venueId)) {
+        const venue = store.getVenue(venueId);
+        visibility.set(venueId, Boolean(venue && canReadVenue(venue, actor, admin)));
+      }
+      return visibility.get(venueId);
+    });
+  }
+
+  function isHomeVenue(venue) {
+    return venue.kind === 'home-escape-hatch'
+      || (venue.workspace && isHomeWorkspace(venue.workspace, requireStore().getMachine(venue.machineId)));
+  }
+
   function assertClaimAuthorized(store, claim, actor, admin) {
     if (!claim) return;
     assertOwnedOrAdmin(claim, actor, admin, `claim "${claim.claimId}"`);
@@ -2659,22 +2716,28 @@ export function createControlPlane({
     return dist.processIdleBatch({ maxJobs, quotaPressureLevel: pressureLevels[Math.max(authoritative, requested)], assertAllowed });
   }
 
-  function buildObservatorySnapshot(filter = {}) {
+  function buildObservatorySnapshot(filter = {}, actor = null, admin = false) {
     const store = requireStore();
     const providers = listLiveProviders(filter.machineId ? { machineId: filter.machineId } : {});
     const machines = store.listMachines(filter.machineId ? { machineId: filter.machineId } : {});
-    const filteredMachines = filter.machineId
-      ? machines.filter(m => m.machineId === filter.machineId)
-      : machines;
+    const filteredMachines = machines.filter(m => !filter.machineId || m.machineId === filter.machineId)
+      .map(machine => redactMachineVenuePolicy(store, machine, actor, statePolicy, admin));
     const hosts = store.listHosts(filter.machineId ? { machineId: filter.machineId } : {}).map(h => ({
       ...h,
       liveProvider: providers.some(p => p.service === h.service && p.role === h.role && p.machineId === h.machineId),
     }));
     const venueSources = store.listVenueSources(filter.machineId ? { machineId: filter.machineId } : {});
-    const venues = store.listVenues(filter.machineId ? { machineId: filter.machineId } : {});
+    const hiddenVenueIds = new Set();
+    const venues = store.listVenues().filter(venue => {
+      if (!canReadVenue(venue, actor, admin)) {
+        hiddenVenueIds.add(venue.venueId);
+        return false;
+      }
+      return !filter.machineId || venue.machineId === filter.machineId;
+    });
     const repos = store.listAssets({ kind: 'repo', ...(filter.machineId ? { machineId: filter.machineId } : {}) });
     const worktrees = store.listAssets({ kind: 'worktree', ...(filter.machineId ? { machineId: filter.machineId } : {}) });
-    const allAttachments = store.listAttachments({});
+    const allAttachments = store.listAttachments({}).filter(attachment => !hiddenVenueIds.has(attachment.venueId));
     const sessions = store.listSessions(filter.machineId ? { machineId: filter.machineId } : {}).map(s => ({
       ...s,
       attachments: allAttachments.filter(a => a.sessionId === s.sessionId && (a.status === 'pending' || a.status === 'attached')),
@@ -2729,23 +2792,61 @@ export function createControlPlane({
     return providerVenueId ? providers.filter(p => p.metadata?.venueId === providerVenueId) : providers;
   }
 
-  function callVenueProvider(venue, options) {
-    return requestProviderJsonRpc({ ...options, ...venueProviderRoute(venue) });
+  async function callVenueProvider(venue, options, attachment = null) {
+    if (attachment?.providerTarget === null) {
+      return { ok: false, code: 'provider-not-found', message: 'No verified provider registration for this attachment' };
+    }
+    return requestProviderJsonRpc({ ...options, ...(attachment?.providerTarget ?? venueProviderRoute(venue)) });
+  }
+
+  function canAttemptVenueDetach(venue, attachment) {
+    return attachment.providerTarget === undefined ? listLiveVenueProviders(venue).length > 0 : Boolean(attachment.providerTarget);
+  }
+
+  function requiresVenueRuntimeCleanup(attachment, venue) {
+    return attachment.status === 'attached'
+      || (attachment.status === 'pending' && (attachment.providerTarget !== undefined || venue?.state === 'draining'));
   }
 
   // Application-level JSON-RPC exchange over a Hub-initiated provider stream.
   // Used for Vault (`{ op: "status" }`), Host session creation (`{ op: "session.create", ... }`),
   // Host readiness (`{ op: "ping" }`), and Venue readiness/attachment (`{ op: "status" | "venue.attach" }`).
-  async function requestProviderJsonRpc({ service, role = null, machineId = null, registrationId = null, providerVenueId = null, actor, request, timeoutMs = 3000, maxReplyBytes = 128 * 1024, sendUnderLock = null }) {
+  async function requestProviderJsonRpc({
+    service, role = null, machineId = null, registrationId = null, providerVenueId = null,
+    providerInstanceId = null, providerGeneration = null, providerPrincipal = null,
+    actor, request, timeoutMs = 3000, maxReplyBytes = 128 * 1024, sendUnderLock = null, beforeSend = null,
+  }) {
     if (typeof openHubStream !== 'function') {
       return { ok: false, code: 'probe-unavailable', message: 'Hub stream probing is unavailable', notSent: true };
     }
     let opened;
-    try { opened = await openHubStream({ service, role, machineId, registrationId, providerVenueId, actor, timeoutMs }); }
-    catch (err) { return { ok: false, code: err.code || 'stream-rejected', message: err.message, notSent: true }; }
+    try {
+      opened = await openHubStream({ service, role, machineId, registrationId, providerVenueId,
+        providerInstanceId, providerGeneration, providerPrincipal, actor, timeoutMs });
+    } catch (err) {
+      return { ok: false, code: err.code || 'stream-rejected', message: err.message, notSent: true };
+    }
     if (!opened?.ok) {
       return { ok: false, code: opened?.code || 'stream-rejected', message: opened?.message || 'Provider rejected stream', notSent: true };
     }
+    const wrongIdentity = providerInstanceId
+      ? opened.providerInstanceId !== providerInstanceId || opened.providerGeneration !== providerGeneration
+        || opened.providerPrincipal !== providerPrincipal || opened.providerMachineId !== machineId
+        || opened.providerRole !== role || (opened.providerVenueId ?? null) !== providerVenueId
+      : registrationId && (opened.providerRegistrationId !== registrationId || (providerVenueId && opened.providerVenueId !== providerVenueId));
+    if (request.op === 'venue.detach' && wrongIdentity) {
+      opened.stream.end(0, 'provider-mismatch');
+      return { ok: false, code: 'provider-mismatch', message: 'The original Venue provider did not open the cleanup stream', notSent: true };
+    }
+    const stableIdentity = opened.providerInstanceId && opened.providerPrincipal && Number.isSafeInteger(opened.providerGeneration);
+    const attachmentProvider = request.op === 'venue.attach' && (stableIdentity || opened.providerRegistrationId) ? {
+      service, role: opened.providerRole ?? role, machineId: opened.providerMachineId ?? machineId,
+      providerVenueId: opened.providerVenueId ?? null,
+      ...(stableIdentity ? {
+        providerInstanceId: opened.providerInstanceId, providerGeneration: opened.providerGeneration,
+        providerPrincipal: opened.providerPrincipal,
+      } : { registrationId: opened.providerRegistrationId }),
+    } : null;
     return new Promise(resolveRpc => {
       let settled = false;
       let sent = false;
@@ -2756,7 +2857,7 @@ export function createControlPlane({
         settled = true;
         clearTimeout(timer);
         try { opened.stream.end(0, 'rpc-done'); } catch {}
-        resolveRpc({ ...val, notSent: !sent });
+        resolveRpc({ ...val, notSent: !sent, ...(request.op === 'venue.attach' ? { attachmentProvider } : {}) });
       };
       const timer = setTimeout(() => {
         finish({ ok: false, code: 'rpc-timeout', message: `Provider "${service}" did not reply within ${timeoutMs}ms` });
@@ -2810,6 +2911,7 @@ export function createControlPlane({
       const send = () => {
         if (settled) return;
         const data = Buffer.from(`${JSON.stringify(request)}\n`, 'utf8');
+        beforeSend?.(attachmentProvider);
         sent = true;
         opened.stream.write(data);
       };
@@ -2823,6 +2925,70 @@ export function createControlPlane({
         onWriteError(err);
       }
     });
+  }
+
+  async function requestVenueAttachment(store, attachment, { createdByCurrentAttempt, ...options }) {
+    const ack = await requestProviderJsonRpc({
+      ...options,
+      beforeSend: provider => store.bindAttachmentProvider(attachment.attachmentId, attachment.leaseId, provider),
+    });
+    if (ack.ok !== true && ack.notSent === true) {
+      if (createdByCurrentAttempt === true && attachment.providerTarget === undefined) {
+        store.detachVenue({
+          attachmentId: attachment.attachmentId, leaseId: attachment.leaseId,
+          reason: 'attach-not-sent', cleanupConfirmed: true,
+        }, { cancelUnsent: true });
+      } else {
+        try { store.transitionVenueState(attachment.venueId, { state: 'draining' }); } catch {}
+      }
+      throw new StateStoreError(ack.code ?? 'venue-attach-not-sent',
+        `Attachment request for Venue "${attachment.venueId}" was not sent: ${ack.message || 'provider unavailable'}`);
+    }
+    return ack;
+  }
+
+  function venueAttachmentRoute(venue, attachment) {
+    if (attachment.providerTarget !== undefined) return attachment.providerTarget;
+    const { machineId, venueId } = venue;
+    const { service, role } = venueProviderRoute(venue);
+    const providers = listLiveVenueProviders(venue).filter(p =>
+      !p.metadata?.venueId || p.metadata.venueId === venueId);
+    const provider = providers.sort((a, b) =>
+      Number(Boolean(b.metadata?.venueId)) - Number(Boolean(a.metadata?.venueId))
+      || (b.generation ?? 0) - (a.generation ?? 0)
+      || (b.registeredAt ?? '').localeCompare(a.registeredAt ?? ''))[0];
+    return provider ? { service, role, machineId,
+      registrationId: provider.registrationId ?? null, providerVenueId: provider.metadata?.venueId ?? null } : null;
+  }
+
+  async function cleanupProviderAttachment(store, reserved, provider, actor, reason) {
+    const cleanup = provider && await requestProviderJsonRpc({
+      ...provider, actor,
+      request: { op: 'venue.detach', sessionId: reserved.sessionId, venueId: reserved.venueId, leaseId: reserved.leaseId },
+      timeoutMs: 2000,
+    }).catch(() => null);
+    try {
+      if (cleanup?.ok === true) {
+        store.detachVenue({ attachmentId: reserved.attachmentId, leaseId: reserved.leaseId, reason, cleanupConfirmed: true });
+        return true;
+      }
+      store.transitionVenueState(reserved.venueId, { state: 'draining' });
+    } catch {}
+    return false;
+  }
+
+  async function confirmProviderAttachment(store, reserved, provider, { actor, venue, ack, beforeConfirm }) {
+    try {
+      const projection = confirmedVenueProjection(ack, venue, reserved.prefix);
+      beforeConfirm?.(projection);
+      return store.confirmAttachment(reserved.attachmentId, projection);
+    } catch (confirmErr) {
+      const cleaned = await cleanupProviderAttachment(store, reserved, provider, actor, 'attach-confirmation-failed');
+      if (!cleaned && confirmErr.code === 'venue-projection-conflict') {
+        throw new StateStoreError('venue-attach-uncertain', `${confirmErr.message}; runtime detach was not confirmed`);
+      }
+      throw confirmErr;
+    }
   }
 
   // Resolves a session's owning Host for chat operations after machine and ownership checks.
@@ -2969,7 +3135,7 @@ export function createControlPlane({
     }).catch(() => {});
   }
 
-  function confirmVenueProjection(store, attachment, projection, actor) {
+  function validateVenueProjection(store, attachment, projection) {
     projection = normalizeVenueProjection(projection);
     const active = store.listAttachments({ sessionId: attachment.sessionId, status: 'attached' });
     if (projection.projectionClientId || active.some(att => att.projectionClientId)) {
@@ -2981,8 +3147,19 @@ export function createControlPlane({
         throw new StateStoreError('venue-projection-conflict', err.message);
       }
     }
-    const confirmed = store.confirmAttachment(attachment.attachmentId, projection);
-    if (confirmed.projectionClientId || active.some(att => att.projectionClientId)) notifyVenueProjection(store, confirmed.sessionId, actor);
+    return Boolean(projection.projectionClientId || active.some(att => att.projectionClientId));
+  }
+
+  async function confirmVenueProjection(store, reserved, { actor, venue, ack, beforeConfirm }) {
+    let notify = false;
+    const confirmed = await confirmProviderAttachment(store, reserved, ack.attachmentProvider, {
+      actor, venue, ack,
+      beforeConfirm(projection) {
+        beforeConfirm?.();
+        notify = validateVenueProjection(store, reserved, projection);
+      },
+    });
+    if (notify) notifyVenueProjection(store, confirmed.sessionId, actor);
     return confirmed;
   }
 
@@ -3957,10 +4134,13 @@ export function createControlPlane({
           break;
         }
         case 'observatory.snapshot':
-          result = buildObservatorySnapshot(params);
+          result = buildObservatorySnapshot(params, actor, admin);
           break;
         case 'machines.list':
-          result = store.listMachines(params);
+          result = store.listMachines(params).map(machine => redactMachineVenuePolicy(store, machine, actor, statePolicy, admin));
+          break;
+        case 'machines.get':
+          result = redactMachineVenuePolicy(store, store.getMachine(params.machineId), actor, statePolicy, admin);
           break;
         case 'roles.list':
           result = listLiveProviders(params);
@@ -4046,18 +4226,69 @@ export function createControlPlane({
           emitChange('venueSource.upserted', { sourceId: result.sourceId, machineId: result.machineId });
           break;
         }
-        case 'venues.list':
-          result = store.listVenues(params);
+        case 'venues.list': {
+          const { limit, offset, ...filter } = params;
+          const visible = store.listVenues(filter).filter(venue => canReadVenue(venue, actor, admin));
+          result = applyPagination(visible, { limit, offset });
           break;
+        }
         case 'venues.upsert': {
-          assertMachineAuthorized(params.machineId, actor, admin);
-          const existing = typeof params.venueId === 'string' ? store.getVenue(params.venueId) : null;
-          assertOwnedOrAdmin(existing, actor, admin, `venue "${params.venueId}"`);
-          result = store.upsertVenue({
-            ...params,
-            owner: admin && params.owner ? params.owner : actor.principal,
+          result = await withVenueLock(params.venueId, () => {
+            assertMachineAuthorized(params.machineId, actor, admin);
+            const existing = typeof params.venueId === 'string' ? store.getVenue(params.venueId) : null;
+            if (existing) assertMachineAuthorized(existing.machineId, actor, admin);
+            assertOwnedOrAdmin(existing, actor, admin, `venue "${params.venueId}"`);
+            if (!admin && (PROJECTED_VENUE_KINDS.has(params.kind) || PROJECTED_VENUE_KINDS.has(existing?.kind))) {
+              throw new StateStoreError('forbidden', 'Only an authorized admin can register or update a projected Venue');
+            }
+            return store.upsertVenue({
+              ...params,
+              owner: admin && params.owner ? params.owner : actor.principal,
+            }, { authorizedHomeApproval: admin && params.operatorApproved === true });
           });
           emitChange('venue.upserted', { venueId: result.venueId, machineId: result.machineId });
+          break;
+        }
+        case 'venues.refresh': {
+          result = await withVenueLock(params.venueId, async () => {
+            const venue = store.getVenue(params.venueId);
+            if (!venue) throw new StateStoreError('not-found', `Venue not found: ${params.venueId}`);
+            assertMachineAuthorized(venue.machineId, actor, admin);
+            assertOwnedOrAdmin(venue, actor, admin, `venue "${venue.venueId}"`);
+            if (!PROJECTED_VENUE_KINDS.has(venue.kind)) {
+              throw new StateStoreError('invalid-input', 'Only read-only projected Venues can refresh; update a writable Venue in its own worktree');
+            }
+            assertCurrentAhpSchema(venue, `Venue ${venue.venueId}`, StateStoreError);
+            const managed = venue.kind === 'machine-harness';
+            const blueprintPolicy = managed ? store.getMachine(venue.machineId)?.blueprintVenuePolicy : null;
+            const policy = blueprintPolicy?.machineVenue ?? null;
+            if (managed && (blueprintPolicy?.schemaVersion !== 1 || policy?.enabled !== true || !blueprintPolicy.desiredPolicyDigest)) {
+              throw new StateStoreError('forbidden', 'Machine Venue has no enabled Blueprint policy; reconcile the Blueprint first');
+            }
+            if (typeof refreshProjectedVenue !== 'function') {
+              throw new StateStoreError('unavailable', 'No projection refresher is configured for this Gateway');
+            }
+            store.assertWritable();
+            const refreshed = await refreshProjectedVenue(venue, {
+              machineVenue: policy, desiredPolicyDigest: blueprintPolicy?.desiredPolicyDigest, signal,
+            });
+            const provenance = refreshed?.provenance;
+            const { venue: updated, unchanged } = store.recordVenueRefresh(venue.venueId, {
+              projectionDigest: refreshed?.projectionDigest,
+              appliedPolicyDigest: blueprintPolicy?.desiredPolicyDigest,
+              provenanceSummary: refreshed?.provenanceSummary ?? (provenance ? {
+                layerIds: provenance.layers?.map(layer => layer.id),
+                fileCount: provenance.files?.length,
+              } : undefined),
+              authorizedPaths: managed ? (policy.authorizedPaths ?? []) : refreshed?.authorizedPaths,
+              expectedRevision: venue.revision,
+            });
+            if (!unchanged) emitChange('venue.refreshed', {
+              venueId: updated.venueId, machineId: updated.machineId, projectionDigest: updated.projectionDigest,
+              customizationNonce: updated.customizationNonce, refreshedAt: updated.refreshedAt,
+            });
+            return { ...updated, unchanged };
+          });
           break;
         }
         case 'venues.transition': {
@@ -4097,7 +4328,7 @@ export function createControlPlane({
           break;
         }
         case 'sessions.list': {
-          const attachments = store.listAttachments({});
+          const attachments = visibleVenueAttachments(store, {}, actor, admin);
           result = store.listSessions(params).map(s => ({
             ...s,
             attachments: attachments.filter(a => a.sessionId === s.sessionId && (a.status === 'pending' || a.status === 'attached')),
@@ -4262,6 +4493,9 @@ export function createControlPlane({
               if (!v) throw new StateStoreError('not-found', `Venue not found: ${vid}`);
               assertMachineAuthorized(v.machineId, actor, admin);
               assertOwnedOrAdmin(v, actor, admin, `venue "${vid}"`);
+              if (isHomeVenue(v)) {
+                throw new StateStoreError('forbidden', 'Attach a home escape hatch separately with explicit admin operator approval');
+              }
               assertValidVenuePrefix(v.prefix, StateStoreError, { host });
               if (v.state === 'draining') {
                 throw new StateStoreError('conflict', `Venue "${vid}" is draining and cannot be attached`);
@@ -4332,14 +4566,9 @@ export function createControlPlane({
             const isCompensatedRetry = isCompensatedSessionCreation(existingAfterAck);
             const createdHostSession = !existingAfterAck || isCompensatedRetry;
             const prevSessionStatus = isCompensatedRetry ? null : (existingAfterAck?.status || null);
-            const preExistingVenueIds = new Set(
-              existingAfterAck && !isCompensatedRetry
-                ? store.listAttachments({ sessionId }).filter(a => a.status === 'pending' || a.status === 'attached').map(a => a.venueId)
-                : [],
-            );
             const reserved = [];
             const createdByThisAttempt = [];
-            const runtimeActiveOrUncertain = new Set();
+            const runtimeActiveOrUncertain = new Map();
             let session = null;
 
             try {
@@ -4375,22 +4604,23 @@ export function createControlPlane({
               });
 
               for (const vid of venueIds) {
-                const isNewForAttempt = !preExistingVenueIds.has(vid);
                 const att = await withVenueLock(vid, async () => {
                   assertForumWorkerAuthority(sessionId);
-                  const resAtt = attachVenueWithComputeGuard(store, {
+                  const { attachment: resAtt, createdByCurrentAttempt } = attachVenueWithComputeGuard(store, {
                     sessionId: session.sessionId,
                     hostId: host.hostId,
                     venueId: vid,
                     owner: actor.principal,
                     runtimeConfirmed: false,
                   });
-                  if (isNewForAttempt) createdByThisAttempt.push(resAtt);
+                  if (createdByCurrentAttempt) createdByThisAttempt.push(resAtt);
                   if (resAtt.status === 'attached') return resAtt;
                   const v = store.getVenue(vid);
-                  const [liveVenueProv] = listLiveVenueProviders(v);
-                  if (!liveVenueProv) return resAtt;
-                  const venueAck = await callVenueProvider(v, {
+                  const route = venueAttachmentRoute(v, resAtt);
+                  if (!route) return resAtt;
+                  const venueAck = await requestVenueAttachment(store, resAtt, {
+                    ...route,
+                    createdByCurrentAttempt,
                     actor,
                     request: {
                       op: 'venue.attach',
@@ -4416,22 +4646,18 @@ export function createControlPlane({
                     timeoutMs: 15_000,
                   });
                   if (venueAck.ok === true) {
-                    if (isNewForAttempt) runtimeActiveOrUncertain.add(resAtt.attachmentId);
-                    try {
-                      return confirmVenueProjection(store, resAtt, confirmedVenueProjection(venueAck, v, resAtt.prefix), actor);
-                    } catch (confirmErr) {
-                      await callVenueProvider(v, {
-                        actor,
-                        request: { op: 'venue.detach', sessionId: session.sessionId, venueId: vid, leaseId: resAtt.leaseId },
-                        timeoutMs: 2000,
-                      }).catch(() => {});
-                      throw confirmErr;
+                    if (createdByCurrentAttempt) {
+                      runtimeActiveOrUncertain.set(resAtt.attachmentId, venueAck.attachmentProvider);
+                      const projection = confirmedVenueProjection(venueAck, v, resAtt.prefix);
+                      validateVenueProjection(store, resAtt, projection);
+                      return store.confirmAttachment(resAtt.attachmentId, projection);
                     }
+                    return confirmVenueProjection(store, resAtt, { actor, venue: v, ack: venueAck });
                   } else if (venueAck.explicitRejection) {
                     throw new StateStoreError('venue-attach-rejected', `Venue "${vid}" rejected attachment: ${venueAck.message || 'rejected'}`);
                   } else {
                     if (!createdByThisAttempt.some(c => c.attachmentId === resAtt.attachmentId)) createdByThisAttempt.push(resAtt);
-                    runtimeActiveOrUncertain.add(resAtt.attachmentId);
+                    runtimeActiveOrUncertain.set(resAtt.attachmentId, venueAck.attachmentProvider);
                     throw new StateStoreError('venue-attach-uncertain', `Venue "${vid}" attachment outcome unknown: ${venueAck.message || 'timeout'}`);
                   }
                 });
@@ -4446,23 +4672,14 @@ export function createControlPlane({
                   instantiationFailed: false,
                 },
               });
+              if (reserved.some(attachment => attachment.projectionClientId)) notifyVenueProjection(store, session.sessionId, actor);
             } catch (err) {
               let cleanupPending = false;
               for (const created of createdByThisAttempt) {
                 await withVenueLock(created.venueId, async () => {
                   if (runtimeActiveOrUncertain.has(created.attachmentId)) {
-                    const v = store.getVenue(created.venueId);
-                    const detAck = await callVenueProvider(v, {
-                      actor,
-                      request: { op: 'venue.detach', sessionId: created.sessionId, venueId: created.venueId, leaseId: created.leaseId },
-                      timeoutMs: 2000,
-                    });
-                    if (detAck.ok === true) {
-                      try { store.detachVenue({ attachmentId: created.attachmentId, reason: 'instantiate-rollback' }); } catch {}
-                    } else {
-                      cleanupPending = true;
-                      try { store.transitionVenueState(created.venueId, { state: 'draining' }); } catch {}
-                    }
+                    const provider = runtimeActiveOrUncertain.get(created.attachmentId);
+                    if (!await cleanupProviderAttachment(store, created, provider, actor, 'instantiate-rollback')) cleanupPending = true;
                   } else {
                     try { store.detachVenue({ attachmentId: created.attachmentId, reason: 'instantiate-rollback' }); } catch {}
                   }
@@ -4595,16 +4812,15 @@ export function createControlPlane({
                 const liveAtt = store.findAttachmentForDetach({ attachmentId: att.attachmentId });
                 if (!liveAtt || liveAtt.status === 'detached') return;
                 const v = store.getVenue(liveAtt.venueId);
-                const requiresRuntimeCleanup = liveAtt.status === 'attached' || (liveAtt.status === 'pending' && v?.state === 'draining');
+                const requiresRuntimeCleanup = requiresVenueRuntimeCleanup(liveAtt, v);
                 const disposeIfClean = params.disposeIfClean === true && v?.metadata?.worktreeAssetId
                   && (admin || v.owner === actor.principal);
                 let disposal = null;
-                if (requireHostConfirmation && requiresRuntimeCleanup && !v) {
+                if ((requireHostConfirmation || liveAtt.providerTarget !== undefined) && requiresRuntimeCleanup && !v) {
                   throw new StateStoreError('detach-unconfirmed', `Venue "${liveAtt.venueId}" is missing; cannot confirm detach`);
                 }
                 if (requiresRuntimeCleanup && v) {
-                  const [liveVenueProv] = listLiveVenueProviders(v);
-                  if (!liveVenueProv) {
+                  if (!canAttemptVenueDetach(v, liveAtt)) {
                     try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
                     throw new StateStoreError(
                       'detach-unconfirmed',
@@ -4624,7 +4840,7 @@ export function createControlPlane({
                       ...(disposeIfClean ? { disposeIfClean: true } : {}),
                     },
                     timeoutMs: disposeIfClean ? 20_000 : 4000,
-                  });
+                  }, liveAtt);
                   assertAgendaWriter?.();
                   if (detAck.ok !== true) {
                     try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
@@ -5092,7 +5308,7 @@ export function createControlPlane({
                     });
                     return null;
                   }
-                  const reserved = attachVenueWithComputeGuard(store, {
+                  const { attachment: reserved, createdByCurrentAttempt } = attachVenueWithComputeGuard(store, {
                     sessionId: sid,
                     hostId: hostRec.hostId,
                     venueId: vid,
@@ -5102,9 +5318,11 @@ export function createControlPlane({
                     runtimeConfirmed: false,
                   });
                   if (reserved.status === 'attached') return reserved;
-                  const [liveVenueProv] = listLiveVenueProviders(v);
-                  if (!liveVenueProv) return reserved;
-                  const ack = await callVenueProvider(v, {
+                  const route = venueAttachmentRoute(v, reserved);
+                  if (!route) return reserved;
+                  const ack = await requestVenueAttachment(store, reserved, {
+                    ...route,
+                    createdByCurrentAttempt,
                     actor,
                     request: {
                       op: 'venue.attach',
@@ -5129,8 +5347,10 @@ export function createControlPlane({
                     },
                     timeoutMs: 15_000,
                   });
+                  if (ack.ok === true) return confirmVenueProjection(store, reserved, {
+                    actor, venue: v, ack, beforeConfirm: assertAgendaWriter,
+                  });
                   assertAgendaWriter?.();
-                  if (ack.ok === true) return confirmVenueProjection(store, reserved, confirmedVenueProjection(ack, v, reserved.prefix), actor);
                   if (ack.explicitRejection) {
                     try { store.detachVenue({ attachmentId: reserved.attachmentId, reason: 'resume-reattach-rejected' }); } catch {}
                     throw new StateStoreError('venue-attach-failed', `Venue "${vid}" rejected reattach: ${ack.message || 'rejected'}`);
@@ -5317,13 +5537,12 @@ export function createControlPlane({
                   const liveAtt = store.findAttachmentForDetach({ attachmentId: att.attachmentId });
                   if (!liveAtt || liveAtt.status === 'detached') return;
                   const v = store.getVenue(liveAtt.venueId);
-                  const requiresRuntimeCleanup = liveAtt.status === 'attached' || (liveAtt.status === 'pending' && v?.state === 'draining');
-                  if (requireHostConfirmation && requiresRuntimeCleanup && !v) {
+                  const requiresRuntimeCleanup = requiresVenueRuntimeCleanup(liveAtt, v);
+                  if ((requireHostConfirmation || liveAtt.providerTarget !== undefined) && requiresRuntimeCleanup && !v) {
                     throw new StateStoreError('detach-unconfirmed', `Venue "${liveAtt.venueId}" is missing; cannot confirm detach`);
                   }
                   if (requiresRuntimeCleanup && v) {
-                    const [liveVenueProv] = listLiveVenueProviders(v);
-                    if (!liveVenueProv) {
+                    if (!canAttemptVenueDetach(v, liveAtt)) {
                       try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
                       throw new StateStoreError(
                         'detach-unconfirmed',
@@ -5334,7 +5553,7 @@ export function createControlPlane({
                       actor,
                       request: { op: 'venue.detach', sessionId: sid, venueId: liveAtt.venueId, leaseId: liveAtt.leaseId },
                       timeoutMs: 4000,
-                    });
+                    }, liveAtt);
                     assertAgendaWriter?.();
                     if (detAck.ok !== true) {
                       try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
@@ -6216,17 +6435,17 @@ export function createControlPlane({
                       const liveAtt = store.findAttachmentForDetach({ attachmentId: att.attachmentId });
                       if (!liveAtt || liveAtt.status === 'detached') return;
                       const v = store.getVenue(liveAtt.venueId);
-                      let runtimeDetached = true;
-                      if (v && (liveAtt.status === 'attached' || v.state === 'draining')) {
-                        const [liveVenueProv] = listLiveVenueProviders(v);
-                        if (liveVenueProv) {
+                      const requiresRuntimeCleanup = requiresVenueRuntimeCleanup(liveAtt, v);
+                      let runtimeDetached = !requiresRuntimeCleanup;
+                      if (v && requiresRuntimeCleanup) {
+                        if (canAttemptVenueDetach(v, liveAtt)) {
                           const detAck = await callVenueProvider(v, {
                             actor,
                             request: { op: 'venue.detach', sessionId: s.sessionId, venueId: liveAtt.venueId, leaseId: liveAtt.leaseId },
                             timeoutMs: 4000,
-                          }).catch(() => ({ ok: false }));
-                          if (detAck.ok !== true) {
-                            runtimeDetached = false;
+                          }, liveAtt).catch(() => ({ ok: false }));
+                          runtimeDetached = detAck.ok === true;
+                          if (!runtimeDetached) {
                             try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
                           }
                         } else {
@@ -6235,7 +6454,7 @@ export function createControlPlane({
                         }
                       }
                       if (runtimeDetached) {
-                        store.detachVenue({ attachmentId: liveAtt.attachmentId, reason: 'upgrade-pause' });
+                        store.detachVenue({ attachmentId: liveAtt.attachmentId, reason: 'upgrade-pause', cleanupConfirmed: true });
                       }
                       detachedSpecs.push({ venueId: liveAtt.venueId, prefix: liveAtt.prefix });
                     });
@@ -6622,9 +6841,11 @@ export function createControlPlane({
           });
           break;
         }
-        case 'attachments.list':
-          result = store.listAttachments(params);
+        case 'attachments.list': {
+          const { limit, offset, ...filter } = params;
+          result = applyPagination(visibleVenueAttachments(store, filter, actor, admin), { limit, offset });
           break;
+        }
         case 'venues.provision': {
           if (store.readOnly || store.standby) {
             throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing Venue provisioning');
@@ -7044,7 +7265,7 @@ export function createControlPlane({
             if (targetSession) {
               attachment = await withVenueLock(venue.venueId, async () => {
                 assertForumWorkerAuthority(targetSession.sessionId);
-                const reserved = attachVenueWithComputeGuard(store, {
+                const { attachment: reserved, createdByCurrentAttempt } = attachVenueWithComputeGuard(store, {
                   sessionId: targetSession.sessionId,
                   venueId: venue.venueId,
                   hostId: targetSession.metadata?.hostId ?? null,
@@ -7056,9 +7277,11 @@ export function createControlPlane({
                   runtimeConfirmed: false,
                 });
                 if (reserved.status === 'attached') return reserved;
-                const [liveVenueProv] = listLiveVenueProviders(venue);
-                if (!liveVenueProv) return reserved;
-                const ack = await callVenueProvider(venue, {
+                const route = venueAttachmentRoute(venue, reserved);
+                if (!route) return reserved;
+                const ack = await requestVenueAttachment(store, reserved, {
+                  ...route,
+                  createdByCurrentAttempt,
                   actor,
                   request: {
                     op: 'venue.attach',
@@ -7084,19 +7307,7 @@ export function createControlPlane({
                   timeoutMs: 15_000,
                 });
                 if (ack.ok === true) {
-                  try {
-                    return confirmVenueProjection(store, reserved, confirmedVenueProjection(ack, venue, reserved.prefix), actor);
-                  } catch (confirmErr) {
-                    const detAck = await callVenueProvider(venue, {
-                      actor,
-                      request: { op: 'venue.detach', sessionId: reserved.sessionId, venueId: reserved.venueId, leaseId: reserved.leaseId },
-                      timeoutMs: 2000,
-                    }).catch(() => ({ ok: false }));
-                    if (detAck.ok !== true) {
-                      try { store.transitionVenueState(reserved.venueId, { state: 'draining' }); } catch {}
-                    }
-                    throw confirmErr;
-                  }
+                  return confirmVenueProjection(store, reserved, { actor, venue, ack });
                 }
                 if (ack.explicitRejection) {
                   try { store.detachVenue({ attachmentId: reserved.attachmentId, reason: 'runtime-attach-rejected' }); } catch {}
@@ -7227,7 +7438,7 @@ export function createControlPlane({
             const negotiation = venueProjectionOptions(hostRec);
 
             // Never trust caller-supplied runtimeConfirmed: reserve as `pending` first, then confirm ONLY after provider ack!
-            const reserved = attachVenueWithComputeGuard(store, {
+            const { attachment: reserved, createdByCurrentAttempt } = attachVenueWithComputeGuard(store, {
               sessionId: params.sessionId,
               venueId: params.venueId,
               hostId: effectiveHostId ?? null,
@@ -7237,17 +7448,19 @@ export function createControlPlane({
               metadata: params.metadata,
               owner: actor.principal,
               runtimeConfirmed: false,
-            });
+            }, { authorizedHomeApproval: admin && params.operatorApproved === true });
             if (reserved.status === 'detached' || reserved.status === 'attached') {
               return reserved;
             }
             if (!venue) return reserved;
-            const [liveVenueProv] = listLiveVenueProviders(venue);
-            if (!liveVenueProv) {
+            const route = venueAttachmentRoute(venue, reserved);
+            if (!route) {
               // No live provider yet — honestly stays `pending` (assigned) until runtime confirmation!
               return reserved;
             }
-            const ack = await callVenueProvider(venue, {
+            const ack = await requestVenueAttachment(store, reserved, {
+              ...route,
+              createdByCurrentAttempt,
               actor,
               request: {
                 op: 'venue.attach',
@@ -7273,16 +7486,7 @@ export function createControlPlane({
               timeoutMs: 15_000,
             });
             if (ack.ok === true) {
-              try {
-                return confirmVenueProjection(store, reserved, confirmedVenueProjection(ack, venue, reserved.prefix), actor);
-              } catch (confirmErr) {
-                await callVenueProvider(venue, {
-                  actor,
-                  request: { op: 'venue.detach', sessionId: reserved.sessionId, venueId: reserved.venueId, leaseId: reserved.leaseId },
-                  timeoutMs: 2000,
-                }).catch(() => {});
-                throw confirmErr;
-              }
+              return confirmVenueProjection(store, reserved, { actor, venue, ack });
             }
             if (ack.explicitRejection) {
               try { store.detachVenue({ attachmentId: reserved.attachmentId, reason: 'runtime-attach-rejected' }); } catch {}
@@ -7441,17 +7645,15 @@ export function createControlPlane({
               && v.metadata.disposedClean !== true
               && !store.listAttachments({ venueId: v.venueId }).some(a => ['attached', 'pending'].includes(a.status));
             const confirmHistoricalDetach = existingAtt.status === 'detached' && !isConfirmedDeliberateDetach(existingAtt);
-            const requiresRuntimeCleanup = existingAtt.status === 'attached'
-              || (existingAtt.status === 'pending' && v?.state === 'draining') || disposeDetached || confirmHistoricalDetach;
+            const requiresRuntimeCleanup = requiresVenueRuntimeCleanup(existingAtt, v) || disposeDetached || confirmHistoricalDetach;
             const canDispose = disposeIfClean && (existingAtt.status !== 'detached' || disposeDetached);
-            if (confirmHistoricalDetach && (!v || !existingAtt.leaseId)) {
+            if ((confirmHistoricalDetach || (requiresRuntimeCleanup && existingAtt.providerTarget !== undefined)) && (!v || !existingAtt.leaseId)) {
               throw new StateStoreError('detach-unconfirmed', 'Cannot confirm cleanup without the original Venue lease');
             }
             let disposal = null;
             if (requiresRuntimeCleanup && v) {
               if (canDispose) assertWorktreeDisposalCompatible(store, v);
-              const [liveVenueProv] = listLiveVenueProviders(v);
-              if (!liveVenueProv) {
+              if (!canAttemptVenueDetach(v, existingAtt)) {
                 if (existingAtt.status !== 'detached') {
                   try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
                 }
@@ -7469,7 +7671,7 @@ export function createControlPlane({
                   ...(confirmHistoricalDetach ? { historicalLease: true } : {}),
                 },
                 timeoutMs: canDispose ? 20_000 : 3000,
-              });
+              }, existingAtt);
               if (detAck.ok !== true) {
                 if (existingAtt.status !== 'detached') {
                   try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
@@ -8696,7 +8898,7 @@ export function createControlPlane({
             const source = venue.sourceId ? store.getVenueSource?.(venue.sourceId) : null;
             const metadata = source?.machineId?.trim().toLowerCase() === custody.machineId ? source.metadata : null;
             const standalone = venue.metadata?.standaloneProvider === true
-              || (venue.kind === 'static' && !venue.sourceId && venue.metadata?.service);
+              || ((venue.kind === 'static' || venue.kind === 'home-escape-hatch') && !venue.sourceId && venue.metadata?.service);
             const endpoint = standalone ? venueProviderRoute(venue) : null;
             const route = standalone
               ? [endpoint.service, endpoint.role, endpoint.providerVenueId ?? venue.venueId]
@@ -9066,6 +9268,9 @@ export function createControlPlane({
           // (including declared machines, sources, existing sources being reassigned, and sources being decommissioned)!
           const affectedMachines = new Set();
           for (const m of validatedBp.machines) affectedMachines.add(m.machineId);
+          for (const m of store.listMachines?.() ?? []) {
+            if (m.blueprintVenuePolicy) affectedMachines.add(m.machineId);
+          }
           const declaredIds = new Set();
           for (const s of validatedBp.venueSources) {
             declaredIds.add(s.sourceId);
@@ -9540,6 +9745,7 @@ export function createGatewayControlClient({
     validateConnections: (params = {}) => call('connections.validate', params),
     instantiateSession: (params) => call('sessions.instantiate', params),
     attachVenue: (params) => call('venues.attach', params),
+    refreshVenue: (params) => call('venues.refresh', params),
     detachVenue: (params) => call('venues.detach', params),
   };
 }
