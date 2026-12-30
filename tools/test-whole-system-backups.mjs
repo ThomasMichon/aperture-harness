@@ -740,13 +740,13 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.throws(() => fence.advanceIncarnation(13), /closed|not open/iu);
     assert.throws(() => broker.advanceIncarnation(13), /closed|not open/iu);
     const restoredPaths = gatewayAuthorityStorePaths({ statePath, recoveryStatePath: restored.paths.recoveryStatePath });
+    assert.equal(restoredPaths, null, 'An authority-only archive does not identify a Tier 1 state');
     for (const key of Object.keys(paths)) {
-      assert.equal(realpathSync.native(restoredPaths[key]), realpathSync.native(paths[key]));
       assert.equal(realpathSync.native(restored.paths[key]), realpathSync.native(paths[key]));
     }
     assert.ok(restored.recoveryState.freshAuthorityIncarnation > 12);
-    openResourceFence(restoredPaths.resourceFencePath).close();
-    openWriteBroker(restoredPaths.writeBrokerPath).close();
+    openResourceFence(restored.paths.resourceFencePath).close();
+    openWriteBroker(restored.paths.writeBrokerPath).close();
   });
 
   test('[os-boundary] Gateway and encrypted backups restore Agenda alongside compute leases and custody', async () => {
@@ -1251,7 +1251,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     }), /explicit safe-start inventory/iu);
 
     let receivedPgRestore = null;
-    await restoreWholeSystemBackup({
+    const restoredPg = await restoreWholeSystemBackup({
       archivePath: pgArchive,
       targetDir: join(dir, 'pg-restored'),
       backupKey: readFileSync(keyFile, 'utf8').trim(),
@@ -1270,6 +1270,16 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.ok(receivedPgRestore);
     assert.equal(receivedPgRestore.buf.equals(pgDumpBytes), true);
     assert.ok(receivedPgRestore.meta.freshAuthorityIncarnation >= 1011);
+    const { recoveryStatePath } = restoredPg.paths;
+    const floor = restoredPg.recoveryState.freshAuthorityIncarnation;
+    assert.deepEqual(restoredAuthorityAdmission(recoveryStatePath, { postgresRecovery: true }), { ready: false, floor });
+    await reconcileRestoredGateway({
+      recoveryStatePath, verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true, grantsRevoked: true }),
+    });
+    assert.deepEqual(restoredAuthorityAdmission(recoveryStatePath, { postgresRecovery: true }), { ready: true, floor });
+    assert.deepEqual(restoredAuthorityAdmission(recoveryStatePath), { ready: false, floor });
+    assert.equal(gatewayAuthorityStorePaths({ recoveryStatePath, statePath: stateFile }), null);
+    assert.ok(gatewayAuthorityStorePaths({ recoveryStatePath, postgresRecovery: true }));
   });
 
   test('[os-boundary] review regressions: missing log dirs, incomplete retention evidence, SQLite schema_version > 1 protection, PG rollback, and crash-safe resume pause', async () => {

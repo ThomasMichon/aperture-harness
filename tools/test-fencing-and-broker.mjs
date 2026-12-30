@@ -2726,10 +2726,12 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     }
   }
 
-  test('Gateway serve diagnoses unreadable recovery without selecting authority history', async (t) => {
+  test('Gateway serve diagnoses damaged recovery without selecting authority history', async (t) => {
     const cases = [
       ['automatic', 'malformed'],
       ['automatic', 'unreadable'],
+      ['automatic', 'missing tier1Path'],
+      ['automatic', 'invalid tier1Path'],
       ['flag', 'malformed'],
       ['config', 'unreadable'],
       ['flag', 'missing'],
@@ -2740,11 +2742,20 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         const configPath = join(dir, 'gateway.json');
         const relationalPath = join(dir, 'state.sqlite');
         const recoveryPath = join(dir, source === 'automatic' ? 'recovery-state.json' : 'custom-recovery.json');
+        const damagedIdentity = problem.endsWith('tier1Path');
         const defaultPaths = gatewayAuthorityStorePaths({ relationalPath });
         const writeBrokerPath = source === 'automatic' ? null : join(dir, 'prior-broker.sqlite');
         if (writeBrokerPath) openWriteBroker(writeBrokerPath, { initialIncarnation: 15 }).close();
         if (problem === 'malformed') writeFileSync(recoveryPath, '{');
         if (problem === 'unreadable') mkdirSync(recoveryPath);
+        if (damagedIdentity) {
+          const invalidPath = problem === 'invalid tier1Path';
+          writeFileSync(recoveryPath, JSON.stringify({
+            mode: 'safe-start-recovery', unattendedAutonomyPaused: true, freshAuthorityIncarnation: 20,
+            priorGatewayStoppedOrFenced: invalidPath, priorIncarnationGrantsRevoked: invalidPath,
+            ...(invalidPath ? { tier1Path: '../state.sqlite' } : {}),
+          }));
+        }
         writeFileSync(configPath, JSON.stringify({
           port: 0, relationalState: { sqlitePath: relationalPath },
           ...(writeBrokerPath ? { writeBrokerPath } : {}),
@@ -2779,7 +2790,9 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
           assert.ok(discovered);
           assert.equal(realpathSync.native(discovered), realpathSync.native(recoveryPath));
         }
-        assert.deepEqual(restoredAuthorityAdmission(recoveryPath, { explicit: false }), { ready: problem === 'missing', floor: 1 });
+        assert.deepEqual(restoredAuthorityAdmission(recoveryPath, { explicit: false }), {
+          ready: problem === 'missing', floor: damagedIdentity ? 20 : 1,
+        });
         assert.equal(gatewayAuthorityStorePaths({ relationalPath, recoveryStatePath: recoveryPath, cfg: { writeBrokerPath } }), null);
         for (const path of Object.values(defaultPaths)) assert.equal(existsSync(path), false);
         if (writeBrokerPath) {

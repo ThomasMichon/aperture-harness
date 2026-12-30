@@ -888,12 +888,14 @@ export async function main(argv) {
           : (statePath ? `${resolve(statePath)}.compute-pools.sqlite` : null));
       const relCfg = cfg.relationalState && typeof cfg.relationalState === 'object' ? cfg.relationalState : null;
       const relSqlitePath = flags['relational-state-sqlite'] || relCfg?.sqlitePath || null;
+      const relPg = flags['relational-state-pg-url'] || relCfg?.pg || null;
       const recoveryStatePath = configuredRecoveryPath ?? findAuthorityRecoveryState(statePath || relSqlitePath);
+      const postgresRecovery = Boolean(configuredRecoveryPath && relPg && !statePath && !relSqlitePath);
       const { assertNoInterruptedRestore } = await import('./state-store.mjs');
       assertNoInterruptedRestore(statePath, relSqlitePath, recoveryStatePath, artifactStoreDir, workingWikiDir,
         forumStorePath, routinesStorePath, agendaStorePath, computePoolStorePath);
       const authorityPaths = gatewayAuthorityStorePaths({
-        statePath, relationalPath: relSqlitePath, runtimeDir, configPath: cfgPath, recoveryStatePath, cfg, flags,
+        statePath, relationalPath: relSqlitePath, runtimeDir, configPath: cfgPath, recoveryStatePath, postgresRecovery, cfg, flags,
       });
       if (!authorityPaths) {
         console.error(JSON.stringify({ event: 'gateway-authority-unavailable', reason: 'recovery-state-unavailable' }));
@@ -930,7 +932,6 @@ export async function main(argv) {
         }
       }
 
-      const relPg = flags['relational-state-pg-url'] || relCfg?.pg || null;
       const relLeaseTtlMs = Number.isFinite(relCfg?.leaseTtlMs) && relCfg.leaseTtlMs >= 1000 ? relCfg.leaseTtlMs : 15_000;
       let relationalStore = null;
       let relationalStandby = false;
@@ -1018,7 +1019,7 @@ export async function main(argv) {
       const tryActivateAuthority = () => {
         if (!authorityActivationPending || !writersReady()) return;
         try {
-          const admission = restoredAuthorityAdmission(recoveryStatePath);
+          const admission = restoredAuthorityAdmission(recoveryStatePath, { postgresRecovery });
           if (!admission.ready) return;
           hub.activateAuthority({ incarnationFloor: admission.floor });
           authorityActivationPending = false;
