@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { StringDecoder } from 'node:string_decoder';
@@ -14,11 +14,14 @@ import {
   GATEWAY_CONTROL_PROTOCOL, GATEWAY_CONTROL_SERVICE, assertVenueSourceAllocatable, createControlPlane, getVenueAllocatorRouting, registerProvisionedVenue,
 } from './control-api.mjs';
 import {
-  GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, createGatewayStateStreamSession, isAdminActor,
+  GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, configuredMachineOwnerAllows, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
 import { createGatewayStateStore, StateStoreError } from './state-store.mjs';
 import { createForgeAdapterRegistry } from './forge-adapters.mjs';
 import { openForgeStore } from './forge-store.mjs';
+import { readRecoveryState, UNREADABLE_RECOVERY_STATE } from './authority-store-paths.mjs';
+import { openResourceFence } from './resource-fence.mjs';
+import { openWriteBroker } from './write-broker.mjs';
 import { ComputeCreateNotSentError, openComputePoolStore } from './compute-pools.mjs';
 import { AUTONOMOUS_OCI_ENGINES, computeWorktreeBranch, createLocalOciDriver } from './autonomous-compute.mjs';
 import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
@@ -32,6 +35,7 @@ import {
 } from './router-moderator-distiller.mjs';
 import { openWorkingWiki } from './working-wiki.mjs';
 import { createBrowserAuthHandler } from './browser-auth.mjs';
+import { dirname as dirnamePath, join as joinPath, resolve as resolvePath } from 'node:path';
 import { createWs101SubprotocolInjector, renderObservatoryHtml } from './web-ui.mjs';
 
 // Aperture Gateway Tunnel Hub (container-ready, zero external dependencies).
@@ -94,12 +98,42 @@ export function createGatewayHub({
   hubGeneration = 1,
   closeStateStore = null,
   onStateError = null,
+  resourceFence = null,
+  resourceFencePath = null,
+  writeBroker = null,
+  writeBrokerPath = null,
+  executeBrokerWrite = null,
+  providerExecutors = null,
+  verifyHostRelease = null,
+  requireAuthorityActivation = false,
 } = {}) {
   if (typeof verifyAuth !== 'function') {
     throw new Error('createGatewayHub requires a pluggable verifyAuth callback');
   }
   if (!VALID_HEALTHZ_MODES.has(healthzMode)) {
     throw new Error(`Invalid healthzMode "${healthzMode}": expected "full" or "minimal"`);
+  }
+  const canonicalizeDbIdentity = (rawPath) => {
+    const abs = resolvePath(rawPath);
+    let cursor = abs;
+    const tail = [];
+    while (!existsSync(cursor)) {
+      const parent = dirnamePath(cursor);
+      if (parent === cursor) break;
+      tail.unshift(cursor.slice(parent.length).replace(/^[/\\]+/u, ''));
+      cursor = parent;
+    }
+    const base = existsSync(cursor) ? realpathSync(cursor) : cursor;
+    const resolved = tail.length > 0 ? joinPath(base, ...tail) : base;
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  if (
+    typeof resourceFencePath === 'string' && resourceFencePath.trim() && resourceFencePath !== ':memory:'
+    && typeof writeBrokerPath === 'string' && writeBrokerPath.trim() && writeBrokerPath !== ':memory:'
+  ) {
+    if (canonicalizeDbIdentity(resourceFencePath) === canonicalizeDbIdentity(writeBrokerPath)) {
+      throw new Error('resourceFencePath and writeBrokerPath must refer to distinct SQLite database paths');
+    }
   }
   if (routinesStorePath !== null && (typeof routinesStorePath !== 'string' || !routinesStorePath.trim()
     || routinesStorePath.includes('\0') || routinesStorePath.trim() === ':memory:')) {
@@ -131,6 +165,55 @@ export function createGatewayHub({
     })
     : null);
   const shouldCloseStore = closeStateStore ?? ownsStateStore;
+  const ownsResourceFence = !resourceFence && Boolean(resourceFencePath);
+  const ownsWriteBroker = !writeBroker && Boolean(writeBrokerPath);
+  const authoritySchemaWarnings = [];
+  const safeOpenAuthorityDb = (kind, opener, dbPath) => {
+    try {
+      return opener(dbPath);
+    } catch (err) {
+      if (/Unsupported .* schemaVersion/iu.test(err?.message || '')) {
+        authoritySchemaWarnings.push({ component: kind, dbPath, message: err.message });
+        return null;
+      }
+      throw err;
+    }
+  };
+  let retiring = false;
+  let authorityReady = !requireAuthorityActivation;
+  let brokerRecoveryReady = !requireAuthorityActivation;
+  const isStateRestricted = () => Boolean(retiring || activeStateStore?.standby || activeStateStore?.readOnly);
+  let authorityTransitionError = null;
+  const openLocalResourceFence = path => openResourceFence(path, { localMachineId: hubMachineId });
+  // Defer opening file-backed fence/broker handles while in standby or read-only mode so a promoted
+  // successor Hub opens them at the latest persisted incarnation and read-only Hubs never mutate them!
+  let activeResourceFence = resourceFence || (resourceFencePath && authorityReady && !isStateRestricted() ? safeOpenAuthorityDb('resource-fence', openLocalResourceFence, resourceFencePath) : null);
+  let activeWriteBroker = writeBroker || (writeBrokerPath && authorityReady && !isStateRestricted() ? safeOpenAuthorityDb('write-broker', openWriteBroker, writeBrokerPath) : null);
+
+  const isAuthorityAligned = () => {
+    if (activeResourceFence && activeWriteBroker) {
+      return activeResourceFence.authorityIncarnation === activeWriteBroker.authorityIncarnation;
+    }
+    return true;
+  };
+  const isAuthorityRestricted = () => isStateRestricted()
+    || !authorityReady
+    || Boolean(authorityTransitionError)
+    || authoritySchemaWarnings.length > 0
+    || !isAuthorityAligned();
+
+  const hasBrokerExecutor = operation => typeof executeBrokerWrite === 'function'
+    || Boolean(providerExecutors && Object.hasOwn(providerExecutors, operation) && typeof providerExecutors[operation] === 'function');
+
+  async function runBrokerProviderWrite(writeReq, actor) {
+    if (typeof executeBrokerWrite === 'function') {
+      return await executeBrokerWrite(writeReq, actor);
+    }
+    if (hasBrokerExecutor(writeReq.operation)) {
+      return await providerExecutors[writeReq.operation](writeReq, actor);
+    }
+    throw new Error('No Gateway provider executor configured');
+  }
   const listSweepThreads = listSweepThreadsFn ?? activeStateStore?.listThreads?.bind(activeStateStore);
   if (browserAuthHandler && !activeStateStore) {
     throw new Error('browserAuth requires a Gateway stateStore (statePath or stateStore) to serve /ui and /api/v1/*');
@@ -645,10 +728,10 @@ export function createGatewayHub({
   // Opens a Hub-initiated multiplexed stream to a live registered provider (used for
   // active connection probing, Host acknowledgement, and direct Hub AHP WebSocket proxying).
   function openHubStream({
-    service, role = null, machineId = null, registrationId = null, actor = null, timeoutMs = 5000, requiredCapability = null,
-    signal = null, maxBufferedBytes = Infinity,
+    service, role = null, machineId = null, registrationId = null, providerVenueId = null,
+    actor = null, timeoutMs = 5000, requiredCapability = null, signal = null, maxBufferedBytes = Infinity,
   }) {
-    const providerReg = findProvider({ service, role, machineId });
+    const providerReg = findProvider({ service, role, machineId, providerVenueId });
     if (!providerReg || providerReg.builtin || (registrationId && providerReg.registrationId !== registrationId)) {
       return Promise.resolve({
         ok: false,
@@ -663,8 +746,9 @@ export function createGatewayHub({
         message: `Provider "${service}" does not support "${requiredCapability}"`,
       });
     }
-    if (Array.isArray(actor?.allowedMachines) && actor.allowedMachines.length > 0 && !actor.allowedMachines.includes('*')) {
-      if (!actor.allowedMachines.includes(providerReg.machineId)) {
+    if (Array.isArray(actor?.allowedMachines) && actor.allowedMachines.length > 0) {
+      const allowed = actor.allowedMachines.map(id => String(id).trim().toLowerCase());
+      if (!allowed.includes('*') && !allowed.includes(providerReg.machineId.trim().toLowerCase())) {
         return Promise.resolve({
           ok: false,
           code: 'forbidden',
@@ -1219,6 +1303,13 @@ export function createGatewayHub({
       if (!forge && forgeStoreError) throw new StateStoreError(forgeStoreError.code, forgeStoreError.message);
       return forge;
     },
+    getResourceFence: () => activeResourceFence,
+    getWriteBroker: () => activeWriteBroker,
+    isAuthorityRestricted,
+    hasBrokerExecutor,
+    executeBrokerWrite: runBrokerProviderWrite,
+    verifyHostRelease,
+    canRecoverWriteBroker: () => brokerRecoveryReady && !isStateRestricted(),
     getComputePoolStore: () => {
       if (computeOpenError) {
         throw new StateStoreError('compute-store-unavailable', 'Compute store unavailable; repair it and restart the Hub', computeHealth());
@@ -1276,11 +1367,19 @@ export function createGatewayHub({
     }
   }
 
+  function canMutateFence() {
+    return activeResourceFence && !activeStateStore?.closed && !isAuthorityRestricted();
+  }
+
   function reconcileLivePresence() {
     if (!activeStateStore || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) return;
     const liveMachineIds = new Set();
+    const liveCanonicalIds = new Set();
     for (const c of connections.values()) {
-      if (c.authenticated && c.machineId) liveMachineIds.add(c.machineId);
+      if (c.authenticated && c.machineId) {
+        liveMachineIds.add(c.machineId);
+        liveCanonicalIds.add(String(c.machineId).trim().toLowerCase());
+      }
     }
     try {
       for (const stale of activeStateStore.listMachines({ status: 'online' })) {
@@ -1290,6 +1389,9 @@ export function createGatewayHub({
             status: 'offline',
             providers: [],
           });
+          if (canMutateFence() && !liveCanonicalIds.has(String(stale.machineId).trim().toLowerCase())) {
+            try { activeResourceFence.reportMachineDisconnect(stale.machineId); } catch {}
+          }
         }
       }
     } catch (err) {
@@ -1301,45 +1403,63 @@ export function createGatewayHub({
   }
 
   function isMachineAuthorizedForPrincipal({ machineId, principal, roles, allowedMachines = null }) {
+    const canonicalMachine = String(machineId || '').trim().toLowerCase();
     if (Array.isArray(allowedMachines) && allowedMachines.length > 0 && !allowedMachines.includes('*')) {
-      if (!allowedMachines.includes(machineId)) {
+      const allowedLower = new Set(allowedMachines.map(m => String(m || '').trim().toLowerCase()));
+      if (!allowedLower.has(canonicalMachine)) {
         return { ok: false, message: `Identity "${principal}" is not authorized for machineId "${machineId}"` };
       }
     }
     const admin = isAdminActor({ principal, roles }, statePolicy);
-    const configuredOwner = statePolicy?.machineOwners && Object.hasOwn(statePolicy.machineOwners, machineId)
-      ? statePolicy.machineOwners[machineId]
-      : null;
-    if (!admin && configuredOwner) {
-      const owners = Array.isArray(configuredOwner) ? configuredOwner : [configuredOwner];
-      if (!owners.includes(principal)) {
-        return { ok: false, message: `Machine "${machineId}" is restricted to authorized principal(s)` };
-      }
-    } else if (!admin) {
+    if (!admin) {
+      const configured = configuredMachineOwnerAllows(statePolicy?.machineOwners, canonicalMachine, principal);
+      if (configured === false) return { ok: false, message: `Machine "${machineId}" is restricted to authorized principal(s)` };
+      if (configured === true) return { ok: true };
       for (const c of connections.values()) {
-        if (c.authenticated && c.machineId === machineId && c.principal && c.principal !== principal) {
+        if (c.authenticated && String(c.machineId || '').trim().toLowerCase() === canonicalMachine && c.principal && c.principal !== principal) {
           return { ok: false, message: `Machine "${machineId}" already has a live connection owned by "${c.principal}"` };
         }
       }
       if (activeStateStore && !activeStateStore.closed) {
-        const existing = activeStateStore.getMachine(machineId);
-        if (existing?.principal && existing.principal !== principal) {
-          return { ok: false, message: `Machine "${machineId}" is already bound to principal "${existing.principal}"` };
+        const matchedMachines = activeStateStore.listMachines({}).filter(
+          m => String(m.machineId || '').trim().toLowerCase() === canonicalMachine,
+        );
+        for (const existing of matchedMachines) {
+          if (existing?.principal && existing.principal !== principal) {
+            return { ok: false, message: `Machine "${machineId}" is already bound to principal "${existing.principal}"` };
+          }
         }
       }
     }
     return { ok: true };
   }
 
+  function isAllowedPrincipal(actor) {
+    if (Array.isArray(statePolicy?.allowedPrincipals) && statePolicy.allowedPrincipals.length > 0) {
+      return statePolicy.allowedPrincipals.includes(actor?.principal);
+    }
+    return true;
+  }
+
   function syncMachinePresence(targetMachineId) {
-    if (!activeStateStore || activeStateStore.closed || activeStateStore.readOnly || !targetMachineId) return;
+    if (!targetMachineId) return;
+    const liveConns = [];
+    const canonicalLower = String(targetMachineId).trim().toLowerCase();
+    let canonicalLiveCount = 0;
+    for (const c of connections.values()) {
+      if (!c.authenticated || !c.machineId) continue;
+      if (c.machineId === targetMachineId) liveConns.push(c);
+      if (String(c.machineId).trim().toLowerCase() === canonicalLower) canonicalLiveCount += 1;
+    }
+    // Only the selected active writable authority reports global machine disconnects, counting by the
+    // fence's canonical (case-insensitive) machine identity so mixed-case siblings do not prematurely disconnect!
+    if (canonicalLiveCount === 0 && canMutateFence()) {
+      try { activeResourceFence.reportMachineDisconnect(targetMachineId); } catch {}
+    }
+    if (!activeStateStore || activeStateStore.closed || activeStateStore.readOnly) return;
     if (activeStateStore.standby) {
       pendingPresenceResync.add(targetMachineId);
       return;
-    }
-    const liveConns = [];
-    for (const c of connections.values()) {
-      if (c.authenticated && c.machineId === targetMachineId) liveConns.push(c);
     }
     const providers = [];
     let maxGen = 1;
@@ -1397,16 +1517,17 @@ export function createGatewayHub({
     return true;
   }
 
-  function findProvider({ service, role = null, machineId = null, predicate = () => true }) {
+  function findProvider({ service, role = null, machineId = null, providerVenueId = null, predicate = () => true }) {
     const matches = [];
-    if (builtinStateProvider && matchesFilter(builtinStateProvider, { service, role, machineId }) && predicate(builtinStateProvider)) {
+    if (!providerVenueId && builtinStateProvider && matchesFilter(builtinStateProvider, { service, role, machineId }) && predicate(builtinStateProvider)) {
       matches.push(builtinStateProvider);
     }
-    if (builtinControlProvider && matchesFilter(builtinControlProvider, { service, role, machineId }) && predicate(builtinControlProvider)) {
+    if (!providerVenueId && builtinControlProvider && matchesFilter(builtinControlProvider, { service, role, machineId }) && predicate(builtinControlProvider)) {
       matches.push(builtinControlProvider);
     }
     for (const reg of registrations.values()) {
       if (!matchesFilter(reg, { service, role, machineId })) continue;
+      if (providerVenueId && reg.metadata?.venueId !== providerVenueId) continue;
       if (!connections.has(reg.connId) || !predicate(reg)) continue;
       matches.push(reg);
     }
@@ -1992,27 +2113,65 @@ export function createGatewayHub({
     return { ok: false, status: 401, message: lastReason };
   }
 
-  function readHttpJsonBody(req, maxBytes = 256 * 1024) {
+  function readHttpJsonBody(req, { maxBytes = 256 * 1024, trim = false } = {}) {
     return new Promise((resolveBody, rejectBody) => {
+      const disconnected = () => new Error('Client disconnected before the request body was read');
+      if (req.aborted || req.destroyed || (req.readableEnded && !req.complete)) {
+        rejectBody(disconnected());
+        return;
+      }
+      if (req.readableEnded) {
+        rejectBody(new Error('Request body has already been read'));
+        return;
+      }
       const chunks = [];
       let total = 0;
-      req.on('data', chunk => {
+      const cleanup = () => {
+        req.off('data', onData);
+        req.off('end', onEnd);
+        req.off('error', onError);
+        req.off('aborted', onAborted);
+        req.off('close', onAborted);
+      };
+      const onError = err => {
+        cleanup();
+        rejectBody(err);
+      };
+      const onAborted = () => onError(disconnected());
+      const onData = chunk => {
         total += chunk.length;
         if (total > maxBytes) {
-          rejectBody(new Error(`Request body exceeds ${maxBytes} bytes`));
+          onError(new Error(`Request body exceeds ${maxBytes} bytes`));
           req.destroy();
           return;
         }
         chunks.push(chunk);
-      });
-      req.on('end', () => {
-        try { resolveBody(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); }
+      };
+      const onEnd = () => {
+        cleanup();
+        if (!req.complete) {
+          rejectBody(disconnected());
+          return;
+        }
+        const raw = Buffer.concat(chunks).toString('utf8');
+        try { resolveBody(JSON.parse((trim ? raw.trim() : raw) || '{}')); }
         catch (err) { rejectBody(err); }
-      });
-      req.on('error', rejectBody);
+      };
+      req.once('end', onEnd);
+      req.once('error', onError);
+      req.once('aborted', onAborted);
+      req.once('close', onAborted);
+      req.on('data', onData);
     });
   }
 
+  const activeHttpRequests = new Set();
+  function refuseLateAuthorityAdmission(res) {
+    if (!isAuthorityRestricted()) return false;
+    res.writeHead(503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ ok: false, code: 'authority-unavailable' }));
+    return true;
+  }
   function readLiveRecoveryState() {
     if (!recoveryStatePath) return null;
     let interactiveReady = Boolean(activeStateStore && !activeStateStore.closed && !activeStateStore.readOnly && !activeStateStore.standby);
@@ -2022,7 +2181,8 @@ export function createGatewayHub({
     }
     const transitionMarker = join(dirname(recoveryStatePath), '.resume-transition.json');
     const interruptedResumeTransition = existsSync(transitionMarker);
-    if (!existsSync(recoveryStatePath)) {
+    const doc = readRecoveryState(recoveryStatePath);
+    if (doc === undefined) {
       if (interruptedResumeTransition) {
         return {
           mode: 'safe-start-recovery',
@@ -2035,20 +2195,7 @@ export function createGatewayHub({
       }
       return null;
     }
-    try {
-      const doc = JSON.parse(readFileSync(recoveryStatePath, 'utf8'));
-      return {
-        ...doc,
-        gatewayStarted: true,
-        interactiveReady,
-        ...(interruptedResumeTransition ? {
-          mode: 'safe-start-recovery',
-          unattendedAutonomyPaused: true,
-          interruptedResumeTransition: true,
-        } : {}),
-      };
-    } catch {
-      // Fail closed on corrupt/unreadable recovery-state.json so claim guards remain paused!
+    if (doc === UNREADABLE_RECOVERY_STATE) {
       return {
         mode: 'safe-start-recovery',
         gatewayStarted: true,
@@ -2058,10 +2205,28 @@ export function createGatewayHub({
         readError: true,
       };
     }
+    return {
+      ...doc,
+      gatewayStarted: true,
+      interactiveReady,
+      ...(interruptedResumeTransition ? {
+        mode: 'safe-start-recovery',
+        unattendedAutonomyPaused: true,
+        interruptedResumeTransition: true,
+      } : {}),
+    };
   }
 
   const requestHandler = (req, res) => {
-    Promise.resolve((async () => {
+    res.once('finish', () => {
+      if (retiring) server.closeIdleConnections?.();
+    });
+    const run = (async () => {
+      if (retiring) {
+        res.writeHead(503, { Connection: 'close' });
+        res.end('Gateway is shutting down');
+        return;
+      }
       const reqPath = (req.url || '/').split('?')[0];
       if (reqPath === '/healthz') {
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -2145,17 +2310,9 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: false, code: 'state-unavailable', message: 'Live writable Gateway state store is unavailable' }));
           return;
         }
-        let body = {};
+        let body;
         try {
-          const chunks = [];
-          let total = 0;
-          for await (const chunk of req) {
-            total += chunk.length;
-            if (total > 64 * 1024) throw new Error('Request body exceeds 64 KiB');
-            chunks.push(chunk);
-          }
-          const raw = Buffer.concat(chunks).toString('utf8').trim();
-          body = raw ? JSON.parse(raw) : {};
+          body = await readHttpJsonBody(req, { maxBytes: 64 * 1024, trim: true });
         } catch (err) {
           res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
           res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err?.message || 'Invalid JSON body' }));
@@ -2179,6 +2336,275 @@ export function createGatewayHub({
       if (handleArtifactsHttp && reqPath.startsWith('/api/v1/artifacts')) {
         const handled = await handleArtifactsHttp(req, res);
         if (handled) return;
+      }
+      if (reqPath === '/api/v1/fence/status' && req.method === 'GET') {
+        const authRes = await authenticateHttpActor(req);
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: authRes.message }));
+          return;
+        }
+        if (!isAllowedPrincipal(authRes.actor)) {
+          res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Principal is not permitted to access Gateway custody state' }));
+          return;
+        }
+        if (!activeResourceFence) {
+          res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'not-found', message: 'Resource fence not configured' }));
+          return;
+        }
+        const custody = activeResourceFence.listCustody().filter(e => isMachineAuthorizedForPrincipal({
+          machineId: e.machineId,
+          principal: authRes.actor.principal,
+          roles: authRes.actor.roles,
+          allowedMachines: authRes.actor.allowedMachines,
+        }).ok);
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: true, authorityIncarnation: activeResourceFence.authorityIncarnation, custody }));
+        return;
+      }
+      if (reqPath === '/api/v1/fence/sync' && req.method === 'POST') {
+        const authRes = await authenticateHttpActor(req, { requireCsrf: true, requireSameOrigin: true });
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: authRes.status === 403 ? 'forbidden' : 'unauthorized', message: authRes.message }));
+          return;
+        }
+        if (!isAllowedPrincipal(authRes.actor) || !canActorWriteState(authRes.actor, statePolicy)) {
+          res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Custody synchronization requires permitted write permission' }));
+          return;
+        }
+        if (!activeResourceFence || isAuthorityRestricted()) {
+          const unavailable = isAuthorityRestricted() || authoritySchemaWarnings.length > 0;
+          res.writeHead(unavailable ? 503 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({
+            ok: false,
+            code: isStateRestricted() ? 'read-only-or-standby' : (unavailable ? 'authority-unavailable' : 'not-found'),
+            message: authorityTransitionError
+              ? `Resource fence admissions closed after incomplete authority transition: ${authorityTransitionError}`
+              : 'Resource fence unavailable for mutations',
+          }));
+          return;
+        }
+        let body;
+        try { body = await readHttpJsonBody(req); }
+        catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err.message }));
+          return;
+        }
+        if (refuseLateAuthorityAdmission(res)) return;
+        const mId = typeof body?.machineId === 'string' ? body.machineId.trim().toLowerCase() : '';
+        if (!mId) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'invalid-input', message: 'machineId is required' }));
+          return;
+        }
+        const mAuth = isMachineAuthorizedForPrincipal({
+          machineId: mId,
+          principal: authRes.actor.principal,
+          roles: authRes.actor.roles,
+          allowedMachines: Array.isArray(authRes.actor.allowedMachines)
+            ? authRes.actor.allowedMachines.map(m => (m === '*' ? '*' : String(m).toLowerCase()))
+            : authRes.actor.allowedMachines,
+        });
+        if (!mAuth.ok) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: mAuth.message }));
+          return;
+        }
+        try {
+          const synced = activeResourceFence.reconcileHostCustody({
+            machineId: mId,
+            custodyEntries: Array.isArray(body.custodyEntries) ? body.custodyEntries : [],
+            releasedKeys: Array.isArray(body.releasedKeys) ? body.releasedKeys : [],
+          }, verifyHostRelease);
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: true, ...synced }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'fence-sync-error', message: err.message }));
+        }
+        return;
+      }
+      if (reqPath === '/api/v1/broker/grants' && req.method === 'POST') {
+        const authRes = await authenticateHttpActor(req, { requireCsrf: true, requireSameOrigin: true });
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: authRes.status === 403 ? 'forbidden' : 'unauthorized', message: authRes.message }));
+          return;
+        }
+        if (!isAllowedPrincipal(authRes.actor) || !isAdminActor(authRes.actor, statePolicy)) {
+          res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Issuing broker write grants requires permitted admin role' }));
+          return;
+        }
+        if (!activeWriteBroker || isAuthorityRestricted()) {
+          const unavailable = isAuthorityRestricted() || authoritySchemaWarnings.length > 0;
+          res.writeHead(unavailable ? 503 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({
+            ok: false,
+            code: isStateRestricted() ? 'read-only-or-standby' : (unavailable ? 'authority-unavailable' : 'not-found'),
+            message: authorityTransitionError
+              ? `Write broker admissions closed after incomplete authority transition: ${authorityTransitionError}`
+              : 'Write broker unavailable for mutations',
+          }));
+          return;
+        }
+        let body;
+        try { body = await readHttpJsonBody(req); }
+        catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err.message }));
+          return;
+        }
+        try {
+          if (refuseLateAuthorityAdmission(res)) return;
+          if (typeof body?.idempotencyKey !== 'string' || !body.idempotencyKey.trim()) {
+            throw new Error('Broker grant requires idempotencyKey');
+          }
+          const grant = activeWriteBroker.issueGrant({
+            actor: body.actor,
+            provider: body.provider || 'github',
+            repo: body.repo,
+            allowedOperations: body.allowedOperations,
+            ttlSec: body.ttlSec,
+            idempotencyKey: body.idempotencyKey,
+            issuer: authRes.actor.principal,
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: true, grant }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'broker-grant-error', message: err.message }));
+        }
+        return;
+      }
+      if (reqPath === '/api/v1/broker/writes' && req.method === 'POST') {
+        const authRes = await authenticateHttpActor(req, { requireCsrf: true, requireSameOrigin: true });
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: authRes.status === 403 ? 'forbidden' : 'unauthorized', message: authRes.message }));
+          return;
+        }
+        if (!isAllowedPrincipal(authRes.actor) || !canActorWriteState(authRes.actor, statePolicy)) {
+          res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'External write execution requires permitted write permission' }));
+          return;
+        }
+        if (!activeWriteBroker || isAuthorityRestricted()) {
+          const unavailable = isAuthorityRestricted() || authoritySchemaWarnings.length > 0;
+          res.writeHead(unavailable ? 503 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({
+            ok: false,
+            code: isStateRestricted() ? 'read-only-or-standby' : (unavailable ? 'authority-unavailable' : 'not-found'),
+            message: authorityTransitionError
+              ? `Write broker admissions closed after incomplete authority transition: ${authorityTransitionError}`
+              : 'Write broker unavailable for mutations',
+          }));
+          return;
+        }
+        let body;
+        try { body = await readHttpJsonBody(req); }
+        catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err.message }));
+          return;
+        }
+        if (refuseLateAuthorityAdmission(res)) return;
+        if (!hasBrokerExecutor(body?.operation)) {
+          res.writeHead(503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'broker-executor-unavailable', message: `No Gateway provider executor configured for operation "${String(body?.operation || '')}"` }));
+          return;
+        }
+        try {
+          const out = await activeWriteBroker.submitExternalWrite({
+            grantId: body.grantId,
+            actor: authRes.actor.principal,
+            idempotencyKey: body.idempotencyKey,
+            target: body.target,
+            operation: body.operation,
+            payload: body.payload || {},
+            executeFn: writeReq => runBrokerProviderWrite(writeReq, authRes.actor),
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: true, ...out }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'broker-write-error', message: err.message }));
+        }
+        return;
+      }
+      if (reqPath === '/api/v1/broker/reconcile' && req.method === 'POST') {
+        const authRes = await authenticateHttpActor(req, { requireCsrf: true, requireSameOrigin: true });
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: authRes.status === 403 ? 'forbidden' : 'unauthorized', message: authRes.message }));
+          return;
+        }
+        if (!isAllowedPrincipal(authRes.actor) || !isAdminActor(authRes.actor, statePolicy)) {
+          res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Reconciling unknown writes requires permitted admin role' }));
+          return;
+        }
+        if (!activeWriteBroker || isAuthorityRestricted()) {
+          const unavailable = isAuthorityRestricted() || authoritySchemaWarnings.length > 0;
+          res.writeHead(unavailable ? 503 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({
+            ok: false,
+            code: isStateRestricted() ? 'read-only-or-standby' : (unavailable ? 'authority-unavailable' : 'not-found'),
+            message: authorityTransitionError
+              ? `Write broker admissions closed after incomplete authority transition: ${authorityTransitionError}`
+              : 'Write broker unavailable for mutations',
+          }));
+          return;
+        }
+        let body;
+        try { body = await readHttpJsonBody(req); }
+        catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err.message }));
+          return;
+        }
+        try {
+          if (refuseLateAuthorityAdmission(res)) return;
+          const intent = activeWriteBroker.reconcileUnknownOutcome(body.intentId, {
+            resolvedStatus: body.resolvedStatus,
+            evidence: body.evidence || {},
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: true, intent }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'broker-reconcile-error', message: err.message }));
+        }
+        return;
+      }
+      if (reqPath === '/api/v1/broker/intents' && req.method === 'GET') {
+        const authRes = await authenticateHttpActor(req);
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: authRes.message }));
+          return;
+        }
+        if (!isAllowedPrincipal(authRes.actor)) {
+          res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Principal is not permitted to inspect broker intents' }));
+          return;
+        }
+        if (!activeWriteBroker) {
+          res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'not-found', message: 'Write broker not configured' }));
+          return;
+        }
+        const admin = isAdminActor(authRes.actor, statePolicy);
+        let intents = activeWriteBroker.listIntents();
+        if (!admin) intents = intents.filter(i => i.actor === authRes.actor.principal);
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: true, authorityIncarnation: activeWriteBroker.authorityIncarnation, intents }));
+        return;
       }
       if (browserAuthHandler?.hasOidc && reqPath === '/auth/login' && req.method === 'GET') {
         try {
@@ -2318,7 +2744,7 @@ export function createGatewayHub({
       }
       res.writeHead(404);
       res.end('Not found');
-    })()).catch(err => {
+    })().catch(err => {
       if (!res.headersSent) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, code: 'internal-error', message: err?.message || 'Internal error' }));
@@ -2326,6 +2752,9 @@ export function createGatewayHub({
         res.end();
       }
     });
+    activeHttpRequests.add(run);
+    const forget = () => activeHttpRequests.delete(run);
+    run.then(forget, forget);
   };
 
   const server = tls
@@ -2333,6 +2762,7 @@ export function createGatewayHub({
     : createHttpServer(requestHandler);
 
   server.on('upgrade', (req, socket, head) => {
+    if (retiring) { socket.destroy(); return; }
     const reqPath = (req.url || '/').split('?')[0];
     const wsKey = req.headers['sec-websocket-key'];
     const upgrade = String(req.headers.upgrade || '').toLowerCase();
@@ -2534,6 +2964,9 @@ export function createGatewayHub({
         syncMachinePresence(machineId);
       }
     }
+    if (canMutateFence()) {
+      try { activeResourceFence.evaluatePartitions(); } catch {}
+    }
     if (browserAuthHandler && (activeAhpProxies.size > 0 || activeSseClients.size > 0)) {
       browserAuthHandler.checkSecretRotation();
     }
@@ -2567,6 +3000,68 @@ export function createGatewayHub({
   sweepTimer.unref();
   queueMicrotask(() => { try { runComputeProvisionalReconciliation(); } catch {} });
 
+  function advanceAuthorityIncarnation({ incarnationFloor = 1 } = {}) {
+    const curFence = activeResourceFence ? activeResourceFence.authorityIncarnation : 0;
+    const curBroker = activeWriteBroker ? activeWriteBroker.authorityIncarnation : 0;
+    const nextInc = Math.max(curFence + 1, curBroker + 1, incarnationFloor);
+    // Mark admissions closed BEFORE committing either DB so a partial failure between separate
+    // SQLite databases (fence advanced while broker failed) keeps all write admissions closed!
+    authorityTransitionError = `authority incarnation transition to ${nextInc} incomplete`;
+    try {
+      if (activeWriteBroker) activeWriteBroker.advanceIncarnation(nextInc);
+      if (activeResourceFence) activeResourceFence.advanceIncarnation(nextInc);
+      if (!isAuthorityAligned()) {
+        throw new Error('Authority incarnation mismatch between resource-fence and write-broker after transition');
+      }
+      authorityTransitionError = null;
+      return nextInc;
+    } catch (err) {
+      authorityTransitionError = err?.message || String(err);
+      throw err;
+    }
+  }
+
+  /**
+   * Opens or refreshes owned fence and broker handles at their latest persisted incarnation
+   * (used right after acquiring active writer ownership on startup or standby promotion) and
+   * advances both atomically so the promoted Hub holds usable, current authority handles.
+   */
+  function activateAuthority({ incarnationFloor = 1 } = {}) {
+    if (isStateRestricted()) {
+      throw new Error('Cannot activate Gateway authority while state store is in standby or read-only mode');
+    }
+    authorityTransitionError = 'authority activation in progress';
+    brokerRecoveryReady = true;
+    try {
+      if (ownsResourceFence && activeResourceFence && activeResourceFence.handleIncarnation !== activeResourceFence.authorityIncarnation) {
+        activeResourceFence.close();
+        activeResourceFence = null;
+      }
+      if (ownsWriteBroker && activeWriteBroker && activeWriteBroker.handleIncarnation !== activeWriteBroker.authorityIncarnation) {
+        activeWriteBroker.close();
+        activeWriteBroker = null;
+      }
+      if (ownsResourceFence && resourceFencePath && !activeResourceFence) {
+        activeResourceFence = safeOpenAuthorityDb('resource-fence', openLocalResourceFence, resourceFencePath);
+      }
+      if (ownsWriteBroker && writeBrokerPath && !activeWriteBroker) {
+        activeWriteBroker = safeOpenAuthorityDb('write-broker', openWriteBroker, writeBrokerPath);
+      }
+      activeWriteBroker?.recoverStoppedExecutors?.();
+      if (!activeResourceFence && !activeWriteBroker) {
+        authorityTransitionError = null;
+        authorityReady = true;
+        return null;
+      }
+      const next = advanceAuthorityIncarnation({ incarnationFloor });
+      authorityReady = true;
+      return next;
+    } catch (err) {
+      authorityTransitionError = err?.message || String(err);
+      throw err;
+    }
+  }
+
   async function sweepIdleSessions() {
     await controlPlane?.sweepIdleSessions();
   }
@@ -2575,9 +3070,19 @@ export function createGatewayHub({
   return {
     server,
     stateStore: activeStateStore,
+    get resourceFence() { return activeResourceFence; },
+    get writeBroker() { return activeWriteBroker; },
+    get authoritySchemaWarnings() { return [...authoritySchemaWarnings]; },
     artifactStore: activeArtifactStore,
     get forgeStore() { return getForgeStore(); },
     get forgeStoreError() { return forgeStoreError; },
+    advanceAuthorityIncarnation,
+    activateAuthority,
+    suspendAuthority() {
+      authorityReady = false;
+      brokerRecoveryReady = false;
+      activeWriteBroker?.abortInFlightExecutions?.('Gateway writer ownership lost');
+    },
     computePoolStore: activeComputePoolStore,
     get agendaScheduler() { return activeAgendaScheduler; },
     reconcileAgendaContinuations,
@@ -2614,9 +3119,23 @@ export function createGatewayHub({
         server.listen(port, host, () => resolve(server.address()));
       });
     },
-    close() {
+    close({ httpDrainTimeoutMs = 30_000 } = {}) {
       if (closePromise) return closePromise;
+      if (!Number.isSafeInteger(httpDrainTimeoutMs) || httpDrainTimeoutMs < 0 || httpDrainTimeoutMs > 2_147_483_647) {
+        throw new RangeError('httpDrainTimeoutMs must be a non-negative timeout in milliseconds');
+      }
+      retiring = true;
       closing = true;
+      const retirementDrain = controlPlane?.stopIdleRetirement().catch(err => reportStateError(err, 'idle-session-retirement'));
+      const controlDrain = controlPlane?.drain({ timeoutMs: 5000 });
+      const brokerDrain = activeWriteBroker?.shutdown?.();
+      const httpDrain = new Promise(resolveClose => {
+        const timer = setTimeout(() => server.closeAllConnections?.(), httpDrainTimeoutMs);
+        timer.unref();
+        // Keep the deadline until the server has flushed the last admitted response.
+        server.close(() => { clearTimeout(timer); resolveClose(); });
+        server.closeIdleConnections?.();
+      });
       maintenanceClosed = true;
       clearInterval(sweepTimer);
       forgeRetiring = true;
@@ -2625,13 +3144,15 @@ export function createGatewayHub({
       routinesClosing = true;
       controlPlane?.stopRoutineAdmission();
       closePromise = (async () => {
-        await controlPlane?.stopIdleRetirement().catch(err => reportStateError(err, 'idle-session-retirement'));
+        // An admitted retirement can still need its Host stream to confirm shutdown.
+        if (retirementDrain) await retirementDrain;
         if (browserAuthHandler) {
           try { browserAuthHandler.close(); } catch {}
         }
         for (const sse of [...activeSseClients]) {
           try { sse.close(); } catch {}
         }
+        server.closeIdleConnections?.();
         for (const proxy of [...activeAhpProxies]) {
           try { proxy.close(); } catch {}
         }
@@ -2647,46 +3168,42 @@ export function createGatewayHub({
         }
         connections.clear();
         registrations.clear();
+        await Promise.allSettled([controlDrain, brokerDrain, httpDrain, controlPlane?.drainRoutines(), ...activeHttpRequests]);
         let storeErr = null;
-        return new Promise((resolve, reject) => {
-          server.close(async () => {
-            try { await controlPlane?.drainRoutines(); } catch {}
-            try { await activeForgeStore?.drain?.(); } catch (err) { storeErr = err; }
-            if (activeStateStore && !activeStateStore.closed) {
-              for (const machineId of departedMachines) {
-                syncMachinePresence(machineId);
-              }
-              try {
-                if (shouldCloseStore) activeStateStore.close();
-                else activeStateStore.flush();
-              } catch (err) {
-                storeErr ??= err;
-              }
-            }
-            // Close owned artifact & routines stores ONLY after active HTTP requests finish draining.
-            if (ownsRoutinesStore && activeRoutinesStore) {
-              try { activeRoutinesStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
-            }
-            routinesReader?.close();
-            if (ownsAgendaScheduler && activeAgendaScheduler) {
-              try { activeAgendaScheduler.close(); } catch (err) { if (!storeErr) storeErr = err; }
-            }
-            if (ownsForumStore && activeForumStore) {
-              try { activeForumStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
-            }
-            if (ownsArtifactStore && activeArtifactStore) {
-              try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
-            }
-            if (ownsForgeStore && activeForgeStore) {
-              try { activeForgeStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
-            }
-            if (ownsComputePoolStore && activeComputePoolStore) {
-              try { activeComputePoolStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
-            }
-            if (storeErr) reject(storeErr);
-            else resolve();
-          });
-        });
+        try { await activeForgeStore?.drain?.(); } catch (err) { storeErr = err; }
+        if (activeStateStore && !activeStateStore.closed) {
+          for (const machineId of departedMachines) syncMachinePresence(machineId);
+          try {
+            if (shouldCloseStore) activeStateStore.close();
+            else activeStateStore.flush();
+          } catch (err) { storeErr ??= err; }
+        }
+        if (ownsResourceFence && activeResourceFence) {
+          try { activeResourceFence.close(); } catch (err) { if (!storeErr) storeErr = err; }
+        }
+        if (ownsWriteBroker && activeWriteBroker) {
+          try { activeWriteBroker.close(); } catch (err) { if (!storeErr) storeErr = err; }
+        }
+        if (ownsRoutinesStore && activeRoutinesStore) {
+          try { activeRoutinesStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+        }
+        try { routinesReader?.close(); } catch (err) { if (!storeErr) storeErr = err; }
+        if (ownsAgendaScheduler && activeAgendaScheduler) {
+          try { activeAgendaScheduler.close(); } catch (err) { if (!storeErr) storeErr = err; }
+        }
+        if (ownsForumStore && activeForumStore) {
+          try { activeForumStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+        }
+        if (ownsArtifactStore && activeArtifactStore) {
+          try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+        }
+        if (ownsForgeStore && activeForgeStore) {
+          try { activeForgeStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+        }
+        if (ownsComputePoolStore && activeComputePoolStore) {
+          try { activeComputePoolStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+        }
+        if (storeErr) throw storeErr;
       })();
       return closePromise;
     },

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -20,9 +20,12 @@ import { openAgendaScheduler } from '../modules/gateway/agenda-scheduler.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateStore, restoreGatewayStateBackup, resumeGuardPath } from '../modules/gateway/state-store.mjs';
 import { fileSource } from '../modules/gateway/backup-stream.mjs';
+import { findAuthorityRecoveryState, gatewayAuthorityStorePaths, restoredAuthorityAdmission } from '../modules/gateway/authority-store-paths.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { openRelationalGatewayStore } from '../modules/gateway/pg-state-store.mjs';
+import { openResourceFence } from '../modules/gateway/resource-fence.mjs';
+import { openWriteBroker } from '../modules/gateway/write-broker.mjs';
 import { openSessionLogCatalog } from '../modules/session-logging/catalog.mjs';
 import { ingestSessionSourceDelta, isTerminalBoundaryAccounted, loadSourceCursor, markSourceTerminal } from '../modules/session-logging/ingest.mjs';
 import { main as runGantry } from '../modules/gantry/cli.mjs';
@@ -801,6 +804,166 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     }
   });
 
+  test('[os-boundary] whole-system restore preserves authority holds and does not replay in-flight writes', async () => {
+    const dir = makeTmp('restore-authority-');
+    const statePath = join(dir, 'state.json');
+    createGatewayStateStore({ statePath }).close();
+    const paths = gatewayAuthorityStorePaths({ statePath });
+    const fence = openResourceFence(paths.resourceFencePath, { localMachineId: 'host' });
+    const broker = openWriteBroker(paths.writeBrokerPath);
+    const resource = { kind: 'worktree', machineId: 'host', resolvedPath: '/srv/example/worktree' };
+    const grantRequest = { actor: 'worker', repo: 'example/repo', allowedOperations: ['pr.comment'] };
+    const write = {
+      actor: 'worker', target: { repo: 'example/repo' }, operation: 'pr.comment', payload: { body: 'A test comment' },
+    };
+    const { promise: started, resolve: markStarted } = Promise.withResolvers();
+    const { promise: finish, resolve: finishWrite } = Promise.withResolvers();
+    const backupKey = randomBytes(32);
+    const outputPath = join(dir, 'authority.apbk');
+    let custody;
+    let pending;
+    let committed;
+    try {
+      fence.advanceIncarnation(7);
+      broker.advanceIncarnation(7);
+      ({ custody } = fence.acquireWriteCustody({ resource, ownerId: 'worker', processGroupId: 'worker-boundary' }));
+      const { grantId } = broker.issueGrant(grantRequest);
+      ({ intent: committed } = await broker.submitExternalWrite({
+        ...write, grantId, idempotencyKey: 'committed-write', executeFn: async () => ({ ok: true }),
+      }));
+      pending = broker.submitExternalWrite({
+        ...write, grantId, idempotencyKey: 'pending-write',
+        executeFn: async () => { markStarted(); return finish; },
+      });
+      await Promise.race([started, pending]);
+      const backup = await createWholeSystemBackup({ backupKey, tier1: { statePath }, outputPath });
+      assert.equal(backup.manifest.authorityIncarnation, 7);
+      assert.equal(backup.manifest.authorityStores.resourceFence.incarnation, 7);
+      assert.equal(backup.manifest.authorityStores.writeBroker.incarnation, 7);
+    } finally {
+      finishWrite({ ok: true });
+      try { await pending; } finally { broker.close(); fence.close(); }
+    }
+
+    const restored = await restoreWholeSystemBackup({ backupKey, archivePath: outputPath, targetDir: join(dir, 'fresh') });
+    const { recoveryStatePath, tier1Path } = restored.paths;
+    assert.equal(realpathSync.native(findAuthorityRecoveryState(tier1Path)), realpathSync.native(recoveryStatePath));
+    assert.equal(findAuthorityRecoveryState(join(dir, 'fresh', 'other.json')), null);
+    const restoredPaths = gatewayAuthorityStorePaths({ statePath: tier1Path, recoveryStatePath });
+    assert.equal(restoredPaths.resourceFencePath, restored.paths.resourceFencePath);
+    assert.equal(restoredPaths.writeBrokerPath, restored.paths.writeBrokerPath);
+    const hub = createGatewayHub({
+      verifyAuth: async () => ({ ok: true, principal: 'operator' }),
+      statePath: tier1Path, recoveryStatePath, requireAuthorityActivation: true, ...restoredPaths,
+    });
+    try {
+      assert.equal(restoredAuthorityAdmission(recoveryStatePath).ready, false);
+      assert.equal(hub.writeBroker, null);
+      await reconcileRestoredGateway({
+        recoveryStatePath, verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true, grantsRevoked: true }),
+      });
+      const admission = restoredAuthorityAdmission(recoveryStatePath);
+      assert.equal(admission.ready, true);
+      assert.equal(hub.activateAuthority({ incarnationFloor: admission.floor }), restored.recoveryState.freshAuthorityIncarnation);
+      const hold = hub.resourceFence.getCustody(custody.resourceKey);
+      assert.equal(hold.state, 'fenced-prior-incarnation');
+      assert.equal(hold.containmentToken, custody.containmentToken);
+      const { grantId } = hub.writeBroker.issueGrant(grantRequest);
+      const retry = idempotencyKey => hub.writeBroker.submitExternalWrite({
+        ...write, grantId, idempotencyKey, executeFn: () => assert.fail('Restored writes must not execute again'),
+      });
+      assert.equal(hub.writeBroker.listIntents().find(i => i.idempotencyKey === 'pending-write').status, 'outcome-unknown');
+      await assert.rejects(retry('pending-write'), /refusing blind retry/iu);
+      const replay = await retry('committed-write');
+      assert.equal(replay.intent.status, 'committed');
+      assert.equal(replay.intent.intentId, committed.intentId);
+    } finally { await hub.close(); }
+  });
+
+  test('whole-system backup refuses to omit authority history when recovery state is unreadable', async () => {
+    const dir = makeTmp('backup-authority-recovery-');
+    const statePath = join(dir, 'state.json');
+    const outputPath = join(dir, 'backup.apbk');
+    createGatewayStateStore({ statePath }).close();
+    mkdirSync(join(dir, 'recovery-state.json'));
+    await assert.rejects(createWholeSystemBackup({
+      backupKey: randomBytes(32), tier1: { statePath }, outputPath,
+    }), /Cannot determine authority databases: recovery state is unavailable/u);
+    assert.equal(existsSync(outputPath), false);
+  });
+
+  test('[os-boundary] authority-only overwrite excludes incumbents and fences startups through publication', async (t) => {
+    const dir = makeTmp('restore-authority-overwrite-');
+    const statePath = join(dir, 'state.json');
+    const paths = gatewayAuthorityStorePaths({ statePath });
+    const backupKey = randomBytes(32);
+    const fence = openResourceFence(paths.resourceFencePath);
+    const broker = openWriteBroker(paths.writeBrokerPath);
+    let archiveBuffer;
+    const restore = options => restoreWholeSystemBackup({ backupKey, archiveBuffer, targetDir: dir, allowOverwrite: true, ...options });
+    try {
+      ({ envelope: archiveBuffer } = await createWholeSystemBackup({ backupKey, ...paths }));
+      await assert.rejects(restore(), /incumbent Gateway authority handles are open/u);
+      fence.advanceIncarnation(7);
+      broker.advanceIncarnation(12);
+    } finally {
+      fence.close();
+      broker.close();
+    }
+
+    // An open handle from before the restore protocol uses WAL but not the companion guard.
+    const legacy = new DatabaseSync(paths.resourceFencePath);
+    try {
+      legacy.exec('PRAGMA journal_mode = WAL');
+      await assert.rejects(restore(), /cannot overwrite open authority database/iu);
+    } finally { legacy.close(); }
+
+    const assertStartupExcluded = () => {
+      assert.throws(() => openResourceFence(paths.resourceFencePath), /unavailable during restore/u);
+      assert.throws(() => openWriteBroker(paths.writeBrokerPath), /unavailable during restore/u);
+    };
+    let triedDuringPublish = false;
+    const fsPromises = createRequire(import.meta.url)('node:fs/promises');
+    const originalRename = fsPromises.rename;
+    const spy = t.mock.method(fsPromises, 'rename', (...args) => {
+      if (args[0].endsWith('.sqlite') && args[1].includes('.restore-prev-')) {
+        assertStartupExcluded();
+        triedDuringPublish = true;
+      }
+      return originalRename(...args);
+    });
+    syncBuiltinESMExports();
+    let restored;
+    try {
+      restored = await restore({
+        allocateAuthorityIncarnation({ authorityFloor, minAllowed }) {
+          assert.equal(authorityFloor, 12);
+          assertStartupExcluded();
+          for (const path of Object.values(paths)) {
+            const incumbent = new DatabaseSync(path);
+            try { assert.throws(() => incumbent.exec('BEGIN IMMEDIATE'), /database is locked/u); }
+            finally { incumbent.close(); }
+          }
+          return minAllowed;
+        },
+      });
+    } finally {
+      spy.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(triedDuringPublish, true);
+    assert.throws(() => fence.advanceIncarnation(13), /closed|not open/iu);
+    assert.throws(() => broker.advanceIncarnation(13), /closed|not open/iu);
+    const restoredPaths = gatewayAuthorityStorePaths({ statePath, recoveryStatePath: restored.paths.recoveryStatePath });
+    assert.equal(restoredPaths, null, 'An authority-only archive does not identify a Tier 1 state');
+    for (const key of Object.keys(paths)) {
+      assert.equal(realpathSync.native(restored.paths[key]), realpathSync.native(paths[key]));
+    }
+    assert.ok(restored.recoveryState.freshAuthorityIncarnation > 12);
+    openResourceFence(restored.paths.resourceFencePath).close();
+    openWriteBroker(restored.paths.writeBrokerPath).close();
+  });
+
   test('[os-boundary] Gateway and encrypted backups restore Agenda alongside compute leases and custody', async () => {
     const dir = makeTmp('compute-backup-');
     makeSnapshotStagingPrivate(dir);
@@ -1303,7 +1466,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     }), /explicit safe-start inventory/iu);
 
     let receivedPgRestore = null;
-    await restoreWholeSystemBackup({
+    const restoredPg = await restoreWholeSystemBackup({
       archivePath: pgArchive,
       targetDir: join(dir, 'pg-restored'),
       backupKey: readFileSync(keyFile, 'utf8').trim(),
@@ -1322,6 +1485,16 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.ok(receivedPgRestore);
     assert.equal(receivedPgRestore.buf.equals(pgDumpBytes), true);
     assert.ok(receivedPgRestore.meta.freshAuthorityIncarnation >= 1011);
+    const { recoveryStatePath } = restoredPg.paths;
+    const floor = restoredPg.recoveryState.freshAuthorityIncarnation;
+    assert.deepEqual(restoredAuthorityAdmission(recoveryStatePath, { postgresRecovery: true }), { ready: false, floor });
+    await reconcileRestoredGateway({
+      recoveryStatePath, verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true, grantsRevoked: true }),
+    });
+    assert.deepEqual(restoredAuthorityAdmission(recoveryStatePath, { postgresRecovery: true }), { ready: true, floor });
+    assert.deepEqual(restoredAuthorityAdmission(recoveryStatePath), { ready: false, floor });
+    assert.equal(gatewayAuthorityStorePaths({ recoveryStatePath, statePath: stateFile }), null);
+    assert.ok(gatewayAuthorityStorePaths({ recoveryStatePath, postgresRecovery: true }));
   });
 
   test('[os-boundary] review regressions: missing log dirs, incomplete retention evidence, SQLite schema_version > 1 protection, PG rollback, and crash-safe resume pause', async () => {
@@ -1800,6 +1973,58 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
         resolveBackupKey() { assert.fail('Source overlaps must fail before backup starts'); },
       }), /backup output path overlaps a configured source/iu);
       assert.equal(readFileSync(outputPath, 'utf8'), 'source data');
+    }
+  });
+
+  test('[os-boundary] authority paths expand an existing ancestor alias for missing state files', t => {
+    const dir = makeTmp('backup-authority-alias-');
+    const canonicalDir = join(dir, 'canonical-state-directory');
+    const aliasDir = join(dir, 'state-alias');
+    mkdirSync(canonicalDir);
+    symlinkSync(canonicalDir, aliasDir, process.platform === 'win32' ? 'junction' : 'dir');
+    const recoveryStatePath = join(canonicalDir, 'recovery-state.json');
+    writeFileSync(recoveryStatePath, JSON.stringify({
+      tier1Path: 'state.json', freshAuthorityIncarnation: 20,
+      priorGatewayStoppedOrFenced: true, priorIncarnationGrantsRevoked: true,
+    }));
+    const fs = createRequire(import.meta.url)('node:fs');
+    const original = fs.realpathSync;
+    // Simulate the non-native lookup leaving the existing directory alias unexpanded.
+    const lookup = t.mock.method(fs, 'realpathSync', (path, ...args) =>
+      path === aliasDir ? aliasDir : original(path, ...args));
+    fs.realpathSync.native = original.native;
+    syncBuiltinESMExports();
+    try {
+      const aliasState = join(aliasDir, 'state.json');
+      const canonicalState = join(canonicalDir, 'state.json');
+      const expected = gatewayAuthorityStorePaths({ statePath: canonicalState, recoveryStatePath });
+      assert.ok(expected);
+      assert.deepEqual(gatewayAuthorityStorePaths({ statePath: aliasState, recoveryStatePath }), expected);
+      assert.deepEqual(restoredAuthorityAdmission(recoveryStatePath, { stateIdentity: aliasState }), { ready: true, floor: 20 });
+      assert.deepEqual(
+        gatewayAuthorityStorePaths({ statePath: join(aliasDir, 'missing', 'nested', 'state.json') }),
+        gatewayAuthorityStorePaths({ statePath: join(canonicalDir, 'missing', 'nested', 'state.json') }),
+      );
+    } finally {
+      lookup.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  test('[os-boundary] backup rejects output at the discovered recovery file or a hard link to it', async () => {
+    const dir = makeTmp('backup-recovery-output-');
+    const statePath = join(dir, 'state.json');
+    const recoveryStatePath = join(dir, 'recovery-state.json');
+    const alias = join(dir, 'recovery-alias');
+    const recovery = JSON.stringify({ tier1Path: 'state.json', freshAuthorityIncarnation: 20 });
+    writeFileSync(statePath, '{"schemaVersion":1}');
+    writeFileSync(recoveryStatePath, recovery);
+    linkSync(recoveryStatePath, alias);
+    const backupKey = randomBytes(32);
+    for (const outputPath of [recoveryStatePath, alias]) {
+      await assert.rejects(createWholeSystemBackup({ tier1: { statePath }, outputPath, backupKey }),
+        /backup output path overlaps a configured source/iu);
+      assert.equal(readFileSync(outputPath, 'utf8'), recovery);
     }
   });
 

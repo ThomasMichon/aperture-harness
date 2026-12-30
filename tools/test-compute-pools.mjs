@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -1949,7 +1949,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     let pauseRecovery = false;
     const drained = [];
     const options = {
-      machineId: 'allocator-test', worktreesRoot,
+      machineId: 'allocator-test', worktreesRoot, hostFenceDir: join(dir, 'locks'),
       sources: [{ sourceId: 'source', kind: 'worktree-root', path: repo }],
       launchVenue: async options => {
         launched.push(options);
@@ -2092,15 +2092,19 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
 
   test('[os-boundary] allocator timeout closes running Venue admission when a launch remains pending', async t => {
     const root = mkdtempSync(join(tmpdir(), 'drain-'));
+    const runningWorkspace = join(root, 'running');
+    const launchingWorkspace = join(root, 'launching');
+    mkdirSync(runningWorkspace);
+    mkdirSync(launchingWorkspace);
     const started = Promise.withResolvers();
     const finish = Promise.withResolvers();
     const attachment = { admitting: true, inFlightExecutions: new Set() };
     const budgets = [];
     const allocator = createWorktreeAllocator({
-      worktreesRoot: join(root, 'worktrees'),
+      worktreesRoot: join(root, 'worktrees'), hostFenceDir: join(root, 'locks'),
       sources: [
-        { sourceId: 'running', kind: 'static-dir', path: root },
-        { sourceId: 'launching', kind: 'static-dir', path: root },
+        { sourceId: 'running', kind: 'static-dir', path: runningWorkspace },
+        { sourceId: 'launching', kind: 'static-dir', path: launchingWorkspace },
       ],
       async launchVenue({ sourceId, venueId }) {
         if (sourceId === 'launching') {
@@ -2124,7 +2128,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     assert.equal(running.ok, true);
     const launching = allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'launching' });
     try {
-      await started.promise;
+      await Promise.race([started.promise, launching.then(result => assert.fail(`Provision did not start: ${result.message}`))]);
       const result = await allocator.handleAllocatorRpc({ op: 'allocator.drain', waitIdleMs: 100 });
       assert.equal(result.draining, true);
       assert.equal(result.drained, false);

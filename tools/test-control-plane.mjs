@@ -1656,6 +1656,9 @@ test('[os-boundary] venues.provision + createWorktreeAllocator: creates real mul
   initTempGitRepo(repoAlpha, 'README.md', '# Repo Alpha\n');
   const repoBeta = join(tmp, 'anchors', 'repo-beta');
   cpSync(repoAlpha, repoBeta, { recursive: true });
+  const hooksDir = join(repoAlpha, '.git', 'hooks');
+  mkdirSync(hooksDir);
+  writeFileSync(join(hooksDir, 'post-checkout'), '#!/bin/sh\nprintf ran > hook-ran.txt\n', { mode: 0o755 });
 
   const { hub, wsUrl } = await startFixtureHub(tmp);
   const hostConn = createGatewayConnector({
@@ -1711,6 +1714,7 @@ test('[os-boundary] venues.provision + createWorktreeAllocator: creates real mul
     allocator = createWorktreeAllocator({
       machineId: 'workstation-alloc',
       worktreesRoot,
+      hostFenceDir: join(worktreesRoot, '.host-locks'),
       sources: [
         { sourceId: 'src-alpha', repo: 'org/repo-alpha', path: repoAlpha, kind: 'worktree-root', defaultPrefix: 'repo_alpha' },
         { sourceId: 'src-beta', repo: 'org/repo-beta', path: repoBeta, kind: 'worktree-root', defaultPrefix: 'repo_beta' },
@@ -1773,6 +1777,7 @@ test('[os-boundary] venues.provision + createWorktreeAllocator: creates real mul
     assert.equal(provAlpha.venue.prefix, 'repo_alpha');
     assert.equal(provAlpha.attachment.status, 'attached');
     assert.ok(existsSync(join(provAlpha.venue.workspace, 'README.md')));
+    assert.equal(existsSync(join(provAlpha.venue.workspace, 'hook-ran.txt')), false, 'provisioning must not run checkout hooks');
     assert.equal(provAlpha.worktree.kind, 'worktree');
 
     // Replaying idempotencyKey preserves existing attached state & rejects mismatched parameters
@@ -1924,6 +1929,7 @@ test('venues.provision guards: clean Git env, scoped idempotency, routing names,
   const allocator = createWorktreeAllocator({
     machineId: 'unit-alloc',
     worktreesRoot,
+    hostFenceDir: join(worktreesRoot, '.host-locks'),
     venueService: 'custom-venue',
     venueRole: 'custom-role',
     sources: [
@@ -2446,6 +2452,7 @@ test('[os-boundary] Session lifecycle (stop/resume/close with claim gate), fuzzy
     alloc1 = createWorktreeAllocator({
       machineId: 'alloc-lc',
       worktreesRoot,
+      hostFenceDir: join(worktreesRoot, '.host-locks'),
       sources: [{ sourceId: 'demo-repo', repo: 'org/demo-repo', path: repoAnchor, kind: 'worktree-root', defaultPrefix: 'demo_repo' }],
       gitRunner: fakeGit,
       launchVenue: makeFakeVenue,
@@ -2480,6 +2487,7 @@ test('[os-boundary] Session lifecycle (stop/resume/close with claim gate), fuzzy
     alloc2 = createWorktreeAllocator({
       machineId: 'alloc-lc',
       worktreesRoot,
+      hostFenceDir: join(worktreesRoot, '.host-locks'),
       sources: [{ sourceId: 'demo-repo', repo: 'org/demo-repo', path: repoAnchor, kind: 'worktree-root', defaultPrefix: 'demo_repo' }],
       gitRunner: fakeGit,
       launchVenue: makeFakeVenue,

@@ -1,4 +1,9 @@
 import { spawnSync } from 'node:child_process';
+import {
+  AUTHORITY_STORES, findAuthorityRecoveryState, gatewayAuthorityStorePaths, hasSupportedRecoverySchema,
+  isAuthorityStoreFilename, RECOVERY_STATE_SCHEMA_VERSION,
+} from './authority-store-paths.mjs';
+import { AUTHORITY_RESTORE_GUARD_FILENAME, holdAuthorityRestoreGuard } from './authority-restore-guard.mjs';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import { rename } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -46,8 +51,8 @@ async function getDatabaseSync() {
 // fencing and live host/forge reconciliation complete.
 
 export const BACKUP_ARCHIVE_FORMAT_VERSION = 1;
-export const BACKUP_MANIFEST_SCHEMA_VERSION = 1;
-export const RECOVERY_STATE_SCHEMA_VERSION = 1;
+export const BACKUP_MANIFEST_SCHEMA_VERSION = 2;
+export { RECOVERY_STATE_SCHEMA_VERSION };
 
 const ARCHIVE_MAGIC = Buffer.from('APBK\x01', 'binary');
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/u;
@@ -905,17 +910,24 @@ function agendaSessionsForSnapshot(state, snapshot) {
   return state.sessions;
 }
 
-function assertSeparateBackupOutput(outputPath, { tier1, artifactStoreDir, wikiRepoDir, sessionLogDbPath, sessionLogBlobDir, sessionLogSpoolDir, agendaStorePath, forumStorePath, routinesStorePath, forgeStorePath, computePoolStorePath }) {
+function assertSeparateBackupOutput(outputPath, {
+  tier1, artifactStoreDir, wikiRepoDir, sessionLogDbPath, sessionLogBlobDir, sessionLogSpoolDir,
+  agendaStorePath, forumStorePath, routinesStorePath, forgeStorePath, computePoolStorePath, authorityPaths, recoveryStatePath,
+}) {
   if (!outputPath) return;
   const outputs = pathAliases(outputPath);
   const outputStat = statSync(outputPath, { bigint: true, throwIfNoEntry: false });
   const files = new Set();
+  if (recoveryStatePath) {
+    for (const path of pathAliases(recoveryStatePath)) files.add(path);
+  }
   if (tier1?.statePath) {
     for (const path of pathAliases(tier1.statePath)) {
       for (const suffix of ['', '.lock', '.lock.reclaim', '.resume-guard']) files.add(`${path}${suffix}`);
     }
   }
-  for (const dbPath of [tier1?.sqlitePath, sessionLogDbPath, agendaStorePath, forumStorePath, routinesStorePath, forgeStorePath, computePoolStorePath].filter(Boolean)) {
+  for (const dbPath of [tier1?.sqlitePath, sessionLogDbPath, agendaStorePath, forumStorePath, routinesStorePath, forgeStorePath,
+    computePoolStorePath, ...authorityPaths].filter(Boolean)) {
     for (const path of pathAliases(dbPath)) {
       for (const suffix of ['', '-wal', '-shm', '-journal']) files.add(`${path}${suffix}`);
     }
@@ -951,6 +963,8 @@ export async function createWholeSystemBackup({
   forumStorePath = null,
   routinesStorePath = null,
   forgeStorePath = null,
+  resourceFencePath = null,
+  writeBrokerPath = null,
   computePoolStorePath = null,
   artifactStoreDir = null,
   wikiRepoDir = null,
@@ -982,6 +996,20 @@ export async function createWholeSystemBackup({
   const routinesSource = routinesStorePath || (defaultRoutinesPath && existsSync(defaultRoutinesPath) ? defaultRoutinesPath : null);
   const defaultForgePath = tier1?.statePath ? `${resolve(tier1.statePath)}.forges.sqlite` : null;
   const forgeSource = forgeStorePath || (defaultForgePath && existsSync(defaultForgePath) ? defaultForgePath : null);
+  const stateSource = tier1?.statePath || tier1?.sqlitePath;
+  const recoveryStatePath = findAuthorityRecoveryState(stateSource);
+  const authorityPaths = gatewayAuthorityStorePaths({
+    statePath: stateSource, recoveryStatePath, cfg: { resourceFencePath, writeBrokerPath },
+  });
+  if (!authorityPaths) throw new Error('Cannot determine authority databases: recovery state is unavailable');
+  const executorGuardPath = authorityPaths.writeBrokerPath ? `${authorityPaths.writeBrokerPath}.executors.sqlite` : null;
+  assertNoInterruptedRestore(...Object.values(authorityPaths), recoveryStatePath);
+  const authoritySources = AUTHORITY_STORES.filter(({ option }) => {
+    const source = authorityPaths[option];
+    if (source && existsSync(source)) return true;
+    if ((option === 'resourceFencePath' ? resourceFencePath : writeBrokerPath)) throw new Error(`Configured authority database not found: ${option}`);
+    return false;
+  });
   const defaultComputePath = tier1?.statePath ? `${resolve(tier1.statePath)}.compute-pools.sqlite` : null;
   const computeSource = computePoolStorePath ? resolve(computePoolStorePath)
     : defaultComputePath && existsSync(defaultComputePath) ? defaultComputePath : null;
@@ -990,6 +1018,9 @@ export async function createWholeSystemBackup({
     agendaStorePath: agendaPath,
     forumStorePath: forumStorePath || defaultForumPath, routinesStorePath: routinesStorePath || defaultRoutinesPath,
     forgeStorePath: forgeStorePath || defaultForgePath,
+    recoveryStatePath,
+    authorityPaths: [...Object.values(authorityPaths), executorGuardPath, ...Object.values(authorityPaths)
+      .filter(Boolean).map(path => join(dirname(path), AUTHORITY_RESTORE_GUARD_FILENAME))],
     computePoolStorePath: computeSource || defaultComputePath,
   });
   if (forumStorePath && !existsSync(forumStorePath)) throw new Error('Configured Forum SQLite database not found');
@@ -1013,7 +1044,8 @@ export async function createWholeSystemBackup({
 
   // Pin Tier 2 non-regenerable CAS objects BEFORE reading Tier 1 (preventing GC deletion) AND re-pin
   // AFTER reading Tier 1 so any artifact added right before Tier 1 was snapshotted is also captured!
-  const hasOtherTiers = Boolean(artifactStoreDir || wikiRepoDir || sessionLogDbPath || agendaSource || forumSource || routinesSource || forgeSource || computeSource);
+  const hasOtherTiers = Boolean(artifactStoreDir || wikiRepoDir || sessionLogDbPath || agendaSource
+    || forumSource || routinesSource || forgeSource || computeSource || authoritySources.length);
   if (
     tier1
     && (tier1.backendKind === 'sqlite' || tier1.backendKind === 'postgres')
@@ -1072,6 +1104,9 @@ export async function createWholeSystemBackup({
   let forgeProbe = null;
   let forgeVersion;
   let forgeIdentity;
+  const authoritySnapshots = {};
+  const authorityPayloads = {};
+  const authorityProbes = [];
   let computeMeta = null;
   let computePayloadB64 = null;
   let computeProbe = null;
@@ -1092,6 +1127,16 @@ export async function createWholeSystemBackup({
   let capturedWiki = null;
 
   const captureCut = async () => {
+    for (const { key, option } of authoritySources) {
+      const path = authorityPaths[option];
+      const identity = lstatSync(path, { bigint: true });
+      if (!identity.isFile()) throw new Error('Authority backup source must be a regular SQLite file');
+      const DatabaseSync = await getDatabaseSync();
+      const db = new DatabaseSync(path, { readOnly: true });
+      const probe = { key, path, identity, db };
+      authorityProbes.push(probe);
+      probe.version = db.prepare('PRAGMA data_version').get().data_version;
+    }
     if (computeSource) {
       assertNoInterruptedRestore(computeSource);
       computeIdentity = statSync(computeSource, { bigint: true });
@@ -1374,6 +1419,26 @@ export async function createWholeSystemBackup({
       }
     }
 
+    for (const { key, db } of authorityProbes) {
+      const stageDir = packed ? null : mkdtempSync(join(tmpdir(), 'apbk-authority-'));
+      try {
+        const path = packed ? nextStageFile() : join(stageDir, 'snapshot.sqlite');
+        const incarnation = readAuthorityDatabase(db, key);
+        db.prepare('VACUUM INTO ?').run(path);
+        const snapshot = packed ? fileSource(path) : readFileSync(path);
+        authoritySnapshots[key] = { ...describeSource(snapshot), incarnation };
+        authorityPayloads[key] = storeBytes(snapshot);
+        capturedAuthorityIncarnation = Math.max(capturedAuthorityIncarnation, incarnation);
+      } finally {
+        if (stageDir) rmSync(stageDir, { recursive: true, force: true });
+      }
+    }
+    for (const { db, path, version, identity } of authorityProbes) {
+      const actual = lstatSync(path, { bigint: true });
+      if (db.prepare('PRAGMA data_version').get().data_version !== version || actual.dev !== identity.dev || actual.ino !== identity.ino) {
+        throw new Error('Consistent backup cut aborted: authority SQLite changed during snapshot');
+      }
+    }
     if (computeProbe) {
       const stage = packed ? null : mkdtempSync(join(tmpdir(), 'apbk-compute-'));
       try {
@@ -1453,6 +1518,7 @@ export async function createWholeSystemBackup({
     agendaProbe?.close();
     forumProbe?.close();
     forgeProbe?.close();
+    for (const { db } of authorityProbes) db.close();
     computeProbe?.close();
     if (artStore) {
       try { artStore.unpin(pinIdPre); } catch {}
@@ -1462,7 +1528,7 @@ export async function createWholeSystemBackup({
   }
 
   const manifest = {
-    schemaVersion: BACKUP_MANIFEST_SCHEMA_VERSION,
+    schemaVersion: authoritySources.length ? BACKUP_MANIFEST_SCHEMA_VERSION : 1,
     archiveId,
     createdAt,
     releaseVersion: String(releaseVersion || '0.0.0-dev'),
@@ -1472,6 +1538,7 @@ export async function createWholeSystemBackup({
     ...(forumMeta ? { forum: forumMeta } : {}),
     ...(routinesMeta ? { routines: routinesMeta } : {}),
     ...(forgeMeta ? { forge: forgeMeta } : {}),
+    ...(authoritySources.length ? { authorityStores: authoritySnapshots } : {}),
     ...(computeMeta ? { compute: computeMeta } : {}),
     tier2: tier2Meta,
     tier3: tier3Meta,
@@ -1486,6 +1553,7 @@ export async function createWholeSystemBackup({
       ...(forumMeta ? { forumSqliteB64: forumPayloadB64 } : {}),
       ...(routinesMeta ? { routinesSqliteB64: routinesPayloadB64 } : {}),
       ...(forgeMeta ? { forgeSqliteB64: forgePayloadB64 } : {}),
+      ...(authoritySources.length ? { authoritySqlite: authorityPayloads } : {}),
       ...(computeMeta ? { computeSqliteB64: computePayloadB64 } : {}),
       tier2BlobsB64,
       tier3BundleB64,
@@ -1695,8 +1763,41 @@ export async function shipBackupToSinks({
 
 const JSON_TIER1_NAMES = ['gateway-state.json', 'state.json', 'tier1-state.json'];
 
+function readAuthorityDatabase(db, key) {
+  const versions = new Map(db.prepare("SELECT key, value FROM meta WHERE key IN ('schemaVersion', 'authorityIncarnation')").all()
+    .map(row => [row.key, Number(row.value)]));
+  const schema = versions.get('schemaVersion');
+  const incarnation = versions.get('authorityIncarnation');
+  const table = key === 'resourceFence' ? 'resource_custody' : 'write_intents';
+  if (!Number.isInteger(schema) || schema < 1 || schema > (key === 'resourceFence' ? 1 : 3)
+      || !Number.isSafeInteger(incarnation) || incarnation < 1
+      || !db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)) {
+    throw new Error('Invalid or unsupported backup authority database');
+  }
+  return incarnation;
+}
+
+async function stageRestoredAuthorityDatabase(path, key, incarnation) {
+  const DatabaseSync = await getDatabaseSync();
+  const db = new DatabaseSync(path);
+  try {
+    if (readAuthorityDatabase(db, key) !== incarnation || db.prepare('PRAGMA quick_check').get().quick_check !== 'ok') {
+      throw new Error('Restored authority database does not match the manifest');
+    }
+    // Keep the old tokens, intent keys and outcomes. No old lease can become writable on the new host.
+    db.exec('PRAGMA journal_mode = DELETE; BEGIN IMMEDIATE');
+    if (key === 'resourceFence') {
+      db.exec("UPDATE resource_custody SET state = 'fenced-prior-incarnation' WHERE state IN ('active','disconnect-grace')");
+    } else {
+      db.exec(`UPDATE grants SET revoked = 1;
+        UPDATE write_intents SET status = 'outcome-unknown', error_detail = 'restored-pending-intent' WHERE status = 'pending'`);
+    }
+    db.exec('COMMIT');
+  } finally { db.close(); }
+}
+
 function reclaimAbandonedRestoreStages(targetDir) {
-  const stageFile = /^\.restore-(?:t1-[0-9a-f]{8}\.(?:json|sqlite)|(?:agenda|forum|routines|compute|forge|sl|sl-q)-[0-9a-f]{8}\.sqlite|recovery-[0-9a-f]{8}\.json)(?:-(?:wal|shm|journal)|\.tmp-\d+-[0-9a-f]{12})?$/u;
+  const stageFile = /^\.restore-(?:t1-[0-9a-f]{8}\.(?:json|sqlite)|(?:agenda|forum|routines|authority|compute|forge|sl|sl-q)-[0-9a-f]{8}\.sqlite|recovery-[0-9a-f]{8}\.json)(?:-(?:wal|shm|journal)|\.tmp-\d+-[0-9a-f]{12})?$/u;
   const stageDir = /^\.restore-(?:(?:artifacts|wiki-repo|sl-(?:spool|blobs|cursors|batches))-[0-9a-f]{8}|wiki-bundle-[a-zA-Z0-9]{6})$/u;
   for (const entry of readdirSync(targetDir, { withFileTypes: true })) {
     if ((entry.isFile() && (stageFile.test(entry.name) || /^\.restore-transition\.json\.tmp-\d+-[0-9a-f]{12}$/u.test(entry.name)))
@@ -1708,6 +1809,7 @@ function reclaimAbandonedRestoreStages(targetDir) {
 
 function assertCleanTargetDir(abs, { allowOverwrite = false } = {}) {
   const entries = readdirSync(abs).map(name => process.platform === 'win32' ? name.toLowerCase() : name).filter(name => ![
+    AUTHORITY_RESTORE_GUARD_FILENAME, `${AUTHORITY_RESTORE_GUARD_FILENAME}-journal`,
     ...JSON_TIER1_NAMES.map(name => `${name}.lock`), 'gateway-state.sqlite.restore.lock', 'recovery-state.json.lock',
   ].includes(name));
   if (entries.length > 0 && !allowOverwrite) {
@@ -1725,7 +1827,11 @@ function assertCleanTargetDir(abs, { allowOverwrite = false } = {}) {
       'session-logging.sqlite', 'session-logging.sqlite-wal', 'session-logging.sqlite-shm',
       'session-logging.sqlite-journal', 'session-logging.quarantined.sqlite', 'spool', 'blobs', 'cursors', 'batches',
     ]);
-    const unknown = entries.find(name => !managed.has(name));
+    const unknown = entries.find(name => !managed.has(name) && !AUTHORITY_STORES.some(({ key, file }) => {
+      const primary = name.replace(/-(?:wal|shm|journal)$/u, '');
+      return isAuthorityStoreFilename(primary, file) || (key === 'writeBroker'
+        && primary.endsWith('.executors.sqlite') && isAuthorityStoreFilename(primary.slice(0, -'.executors.sqlite'.length), file));
+    }));
     if (unknown) throw new Error(`Refusing overwrite restore: unrecognized target layout entry "${unknown}"; restore into a new directory`);
   }
 }
@@ -1741,6 +1847,7 @@ if (!isMainThread && workerData?.backupRestoreStage) {
       case 'artifacts': value = restoreArchivedArtifacts(options); break;
       case 'wiki': value = restoreArchivedWiki(options); break;
       case 'forge': value = await validateArchivedForge(options.path); break;
+      case 'authority': value = await stageRestoredAuthorityDatabase(options.path, options.key, options.incarnation); break;
       case 'agenda': value = await validateArchivedStore(options.path, 'agenda', AGENDA_SCHEMA_VERSION, options.sessions); break;
       case 'forum': value = await validateArchivedStore(options.path, 'forum', FORUM_STORE_SCHEMA_VERSION); break;
       case 'routines': {
@@ -1997,6 +2104,18 @@ function verifyRestoredBundleChecksums(bundle) {
   if (manifest.forum) verify(manifest.forum, payloads.forumSqliteB64, 'Forum SQLite snapshot');
   if (manifest.routines) verify(manifest.routines, payloads.routinesSqliteB64, 'Routines SQLite snapshot');
   if (manifest.forge) verify(manifest.forge, payloads.forgeSqliteB64, 'Forge SQLite snapshot');
+  if (manifest.schemaVersion >= 2 && !AUTHORITY_STORES.some(({ key }) => manifest.authorityStores?.[key])) {
+    throw new Error('Backup manifest is missing authority SQLite snapshots');
+  }
+  for (const { key, file } of AUTHORITY_STORES) {
+    const snapshot = manifest.authorityStores?.[key];
+    if (!snapshot && !Object.hasOwn(payloads.authoritySqlite || {}, key)) continue;
+    if (!snapshot) throw new Error(`Missing authority manifest entry for ${file}`);
+    if (!Number.isSafeInteger(snapshot.incarnation) || snapshot.incarnation < 1 || snapshot.incarnation > manifest.authorityIncarnation) {
+      throw new Error(`Invalid authority incarnation in ${file} manifest`);
+    }
+    verify(snapshot, payloads.authoritySqlite?.[key], file);
+  }
   if (manifest.compute) verify(manifest.compute, payloads.computeSqliteB64, 'Compute SQLite snapshot');
   if (manifest.tier2?.included) {
     const blobMap = payloads.tier2BlobsB64 || {};
@@ -2617,11 +2736,21 @@ async function restoreVerifiedWholeSystemBackup({
   let sqliteGate = null;
   let recoveryLock = null;
   let sqliteLease = null;
+  let executorGuard = null;
+  let authorityRestoreGuard = null;
+  const incumbentAuthorities = [];
+  function closeIncumbentAuthorities() {
+    while (incumbentAuthorities.length) incumbentAuthorities.pop().close();
+  }
   let sqlitePublished = false;
   try {
   for (const path of jsonPaths) restoreLocks.push(acquireGatewayFileLock(path, { purpose: 'whole-system-restore' }));
   sqliteGate = acquireGatewayFileLock(`${existingSqlitePath}.restore`, { purpose: 'whole-system-restore' });
   recoveryLock = acquireGatewayFileLock(recoveryPath, { purpose: 'whole-system-restore' });
+  if (manifest.authorityStores || existsSync(join(absTarget, AUTHORITY_RESTORE_GUARD_FILENAME))
+      || existsSync(transitionJournalPath)) {
+    authorityRestoreGuard = holdAuthorityRestoreGuard(absTarget, { restore: true });
+  }
   assertLocalRestoreSqlite(existingSqlitePath);
   if (existsSync(transitionJournalPath)) {
     const interrupted = JSON.parse(readFileSync(transitionJournalPath, 'utf8'));
@@ -2652,6 +2781,8 @@ async function restoreVerifiedWholeSystemBackup({
   reclaimAbandonedRestoreStages(absTarget);
   assertCleanTargetDir(absTarget, { allowOverwrite });
   let jsonAuthorityFloor = 0;
+  let existingAuthorityFloor = 0;
+  const authorityTargets = new Map();
   if (allowOverwrite && existsSync(existingSqlitePath)) {
     sqliteLease = await holdSqliteRestoreLease(existingSqlitePath);
   }
@@ -2672,6 +2803,13 @@ async function restoreVerifiedWholeSystemBackup({
     if (manifest.tier1?.backendKind === 'postgres' && (hasJsonT1 || hasSqliteT1)) {
       throw new Error(`Refusing overwrite restore into "${absTarget}": target contains file-backed Tier 1 state (gateway-state.json/sqlite) but archive Tier 1 backend is "postgres"`);
     }
+    const names = readdirSync(absTarget);
+    for (const { key, file } of AUTHORITY_STORES) {
+      const candidates = new Set(names.map(name => name.replace(/-(?:wal|shm|journal)$/u, '')
+        .replace(/\.executors\.sqlite$/u, '')).filter(name => isAuthorityStoreFilename(name, file)));
+      if (candidates.size > 1) throw new Error(`Refusing overwrite restore: multiple ${file} authority stores`);
+      if (candidates.size === 1) authorityTargets.set(key, join(absTarget, [...candidates][0]));
+    }
     const existingManaged = [
       { present: hasJsonT1 || hasSqliteT1, included: Boolean(manifest.tier1), label: 'Tier 1 state' },
       { present: jsonPaths.some(path => ['', '-wal', '-shm', '-journal'].some(suffix => existsSync(`${path}.agenda.sqlite${suffix}`))),
@@ -2685,6 +2823,10 @@ async function restoreVerifiedWholeSystemBackup({
       { present: jsonPaths.some(path => ['', '-wal', '-shm', '-journal'].some(suffix => existsSync(`${path}.compute-pools.sqlite${suffix}`))),
         included: Boolean(manifest.compute), label: 'Compute SQLite' },
       { present: existsSync(join(absTarget, 'artifacts')), included: Boolean(manifest.tier2?.included), label: 'Tier 2 artifacts' },
+      ...AUTHORITY_STORES.map(({ key, file }) => ({
+        present: authorityTargets.has(key),
+        included: Boolean(manifest.authorityStores?.[key]), label: file,
+      })),
       { present: existsSync(join(absTarget, 'working-wiki.git')), included: Boolean(manifest.tier3?.included), label: 'Tier 3 Working Wiki' },
       { present: ['session-logging.sqlite', 'spool', 'blobs', 'cursors', 'batches'].some(p => existsSync(join(absTarget, p))), included: Boolean(manifest.sessionLogging?.included), label: 'Session Logging' },
     ];
@@ -2693,6 +2835,33 @@ async function restoreVerifiedWholeSystemBackup({
       throw new Error(
         `Refusing partial overwrite restore into "${absTarget}": archive omits existing managed tier(s) (${unreplaced.join(', ')})`,
       );
+    }
+    for (const [key, path] of authorityTargets) {
+      assertLocalRestoreSqlite(path);
+      if (!existsSync(path)) throw new Error(`Refusing overwrite restore: orphaned SQLite companion for ${basename(path)}`);
+      const DatabaseSync = await getDatabaseSync();
+      if (key === 'writeBroker') {
+        const guardPath = `${path}.executors.sqlite`;
+        assertLocalRestoreSqlite(guardPath);
+        if (existsSync(guardPath)) {
+          executorGuard = new DatabaseSync(guardPath);
+          try { executorGuard.exec('PRAGMA busy_timeout = 0; BEGIN IMMEDIATE'); }
+          catch (err) { throw new Error('Cannot overwrite write broker while an executor is active', { cause: err }); }
+        }
+      }
+      const db = new DatabaseSync(path);
+      incumbentAuthorities.push(db);
+      db.exec('PRAGMA busy_timeout = 0');
+      try {
+        // Leaving WAL mode requires other WAL handles (including older Gateways) to be closed.
+        if (db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {
+          throw new Error('Unable to leave WAL mode');
+        }
+        db.exec('BEGIN EXCLUSIVE');
+      } catch (err) {
+        throw new Error(`Cannot overwrite open authority database "${basename(path)}"; stop the Gateway first`, { cause: err });
+      }
+      existingAuthorityFloor = Math.max(existingAuthorityFloor, readAuthorityDatabase(db, key));
     }
     if (jsonPaths.some(path => path !== jsonTier1Path && ['', '-wal', '-shm', '-journal'].some(suffix => existsSync(`${path}.agenda.sqlite${suffix}`)))) {
       throw new Error('Refusing overwrite restore: Agenda SQLite path does not match the incumbent Tier 1 filename');
@@ -2759,7 +2928,7 @@ async function restoreVerifiedWholeSystemBackup({
     allocateAuthorityIncarnation,
     restoredIncarnation,
     tier1Incarnation: tier1ObservedIncarnation,
-    authorityFloor: Math.max(Number.isFinite(authorityFloor) ? authorityFloor : 0, jsonAuthorityFloor, sqliteLease?.incarnation || 0),
+    authorityFloor: Math.max(Number.isFinite(authorityFloor) ? authorityFloor : 0, jsonAuthorityFloor, existingAuthorityFloor, sqliteLease?.incarnation || 0),
   });
   const recoveryEpochId = `rec-${randomUUID()}`;
   const authorityIdentity = `${freshAuthorityIncarnation}:${recoveryEpochId}`;
@@ -2773,6 +2942,8 @@ async function restoreVerifiedWholeSystemBackup({
     forumStorePath: null,
     routinesStorePath: null,
     forgeStorePath: null,
+    resourceFencePath: null,
+    writeBrokerPath: null,
     computePoolStorePath: null,
     wikiRepoDir: null,
     sessionLogDbPath: null,
@@ -3013,6 +3184,23 @@ async function restoreVerifiedWholeSystemBackup({
       sidecarTargets: ['-wal', '-shm', '-journal'].map(suffix => `${forgeOut}${suffix}`),
     });
     restoredPaths.forgeStorePath = forgeOut;
+  }
+
+  const restoredAuthorityStores = {};
+  for (const { key, option, file } of AUTHORITY_STORES) {
+    const snapshot = manifest.authorityStores?.[key];
+    if (!snapshot) continue;
+    const targetPath = authorityTargets.get(key) || join(absTarget, file);
+    const path = join(absTarget, `.restore-authority-${randomBytes(4).toString('hex')}.sqlite`);
+    stagedTempFiles.push(path);
+    await writeSourceAsync(path, payloadSource(payloads.authoritySqlite[key]));
+    await runRestoreStage('authority', { path, key, incarnation: snapshot.incarnation });
+    stagedPublications.push({
+      stagePath: path, targetPath,
+      sidecarTargets: ['-wal', '-shm', '-journal'].map(suffix => `${targetPath}${suffix}`),
+    });
+    restoredPaths[option] = targetPath;
+    restoredAuthorityStores[key] = basename(targetPath);
   }
 
   // 3. Restore Tier 2 non-regenerable CAS artifacts into a clean staged store, verifying actual persisted
@@ -3285,6 +3473,7 @@ async function restoreVerifiedWholeSystemBackup({
     rpoMs,
     rpoHuman: formatRpoHuman(rpoMs),
     restoredAuthorityIncarnation: restoredIncarnation,
+    ...(Object.keys(restoredAuthorityStores).length ? { authorityStores: restoredAuthorityStores } : {}),
     freshAuthorityIncarnation,
     tier1Path: manifest.tier1?.backendKind === 'json' ? basename(jsonTier1Path)
       : (manifest.tier1?.backendKind === 'sqlite' ? 'gateway-state.sqlite' : restoredPaths.tier1Path),
@@ -3361,6 +3550,9 @@ async function restoreVerifiedWholeSystemBackup({
   // The journal now excludes startups; the SQLite lease must not follow a replaced file.
   sqliteLease?.stopRenewing?.();
   try {
+    // Windows cannot reliably rename open databases. The companion guard and journal
+    // exclude new authority opens while the rollback-mode incumbent connections close.
+    closeIncumbentAuthorities();
     for (const { targetPath, stagePath, backupPath, hadTarget } of mappings) {
       if (hadTarget) {
         await publishRename(targetPath, backupPath);
@@ -3417,11 +3609,20 @@ async function restoreVerifiedWholeSystemBackup({
     throw err;
   }
   } finally {
-    try { sqliteLease?.release?.({ published: sqlitePublished || existsSync(transitionJournalPath) }); }
+    try {
+      try { closeIncumbentAuthorities(); }
+      finally {
+        try { executorGuard?.close(); }
+        finally { authorityRestoreGuard?.close(); }
+      }
+    }
     finally {
-      sqliteGate?.release();
-      recoveryLock?.release();
-      for (const lock of restoreLocks.reverse()) lock.release();
+      try { sqliteLease?.release?.({ published: sqlitePublished || existsSync(transitionJournalPath) }); }
+      finally {
+        sqliteGate?.release();
+        recoveryLock?.release();
+        for (const lock of restoreLocks.reverse()) lock.release();
+      }
     }
   }
 }
@@ -3435,8 +3636,7 @@ export async function reconcileRestoredGateway({
 } = {}) {
   return withRecoveryStateLock(recoveryStatePath, async (absPath, assertRecoveryOwnership) => {
   const state = JSON.parse(readFileSync(absPath, 'utf8'));
-  const recVer = Number(state?.schemaVersion ?? 1);
-  if (!Number.isInteger(recVer) || recVer < 1 || recVer > RECOVERY_STATE_SCHEMA_VERSION) {
+  if (!hasSupportedRecoverySchema(state)) {
     throw new Error(`Unsupported recovery-state schemaVersion ${String(state?.schemaVersion)} (supported <= ${RECOVERY_STATE_SCHEMA_VERSION})`);
   }
   const startRevision = Number.isInteger(state.recoveryRevision) ? state.recoveryRevision : 1;
@@ -3702,8 +3902,7 @@ export async function resumeRestoredAutonomy({
 } = {}) {
   return withRecoveryStateLock(recoveryStatePath, async (absPath, assertRecoveryOwnership) => {
   const state = JSON.parse(readFileSync(absPath, 'utf8'));
-  const recVer = Number(state?.schemaVersion ?? 1);
-  if (!Number.isInteger(recVer) || recVer < 1 || recVer > RECOVERY_STATE_SCHEMA_VERSION) {
+  if (!hasSupportedRecoverySchema(state)) {
     throw new Error(`Unsupported recovery-state schemaVersion ${String(state?.schemaVersion)} (supported <= ${RECOVERY_STATE_SCHEMA_VERSION})`);
   }
   const startRevision = Number.isInteger(state.recoveryRevision) ? state.recoveryRevision : 1;
