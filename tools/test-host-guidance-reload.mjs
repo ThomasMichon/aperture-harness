@@ -219,7 +219,7 @@ test('an idle turn does not let reload suspend active background work or block i
   let busy = true;
   let disconnects = 0;
   const idle = { quietBoundary: () => ({ ahpIdle: true, queuedTurns: 0 }) };
-  const cache = new Map([[sessionId, { session: { async disconnect() { disconnects++; } } }]]);
+  const cache = new Map([[sessionId, { published: false, session: { async disconnect() { disconnects++; } } }]]);
   const lifecycle = createHostSessionLifecycle({ sessionCache: cache });
   try {
     const checkQuiet = () => readHostQuietBoundary(idle, { sessionBusy: busy });
@@ -230,6 +230,54 @@ test('an idle turn does not let reload suspend active background work or block i
     assert.equal((await lifecycle.suspend(sessionId, { checkQuiet })).suspended, true);
     assert.equal(disconnects, 1);
   } finally { lifecycle.dispose(); }
+});
+
+test('quiet suspension fences direct turns before checking idle and republishes only when it fails', async () => {
+  for (const outcome of ['new-turn', 'disconnect-failed', 'suspended']) {
+    const calls = [];
+    let busy = false;
+    const record = {
+      published: true, sessionUri: 'ahp-session:/original',
+      session: { async disconnect() {
+        calls.push('disconnect');
+        if (outcome === 'disconnect-failed') throw new Error('disconnect failed');
+      } },
+    };
+    const sessionCache = new Map([[sessionId, record]]);
+    const lifecycle = createHostSessionLifecycle({
+      sessionCache,
+      async unpublishSession(id) {
+        assert.equal(id, sessionId);
+        calls.push('unpublish');
+        await Promise.resolve();
+        busy = outcome === 'new-turn';
+      },
+      async publishSession(id) {
+        assert.equal(id, sessionId);
+        assert.equal(record.published, false);
+        calls.push('republish');
+        return { resource: 'ahp-session:/republished' };
+      },
+    });
+    try {
+      const reply = await lifecycle.suspend(sessionId, { checkQuiet(entry) {
+        calls.push('checkQuiet');
+        assert.equal(entry.published, false);
+        return { ahpIdle: !busy, queuedTurns: busy ? 1 : 0 };
+      } });
+      if (outcome === 'suspended') {
+        assert.equal(reply.suspended, true);
+        assert.deepEqual(calls, ['unpublish', 'checkQuiet', 'disconnect']);
+        assert.equal(sessionCache.has(sessionId), false);
+      } else {
+        assert.equal(reply.code, busy ? 'session-not-idle' : 'host-suspend-failed');
+        assert.deepEqual(calls, ['unpublish', 'checkQuiet', ...(busy ? [] : ['disconnect']), 'republish']);
+        assert.equal(sessionCache.get(sessionId), record);
+        assert.equal(record.published, true);
+        assert.equal(record.sessionUri, 'ahp-session:/republished');
+      }
+    } finally { lifecycle.dispose(); }
+  }
 });
 
 test('state transfer refuses an unavailable or mismatched generation before sending its payload', async () => {

@@ -1281,7 +1281,8 @@ export function buildControlToolsForSession({
 }
 
 export function createHostSessionLifecycle({
-  sessionCache = new Map(), resumeSession, getSessionStatus, getSessionRecord, onLog = () => {}, maxTerminalEntries = 1024, serialize,
+  sessionCache = new Map(), resumeSession, getSessionStatus, getSessionRecord, unpublishSession, publishSession,
+  onLog = () => {}, maxTerminalEntries = 1024, serialize,
 } = {}) {
   const tails = new Map();
   const lifecycleGenerations = new Map();
@@ -1359,24 +1360,44 @@ export function createHostSessionLifecycle({
       const central = await checkLifecycle(sessionId, generation, { authorize, allowLegacy });
       if (central?.ok === false) return central;
       const record = sessionCache.get(sessionId);
-      // The authorized lifecycle lock also covers a cold Host with no runtime to disconnect.
-      const quiet = checkQuiet ? (record ? checkQuiet(record) : { ahpIdle: true, queuedTurns: 0 }) : null;
-      if (checkQuiet && (!quiet?.ahpIdle || quiet.queuedTurns !== 0)) {
-        return { ok: false, code: 'session-not-idle', message: 'Finish the current turn before reloading guidance', ...quiet };
-      }
-      if (record) {
-        try {
+      let restorePublication = false;
+      try {
+        if (checkQuiet && record && record.published !== false) {
+          if (typeof unpublishSession !== 'function' || typeof publishSession !== 'function') {
+            throw new Error('Host cannot fence direct session turns before suspension');
+          }
+          await unpublishSession(sessionId);
+          record.published = false;
+          restorePublication = true;
+        }
+        // Check after fencing direct AHP turns. A cold Host has no runtime to disconnect.
+        const quiet = checkQuiet ? (record ? checkQuiet(record) : { ahpIdle: true, queuedTurns: 0 }) : null;
+        if (checkQuiet && (!quiet?.ahpIdle || quiet.queuedTurns !== 0)) {
+          return { ok: false, code: 'session-not-idle', message: 'Finish the current turn before reloading guidance', ...quiet };
+        }
+        if (record) {
           if (typeof record.session?.disconnect === 'function') await record.session.disconnect();
           else if (typeof record.session?.abort === 'function') await record.session.abort();
           else return { ok: false, code: 'host-suspend-failed', message: 'Session handle cannot be suspended' };
-        } catch (error) {
-          return { ok: false, code: 'host-suspend-failed', message: error.message };
+          sessionCache.delete(sessionId);
         }
-        sessionCache.delete(sessionId);
+        restorePublication = false;
+        stoppedLocally.add(sessionId);
+        onLog({ event: 'host-session-suspended', sessionId });
+        return { ok: true, sessionId, suspended: true, resumable: true, ...quiet };
+      } catch (error) {
+        return { ok: false, code: 'host-suspend-failed', message: error.message };
+      } finally {
+        if (restorePublication) {
+          try {
+            const pub = await publishSession(sessionId);
+            record.sessionUri = pub?.resource || pub?.sessionUri || record.sessionUri;
+            record.published = true;
+          } catch (error) {
+            onLog({ event: 'host-session-republish-failed', sessionId, error: error.message });
+          }
+        }
       }
-      stoppedLocally.add(sessionId);
-      onLog({ event: 'host-session-suspended', sessionId });
-      return { ok: true, sessionId, suspended: true, resumable: true, ...quiet };
     });
   }
 
@@ -1728,6 +1749,14 @@ export async function startProductionAhpHost({
   const withSessionOpLock = sessionClose.run;
   const sessionLifecycle = createHostSessionLifecycle({
     sessionCache, serialize: withSessionOpLock,
+    unpublishSession: sessionId => {
+      if (typeof host?.unpublishSession !== 'function') throw new Error('Host cannot unpublish the session');
+      return host.unpublishSession(sessionId);
+    },
+    publishSession: sessionId => {
+      sessionClose.assertCanPublish(sessionId);
+      return host.publishSession(sessionId);
+    },
     getSessionRecord: sessionId => stateClient.getSession(sessionId),
     getSessionStatus: async sessionId => (await stateClient.getSession(sessionId))?.status,
     resumeSession: async (sessionId, options) => {
