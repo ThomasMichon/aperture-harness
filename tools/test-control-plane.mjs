@@ -114,6 +114,35 @@ test('venue.commission accepts the repos.resolve key for new and previously stor
   }
 });
 
+test('venue.commission does not use a Blueprint source for a different .git repository name', async t => {
+  const state = createGatewayStateStore({ statePath: null });
+  const forge = openForgeStore(':memory:');
+  t.after(() => { forge.close(); state.close(); });
+  const control = createControlPlane({
+    stateStore: state, getForgeStore: () => forge, listLiveProviders: () => [],
+  });
+  const dispatch = (op, params) => control.dispatch({ op, params }, { principal: 'operator', roles: ['admin'] });
+  const machineId = 'example-node';
+  const machine = { machineId };
+  const source = { sourceId: 'plain-app', machineId, repo: 'example/app', defaultPrefix: 'demo' };
+  const applySources = venueSources => dispatch('blueprint.reconcile', {
+    blueprint: { schemaVersion: 1, machines: [machine], venueSources },
+  });
+  const declared = await applySources([source]);
+  assert.equal(declared.ok, true, declared.message);
+  const { result: { repoKey } } = await dispatch('repos.resolve', { repo: 'https://github.com/example/app.git.git' });
+  assert.equal(repoKey, 'github:github.com/example/app.git');
+  const undeclared = await dispatch('venue.commission', { repoKey, machineId });
+  assert.equal(undeclared.result?.status, 'scope-expansion-required', undeclared.message);
+  assert.equal(undeclared.result.proposedSource.repoKey, repoKey);
+
+  const literal = { ...source, sourceId: 'literal-app', repoKey };
+  const both = await applySources([source, literal]);
+  assert.equal(both.ok, true, both.message);
+  assert.equal(state.getVenueSource('plain-app').metadata.repoKey, 'github:github.com/example/app');
+  assert.equal(state.getVenueSource('literal-app').metadata.repoKey, repoKey);
+});
+
 test('pending PR waits do not delay replies and resolutions on the same control stream', { timeout: 2000 }, async () => {
   const state = createGatewayStateStore({ statePath: null });
   const forge = openForgeStore(':memory:', { allowOfflineSimulation: true });

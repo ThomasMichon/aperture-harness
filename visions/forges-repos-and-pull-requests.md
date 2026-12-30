@@ -25,6 +25,8 @@ Every repository—whether pre-declared in a project or resolved ad hoc from an 
 | `locus` & `delegate` | Where work runs (`worktree-root`, `singleton-repo`, `static-dir`, `container-template`, `codespace`) and whether an external venue owns mutations. |
 | `prProfile` | Normalized review, merge-strategy, required-check, attribution, and self-merge/consent policy derived from layered config and live forge policy inspection. |
 
+Blueprint source lookup and the Forge registry use the same repository identity. Normalization removes a clone suffix only from remote inputs; a canonical key preserves a repository name that ends in `.git`.
+
 ### Zero Ambient Auth Switching
 
 Global CLI account switches (`gh auth switch`, ambient PAT env vars, or cross-account SSH key collisions) break concurrent multi-repo sessions. Every Git and forge API call resolves its scoped, short-lived credential strictly per `repoKey` through **Aperture Vault** (`visions/vault.md`), isolating GitHub personal, GitHub EMU/SAML, GHE, ADO, and Gitea identities even when one session attaches repositories from multiple forges simultaneously.

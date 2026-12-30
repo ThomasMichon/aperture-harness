@@ -71,6 +71,20 @@ describe('Phase 8.1 Declarative Knowledge Repo Blueprint & One-Call Commissionin
     assert.throws(() => normalizeRepoKey(`https://${fakePat}@github.com/a/b`), /Vault accountBinding/iu);
   });
 
+  test('Blueprint preserves literal .git in canonical repository keys and descriptors', () => {
+    for (const [repoKey, remote, forgeKind] of [
+      ['github:github.com/example/app.git', 'https://github.com/example/app.git.git', 'github'],
+      ['ado:dev.azure.com/example/project/app.git', 'https://dev.azure.com/example/project/_git/app.git.git', 'ado'],
+      ['gitea:code.example.org/Forge/example/app.git', 'https://code.example.org/Forge/example/app.git.git', 'gitea'],
+    ]) {
+      const settings = { defaultForgeKind: forgeKind };
+      assert.equal(normalizeRepoKey(repoKey).repoKey, repoKey);
+      assert.equal(normalizeRepoKey(normalizeRepoKey(repoKey)).repoKey, repoKey);
+      assert.equal(normalizeRepoKey(remote, settings).repoKey, repoKey);
+      assert.equal(normalizeRepoKey(remote.slice(0, -4), settings).repoKey, repoKey.slice(0, -4));
+    }
+  });
+
   test('Blueprint schema enforces N+1 unknown-field preservation, rejects inline secrets & dynamic allocations, and reconciles one-way into Gateway without deleting live assets', () => {
     const dir = makeTmp('bp-reconcile-');
     const bpPath = join(dir, 'blueprint.json');
