@@ -401,6 +401,22 @@ export const CONTROL_OPERATIONS = Object.freeze([
         hostId: { type: 'string', description: 'Target AHP Host ID to drain and pause.' },
         machineId: { type: 'string', description: 'Optional machine ID (drains Hosts and/or Venue Allocator on this machine).' },
         waitIdleMs: { type: 'integer', minimum: 100, maximum: 120000, description: 'Maximum time to wait for in-flight turns/tools to hit a quiet boundary (default 30000).' },
+        deferIfBusy: { type: 'boolean', description: 'When true, run Phase 1 host.quiesce across target and Venue-attached remote Hosts first; if any turn/tool call remains busy after waitIdleMs, release all fences and return { paused: false, deferred: true } without interrupting live sessions.' },
+        reason: { type: 'string', description: 'Human-readable rollout/upgrade reason.' },
+      },
+    },
+  },
+  {
+    op: 'rollout.pauseCheckpoint',
+    mcpName: 'aperture_rollout_pause_checkpoint',
+    mutating: true,
+    description: 'Strictly checkpoint-safe between-turn rollout pause (always enforces deferIfBusy=true and fails closed on N-1 Gateways lacking checkpoint-safe fencing).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hostId: { type: 'string', description: 'Target AHP Host ID to quiesce and pause between turns.' },
+        machineId: { type: 'string', description: 'Optional machine ID (quiesces Hosts and/or Venue Allocator on this machine).' },
+        waitIdleMs: { type: 'integer', minimum: 100, maximum: 120000, description: 'Maximum time to wait for in-flight turns/tools to hit a quiet boundary (default 30000).' },
         reason: { type: 'string', description: 'Human-readable rollout/upgrade reason.' },
       },
     },
@@ -1912,6 +1928,11 @@ export function createControlPlane({
 
   function withSessionProvisionLock(sessionId, fn) {
     return withKeyedLock(sessionProvisionLocks, sessionId, fn);
+  }
+
+  const rolloutLocks = new Map();
+  function withRolloutLock(fn) {
+    return withKeyedLock(rolloutLocks, 'global', fn);
   }
 
   function withSessionLifecycleLock(sessionId, fn) {
@@ -5196,269 +5217,903 @@ export function createControlPlane({
           result = { sessionId: sid, totalTurns: reply.totalTurns, turns: reply.turns };
           break;
         }
+        case 'rollout.pauseCheckpoint':
         case 'rollout.pause': {
-          if (store.readOnly || store.standby) {
-            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing rollout pause');
-          }
-          const targetHostId = typeof params.hostId === 'string' && params.hostId.trim() ? params.hostId.trim() : null;
-          const targetMachineId = typeof params.machineId === 'string' && params.machineId.trim() ? params.machineId.trim() : null;
-          if (!targetHostId && !targetMachineId) {
-            throw new StateStoreError('invalid-input', 'rollout.pause requires hostId or machineId');
-          }
-          const waitIdleMs = params.waitIdleMs === undefined ? 30_000 : params.waitIdleMs;
-          if (!Number.isInteger(waitIdleMs) || waitIdleMs < 100 || waitIdleMs > 120_000) {
-            throw new StateStoreError('invalid-input', 'rollout.pause waitIdleMs must be an integer between 100 and 120000');
-          }
-          const reason = typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : 'rolling-upgrade';
-
-          const targetHosts = targetHostId
-            ? [store.getHost(targetHostId)].filter(Boolean)
-            : store.listHosts({ machineId: targetMachineId });
-          if (targetHostId && targetHosts.length === 0) {
-            throw new StateStoreError('not-found', `AHP Host not found: ${targetHostId}`);
-          }
-          if (targetMachineId) assertMachineAuthorized(targetMachineId, actor, admin);
-          for (const h of targetHosts) {
-            assertMachineAuthorized(h.machineId, actor, admin);
-            assertOwnedOrAdmin(h, actor, admin, `host "${h.hostId}"`);
-          }
-
-          // 1. Drain live Venue Allocator on targetMachineId if present (waits for in-flight tool calls).
-          let allocatorDrained = null;
-          if (targetMachineId) {
-            const liveAlloc = listLiveProviders({ service: 'venue-allocator', role: 'provider', machineId: targetMachineId })[0];
-            if (liveAlloc) {
-              allocatorDrained = await requestProviderJsonRpc({
-                service: 'venue-allocator',
-                role: 'provider',
-                machineId: targetMachineId,
-                actor,
-                request: { op: 'allocator.drain', waitIdleMs, reason },
-                timeoutMs: waitIdleMs + 5000,
-              });
+          result = await withRolloutLock(async () => {
+            if (store.readOnly || store.standby) {
+              throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing rollout pause');
             }
-          }
-
-          // 2. Mark target Host(s) draining, wait for Host quiet boundaries, detach live Venues, and mark active sessions suspended (pauseKind=upgrade).
-          const pausedSessionIds = [];
-          const hostDrainResults = [];
-          const hostIds = new Set(targetHosts.map(h => h.hostId));
-          for (const h of targetHosts) {
-            store.upsertHost({ ...h, status: 'draining' });
-            const hostControlService = typeof h.metadata?.controlService === 'string' && h.metadata.controlService.trim()
-              ? h.metadata.controlService.trim()
-              : h.service;
-            const liveHostProv = listLiveProviders({ service: hostControlService, role: h.role, machineId: h.machineId })[0];
-            if (liveHostProv) {
-              const drainAck = await requestProviderJsonRpc({
-                service: hostControlService,
-                role: h.role,
-                machineId: h.machineId,
-                actor,
-                request: { op: 'host.drain', waitIdleMs, reason },
-                timeoutMs: waitIdleMs + 5000,
-              });
-              hostDrainResults.push({ hostId: h.hostId, ok: drainAck.ok === true, drained: drainAck.drained === true, timedOut: drainAck.timedOut === true });
+            const targetHostId = typeof params.hostId === 'string' && params.hostId.trim() ? params.hostId.trim() : null;
+            const targetMachineId = typeof params.machineId === 'string' && params.machineId.trim() ? params.machineId.trim() : null;
+            if (!targetHostId && !targetMachineId) {
+              throw new StateStoreError('invalid-input', 'rollout.pause requires hostId or machineId');
             }
-          }
-
-          const allSessions = store.listSessions({}).filter(s => {
-            if (s.provider !== 'ahp') return false;
-            if (!['active', 'idle', 'starting'].includes(s.status) && !(s.status === 'suspended' && s.agendaAssignmentId)) return false;
-            if (!admin && s.owner && s.owner !== actor.principal) return false;
-            const sHostId = s.metadata?.hostId || s.machineId;
-            if (hostIds.size > 0 && hostIds.has(sHostId)) return true;
-            if (targetMachineId) {
-              if (s.machineId === targetMachineId) return true;
-              const atts = store.listAttachments({ sessionId: s.sessionId }).filter(a => a.status === 'attached' || a.status === 'pending');
-              return atts.some(a => store.getVenue(a.venueId)?.machineId === targetMachineId);
+            const waitIdleMs = params.waitIdleMs === undefined ? 30_000 : params.waitIdleMs;
+            if (!Number.isInteger(waitIdleMs) || waitIdleMs < 100 || waitIdleMs > 120_000) {
+              throw new StateStoreError('invalid-input', 'rollout.pause waitIdleMs must be an integer between 100 and 120000');
             }
-            return false;
-          });
+            const deferIfBusy = op === 'rollout.pauseCheckpoint' || params.deferIfBusy === true;
+            const reason = typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : 'rolling-upgrade';
 
-          for (const s of allSessions) {
-            assertMachineAuthorized(s.machineId, actor, admin);
-            const assignment = findAgendaAssignment(s);
-            if (assignment) {
-              if (assignment.status === 'running') {
-                await requireAgendaScheduler(store, true).pauseWorker(s.sessionId,
-                  worker => stopAgendaWorker(store, actor, worker, agendaRolloutAuthority), { rollout: true });
-                pausedSessionIds.push(s.sessionId);
+            const targetHosts = targetHostId
+              ? [store.getHost(targetHostId)].filter(Boolean)
+              : store.listHosts({ machineId: targetMachineId });
+            if (targetHostId && targetHosts.length === 0) {
+              throw new StateStoreError('not-found', `AHP Host not found: ${targetHostId}`);
+            }
+            if (targetMachineId) assertMachineAuthorized(targetMachineId, actor, admin);
+            for (const h of targetHosts) {
+              assertMachineAuthorized(h.machineId, actor, admin);
+              assertOwnedOrAdmin(h, actor, admin, `host "${h.hostId}"`);
+            }
+            const hostIds = new Set(targetHosts.map(h => h.hostId));
+
+            const hostControlSvc = h => (
+              typeof h.metadata?.controlService === 'string' && h.metadata.controlService.trim()
+                ? h.metadata.controlService.trim()
+                : h.service
+            );
+
+            const listAffectedSessions = () => store.listSessions({}).filter(s => {
+              if (s.provider !== 'ahp') return false;
+              if (!['active', 'idle', 'starting'].includes(s.status) && !(s.status === 'suspended' && s.agendaAssignmentId)) return false;
+              if (!admin && s.owner && s.owner !== actor.principal) return false;
+              const sHostId = s.metadata?.hostId || s.machineId;
+              if (hostIds.size > 0 && hostIds.has(sHostId)) return true;
+              if (targetMachineId) {
+                if (s.machineId === targetMachineId) return true;
+                const atts = store.listAttachments({ sessionId: s.sessionId }).filter(a => a.status === 'attached' || a.status === 'pending');
+                return atts.some(a => store.getVenue(a.venueId)?.machineId === targetMachineId);
               }
-              continue;
-            }
-            await withSessionLifecycleLock(s.sessionId, async () => {
-              const latest = store.getSession(s.sessionId);
-              if (!latest || latest.status === 'closed' || latest.status === 'suspended') return;
-              const activeAtts = store.listAttachments({ sessionId: s.sessionId }).filter(a => a.status === 'attached' || a.status === 'pending');
-              const detachedSpecs = [];
-              for (const att of activeAtts) {
-                await withVenueLock(att.venueId, async () => {
-                  const liveAtt = store.findAttachmentForDetach({ attachmentId: att.attachmentId });
-                  if (!liveAtt || liveAtt.status === 'detached') return;
-                  const v = store.getVenue(liveAtt.venueId);
-                  let runtimeDetached = true;
-                  if (v && (liveAtt.status === 'attached' || v.state === 'draining')) {
-                    const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
-                    const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
-                    const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
-                    if (liveVenueProv) {
-                      const detAck = await requestProviderJsonRpc({
-                        service: venueSvc,
-                        role: venueRole,
-                        machineId: v.machineId,
-                        actor,
-                        request: { op: 'venue.detach', sessionId: s.sessionId, venueId: liveAtt.venueId, leaseId: liveAtt.leaseId },
-                        timeoutMs: 4000,
-                      }).catch(() => ({ ok: false }));
-                      if (detAck.ok !== true) {
-                        runtimeDetached = false;
-                        try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
+              return false;
+            });
+
+            const collectRemoteHosts = sessions => {
+              const map = new Map();
+              for (const s of sessions) {
+                assertMachineAuthorized(s.machineId, actor, admin);
+                const sHostId = s.metadata?.hostId || s.machineId;
+                if (!sHostId || hostIds.has(sHostId) || map.has(sHostId)) continue;
+                const rh = store.getHost(sHostId);
+                if (rh) {
+                  assertMachineAuthorized(rh.machineId, actor, admin);
+                  assertOwnedOrAdmin(rh, actor, admin, `host "${rh.hostId}"`);
+                  map.set(rh.hostId, rh);
+                }
+              }
+              return [...map.values()];
+            };
+
+            const undrainHost = async (h, releaseErrors) => {
+              const svc = hostControlSvc(h);
+              const live = listLiveProviders({ service: svc, role: h.role, machineId: h.machineId })[0];
+              if (!live) return true;
+              try {
+                const ack = await requestProviderJsonRpc({
+                  service: svc,
+                  role: h.role,
+                  machineId: h.machineId,
+                  actor,
+                  request: { op: 'host.undrain' },
+                  timeoutMs: 4000,
+                });
+                if (ack?.ok === false) {
+                  releaseErrors.push({ hostId: h.hostId, code: ack.code || 'undrain-failed', message: ack.message || 'host.undrain failed' });
+                  return false;
+                }
+                return true;
+              } catch (err) {
+                releaseErrors.push({ hostId: h.hostId, code: err?.code || 'undrain-error', message: err?.message || String(err) });
+                return false;
+              }
+            };
+
+            const undrainAllocator = async releaseErrors => {
+              if (!targetMachineId) return true;
+              const liveAlloc = listLiveProviders({ service: 'venue-allocator', role: 'provider', machineId: targetMachineId })[0];
+              if (!liveAlloc) return true;
+              try {
+                  const ack = await requestProviderJsonRpc({
+                    service: 'venue-allocator',
+                    role: 'provider',
+                    machineId: targetMachineId,
+                    actor,
+                    request: { op: 'allocator.undrain' },
+                    timeoutMs: 4000,
+                  });
+                  if (ack?.ok === false) {
+                    releaseErrors.push({ machineId: targetMachineId, service: 'venue-allocator', code: ack.code || 'undrain-failed', message: ack.message || 'allocator.undrain failed' });
+                    return false;
+                  }
+                  const mRec = store.getMachine?.(targetMachineId);
+                  if (mRec?.metadata?.allocatorDrained) {
+                    store.upsertMachine({ ...mRec, metadata: { ...(mRec.metadata || {}), allocatorDrained: false } });
+                  }
+                  return true;
+              } catch (err) {
+                releaseErrors.push({ machineId: targetMachineId, service: 'venue-allocator', code: err?.code || 'undrain-error', message: err?.message || String(err) });
+                return false;
+              }
+            };
+
+            const initialAffected = listAffectedSessions();
+            const remoteHosts = collectRemoteHosts(initialAffected);
+            const quiescedHosts = [];
+            const quiescedRemoteHosts = [];
+            const fencedRemoteSessionIds = new Set();
+            let allocatorDrained = null;
+            let allocatorDrainedByUs = false;
+
+            // Phase 1 (when deferIfBusy=true): fence and wait for idle on every target & remote Host
+            // and on the target machine's Venue Allocator WITHOUT disconnecting any sessions.
+            if (deferIfBusy) {
+              const phase1Deadline = Date.now() + waitIdleMs;
+              const allFenceHosts = [...targetHosts, ...remoteHosts];
+              const busyHostIds = [];
+              const quiesceErrors = [];
+
+              const remoteFenceSessionIdsByHost = new Map();
+              for (const s of initialAffected) {
+                const sHostId = s.metadata?.hostId || s.machineId;
+                if (!sHostId || hostIds.has(sHostId)) continue;
+                if (!remoteFenceSessionIdsByHost.has(sHostId)) remoteFenceSessionIdsByHost.set(sHostId, []);
+                remoteFenceSessionIdsByHost.get(sHostId).push(s.sessionId);
+              }
+
+              await Promise.all(allFenceHosts.map(async h => {
+                const svc = hostControlSvc(h);
+                const live = listLiveProviders({ service: svc, role: h.role, machineId: h.machineId })[0];
+                if (!live) {
+                  // Under deferIfBusy, an unreachable control provider cannot prove idle/fenced status!
+                  busyHostIds.push(h.hostId);
+                  quiesceErrors.push({
+                    hostId: h.hostId,
+                    code: 'host-control-offline',
+                    message: `AHP Host "${h.hostId}" control provider is unreachable; deferring checkpoint-safe rollout`,
+                  });
+                  return;
+                }
+                quiescedHosts.push(h);
+                const isRemote = !hostIds.has(h.hostId);
+                if (isRemote) quiescedRemoteHosts.push(h);
+                const fenceSessionIds = isRemote ? (remoteFenceSessionIdsByHost.get(h.hostId) || []) : [];
+                try {
+                  const ack = await requestProviderJsonRpc({
+                    service: svc,
+                    role: h.role,
+                    machineId: h.machineId,
+                    actor,
+                    request: {
+                      op: 'host.quiesce',
+                      waitIdleMs,
+                      reason,
+                      ...(fenceSessionIds.length > 0 ? { fenceSessionIds } : {}),
+                    },
+                    timeoutMs: waitIdleMs + 5000,
+                  });
+                  if (ack?.ok === true && ack.quiet === true) {
+                    for (const sid of fenceSessionIds) fencedRemoteSessionIds.add(sid);
+                    return;
+                  }
+                  if (ack?.code === 'unknown-op') {
+                    // Legacy Host cannot fence or observe native AHP WebSocket turns; defer under deferIfBusy!
+                    busyHostIds.push(h.hostId);
+                    quiesceErrors.push({
+                      hostId: h.hostId,
+                      code: 'quiesce-unsupported',
+                      message: `AHP Host "${h.hostId}" does not support host.quiesce; deferring checkpoint-safe rollout`,
+                    });
+                    return;
+                  }
+                  if (ack?.ok === true && ack.quiet === false) {
+                    busyHostIds.push(h.hostId);
+                  } else {
+                    busyHostIds.push(h.hostId);
+                    quiesceErrors.push({ hostId: h.hostId, code: ack?.code || 'quiesce-failed', message: ack?.message || 'host.quiesce failed' });
+                  }
+                } catch (err) {
+                  busyHostIds.push(h.hostId);
+                  quiesceErrors.push({ hostId: h.hostId, code: err?.code || 'quiesce-error', message: err?.message || String(err) });
+                }
+              }));
+
+              if (busyHostIds.length > 0 || quiesceErrors.length > 0) {
+                const releaseErrors = [];
+                for (const h of quiescedHosts) {
+                  const okUndrain = await undrainHost(h, releaseErrors);
+                  if (!okUndrain && !hostIds.has(h.hostId)) {
+                    const freshRh = store.getHost(h.hostId) || h;
+                    store.upsertHost({
+                      ...freshRh,
+                      metadata: {
+                        ...(freshRh.metadata || {}),
+                        needsUndrainForMachine: targetMachineId || freshRh.machineId,
+                      },
+                    });
+                  }
+                }
+                return {
+                  paused: false,
+                  deferred: true,
+                  reason: quiesceErrors.length > 0 ? 'host-quiesce-unavailable' : 'active-turns-in-progress',
+                  hostIds: [...hostIds],
+                  machineId: targetMachineId,
+                  busyHostIds: [...new Set(busyHostIds)],
+                  quiesceErrors,
+                  releaseErrors,
+                  pausedSessionIds: [],
+                  pauseErrors: [],
+                };
+              }
+
+              if (targetMachineId) {
+                const liveAlloc = listLiveProviders({ service: 'venue-allocator', role: 'provider', machineId: targetMachineId })[0];
+                if (liveAlloc) {
+                  const allocWaitMs = Math.max(500, Math.min(waitIdleMs, phase1Deadline - Date.now()));
+                  allocatorDrainedByUs = true;
+                  const mRec = store.getMachine?.(targetMachineId);
+                  if (mRec) store.upsertMachine({ ...mRec, metadata: { ...(mRec.metadata || {}), allocatorDrained: true } });
+                  try {
+                    allocatorDrained = await requestProviderJsonRpc({
+                      service: 'venue-allocator',
+                      role: 'provider',
+                      machineId: targetMachineId,
+                      actor,
+                      request: { op: 'allocator.drain', waitIdleMs: allocWaitMs, reason },
+                      timeoutMs: allocWaitMs + 5000,
+                    });
+                  } catch (err) {
+                    allocatorDrained = { ok: false, drained: false, code: err?.code || 'allocator-error', message: err?.message || String(err) };
+                  }
+                  if (!allocatorDrained || allocatorDrained.ok !== true || allocatorDrained.drained === false) {
+                    const releaseErrors = [];
+                    await undrainAllocator(releaseErrors);
+                    for (const h of quiescedHosts) {
+                      const okUndrain = await undrainHost(h, releaseErrors);
+                      if (!okUndrain && !hostIds.has(h.hostId)) {
+                        const freshRh = store.getHost(h.hostId) || h;
+                        store.upsertHost({
+                          ...freshRh,
+                          metadata: {
+                            ...(freshRh.metadata || {}),
+                            needsUndrainForMachine: targetMachineId || freshRh.machineId,
+                          },
+                        });
                       }
-                    } else {
-                      runtimeDetached = false;
-                      try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
+                    }
+                    return {
+                      paused: false,
+                      deferred: true,
+                      reason: 'allocator-busy',
+                      hostIds: [...hostIds],
+                      machineId: targetMachineId,
+                      busyHostIds: [],
+                      allocatorDrained,
+                      releaseErrors,
+                      pausedSessionIds: [],
+                      pauseErrors: [],
+                    };
+                  }
+                }
+              }
+            }
+
+            // Phase 2: commit allocator + target Host drain, then suspend sessions and detach Venues.
+            const pausedSessionIds = [];
+            const pauseErrors = [];
+            const hostDrainResults = [];
+            const drainedOrUncertainTargetHostIds = new Set();
+            const failedRemoteSuspends = new Map(); // remoteHostId -> Set<sessionId>
+
+            const rollbackPhase2 = async ({ busyHostIds = [], deferReason = 'host-busy-during-drain' } = {}) => {
+              const releaseErrors = [];
+              if (allocatorDrainedByUs) await undrainAllocator(releaseErrors);
+              for (const h of targetHosts) {
+                const fresh = store.getHost(h.hostId) || h;
+                if (fresh.status === 'draining') store.upsertHost({ ...fresh, status: 'online' });
+                await undrainHost(fresh, releaseErrors);
+              }
+              // Recover any target-Host sessions that may already have been disconnected or paused before aborting.
+              const recoverCandidateIds = new Set(pausedSessionIds);
+              if (drainedOrUncertainTargetHostIds.size > 0) {
+                for (const s of store.listSessions({})) {
+                  if (
+                    s.provider === 'ahp'
+                    && ['active', 'idle', 'starting'].includes(s.status)
+                    && drainedOrUncertainTargetHostIds.has(s.metadata?.hostId || s.machineId)
+                  ) {
+                    recoverCandidateIds.add(s.sessionId);
+                  }
+                }
+              }
+              for (const sid of recoverCandidateIds) {
+                try {
+                  const latest = store.getSession(sid);
+                  if (!latest || latest.status === 'closed') continue;
+                  if (findAgendaAssignment(latest)) {
+                    await requireAgendaScheduler(store, true).resumeWorker(
+                      sid,
+                      agendaDispatchOptions(store, actor, admin, { availableWorkerIds: [sid] }),
+                      { rollout: true },
+                    );
+                    continue;
+                  }
+                  if (latest.status !== 'suspended') {
+                    store.updateSessionStatus(sid, {
+                      status: 'suspended',
+                      metadata: { ...(latest.metadata || {}), pauseKind: 'upgrade', suspendReason: 'rollout-pause-recovery' },
+                    });
+                  }
+                  const res = await dispatchInternal({ op: 'sessions.resume', params: { sessionId: sid, reattachVenues: true } }, actor);
+                  if (!res.ok) {
+                    releaseErrors.push({ sessionId: sid, code: res.code, message: res.message });
+                  } else {
+                    const post = store.getSession(sid);
+                    if (post) {
+                      store.updateSessionStatus(sid, {
+                        status: post.status,
+                        metadata: { ...(post.metadata || {}), pauseKind: null },
+                      });
                     }
                   }
-                  if (runtimeDetached) {
-                    store.detachVenue({ attachmentId: liveAtt.attachmentId, reason: 'upgrade-pause' });
+                } catch (err) {
+                  releaseErrors.push({ sessionId: sid, code: err?.code || 'recovery-error', message: err?.message || String(err) });
+                }
+              }
+              for (const rh of quiescedRemoteHosts) {
+                const pendingIds = [...(failedRemoteSuspends.get(rh.hostId) || [])];
+                if (pendingIds.length > 0) {
+                  const freshRh = store.getHost(rh.hostId) || rh;
+                  store.upsertHost({
+                    ...freshRh,
+                    metadata: {
+                      ...(freshRh.metadata || {}),
+                      needsUndrainForMachine: targetMachineId || freshRh.machineId,
+                      pendingSuspendSessionIds: pendingIds,
+                    },
+                  });
+                  releaseErrors.push({ hostId: rh.hostId, code: 'remote-suspend-pending', message: `Kept remote Host "${rh.hostId}" fenced while ${pendingIds.length} session(s) await suspend` });
+                } else {
+                  await undrainHost(rh, releaseErrors);
+                }
+              }
+              return {
+                paused: false,
+                deferred: true,
+                reason: deferReason,
+                hostIds: [...hostIds],
+                machineId: targetMachineId,
+                busyHostIds: [...new Set(busyHostIds)],
+                hostDrainResults,
+                allocatorDrained,
+                releaseErrors,
+                pausedSessionIds: [],
+                pauseErrors,
+              };
+            };
+
+            try {
+              if (!allocatorDrainedByUs && targetMachineId) {
+                const liveAlloc = listLiveProviders({ service: 'venue-allocator', role: 'provider', machineId: targetMachineId })[0];
+                if (liveAlloc) {
+                  allocatorDrainedByUs = true;
+                  const mRec = store.getMachine?.(targetMachineId);
+                  if (mRec) store.upsertMachine({ ...mRec, metadata: { ...(mRec.metadata || {}), allocatorDrained: true } });
+                  allocatorDrained = await requestProviderJsonRpc({
+                    service: 'venue-allocator',
+                    role: 'provider',
+                    machineId: targetMachineId,
+                    actor,
+                    request: { op: 'allocator.drain', waitIdleMs, reason },
+                    timeoutMs: waitIdleMs + 5000,
+                  });
+                  if (!allocatorDrained || allocatorDrained.ok !== true || allocatorDrained.drained === false) {
+                    if (deferIfBusy) {
+                      return await rollbackPhase2({ deferReason: 'allocator-busy' });
+                    }
+                    await rollbackPhase2({ deferReason: 'allocator-drain-failed' });
+                    throw new StateStoreError('rollout-drain-failed', allocatorDrained?.message || 'Venue allocator did not finish draining');
                   }
-                  detachedSpecs.push({ venueId: liveAtt.venueId, prefix: liveAtt.prefix });
+                }
+              }
+
+              for (const h of targetHosts) {
+                store.upsertHost({ ...h, status: 'draining' });
+                const svc = hostControlSvc(h);
+                const liveHostProv = listLiveProviders({ service: svc, role: h.role, machineId: h.machineId })[0];
+                if (!liveHostProv) {
+                  if (deferIfBusy) {
+                    return await rollbackPhase2({ busyHostIds: [h.hostId], deferReason: 'host-control-disappeared' });
+                  }
+                  continue;
+                }
+                {
+                  let drainAck;
+                  try {
+                    drainAck = await requestProviderJsonRpc({
+                      service: svc,
+                      role: h.role,
+                      machineId: h.machineId,
+                      actor,
+                      request: { op: 'host.drain', waitIdleMs, reason, ...(deferIfBusy ? { deferIfBusy: true } : {}) },
+                      timeoutMs: waitIdleMs + 5000,
+                    });
+                  } catch (err) {
+                    drainedOrUncertainTargetHostIds.add(h.hostId);
+                    drainAck = { ok: false, drained: false, timedOut: true, code: err?.code || 'host-drain-error', message: err?.message || String(err) };
+                  }
+                  hostDrainResults.push({
+                    hostId: h.hostId,
+                    ok: drainAck.ok === true,
+                    drained: drainAck.drained === true,
+                    deferred: drainAck.deferred === true,
+                    timedOut: drainAck.timedOut === true,
+                  });
+                  if (drainAck.deferred === true) {
+                    return await rollbackPhase2({ busyHostIds: [h.hostId], deferReason: 'host-busy-during-drain' });
+                  }
+                  if (drainAck.ok === true && drainAck.drained === true) {
+                    drainedOrUncertainTargetHostIds.add(h.hostId);
+                  } else {
+                    drainedOrUncertainTargetHostIds.add(h.hostId);
+                    if (deferIfBusy) {
+                      return await rollbackPhase2({ busyHostIds: [h.hostId], deferReason: 'host-drain-incomplete' });
+                    }
+                    if (drainAck.ok !== true) {
+                      await rollbackPhase2({ busyHostIds: [h.hostId], deferReason: 'host-drain-failed' });
+                      throw new StateStoreError('rollout-drain-failed', drainAck.message || `AHP Host "${h.hostId}" failed draining`);
+                    }
+                  }
+                }
+              }
+
+              // Re-query affected sessions AFTER host.drain and allocator.drain so sessions created
+              // mid-drain (e.g. concurrent native createSession) are never missed!
+              const allSessions = listAffectedSessions();
+              if (deferIfBusy) {
+                // If any newly attached remote session appeared after Phase 1 quiesce (not fenced in Phase 1),
+                // roll back and defer cleanly before detaching any Venue!
+                const unfencedRemote = allSessions.filter(s => {
+                  const sHostId = s.metadata?.hostId || s.machineId;
+                  return Boolean(sHostId && !hostIds.has(sHostId) && !fencedRemoteSessionIds.has(s.sessionId));
+                });
+                if (unfencedRemote.length > 0) {
+                  return await rollbackPhase2({
+                    busyHostIds: [...new Set(unfencedRemote.map(s => s.metadata?.hostId || s.machineId).filter(Boolean))],
+                    deferReason: 'new-remote-sessions-discovered',
+                  });
+                }
+              }
+              for (const s of allSessions) {
+                assertMachineAuthorized(s.machineId, actor, admin);
+                const assignment = findAgendaAssignment(s);
+                if (assignment) {
+                  if (assignment.status === 'running') {
+                    await requireAgendaScheduler(store, true).pauseWorker(s.sessionId,
+                      worker => stopAgendaWorker(store, actor, worker, agendaRolloutAuthority), { rollout: true });
+                    pausedSessionIds.push(s.sessionId);
+                  }
+                  continue;
+                }
+                await withSessionLifecycleLock(s.sessionId, async () => {
+                  const latest = store.getSession(s.sessionId);
+                  if (!latest || latest.status === 'closed' || latest.status === 'suspended') return;
+                  const sHostId = latest.metadata?.hostId || latest.machineId;
+                  const isRemoteHost = Boolean(sHostId && !hostIds.has(sHostId));
+                  const activeAtts = store.listAttachments({ sessionId: s.sessionId }).filter(a => a.status === 'attached' || a.status === 'pending');
+                  const detachedSpecs = [];
+                  for (const att of activeAtts) {
+                    await withVenueLock(att.venueId, async () => {
+                      const liveAtt = store.findAttachmentForDetach({ attachmentId: att.attachmentId });
+                      if (!liveAtt || liveAtt.status === 'detached') return;
+                      const v = store.getVenue(liveAtt.venueId);
+                      let runtimeDetached = true;
+                      if (v && (liveAtt.status === 'attached' || v.state === 'draining')) {
+                        const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
+                        const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
+                        const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
+                        if (liveVenueProv) {
+                          const detAck = await requestProviderJsonRpc({
+                            service: venueSvc,
+                            role: venueRole,
+                            machineId: v.machineId,
+                            actor,
+                            request: { op: 'venue.detach', sessionId: s.sessionId, venueId: liveAtt.venueId, leaseId: liveAtt.leaseId },
+                            timeoutMs: 4000,
+                          }).catch(() => ({ ok: false }));
+                          if (detAck.ok !== true) {
+                            runtimeDetached = false;
+                            try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
+                          }
+                        } else {
+                          runtimeDetached = false;
+                          try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
+                        }
+                      }
+                      if (runtimeDetached) {
+                        store.detachVenue({ attachmentId: liveAtt.attachmentId, reason: 'upgrade-pause' });
+                      }
+                      detachedSpecs.push({ venueId: liveAtt.venueId, prefix: liveAtt.prefix });
+                    });
+                  }
+
+                  // For sessions hosted on a remote Host (e.g. rolling a machine's venue-allocator),
+                  // suspend the session on its remote Host BEFORE undraining that remote Host!
+                  if (isRemoteHost) {
+                    const freshRemoteHost = store.getHost(sHostId);
+                    if (freshRemoteHost) {
+                      assertMachineAuthorized(freshRemoteHost.machineId, actor, admin);
+                      assertOwnedOrAdmin(freshRemoteHost, actor, admin, `host "${freshRemoteHost.hostId}"`);
+                      const remoteSvc = hostControlSvc(freshRemoteHost);
+                      const liveRemote = listLiveProviders({ service: remoteSvc, role: freshRemoteHost.role, machineId: freshRemoteHost.machineId })[0];
+                      if (liveRemote) {
+                        try {
+                          const gen = advanceSessionLifecycle(store, latest);
+                          const suspAck = await requestSessionLifecycle(
+                            store, s.sessionId, freshRemoteHost, actor, 'session.suspend', 6000, null, { lifecycleGeneration: gen },
+                          );
+                          if (!suspAck || suspAck.ok !== true) {
+                            if (!failedRemoteSuspends.has(freshRemoteHost.hostId)) failedRemoteSuspends.set(freshRemoteHost.hostId, new Set());
+                            failedRemoteSuspends.get(freshRemoteHost.hostId).add(s.sessionId);
+                            pauseErrors.push({
+                              sessionId: s.sessionId,
+                              hostId: freshRemoteHost.hostId,
+                              code: suspAck?.code || 'remote-suspend-failed',
+                              message: suspAck?.message || `Failed suspending session "${s.sessionId}" on remote Host "${freshRemoteHost.hostId}"`,
+                            });
+                          }
+                        } catch (err) {
+                          if (!failedRemoteSuspends.has(freshRemoteHost.hostId)) failedRemoteSuspends.set(freshRemoteHost.hostId, new Set());
+                          failedRemoteSuspends.get(freshRemoteHost.hostId).add(s.sessionId);
+                          pauseErrors.push({
+                            sessionId: s.sessionId,
+                            hostId: freshRemoteHost.hostId,
+                            code: err?.code || 'remote-suspend-error',
+                            message: err?.message || String(err),
+                          });
+                        }
+                      }
+                    }
+                  }
+
+                  const postGen = store.getSession(s.sessionId) || latest;
+                  const priorSpecs = Array.isArray(postGen.metadata?.suspendedVenues) ? postGen.metadata.suspendedVenues : [];
+                  const mergedMap = new Map(priorSpecs.filter(x => x?.venueId).map(x => [x.venueId, x]));
+                  for (const sp of detachedSpecs) mergedMap.set(sp.venueId, sp);
+                  const savedVenues = [...mergedMap.values()];
+                  store.updateSessionStatus(s.sessionId, {
+                    status: 'suspended',
+                    metadata: {
+                      ...(postGen.metadata || {}),
+                      pauseKind: 'upgrade',
+                      suspendedAt: new Date().toISOString(),
+                      suspendReason: reason,
+                      suspendedVenues: savedVenues,
+                      suspendedVenueIds: savedVenues.map(x => x.venueId),
+                    },
+                  });
+                  pausedSessionIds.push(s.sessionId);
                 });
               }
-              const priorSpecs = Array.isArray(latest.metadata?.suspendedVenues) ? latest.metadata.suspendedVenues : [];
-              const mergedMap = new Map(priorSpecs.filter(x => x?.venueId).map(x => [x.venueId, x]));
-              for (const sp of detachedSpecs) mergedMap.set(sp.venueId, sp);
-              const savedVenues = [...mergedMap.values()];
-              store.updateSessionStatus(s.sessionId, {
-                status: 'suspended',
-                metadata: {
-                  ...(latest.metadata || {}),
-                  pauseKind: 'upgrade',
-                  suspendedAt: new Date().toISOString(),
-                  suspendReason: reason,
-                  suspendedVenues: savedVenues,
-                  suspendedVenueIds: savedVenues.map(x => x.venueId),
-                },
-              });
-              pausedSessionIds.push(s.sessionId);
-            });
-          }
 
-          emitChange('rollout.paused', { hostIds: [...hostIds], machineId: targetMachineId, pausedSessionIds, reason });
-          result = {
-            paused: true,
-            reason,
-            hostIds: [...hostIds],
-            machineId: targetMachineId,
-            hostDrainResults,
-            allocatorDrained,
-            pausedSessionIds,
-            pauseErrors: [],
-          };
+              // Release temporary quiesce fence on remote Hosts ONLY when all affected sessions on
+              // that remote Host confirmed suspension; otherwise persist recovery metadata!
+              for (const rh of quiescedRemoteHosts) {
+                const pendingIds = [...(failedRemoteSuspends.get(rh.hostId) || [])];
+                const freshRh = store.getHost(rh.hostId) || rh;
+                if (pendingIds.length > 0) {
+                  store.upsertHost({
+                    ...freshRh,
+                    metadata: {
+                      ...(freshRh.metadata || {}),
+                      needsUndrainForMachine: targetMachineId || freshRh.machineId,
+                      pendingSuspendSessionIds: pendingIds,
+                    },
+                  });
+                  continue;
+                }
+                const undrainErrs = [];
+                const undrained = await undrainHost(freshRh, undrainErrs);
+                if (!undrained) {
+                  store.upsertHost({
+                    ...freshRh,
+                    metadata: {
+                      ...(freshRh.metadata || {}),
+                      needsUndrainForMachine: targetMachineId || freshRh.machineId,
+                      pendingSuspendSessionIds: [],
+                    },
+                  });
+                  pauseErrors.push(...undrainErrs);
+                }
+              }
+
+              emitChange('rollout.paused', { hostIds: [...hostIds], machineId: targetMachineId, pausedSessionIds, reason });
+              return {
+                paused: true,
+                deferred: false,
+                reason,
+                hostIds: [...hostIds],
+                machineId: targetMachineId,
+                hostDrainResults,
+                allocatorDrained,
+                pausedSessionIds,
+                pauseErrors,
+              };
+            } catch (phase2Err) {
+              if (phase2Err instanceof StateStoreError && phase2Err.code === 'rollout-drain-failed') throw phase2Err;
+              await rollbackPhase2({ deferReason: 'phase2-error' }).catch(() => {});
+              throw phase2Err;
+            }
+          });
           break;
         }
         case 'rollout.resume': {
-          if (store.readOnly || store.standby) {
-            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing rollout resume');
-          }
-          const targetHostId = typeof params.hostId === 'string' && params.hostId.trim() ? params.hostId.trim() : null;
-          const targetMachineId = typeof params.machineId === 'string' && params.machineId.trim() ? params.machineId.trim() : null;
-          if (!targetHostId && !targetMachineId) {
-            throw new StateStoreError('invalid-input', 'rollout.resume requires hostId or machineId');
-          }
-          const targetHosts = targetHostId
-            ? [store.getHost(targetHostId)].filter(Boolean)
-            : store.listHosts({ machineId: targetMachineId });
-          if (targetHostId && targetHosts.length === 0) {
-            throw new StateStoreError('not-found', `AHP Host not found: ${targetHostId}`);
-          }
-          if (targetMachineId) assertMachineAuthorized(targetMachineId, actor, admin);
-          for (const h of targetHosts) {
-            assertMachineAuthorized(h.machineId, actor, admin);
-            assertOwnedOrAdmin(h, actor, admin, `host "${h.hostId}"`);
-            if (h.status === 'draining') store.upsertHost({ ...h, status: 'online' });
-            const hostControlService = typeof h.metadata?.controlService === 'string' && h.metadata.controlService.trim()
-              ? h.metadata.controlService.trim()
-              : h.service;
-            const liveHostProv = listLiveProviders({ service: hostControlService, role: h.role, machineId: h.machineId })[0];
-            if (liveHostProv) {
-              await requestProviderJsonRpc({
-                service: hostControlService,
-                role: h.role,
-                machineId: h.machineId,
-                actor,
-                request: { op: 'host.undrain' },
-                timeoutMs: 4000,
-              }).catch(() => {});
+          result = await withRolloutLock(async () => {
+            if (store.readOnly || store.standby) {
+              throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing rollout resume');
             }
-          }
-          if (targetMachineId) {
-            const liveAlloc = listLiveProviders({ service: 'venue-allocator', role: 'provider', machineId: targetMachineId })[0];
-            if (liveAlloc) {
-              await requestProviderJsonRpc({
-                service: 'venue-allocator',
-                role: 'provider',
-                machineId: targetMachineId,
-                actor,
-                request: { op: 'allocator.undrain' },
-                timeoutMs: 4000,
-              }).catch(() => {});
+            const targetHostId = typeof params.hostId === 'string' && params.hostId.trim() ? params.hostId.trim() : null;
+            const targetMachineId = typeof params.machineId === 'string' && params.machineId.trim() ? params.machineId.trim() : null;
+            if (!targetHostId && !targetMachineId) {
+              throw new StateStoreError('invalid-input', 'rollout.resume requires hostId or machineId');
             }
-          }
+            const targetHosts = targetHostId
+              ? [store.getHost(targetHostId)].filter(Boolean)
+              : store.listHosts({ machineId: targetMachineId });
+            if (targetHostId && targetHosts.length === 0) {
+              throw new StateStoreError('not-found', `AHP Host not found: ${targetHostId}`);
+            }
+            if (targetMachineId) assertMachineAuthorized(targetMachineId, actor, admin);
 
-          const hostIds = new Set(targetHosts.map(h => h.hostId));
-          const pausedCandidates = store.listSessions({}).filter(s => {
-            if (s.provider !== 'ahp' || s.status !== 'suspended' || s.metadata?.pauseKind !== 'upgrade') return false;
-            if (!admin && s.owner && s.owner !== actor.principal) return false;
-            const sHostId = s.metadata?.hostId || s.machineId;
-            if (hostIds.size > 0 && hostIds.has(sHostId)) return true;
-            if (targetMachineId) {
-              if (s.machineId === targetMachineId) return true;
-              const savedIds = Array.isArray(s.metadata?.suspendedVenueIds) ? s.metadata.suspendedVenueIds : [];
-              return savedIds.some(vid => store.getVenue(vid)?.machineId === targetMachineId);
-            }
-            return false;
-          });
+            const hostControlSvc = h => (
+              typeof h.metadata?.controlService === 'string' && h.metadata.controlService.trim()
+                ? h.metadata.controlService.trim()
+                : h.service
+            );
+            const resumeErrors = [];
+            const failedHostIds = new Set();
 
-          const resumedSessionIds = [];
-          const resumeErrors = [];
-          for (const s of pausedCandidates) {
-            try {
-              if (findAgendaAssignment(s)) {
-                await requireAgendaScheduler(store, true).resumeWorker(s.sessionId,
-                  agendaDispatchOptions(store, actor, admin, { availableWorkerIds: [s.sessionId], ttlSec: params.ttlSec }), { rollout: true });
-              } else {
-                const out = await dispatchInternal({
-                  op: 'sessions.resume',
-                  params: { sessionId: s.sessionId, reattachVenues: true, ...(params.ttlSec ? { ttlSec: params.ttlSec } : {}) },
-                }, actor);
-                if (!out.ok) {
-                  resumeErrors.push({ sessionId: s.sessionId, code: out.code, message: out.message });
+            for (const h of targetHosts) {
+              assertMachineAuthorized(h.machineId, actor, admin);
+              assertOwnedOrAdmin(h, actor, admin, `host "${h.hostId}"`);
+              const wasDraining = h.status === 'draining';
+              const svc = hostControlSvc(h);
+              const liveHostProv = listLiveProviders({ service: svc, role: h.role, machineId: h.machineId })[0];
+              if (!liveHostProv) {
+                if (wasDraining) {
+                  failedHostIds.add(h.hostId);
+                  resumeErrors.push({ hostId: h.hostId, code: 'host-offline', message: `Target Host "${h.hostId}" is offline; retaining draining state until host.undrain succeeds` });
+                }
+                continue;
+              }
+              try {
+                const ack = await requestProviderJsonRpc({
+                  service: svc,
+                  role: h.role,
+                  machineId: h.machineId,
+                  actor,
+                  request: { op: 'host.undrain' },
+                  timeoutMs: 4000,
+                });
+                if (ack?.ok === false) {
+                  failedHostIds.add(h.hostId);
+                  resumeErrors.push({ hostId: h.hostId, code: ack.code || 'undrain-failed', message: ack.message || 'host.undrain failed' });
                   continue;
                 }
+                if (wasDraining) store.upsertHost({ ...h, status: 'online' });
+              } catch (err) {
+                failedHostIds.add(h.hostId);
+                resumeErrors.push({ hostId: h.hostId, code: err?.code || 'undrain-error', message: err?.message || String(err) });
               }
-              const latest = store.getSession(s.sessionId);
-              if (latest) {
-                store.updateSessionStatus(s.sessionId, {
-                  status: latest.status,
-                  metadata: { ...(latest.metadata || {}), pauseKind: null },
+            }
+            if (targetMachineId) {
+              const liveAlloc = listLiveProviders({ service: 'venue-allocator', role: 'provider', machineId: targetMachineId })[0];
+              const machineRec = store.getMachine?.(targetMachineId) || null;
+              const hadAllocatorDrained = Boolean(machineRec?.metadata?.allocatorDrained === true);
+              if (!liveAlloc) {
+                if (hadAllocatorDrained) {
+                  resumeErrors.push({ machineId: targetMachineId, service: 'venue-allocator', code: 'allocator-offline', message: `Venue allocator on "${targetMachineId}" is offline; awaiting allocator.undrain acknowledgement` });
+                }
+              } else {
+                try {
+                  const ack = await requestProviderJsonRpc({
+                    service: 'venue-allocator',
+                    role: 'provider',
+                    machineId: targetMachineId,
+                    actor,
+                    request: { op: 'allocator.undrain' },
+                    timeoutMs: 4000,
+                  });
+                  if (ack?.ok === false) {
+                    resumeErrors.push({ machineId: targetMachineId, service: 'venue-allocator', code: ack.code || 'undrain-failed', message: ack.message || 'allocator.undrain failed' });
+                  } else if (hadAllocatorDrained && machineRec) {
+                    store.upsertMachine({ ...machineRec, metadata: { ...(machineRec.metadata || {}), allocatorDrained: false } });
+                  }
+                } catch (err) {
+                  resumeErrors.push({ machineId: targetMachineId, service: 'venue-allocator', code: err?.code || 'undrain-error', message: err?.message || String(err) });
+                }
+              }
+            }
+
+            const hostIds = new Set(targetHosts.map(h => h.hostId));
+            const pausedCandidates = store.listSessions({}).filter(s => {
+              if (s.provider !== 'ahp' || s.status !== 'suspended' || s.metadata?.pauseKind !== 'upgrade') return false;
+              if (!admin && s.owner && s.owner !== actor.principal) return false;
+              const sHostId = s.metadata?.hostId || s.machineId;
+              if (hostIds.size > 0 && hostIds.has(sHostId)) return true;
+              if (targetMachineId) {
+                if (s.machineId === targetMachineId) return true;
+                const savedIds = Array.isArray(s.metadata?.suspendedVenueIds) ? s.metadata.suspendedVenueIds : [];
+                return savedIds.some(vid => store.getVenue(vid)?.machineId === targetMachineId);
+              }
+              return false;
+            });
+
+            // Scoped remote-Host undrain recovery: strictly Hosts owning pausedCandidates OR
+            // explicitly marked needsUndrainForMachine === targetMachineId.
+            const remoteRecoveryMap = new Map();
+            for (const s of pausedCandidates) {
+              const sHostId = s.metadata?.hostId || s.machineId;
+              if (!sHostId || hostIds.has(sHostId) || remoteRecoveryMap.has(sHostId)) continue;
+              const rh = store.getHost(sHostId);
+              if (rh) remoteRecoveryMap.set(rh.hostId, rh);
+            }
+            if (targetMachineId) {
+              for (const rh of store.listHosts({})) {
+                if (hostIds.has(rh.hostId) || remoteRecoveryMap.has(rh.hostId)) continue;
+                if (rh.metadata?.needsUndrainForMachine === targetMachineId) {
+                  remoteRecoveryMap.set(rh.hostId, rh);
+                }
+              }
+            }
+
+            for (const rh of remoteRecoveryMap.values()) {
+              assertMachineAuthorized(rh.machineId, actor, admin);
+              assertOwnedOrAdmin(rh, actor, admin, `host "${rh.hostId}"`);
+              const pendingSuspendIds = Array.isArray(rh.metadata?.pendingSuspendSessionIds)
+                ? rh.metadata.pendingSuspendSessionIds.filter(id => typeof id === 'string' && id.trim())
+                : [];
+              let suspendPendingFailed = false;
+              const stillPending = [];
+              for (const psid of pendingSuspendIds) {
+                const sRec = store.getSession(psid);
+                if (!sRec || sRec.status === 'closed') continue;
+                const svc = hostControlSvc(rh);
+                const liveRemote = listLiveProviders({ service: svc, role: rh.role, machineId: rh.machineId })[0];
+                if (!liveRemote) {
+                  suspendPendingFailed = true;
+                  stillPending.push(psid);
+                  resumeErrors.push({ hostId: rh.hostId, sessionId: psid, code: 'remote-host-offline', message: `Remote Host "${rh.hostId}" offline while confirming suspend of "${psid}"` });
+                  continue;
+                }
+                try {
+                  const gen = advanceSessionLifecycle(store, sRec);
+                  const ack = await requestSessionLifecycle(
+                    store, psid, rh, actor, 'session.suspend', 6000, null, { lifecycleGeneration: gen },
+                  );
+                  if (!ack || ack.ok !== true) {
+                    suspendPendingFailed = true;
+                    stillPending.push(psid);
+                    resumeErrors.push({ hostId: rh.hostId, sessionId: psid, code: ack?.code || 'remote-suspend-failed', message: ack?.message || `Remote suspend confirmation failed for "${psid}"` });
+                  }
+                } catch (err) {
+                  suspendPendingFailed = true;
+                  stillPending.push(psid);
+                  resumeErrors.push({ hostId: rh.hostId, sessionId: psid, code: err?.code || 'remote-suspend-error', message: err?.message || String(err) });
+                }
+              }
+              if (suspendPendingFailed) {
+                failedHostIds.add(rh.hostId);
+                const freshRh = store.getHost(rh.hostId) || rh;
+                store.upsertHost({
+                  ...freshRh,
+                  metadata: { ...(freshRh.metadata || {}), pendingSuspendSessionIds: stillPending },
+                });
+                continue;
+              }
+              const svc = hostControlSvc(rh);
+              const liveRemote = listLiveProviders({ service: svc, role: rh.role, machineId: rh.machineId })[0];
+              if (!liveRemote) {
+                if (rh.metadata?.needsUndrainForMachine || pendingSuspendIds.length > 0) {
+                  failedHostIds.add(rh.hostId);
+                  resumeErrors.push({
+                    hostId: rh.hostId,
+                    code: 'remote-host-offline',
+                    message: `Remote Host "${rh.hostId}" is offline; retaining undrain recovery metadata until acknowledged`,
+                  });
+                }
+                continue;
+              }
+              try {
+                const ack = await requestProviderJsonRpc({
+                  service: svc,
+                  role: rh.role,
+                  machineId: rh.machineId,
+                  actor,
+                  request: { op: 'host.undrain' },
+                  timeoutMs: 4000,
+                });
+                if (ack?.ok === false) {
+                  failedHostIds.add(rh.hostId);
+                  resumeErrors.push({ hostId: rh.hostId, code: ack.code || 'undrain-failed', message: ack.message || 'remote host.undrain failed' });
+                  continue;
+                }
+              } catch (err) {
+                failedHostIds.add(rh.hostId);
+                resumeErrors.push({ hostId: rh.hostId, code: err?.code || 'undrain-error', message: err?.message || String(err) });
+                continue;
+              }
+              if (rh.metadata?.needsUndrainForMachine || pendingSuspendIds.length > 0) {
+                const freshRh = store.getHost(rh.hostId) || rh;
+                store.upsertHost({
+                  ...freshRh,
+                  metadata: {
+                    ...(freshRh.metadata || {}),
+                    needsUndrainForMachine: null,
+                    pendingSuspendSessionIds: [],
+                  },
                 });
               }
-              resumedSessionIds.push(s.sessionId);
-            } catch (err) {
-              resumeErrors.push({ sessionId: s.sessionId, code: err.code || 'resume-error', message: err.message });
             }
-          }
 
-          emitChange('rollout.resumed', { hostIds: [...hostIds], machineId: targetMachineId, resumedSessionIds });
-          result = {
-            resumed: true,
-            hostIds: [...hostIds],
-            machineId: targetMachineId,
-            resumedSessionIds,
-            resumeErrors,
-          };
+            const resumedSessionIds = [];
+            for (const s of pausedCandidates) {
+              const sHostId = s.metadata?.hostId || s.machineId;
+              if (sHostId && failedHostIds.has(sHostId)) {
+                resumeErrors.push({
+                  sessionId: s.sessionId,
+                  hostId: sHostId,
+                  code: 'host-recovery-failed',
+                  message: `Skipping resume of "${s.sessionId}" because Host "${sHostId}" failed undrain recovery`,
+                });
+                continue;
+              }
+              try {
+                if (findAgendaAssignment(s)) {
+                  await requireAgendaScheduler(store, true).resumeWorker(s.sessionId,
+                    agendaDispatchOptions(store, actor, admin, { availableWorkerIds: [s.sessionId], ttlSec: params.ttlSec }), { rollout: true });
+                } else {
+                  const out = await dispatchInternal({
+                    op: 'sessions.resume',
+                    params: { sessionId: s.sessionId, reattachVenues: true, ...(params.ttlSec ? { ttlSec: params.ttlSec } : {}) },
+                  }, actor);
+                  if (!out.ok) {
+                    resumeErrors.push({ sessionId: s.sessionId, code: out.code, message: out.message });
+                    continue;
+                  }
+                  const reattachErrs = Array.isArray(out.result?.reattachErrors) ? out.result.reattachErrors : [];
+                  if (reattachErrs.length > 0) {
+                    resumeErrors.push({
+                      sessionId: s.sessionId,
+                      code: 'venue-reattach-incomplete',
+                      message: `Session "${s.sessionId}" resumed with ${reattachErrs.length} Venue reattachment error(s)`,
+                      reattachErrors: reattachErrs,
+                    });
+                    continue;
+                  }
+                }
+                const latest = store.getSession(s.sessionId);
+                if (latest) {
+                  store.updateSessionStatus(s.sessionId, {
+                    status: latest.status,
+                    metadata: { ...(latest.metadata || {}), pauseKind: null },
+                  });
+                }
+                resumedSessionIds.push(s.sessionId);
+              } catch (err) {
+                resumeErrors.push({ sessionId: s.sessionId, code: err.code || 'resume-error', message: err.message });
+              }
+            }
+
+            emitChange('rollout.resumed', { hostIds: [...hostIds], machineId: targetMachineId, resumedSessionIds });
+            return {
+              resumed: true,
+              hostIds: [...hostIds],
+              machineId: targetMachineId,
+              resumedSessionIds,
+              resumeErrors,
+            };
+          });
           break;
         }
         case 'attachments.list':
@@ -7892,7 +8547,7 @@ export function createGatewayControlClient({
     // Provision retries and shared release can each make two serial provider calls.
     const defaultOpTimeout = ['compute.provision', 'compute.lease.release', 'compute.custody.settle'].includes(op)
       ? Math.max(timeoutMs, 125_000)
-      : ['venues.provision', 'venue.commission', 'compute.lease.exclusive', 'compute.lease.subvenue', 'rollout.pause', 'rollout.resume', 'sessions.resume'].includes(op)
+      : ['venues.provision', 'venue.commission', 'compute.lease.exclusive', 'compute.lease.subvenue', 'rollout.pause', 'rollout.pauseCheckpoint', 'rollout.resume', 'sessions.resume'].includes(op)
       ? Math.max(timeoutMs, 65_000)
       : (op === 'sessions.send' && params.wait === true)
         ? Math.max(timeoutMs, (Number.isInteger(params.timeoutMs) ? params.timeoutMs : 60_000) + 10_000)

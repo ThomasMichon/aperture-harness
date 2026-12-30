@@ -29,6 +29,7 @@ const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-ahp.mjs'),
   join(REPO_ROOT, 'tools', 'test-ssh-and-broker.mjs'),
   join(REPO_ROOT, 'tools', 'test-containers.mjs'),
+  join(REPO_ROOT, 'tools', 'test-container-rollout.mjs'),
   join(REPO_ROOT, 'tools', 'test-gantry.mjs'),
   join(REPO_ROOT, 'tools', 'test-blueprint.mjs'),
   join(REPO_ROOT, 'tools', 'test-thread-custody-disposal.mjs'),

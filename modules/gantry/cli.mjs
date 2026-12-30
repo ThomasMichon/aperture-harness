@@ -9,6 +9,7 @@ import {
   deriveBootstrapSpecFromHost, emitBootstrapScripts, readBootstrapReceipts,
   readBootstrapScriptsStatus,
 } from './bootstrap.mjs';
+import { reconcileManagedContainers } from './container-rollout.mjs';
 import { main as runSetupCli } from './setup.mjs';
 import {
   createDriverRegistry, defaultGatewaySourceDir, deployGatewayRole,
@@ -331,7 +332,14 @@ export async function main(argv, { drivers = null, platform = process.platform }
         connectorConfigPath,
         dryRun: true,
       });
-      console.log(JSON.stringify(plan, null, 2));
+      const containerRollout = reconcileManagedContainers({
+        configPath: typeof flags['containers-config'] === 'string' ? resolve(flags['containers-config']) : null,
+        enginesConfigPath: typeof flags['engines-config'] === 'string' ? resolve(flags['engines-config']) : null,
+        switchframeConfigPath,
+        slotDir: typeof flags['slot-dir'] === 'string' ? resolve(flags['slot-dir']) : null,
+        dryRun: true,
+      });
+      console.log(JSON.stringify({ ...plan, containerRollout }, null, 2));
       return;
     }
 
@@ -361,6 +369,7 @@ export async function main(argv, { drivers = null, platform = process.platform }
       }
     }
 
+    const maintainStartedAtMs = Date.now();
     const res = runMachineMaintenance({
       syncRoot,
       machineId,
@@ -369,6 +378,39 @@ export async function main(argv, { drivers = null, platform = process.platform }
       connectorConfigPath,
       autoNonAdmin: Boolean(flags['auto-non-admin']),
       dryRun: false,
+    });
+    const autoBudgetMs = flags['auto-non-admin']
+      ? Math.max(0, 270_000 - (Date.now() - maintainStartedAtMs))
+      : null;
+    const containerRollout = flags['skip-containers']
+      ? null
+      : reconcileManagedContainers({
+        configPath: typeof flags['containers-config'] === 'string' ? resolve(flags['containers-config']) : null,
+        enginesConfigPath: typeof flags['engines-config'] === 'string' ? resolve(flags['engines-config']) : null,
+        switchframeConfigPath,
+        slotDir: typeof flags['slot-dir'] === 'string' ? resolve(flags['slot-dir']) : null,
+        dryRun: false,
+        budgetMs: autoBudgetMs,
+      });
+    const combinedOk = Boolean(res.ok && (!containerRollout || containerRollout.ok));
+    console.log(JSON.stringify({
+      ...res,
+      ok: combinedOk,
+      ...(containerRollout ? { containerRollout } : {}),
+    }, null, 2));
+    if (!combinedOk) process.exitCode = 1;
+    return;
+  }
+
+  if (command === 'rollout-containers') {
+    const res = reconcileManagedContainers({
+      configPath: typeof flags.config === 'string' ? resolve(flags.config) : null,
+      enginesConfigPath: typeof flags['engines-config'] === 'string' ? resolve(flags['engines-config']) : null,
+      switchframeConfigPath: typeof flags['switchframe-config'] === 'string' ? resolve(flags['switchframe-config']) : null,
+      slotDir: typeof flags['slot-dir'] === 'string' ? resolve(flags['slot-dir']) : null,
+      dryRun: Boolean(flags['dry-run']),
+      force: Boolean(flags.force),
+      deferIfBusy: flags['no-defer'] ? false : null,
     });
     console.log(JSON.stringify(res, null, 2));
     if (!res.ok) process.exitCode = 1;
@@ -787,7 +829,7 @@ export async function main(argv, { drivers = null, platform = process.platform }
     return;
   }
 
-  throw new Error('Commands: status | drivers | machines | reconcile | deploy-gateway | gateway | blueprint | maintain | bootstrap-scripts | setup | bastion-check | bastion-ssh-proxy | bastion-gateway-carrier');
+  throw new Error('Commands: status | drivers | machines | reconcile | rollout-containers | deploy-gateway | gateway | blueprint | maintain | bootstrap-scripts | setup | bastion-check | bastion-ssh-proxy | bastion-gateway-carrier');
 }
 
 function isInvokedDirectly() {

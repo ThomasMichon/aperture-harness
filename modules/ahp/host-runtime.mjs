@@ -945,7 +945,7 @@ export async function readAhpChatTranscript({ hostUrl, sessionId, sessionUri = n
 
 const pendingContinuations = new Map(); // sessionId -> { notes: string[], scheduled: boolean }
 
-export function trackHostSessionActivity(session) {
+export function trackHostSessionActivity(session, pendingMap = pendingContinuations) {
   const activity = { idle: false, inFlight: 0 };
   const unsubscribers = [
     session.on('user.message', () => { activity.idle = false; }),
@@ -954,7 +954,7 @@ export function trackHostSessionActivity(session) {
   ];
   activity.quietBoundary = () => ({
     ahpIdle: activity.idle && activity.inFlight === 0,
-    queuedTurns: (pendingContinuations.get(session.sessionId)?.notes.length || 0) + activity.inFlight,
+    queuedTurns: (pendingMap.get(session.sessionId)?.notes.length || 0) + activity.inFlight,
   });
   activity.dispose = () => { for (const unsubscribe of unsubscribers) unsubscribe?.(); };
   return activity;
@@ -1020,12 +1020,14 @@ export function schedulePostIdleContinuation({
   prompt,
   dispatchTurn,
   onLog,
+  pendingMap = pendingContinuations,
+  onSettled = null,
 }) {
   if (!session || !sessionId || !prompt || typeof session.on !== 'function' || typeof dispatchTurn !== 'function') return;
-  let state = pendingContinuations.get(sessionId);
+  let state = pendingMap.get(sessionId);
   if (!state) {
     state = { notes: [], scheduled: false };
-    pendingContinuations.set(sessionId, state);
+    pendingMap.set(sessionId, state);
   }
   state.notes.push(String(prompt));
   if (state.scheduled) return;
@@ -1040,21 +1042,28 @@ export function schedulePostIdleContinuation({
     clearTimeout(guardTimer);
     // Allow a brief settle tick for AHP turn completion + activeClientSet confirmation before starting the next turn.
     const nextTurnTimer = setTimeout(() => {
-      const current = pendingContinuations.get(sessionId);
-      pendingContinuations.delete(sessionId);
+      const current = pendingMap.get(sessionId);
       const combinedPrompt = current?.notes?.length ? current.notes.join('\n') : String(prompt);
       if (typeof onLog === 'function') onLog({ event: 'host-venue-auto-continue', sessionId, coalescedCount: current?.notes?.length || 1 });
-      Promise.resolve(dispatchTurn(combinedPrompt)).catch(err => {
-        if (typeof onLog === 'function') onLog({ event: 'host-venue-auto-continue-error', sessionId, error: err?.message || String(err) });
-      });
+      // Invoke dispatchTurn before deleting pendingMap entry so Host continuation tracking sees zero gap.
+      const turnPromise = Promise.resolve(dispatchTurn(combinedPrompt));
+      pendingMap.delete(sessionId);
+      turnPromise
+        .catch(err => {
+          if (typeof onLog === 'function') onLog({ event: 'host-venue-auto-continue-error', sessionId, error: err?.message || String(err) });
+        })
+        .finally(() => {
+          if (typeof onSettled === 'function') { try { onSettled(sessionId); } catch {} }
+        });
     }, 200);
     nextTurnTimer.unref();
   };
   unsub = session.on('session.idle', trigger);
   const guardTimer = setTimeout(() => {
     if (!fired) {
-      pendingContinuations.delete(sessionId);
+      pendingMap.delete(sessionId);
       if (typeof unsub === 'function') { try { unsub(); } catch {} }
+      if (typeof onSettled === 'function') { try { onSettled(sessionId); } catch {} }
     }
   }, 15_000);
   guardTimer.unref();
@@ -1067,6 +1076,8 @@ function buildControlToolsForSession({
   getSession,
   dispatchContinuation,
   onLog,
+  pendingContinuationsMap = pendingContinuations,
+  onContinuationSettled = null,
 }) {
   return AGENT_TOOL_OPS.map(spec => defineTool(spec.name, {
     description: spec.description,
@@ -1109,6 +1120,8 @@ function buildControlToolsForSession({
             prompt: `[Aperture Host] Venue "${prefix}" is now attached (${details}) and its prefixed tools are live in your callable tool catalog. Continue fulfilling the user's request now using these tools.`,
             dispatchTurn: promptText => dispatchContinuation(currentSid, promptText),
             onLog,
+            pendingMap: pendingContinuationsMap,
+            onSettled: onContinuationSettled,
           });
         }
         return JSON.stringify(res, null, 2);
@@ -1120,6 +1133,8 @@ function buildControlToolsForSession({
             prompt: `[Aperture Host] Venue attachment via ${spec.name} failed: ${err.message}. Report this error clearly to the user.`,
             dispatchTurn: promptText => dispatchContinuation(currentSid, promptText),
             onLog,
+            pendingMap: pendingContinuationsMap,
+            onSettled: onContinuationSettled,
           });
         }
         return JSON.stringify({ ok: false, error: err.message }, null, 2);
@@ -1398,9 +1413,98 @@ export async function startProductionAhpHost({
   const closingSessions = new Set();
   const closedReplies = new Map();
   const idempotencyMap = new Map(); // idempotencyKey -> sessionId
+  const sessionActivity = new Map(); // sessionId -> { busy, pendingTools, pendingToolCounter, pendingExternalTools, backgroundTasks, unsubs }
+  const hostPendingContinuations = new Map(); // sessionId -> { notes, scheduled }
+  const activeContinuations = new Set();
+  const idleWaiters = new Set();
+
+  function notifyIdleWaiters() {
+    for (const fn of [...idleWaiters]) {
+      try { fn(); } catch {}
+    }
+  }
+
+  function detachSessionActivity(sessionId) {
+    const st = sessionActivity.get(sessionId);
+    if (!st) return;
+    for (const unsub of st.unsubs) {
+      try { unsub(); } catch {}
+    }
+    sessionActivity.delete(sessionId);
+    notifyIdleWaiters();
+  }
+
+  function attachSessionActivity(sessionId, session) {
+    detachSessionActivity(sessionId);
+    const st = {
+      busy: false,
+      pendingTools: new Set(),
+      pendingToolCounter: 0,
+      pendingExternalTools: 0,
+      backgroundTasks: 0,
+      unsubs: [],
+    };
+    sessionActivity.set(sessionId, st);
+    if (typeof session?.on !== 'function') return;
+    const sub = (eventType, handler) => {
+      try {
+        const unsub = session.on(eventType, handler);
+        if (typeof unsub === 'function') st.unsubs.push(unsub);
+      } catch {}
+    };
+    sub('user.message', () => { st.busy = true; });
+    sub('assistant.turn_start', () => { st.busy = true; });
+    sub('tool.execution_start', ev => {
+      st.busy = true;
+      const callId = ev?.data?.toolCallId;
+      if (typeof callId === 'string' && callId) st.pendingTools.add(callId);
+      else st.pendingToolCounter += 1;
+    });
+    sub('tool.execution_complete', ev => {
+      const callId = ev?.data?.toolCallId;
+      if (typeof callId === 'string' && callId) st.pendingTools.delete(callId);
+      else st.pendingToolCounter = Math.max(0, st.pendingToolCounter - 1);
+      notifyIdleWaiters();
+    });
+    sub('external_tool.requested', () => {
+      st.busy = true;
+      st.pendingExternalTools += 1;
+    });
+    sub('external_tool.completed', () => {
+      st.pendingExternalTools = Math.max(0, st.pendingExternalTools - 1);
+      notifyIdleWaiters();
+    });
+    sub('session.background_tasks_changed', ev => {
+      const tasks = ev?.data?.backgroundTasks ?? ev?.data?.tasks;
+      if (Array.isArray(tasks)) st.backgroundTasks = tasks.length;
+      else if (Number.isFinite(Number(ev?.data?.count))) st.backgroundTasks = Math.max(0, Number(ev.data.count));
+      notifyIdleWaiters();
+    });
+    const markIdle = () => {
+      st.busy = false;
+      st.pendingTools.clear();
+      st.pendingToolCounter = 0;
+      st.pendingExternalTools = 0;
+      notifyIdleWaiters();
+    };
+    sub('session.idle', markIdle);
+    sub('session.shutdown', () => {
+      st.backgroundTasks = 0;
+      markIdle();
+    });
+    sub('abort', markIdle);
+  }
+
+  function isSessionBusy(sessionId) {
+    const st = sessionActivity.get(sessionId);
+    if (!st) return false;
+    return Boolean(st.busy || st.pendingTools.size > 0 || st.pendingToolCounter > 0 || st.pendingExternalTools > 0 || st.backgroundTasks > 0);
+  }
+
   const sessionClose = createHostSessionCloseGate(sessionCache, (record, sessionId) => {
     activities.get(record?.session)?.dispose();
     if (record?.idempotencyKey) idempotencyMap.delete(record.idempotencyKey);
+    detachSessionActivity(sessionId);
     sessionLifecycle.forgetSuspended(sessionId);
   }, {
     lookupSession: sessionId => lookupHostSession(connector, sessionId),
@@ -1432,6 +1536,58 @@ export async function startProductionAhpHost({
   const sendDeduper = createSendDeduplicator();
   let hostDraining = false;
   const activeSendPromises = new Set();
+
+  function getHostBusyState({ includePendingLifecycle = true } = {}) {
+    const busySessionIds = [...sessionCache.keys()].filter(isSessionBusy);
+    const activeSends = activeSendPromises.size;
+    const activeDecisionCount = activeDecisions.size;
+    const pendingContCount = hostPendingContinuations.size + activeContinuations.size;
+    const pendingLifecycleOps = includePendingLifecycle ? sessionClose.pendingSessionIds().length : 0;
+    const busy = busySessionIds.length > 0
+      || activeSends > 0
+      || activeDecisionCount > 0
+      || pendingContCount > 0
+      || pendingLifecycleOps > 0;
+    return {
+      busy,
+      busySessionIds,
+      activeSends,
+      activeDecisions: activeDecisionCount,
+      pendingContinuations: pendingContCount,
+      pendingLifecycleOps,
+    };
+  }
+
+  async function waitForHostQuiet(waitIdleMs, { includePendingLifecycle = true } = {}) {
+    const initial = getHostBusyState({ includePendingLifecycle });
+    if (!initial.busy) return { quiet: true, timedOut: false, ...initial };
+    const requestedMs = Number(waitIdleMs);
+    const budgetMs = Number.isFinite(requestedMs) && requestedMs >= 0 ? requestedMs : 30_000;
+    if (budgetMs === 0) return { quiet: false, timedOut: true, ...initial };
+
+    return new Promise(resolveWait => {
+      let settled = false;
+      let timeoutTimer = null;
+      let pollTimer = null;
+      const finish = (timedOut) => {
+        if (settled) return;
+        settled = true;
+        idleWaiters.delete(check);
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        if (pollTimer) clearInterval(pollTimer);
+        const snap = getHostBusyState({ includePendingLifecycle });
+        resolveWait({ quiet: !snap.busy, timedOut: timedOut && snap.busy, ...snap });
+      };
+      const check = () => {
+        if (!getHostBusyState({ includePendingLifecycle }).busy) finish(false);
+      };
+      idleWaiters.add(check);
+      timeoutTimer = setTimeout(() => finish(true), budgetMs);
+      pollTimer = setInterval(check, 50);
+      pollTimer.unref?.();
+      check();
+    });
+  }
 
   async function acquireCopilotToken() {
     if (githubTokenEnv && process.env[githubTokenEnv]) {
@@ -1465,14 +1621,23 @@ export async function startProductionAhpHost({
     activity.idle = false;
     activity.inFlight += 1;
     const sessionUri = rec?.sessionUri || `ahp-session:/${targetSessionId}`;
+    const runPromise = dispatchAhpContinuationTurn({
+      hostUrl: host.url,
+      sessionId: targetSessionId,
+      sessionUri,
+      prompt: promptText,
+      AhpClient: sdkPackages.AhpClient,
+      WebSocketTransport: sdkPackages.WebSocketTransport,
+      clientId: `aperture-host-cont-${hostId}`,
+      onLog: log,
+    });
+    activeContinuations.add(runPromise);
     try {
-      return await dispatchAhpContinuationTurn({
-        hostUrl: host.url, sessionId: targetSessionId, sessionUri, prompt: promptText,
-        AhpClient: sdkPackages.AhpClient, WebSocketTransport: sdkPackages.WebSocketTransport,
-        clientId: `aperture-host-cont-${hostId}`, onLog: log,
-      });
+      return await runPromise;
     } finally {
       activity.inFlight -= 1;
+      activeContinuations.delete(runPromise);
+      notifyIdleWaiters();
     }
   }
 
@@ -1487,6 +1652,8 @@ export async function startProductionAhpHost({
       getSession: () => boundSession,
       dispatchContinuation,
       onLog: log,
+      pendingContinuationsMap: hostPendingContinuations,
+      onContinuationSettled: notifyIdleWaiters,
     });
     const session = await client.createSession({
       ...config,
@@ -1510,9 +1677,10 @@ export async function startProductionAhpHost({
     }
     boundSession = session;
     boundSessionId = session.sessionId;
-    activities.set(session, trackHostSessionActivity(session));
+    activities.set(session, trackHostSessionActivity(session, hostPendingContinuations));
     if (!sessionCache.has(session.sessionId)) {
       sessionCache.set(session.sessionId, { sessionId: session.sessionId, sessionUri: `ahp-session:/${session.sessionId}`, session, published: false });
+      attachSessionActivity(session.sessionId, session);
     }
     return session;
   }
@@ -1560,6 +1728,8 @@ export async function startProductionAhpHost({
         getSession: () => resumedRef,
         dispatchContinuation,
         onLog: log,
+        pendingContinuationsMap: hostPendingContinuations,
+        onContinuationSettled: notifyIdleWaiters,
       });
       resumedRef = await client.resumeSession(targetSessionId, {
         ...config,
@@ -1570,9 +1740,10 @@ export async function startProductionAhpHost({
         systemMessage: { mode: 'append', content: HOST_SYSTEM_GUIDANCE },
         permissions: { onRequest: approveAll },
       });
-      activities.set(resumedRef, trackHostSessionActivity(resumedRef));
+      activities.set(resumedRef, trackHostSessionActivity(resumedRef, hostPendingContinuations));
       entry = { sessionId: targetSessionId, sessionUri: `ahp-session:/${targetSessionId}`, session: resumedRef, published: false };
       sessionCache.set(targetSessionId, entry);
+      attachSessionActivity(targetSessionId, resumedRef);
     }
     if (publish && !entry.published) {
       sessionClose.assertCanPublish(targetSessionId);
@@ -1688,6 +1859,7 @@ export async function startProductionAhpHost({
         }
         sessionCache.delete(sid);
         activities.get(record.session)?.dispose();
+        detachSessionActivity(sid);
       }
       return { ok: true, sessionId: sid, suspended: true, resumable: true };
     });
@@ -1711,6 +1883,7 @@ export async function startProductionAhpHost({
         client = null;
         ahpHost = null;
         ahpPort = null;
+        for (const sid of [...sessionActivity.keys()]) detachSessionActivity(sid);
         sessionCache.clear();
       }
 
@@ -1738,6 +1911,8 @@ export async function startProductionAhpHost({
             try {
               await controlClient.call('sessions.registerNative', { hostId, sessionId });
               sessionClose.assertCanPublish(sessionId);
+              const cached = sessionCache.get(sessionId);
+              if (cached) cached.published = true;
               return session;
             } catch (err) {
               try {
@@ -1748,7 +1923,11 @@ export async function startProductionAhpHost({
             }
           });
         },
-        resumeSession: async ({ sessionId, config }) => (await resumeManagedSession(sessionId, { config, publish: false, checkCentralOwnership: true })).session,
+        resumeSession: async ({ sessionId, config }) => {
+          const entry = await resumeManagedSession(sessionId, { config, publish: false, checkCentralOwnership: true });
+          if (entry) entry.published = true;
+          return entry.session;
+        },
         onExit: exit => log({ event: 'ahp-host-exit', hostId, exit }),
       });
 
@@ -1834,6 +2013,7 @@ export async function startProductionAhpHost({
             return { ok: false, code: 'host-dormant', hostId, vaultReady: false, message: err.message };
           }
         }
+        const busyState = getHostBusyState();
         return {
           ok: true,
           hostId,
@@ -1844,23 +2024,204 @@ export async function startProductionAhpHost({
           vaultReady: true,
           draining: hostDraining,
           sessionCount: sessionCache.size,
-          activeSends: activeSendPromises.size,
+          activeSends: busyState.activeSends,
+          activeDecisions: busyState.activeDecisions,
+          pendingContinuations: busyState.pendingContinuations,
+          busySessionIds: busyState.busySessionIds,
+        };
+      }
+      if (req.op === 'host.quiesce') {
+        hostDraining = true;
+        if (typeof host?.setAllowCreatingNewSessions === 'function') {
+          try { await host.setAllowCreatingNewSessions(false); } catch {}
+        }
+        log({ event: 'host-quiesce-started', hostId });
+        const waitIdleMs = Number.isFinite(Number(req.waitIdleMs)) ? Math.max(100, Number(req.waitIdleMs)) : 30_000;
+        const quietState = await waitForHostQuiet(waitIdleMs, { includePendingLifecycle: true });
+        const fenceSessionIds = Array.isArray(req.fenceSessionIds)
+          ? [...new Set(req.fenceSessionIds.filter(id => typeof id === 'string' && id.trim()).map(id => id.trim()))]
+          : [];
+        if (quietState.quiet && fenceSessionIds.length > 0) {
+          const toFence = fenceSessionIds.filter(sid => sessionCache.has(sid));
+          const unpublishedIds = [];
+          const republishFenced = async () => {
+            if (typeof host?.publishSession !== 'function') return;
+            for (const sid of unpublishedIds) {
+              const rec = sessionCache.get(sid);
+              if (rec && !rec.published && !sessionClose.isClosing(sid)) {
+                try {
+                  const pub = await host.publishSession(sid);
+                  rec.sessionUri = pub?.resource || pub?.sessionUri || rec.sessionUri;
+                  rec.published = true;
+                } catch {}
+              }
+            }
+          };
+          if (toFence.length > 0) {
+            if (typeof host?.unpublishSession !== 'function') {
+              return {
+                ok: true,
+                hostId,
+                draining: true,
+                quiet: false,
+                timedOut: false,
+                reason: 'unpublish-unavailable',
+                busySessionIds: toFence,
+              };
+            }
+            for (const sid of toFence) {
+              try {
+                await host.unpublishSession(sid);
+                const rec = sessionCache.get(sid);
+                if (rec) rec.published = false;
+                unpublishedIds.push(sid);
+              } catch (unpubErr) {
+                await republishFenced();
+                return {
+                  ok: true,
+                  hostId,
+                  draining: true,
+                  quiet: false,
+                  timedOut: false,
+                  reason: `unpublish-failed: ${unpubErr?.message || String(unpubErr)}`,
+                  busySessionIds: [sid],
+                };
+              }
+            }
+            const postFenceBusy = toFence.filter(isSessionBusy);
+            if (postFenceBusy.length > 0 || activeSendPromises.size > 0 || hostPendingContinuations.size > 0 || activeContinuations.size > 0) {
+              await republishFenced();
+              return {
+                ok: true,
+                hostId,
+                draining: true,
+                quiet: false,
+                timedOut: false,
+                busySessionIds: postFenceBusy.length > 0 ? postFenceBusy : toFence,
+              };
+            }
+          }
+        }
+        log({
+          event: 'host-quiesce-completed',
+          hostId,
+          quiet: quietState.quiet,
+          timedOut: quietState.timedOut,
+          busySessionIds: quietState.busySessionIds,
+          activeSends: quietState.activeSends,
+          activeDecisions: quietState.activeDecisions,
+          pendingContinuations: quietState.pendingContinuations,
+          pendingLifecycleOps: quietState.pendingLifecycleOps,
+        });
+        return {
+          ok: true,
+          hostId,
+          draining: true,
+          quiet: quietState.quiet,
+          timedOut: quietState.timedOut,
+          busySessionIds: quietState.busySessionIds,
+          activeSends: quietState.activeSends,
+          activeDecisions: quietState.activeDecisions,
+          pendingContinuations: quietState.pendingContinuations,
+          pendingLifecycleOps: quietState.pendingLifecycleOps,
         };
       }
       if (req.op === 'host.drain') {
+        const deferIfBusy = req.deferIfBusy === true;
         hostDraining = true;
-        log({ event: 'host-drain-started', hostId });
-        const waitIdleMs = Number.isFinite(Number(req.waitIdleMs)) ? Math.max(100, Number(req.waitIdleMs)) : 30_000;
-        let timedOut = false;
-        if (activeSendPromises.size > 0 || activeDecisions.size > 0) {
-          await Promise.race([
-            Promise.allSettled([...activeSendPromises, ...activeDecisions]),
-            new Promise(r => {
-              const t = setTimeout(() => { timedOut = true; r(); }, waitIdleMs);
-              t.unref();
-            }),
-          ]);
+        if (typeof host?.setAllowCreatingNewSessions === 'function') {
+          try { await host.setAllowCreatingNewSessions(false); } catch {}
         }
+        log({ event: 'host-drain-started', hostId, deferIfBusy });
+        const waitIdleMs = Number.isFinite(Number(req.waitIdleMs)) ? Math.max(100, Number(req.waitIdleMs)) : 30_000;
+        const quietState = await waitForHostQuiet(waitIdleMs, { includePendingLifecycle: deferIfBusy });
+        let timedOut = quietState.timedOut;
+
+        if (deferIfBusy) {
+          if (!quietState.quiet) {
+            log({ event: 'host-drain-deferred', hostId, timedOut, busySessionIds: quietState.busySessionIds });
+            return {
+              ok: true,
+              hostId,
+              draining: true,
+              drained: false,
+              deferred: true,
+              timedOut,
+              busySessionIds: quietState.busySessionIds,
+              pausedSessionIds: [],
+            };
+          }
+          // Close the native AHP WebSocket turn-admission window by unpublishing every live session
+          // before disconnecting; if unpublishing is unavailable or fails, republish and defer!
+          const republishAll = async ids => {
+            if (typeof host?.publishSession !== 'function') return;
+            for (const sid of ids) {
+              const rec = sessionCache.get(sid);
+              if (rec && !rec.published && !sessionClose.isClosing(sid)) {
+                try {
+                  const pub = await host.publishSession(sid);
+                  rec.sessionUri = pub?.resource || pub?.sessionUri || rec.sessionUri;
+                  rec.published = true;
+                } catch {}
+              }
+            }
+          };
+          const liveEntries = [...sessionCache.entries()];
+          const unpublishedIds = [];
+          if (liveEntries.length > 0) {
+            if (typeof host?.unpublishSession !== 'function') {
+              log({ event: 'host-drain-deferred-unpublish-unavailable', hostId });
+              return {
+                ok: true,
+                hostId,
+                draining: true,
+                drained: false,
+                deferred: true,
+                timedOut: false,
+                reason: 'unpublish-unavailable',
+                busySessionIds: liveEntries.map(([sid]) => sid),
+                pausedSessionIds: [],
+              };
+            }
+            for (const [sid, rec] of liveEntries) {
+              try {
+                await host.unpublishSession(sid);
+                if (rec) rec.published = false;
+                unpublishedIds.push(sid);
+              } catch (unpubErr) {
+                await republishAll(unpublishedIds);
+                log({ event: 'host-drain-deferred-unpublish-failed', hostId, sessionId: sid, error: unpubErr?.message || String(unpubErr) });
+                return {
+                  ok: true,
+                  hostId,
+                  draining: true,
+                  drained: false,
+                  deferred: true,
+                  timedOut: false,
+                  reason: `unpublish-failed: ${unpubErr?.message || String(unpubErr)}`,
+                  busySessionIds: [sid],
+                  pausedSessionIds: [],
+                };
+              }
+            }
+          }
+          const postFence = getHostBusyState({ includePendingLifecycle: true });
+          if (postFence.busy) {
+            await republishAll(unpublishedIds);
+            log({ event: 'host-drain-deferred-post-fence', hostId, busySessionIds: postFence.busySessionIds });
+            return {
+              ok: true,
+              hostId,
+              draining: true,
+              drained: false,
+              deferred: true,
+              timedOut: false,
+              busySessionIds: postFence.busySessionIds,
+              pausedSessionIds: [],
+            };
+          }
+        }
+
         const pausedSessionIds = [];
         const failedSessionIds = [];
         for (const sid of new Set([...sessionCache.keys(), ...sessionClose.pendingSessionIds()])) {
@@ -1876,13 +2237,46 @@ export async function startProductionAhpHost({
           hostId,
           draining: true,
           drained: fullyDrained,
+          deferred: false,
           timedOut,
           pausedSessionIds,
           ...(failedSessionIds.length > 0 ? { failedSessionIds } : {}),
         };
       }
       if (req.op === 'host.undrain') {
+        const undrainErrors = [];
         hostDraining = false;
+        if (typeof host?.setAllowCreatingNewSessions === 'function') {
+          try {
+            await host.setAllowCreatingNewSessions(true);
+          } catch (err) {
+            undrainErrors.push({ step: 'setAllowCreatingNewSessions', error: err?.message || String(err) });
+          }
+        }
+        if (typeof host?.publishSession === 'function') {
+          for (const [sid, rec] of [...sessionCache.entries()]) {
+            if (rec && !rec.published && !sessionClose.isClosing(sid)) {
+              try {
+                const pub = await host.publishSession(sid);
+                rec.sessionUri = pub?.resource || pub?.sessionUri || rec.sessionUri;
+                rec.published = true;
+              } catch (err) {
+                undrainErrors.push({ step: 'publishSession', sessionId: sid, error: err?.message || String(err) });
+              }
+            }
+          }
+        }
+        if (undrainErrors.length > 0) {
+          log({ event: 'host-undrain-failed', hostId, undrainErrors });
+          return {
+            ok: false,
+            code: 'undrain-failed',
+            message: `AHP Host "${hostId}" failed ${undrainErrors.length} undrain restoration step(s)`,
+            hostId,
+            draining: hostDraining,
+            undrainErrors,
+          };
+        }
         log({ event: 'host-undrained', hostId });
         return { ok: true, hostId, draining: false };
       }
@@ -1897,6 +2291,7 @@ export async function startProductionAhpHost({
           return await decision;
         } finally {
           activeDecisions.delete(decision);
+          notifyIdleWaiters();
         }
       }
       if (req.op === 'session.create') {
@@ -1951,7 +2346,11 @@ export async function startProductionAhpHost({
         const options = hostLifecycleOptions(req, metadata, assertLifecycleAuthority);
         if (req.op !== 'session.close') {
           if (sessionClose.isClosing(sid)) return { ok: false, code: 'session-closing', message: `Session "${sid}" is closing` };
-          if (req.op === 'session.suspend') return await sessionLifecycle.suspend(sid, options);
+          if (req.op === 'session.suspend') {
+            const suspended = await sessionLifecycle.suspend(sid, options);
+            if (suspended?.ok && !sessionCache.has(sid)) detachSessionActivity(sid);
+            return suspended;
+          }
           return await sessionLifecycle.resume(sid, options);
         }
         if (req.retirementId !== undefined || req.idleOnly === true) {
@@ -2076,6 +2475,7 @@ export async function startProductionAhpHost({
               }
               sessionCache.delete(sid);
               activity?.dispose();
+              detachSessionActivity(sid);
             }
             const terminalBoundary = readTerminalBoundary(sid);
             const reply = { ok: true, sessionId: sid, closed: true, ...quiet, terminalBoundary, ...(retirementId ? { retirementId } : {}) };
@@ -2140,6 +2540,7 @@ export async function startProductionAhpHost({
           } finally {
             activity.inFlight -= 1;
             activeSendPromises.delete(runPromise);
+            notifyIdleWaiters();
           }
         }
         const limit = Number.isInteger(req.limit) ? req.limit : 50;
@@ -2209,6 +2610,7 @@ export async function startProductionAhpHost({
     ahpReg,
     controlReg,
     async dispose() {
+      for (const sid of [...sessionActivity.keys()]) detachSessionActivity(sid);
       sessionLifecycle.dispose();
       try { await upsertHostRecord('offline'); } catch {}
       controlClient.close();
