@@ -2726,6 +2726,15 @@ export function createControlPlane({
     if (!opened?.ok) {
       return { ok: false, code: opened?.code || 'stream-rejected', message: opened?.message || 'Provider rejected stream', notSent: true };
     }
+    if (request.op === 'venue.detach' && registrationId && (opened.providerRegistrationId !== registrationId
+      || (providerVenueId && opened.providerVenueId !== providerVenueId))) {
+      opened.stream.end(0, 'provider-mismatch');
+      return { ok: false, code: 'provider-mismatch', message: 'The original Venue provider did not open the cleanup stream', notSent: true };
+    }
+    const attachmentProvider = request.op === 'venue.attach' && opened.providerRegistrationId ? {
+      service, role: opened.providerRole ?? role, machineId: opened.providerMachineId ?? machineId,
+      registrationId: opened.providerRegistrationId, providerVenueId: opened.providerVenueId ?? null,
+    } : null;
     return new Promise(resolveRpc => {
       let settled = false;
       let sent = false;
@@ -2736,7 +2745,7 @@ export function createControlPlane({
         settled = true;
         clearTimeout(timer);
         try { opened.stream.end(0, 'rpc-done'); } catch {}
-        resolveRpc({ ...val, notSent: !sent });
+        resolveRpc({ ...val, notSent: !sent, ...(request.op === 'venue.attach' ? { attachmentProvider } : {}) });
       };
       const timer = setTimeout(() => {
         finish({ ok: false, code: 'rpc-timeout', message: `Provider "${service}" did not reply within ${timeoutMs}ms` });
@@ -2805,26 +2814,42 @@ export function createControlPlane({
     });
   }
 
-  async function confirmProviderAttachment(store, reserved, { service, role, machineId, actor, beforeConfirm }) {
+  function venueAttachmentRoute(venue) {
+    const { machineId, venueId } = venue;
+    const service = typeof venue.metadata?.service === 'string' ? venue.metadata.service : 'venue';
+    const role = typeof venue.metadata?.role === 'string' ? venue.metadata.role : 'provider';
+    const providers = listLiveProviders({ service, role, machineId }).filter(p =>
+      !p.metadata?.venueId || p.metadata.venueId === venueId);
+    const provider = providers.sort((a, b) =>
+      Number(Boolean(b.metadata?.venueId)) - Number(Boolean(a.metadata?.venueId))
+      || (b.generation ?? 0) - (a.generation ?? 0)
+      || (b.registeredAt ?? '').localeCompare(a.registeredAt ?? ''))[0];
+    return provider ? { service, role, machineId,
+      registrationId: provider.registrationId ?? null, providerVenueId: provider.metadata?.venueId ?? null } : null;
+  }
+
+  async function cleanupProviderAttachment(store, reserved, provider, actor, reason) {
+    const cleanup = provider && await requestProviderJsonRpc({
+      ...provider, actor,
+      request: { op: 'venue.detach', sessionId: reserved.sessionId, venueId: reserved.venueId, leaseId: reserved.leaseId },
+      timeoutMs: 2000,
+    }).catch(() => null);
+    try {
+      if (cleanup?.ok === true) {
+        store.detachVenue({ attachmentId: reserved.attachmentId, leaseId: reserved.leaseId, reason, cleanupConfirmed: true });
+        return true;
+      }
+      store.transitionVenueState(reserved.venueId, { state: 'draining' });
+    } catch {}
+    return false;
+  }
+
+  async function confirmProviderAttachment(store, reserved, provider, { actor, beforeConfirm } = {}) {
     try {
       beforeConfirm?.();
       return store.confirmAttachment(reserved.attachmentId);
     } catch (confirmErr) {
-      const cleanup = await requestProviderJsonRpc({
-        service, role, machineId, actor,
-        request: { op: 'venue.detach', sessionId: reserved.sessionId, venueId: reserved.venueId, leaseId: reserved.leaseId },
-        timeoutMs: 2000,
-      }).catch(() => null);
-      try {
-        if (cleanup?.ok === true) {
-          store.detachVenue({
-            attachmentId: reserved.attachmentId, leaseId: reserved.leaseId,
-            reason: 'attach-confirmation-failed', cleanupConfirmed: true,
-          });
-        } else {
-          store.transitionVenueState(reserved.venueId, { state: 'draining' });
-        }
-      } catch {}
+      await cleanupProviderAttachment(store, reserved, provider, actor, 'attach-confirmation-failed');
       throw confirmErr;
     }
   }
@@ -4302,7 +4327,7 @@ export function createControlPlane({
             );
             const reserved = [];
             const createdByThisAttempt = [];
-            const runtimeActiveOrUncertain = new Set();
+            const runtimeActiveOrUncertain = new Map();
             let session = null;
 
             try {
@@ -4351,14 +4376,10 @@ export function createControlPlane({
                   if (isNewForAttempt) createdByThisAttempt.push(resAtt);
                   if (resAtt.status === 'attached') return resAtt;
                   const v = store.getVenue(vid);
-                  const venueSvc = typeof v?.metadata?.service === 'string' ? v.metadata.service : 'venue';
-                  const venueRole = typeof v?.metadata?.role === 'string' ? v.metadata.role : 'provider';
-                  const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
-                  if (!liveVenueProv) return resAtt;
+                  const route = venueAttachmentRoute(v);
+                  if (!route) return resAtt;
                   const venueAck = await requestProviderJsonRpc({
-                    service: venueSvc,
-                    role: venueRole,
-                    machineId: v.machineId,
+                    ...route,
                     actor,
                     request: {
                       op: 'venue.attach',
@@ -4383,25 +4404,16 @@ export function createControlPlane({
                     timeoutMs: 15_000,
                   });
                   if (venueAck.ok === true) {
-                    if (isNewForAttempt) runtimeActiveOrUncertain.add(resAtt.attachmentId);
-                    try {
+                    if (isNewForAttempt) {
+                      runtimeActiveOrUncertain.set(resAtt.attachmentId, venueAck.attachmentProvider);
                       return store.confirmAttachment(resAtt.attachmentId);
-                    } catch (confirmErr) {
-                      await requestProviderJsonRpc({
-                        service: venueSvc,
-                        role: venueRole,
-                        machineId: v.machineId,
-                        actor,
-                        request: { op: 'venue.detach', sessionId: session.sessionId, venueId: vid, leaseId: resAtt.leaseId },
-                        timeoutMs: 2000,
-                      }).catch(() => {});
-                      throw confirmErr;
                     }
+                    return confirmProviderAttachment(store, resAtt, venueAck.attachmentProvider, { actor });
                   } else if (venueAck.explicitRejection) {
                     throw new StateStoreError('venue-attach-rejected', `Venue "${vid}" rejected attachment: ${venueAck.message || 'rejected'}`);
                   } else {
                     if (!createdByThisAttempt.some(c => c.attachmentId === resAtt.attachmentId)) createdByThisAttempt.push(resAtt);
-                    runtimeActiveOrUncertain.add(resAtt.attachmentId);
+                    runtimeActiveOrUncertain.set(resAtt.attachmentId, venueAck.attachmentProvider);
                     throw new StateStoreError('venue-attach-uncertain', `Venue "${vid}" attachment outcome unknown: ${venueAck.message || 'timeout'}`);
                   }
                 });
@@ -4421,23 +4433,8 @@ export function createControlPlane({
               for (const created of createdByThisAttempt) {
                 await withVenueLock(created.venueId, async () => {
                   if (runtimeActiveOrUncertain.has(created.attachmentId)) {
-                    const v = store.getVenue(created.venueId);
-                    const venueSvc = typeof v?.metadata?.service === 'string' ? v.metadata.service : 'venue';
-                    const venueRole = typeof v?.metadata?.role === 'string' ? v.metadata.role : 'provider';
-                    const detAck = await requestProviderJsonRpc({
-                      service: venueSvc,
-                      role: venueRole,
-                      machineId: v.machineId,
-                      actor,
-                      request: { op: 'venue.detach', sessionId: created.sessionId, venueId: created.venueId, leaseId: created.leaseId },
-                      timeoutMs: 2000,
-                    });
-                    if (detAck.ok === true) {
-                      try { store.detachVenue({ attachmentId: created.attachmentId, reason: 'instantiate-rollback' }); } catch {}
-                    } else {
-                      cleanupPending = true;
-                      try { store.transitionVenueState(created.venueId, { state: 'draining' }); } catch {}
-                    }
+                    const provider = runtimeActiveOrUncertain.get(created.attachmentId);
+                    if (!await cleanupProviderAttachment(store, created, provider, actor, 'instantiate-rollback')) cleanupPending = true;
                   } else {
                     try { store.detachVenue({ attachmentId: created.attachmentId, reason: 'instantiate-rollback' }); } catch {}
                   }
@@ -5082,14 +5079,10 @@ export function createControlPlane({
                     runtimeConfirmed: false,
                   });
                   if (reserved.status === 'attached') return reserved;
-                  const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
-                  const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
-                  const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
-                  if (!liveVenueProv) return reserved;
+                  const route = venueAttachmentRoute(v);
+                  if (!route) return reserved;
                   const ack = await requestProviderJsonRpc({
-                    service: venueSvc,
-                    role: venueRole,
-                    machineId: v.machineId,
+                    ...route,
                     actor,
                     request: {
                       op: 'venue.attach',
@@ -5113,8 +5106,8 @@ export function createControlPlane({
                     },
                     timeoutMs: 15_000,
                   });
-                  if (ack.ok === true) return confirmProviderAttachment(store, reserved, {
-                    service: venueSvc, role: venueRole, machineId: v.machineId, actor, beforeConfirm: assertAgendaWriter,
+                  if (ack.ok === true) return confirmProviderAttachment(store, reserved, ack.attachmentProvider, {
+                    actor, beforeConfirm: assertAgendaWriter,
                   });
                   assertAgendaWriter?.();
                   if (ack.explicitRejection) {
@@ -7050,14 +7043,10 @@ export function createControlPlane({
                   runtimeConfirmed: false,
                 });
                 if (reserved.status === 'attached') return reserved;
-                const venueSvc = typeof venue.metadata?.service === 'string' ? venue.metadata.service : 'venue';
-                const venueRole = typeof venue.metadata?.role === 'string' ? venue.metadata.role : 'provider';
-                const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: venue.machineId })[0];
-                if (!liveVenueProv) return reserved;
+                const route = venueAttachmentRoute(venue);
+                if (!route) return reserved;
                 const ack = await requestProviderJsonRpc({
-                  service: venueSvc,
-                  role: venueRole,
-                  machineId: venue.machineId,
+                  ...route,
                   actor,
                   request: {
                     op: 'venue.attach',
@@ -7082,22 +7071,7 @@ export function createControlPlane({
                   timeoutMs: 15_000,
                 });
                 if (ack.ok === true) {
-                  try {
-                    return store.confirmAttachment(reserved.attachmentId);
-                  } catch (confirmErr) {
-                    const detAck = await requestProviderJsonRpc({
-                      service: venueSvc,
-                      role: venueRole,
-                      machineId: venue.machineId,
-                      actor,
-                      request: { op: 'venue.detach', sessionId: reserved.sessionId, venueId: reserved.venueId, leaseId: reserved.leaseId },
-                      timeoutMs: 2000,
-                    }).catch(() => ({ ok: false }));
-                    if (detAck.ok !== true) {
-                      try { store.transitionVenueState(reserved.venueId, { state: 'draining' }); } catch {}
-                    }
-                    throw confirmErr;
-                  }
+                  return confirmProviderAttachment(store, reserved, ack.attachmentProvider, { actor });
                 }
                 if (ack.explicitRejection) {
                   try { store.detachVenue({ attachmentId: reserved.attachmentId, reason: 'runtime-attach-rejected' }); } catch {}
@@ -7197,17 +7171,13 @@ export function createControlPlane({
               return reserved;
             }
             if (!venue) return reserved;
-            const venueSvc = typeof venue.metadata?.service === 'string' ? venue.metadata.service : 'venue';
-            const venueRole = typeof venue.metadata?.role === 'string' ? venue.metadata.role : 'provider';
-            const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: venue.machineId })[0];
-            if (!liveVenueProv) {
+            const route = venueAttachmentRoute(venue);
+            if (!route) {
               // No live provider yet — honestly stays `pending` (assigned) until runtime confirmation!
               return reserved;
             }
             const ack = await requestProviderJsonRpc({
-              service: venueSvc,
-              role: venueRole,
-              machineId: venue.machineId,
+              ...route,
               actor,
               request: {
                 op: 'venue.attach',
@@ -7232,7 +7202,7 @@ export function createControlPlane({
               timeoutMs: 15_000,
             });
             if (ack.ok === true) {
-              return confirmProviderAttachment(store, reserved, { service: venueSvc, role: venueRole, machineId: venue.machineId, actor });
+              return confirmProviderAttachment(store, reserved, ack.attachmentProvider, { actor });
             }
             if (ack.explicitRejection) {
               try { store.detachVenue({ attachmentId: reserved.attachmentId, reason: 'runtime-attach-rejected' }); } catch {}

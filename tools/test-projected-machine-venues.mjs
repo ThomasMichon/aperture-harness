@@ -495,9 +495,9 @@ test('Resume releases an invalidated pending attachment only after the provider 
     const operations = [];
     const f = policyFixture(t, () => ({ projectionDigest: sha256('projected') }), {
       listLiveProviders: () => [{ role: 'provider', machineId: 'worker-a' }],
-      openHubStream: async () => {
+      openHubStream: async ({ service, registrationId }) => {
         let onData;
-        return { ok: true, stream: {
+        return { ok: true, providerRegistrationId: registrationId ?? `${service}-registration`, stream: {
           onData: handler => { onData = handler; }, onClose() {}, end() {},
           write(bytes) {
             const request = JSON.parse(String(bytes));
@@ -521,6 +521,53 @@ test('Resume releases an invalidated pending attachment only after the provider 
     assert.equal(res.result.reattachErrors[0].code, 'unavailable');
     assert.equal(f.state.listAttachments()[0].status, cleanupConfirmed ? 'detached' : 'pending');
     assert.equal(f.state.getVenue(f.venueId).state, cleanupConfirmed ? 'available' : 'draining');
+  }
+});
+
+test('Failed attachment confirmation cleans up only the exact Venue runtime across a handover', async t => {
+  for (const originalReachable of [true, false]) {
+    const calls = [];
+    const rpc = [];
+    const original = 'venue-original';
+    const replacement = 'venue-replacement';
+    let active = original;
+    const f = policyFixture(t, () => ({ projectionDigest: sha256('projected') }), {
+      listLiveProviders: () => [
+        { registrationId: 'other-venue', generation: 3, metadata: { venueId: 'worker-b' } },
+        { registrationId: active, generation: 1, metadata: { venueId: 'worker-a' } },
+      ],
+      async openHubStream({ registrationId, providerVenueId }) {
+        calls.push({ registrationId, providerVenueId });
+        if (active === replacement && registrationId === original && !originalReachable) {
+          return { ok: false, code: 'provider-not-found' };
+        }
+        const selected = registrationId ?? active;
+        let onData;
+        return { ok: true, providerRegistrationId: selected, providerVenueId: 'worker-a', stream: {
+          onData: handler => { onData = handler; }, onClose() {}, end() {},
+          write(bytes) {
+            const request = JSON.parse(String(bytes));
+            rpc.push({ request, selected });
+            if (request.op === 'venue.attach') {
+              active = replacement;
+              f.reconcile(null);
+            }
+            onData(Buffer.from(`${JSON.stringify({ ok: true, providerRegistrationId: replacement })}\n`));
+          },
+        } };
+      },
+    });
+    f.reconcile({});
+    assert.equal((await f.refresh()).ok, true);
+    assert.equal((await f.attach()).code, 'unavailable');
+    assert.deepEqual(calls, Array(2).fill({ registrationId: original, providerVenueId: f.venueId }));
+    assert.deepEqual(rpc.map(({ selected, request }) => [selected, request.op]),
+      originalReachable ? [[original, 'venue.attach'], [original, 'venue.detach']] : [[original, 'venue.attach']]);
+    if (originalReachable) assert.equal(rpc[1].request.leaseId, rpc[0].request.leaseId);
+    assert.equal(f.state.listAttachments()[0].status, originalReachable ? 'detached' : 'pending');
+    const venue = f.state.getVenue(f.venueId);
+    assert.equal(venue.state, originalReachable ? 'available' : 'draining');
+    assert.equal(venue.lease?.leaseId, originalReachable ? undefined : rpc[0].request.leaseId);
   }
 });
 
@@ -559,6 +606,27 @@ test('Reconciliation removes revoked policy fields but preserves Gateway-only N+
   assert.deepEqual(f.state.getMachine(f.venueId).blueprintVenuePolicy, {
     futureRoot: { value: 'retained' }, machineVenue: { futureMounts: ['later'] }, homeEscapeHatch: { futureConsent: 'later' },
   });
+});
+
+test('Machine writes refuse unsupported nested Blueprint policy schema versions without mutation', t => {
+  const statePath = put(fixture(t), 'gateway-state.json', JSON.stringify({
+    schemaVersion: 1,
+    machines: { 'worker-a': { machineId: 'worker-a', status: 'offline', revision: 1,
+      blueprintVenuePolicy: { schemaVersion: 2, machineVenue: { enabled: true }, nextConstraint: 'retain' } } },
+  }));
+  const state = createGatewayStateStore({ statePath });
+  t.after(() => state.close());
+  const before = state.getMachine('worker-a');
+  const persisted = readFileSync(statePath, 'utf8');
+  assert.throws(() => reconcileBlueprintToGateway({ stateStore: state, blueprint: {
+    machines: [{ machineId: 'worker-a', machineVenue: { enabled: true } }],
+  } }), { code: 'incompatible-schema' });
+  assert.deepEqual(state.getMachine('worker-a'), before);
+  assert.equal(state.getVenue('worker-a'), null);
+  assert.equal(readFileSync(statePath, 'utf8'), persisted);
+  assert.throws(() => state.upsertMachine({ machineId: 'worker-b', blueprintVenuePolicy: { schemaVersion: 2 } }),
+    { code: 'incompatible-schema' });
+  assert.equal(state.getMachine('worker-b'), null);
 });
 
 test('Standalone custody takeover and release target the exact home Venue provider', async t => {

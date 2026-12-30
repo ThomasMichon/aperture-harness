@@ -732,8 +732,11 @@ export function createGatewayHub({
     service, role = null, machineId = null, registrationId = null, providerVenueId = null,
     actor = null, timeoutMs = 5000, requiredCapability = null, signal = null, maxBufferedBytes = Infinity,
   }) {
-    const providerReg = findProvider({ service, role, machineId, providerVenueId });
-    if (!providerReg || providerReg.builtin || (registrationId && providerReg.registrationId !== registrationId)) {
+    const providerReg = findProvider({
+      service, role, machineId, providerVenueId,
+      predicate: reg => !registrationId || reg.registrationId === registrationId,
+    });
+    if (!providerReg || providerReg.builtin) {
       return Promise.resolve({
         ok: false,
         code: 'provider-not-found',
@@ -832,6 +835,8 @@ export function createGatewayHub({
               providerMachineId: providerReg.machineId,
               providerRole: providerReg.role,
               providerGeneration: providerReg.generation,
+              providerRegistrationId: providerReg.registrationId,
+              providerVenueId: providerReg.metadata?.venueId ?? null,
             });
           },
           onOpenErr(code, message) {

@@ -1348,6 +1348,11 @@ export function createGatewayStateStore({
     assertValidName(machineId, 'machineId');
     assertValidEnum(status, MACHINE_STATUSES, 'machine status');
     const existing = doc.machines[machineId] || null;
+    for (const version of [existing?.blueprintVenuePolicy?.schemaVersion, blueprintVenuePolicy?.schemaVersion]) {
+      if (version !== undefined && version !== 1) {
+        throw new StateStoreError('incompatible-schema', `machines/${machineId}/blueprintVenuePolicy is write-blocked pending version-aware repair`);
+      }
+    }
     if (existing) checkExpectedRevision(existing, expectedRevision, `machines/${machineId}`);
     else if (expectedRevision !== undefined && expectedRevision !== 0) {
       checkExpectedRevision(null, expectedRevision, `machines/${machineId}`);
@@ -1384,15 +1389,15 @@ export function createGatewayStateStore({
       updatedAt: nowIso,
       revision: 0,
     };
-    const prevRecord = existing;
-    doc.machines[machineId] = deepMergePreservingUnknown(base, patch);
+    const next = deepMergePreservingUnknown(base, patch);
     if (blueprintVenuePolicy !== undefined) {
-      doc.machines[machineId].blueprintVenuePolicy = mergeBlueprintVenuePolicy(
+      next.blueprintVenuePolicy = mergeBlueprintVenuePolicy(
         existing?.blueprintVenuePolicy, structuredClone(blueprintVenuePolicy),
       );
     }
+    doc.machines[machineId] = next;
     commitMutation(() => {
-      if (prevRecord) doc.machines[machineId] = prevRecord;
+      if (existing) doc.machines[machineId] = existing;
       else delete doc.machines[machineId];
     });
     return structuredClone(doc.machines[machineId]);
