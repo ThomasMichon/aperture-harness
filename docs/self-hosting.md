@@ -197,6 +197,8 @@ podman run -d --name aperture-gateway \
 
 If you host Gateway inside an appliance platform (such as a Home Assistant Add-on or Kubernetes pod), bind `/data` to the platform's backed-up storage and wire its health watchdog to `http://127.0.0.1:8765/healthz`.
 
+On shutdown or configuration reload, the Gateway stops accepting connections and closes idle HTTP sockets. Admitted HTTP requests have up to 30 seconds to finish by default before the Gateway closes their connections.
+
 ### Back up and restore Gateway state
 
 `aperture gateway state backup` returns a JSON `backupPath` and the available SQLite companions: `agendaBackupPath`, `forumBackupPath`, and `routinesBackupPath`. Run it on the active Gateway writer, not a standby. Keep the files together with their original names. The SQLite snapshots include committed updates; you do not need the live databases' WAL files. If the Gateway state contains assigned Agenda sessions, backup refuses to proceed without the Agenda database. Supply `--agenda-store-path` for an offline backup when Agenda uses a custom path.
@@ -516,7 +518,7 @@ The supervisor removes unused guard files only when it can acquire the old SQLit
 
 The allocator checks bare and linked repository Git configuration before running Git. Remove repository-local credential helpers and executable filters before provisioning. The allocator tells Git to trust only the canonical source path for the current command. Set filesystem permissions separately: the worker needs read access to the source, write access to Git's worktree metadata and branch refs, and permission to create a worktree in an existing destination parent. The allocator does not change ownership of existing parents. Do not use a wildcard Git trust setting.
 
-The allocator resolves links in a configured static source path before launching the Venue. Projected file tools run as the contained worker account and open files relative to an already-open workspace directory. They reject symbolic links in worker-supplied paths and block credential directories, including directories selected as the workspace root. File tools support UTF-8 text up to 512 KiB. Calls on the same file path run one at a time. `create` does not overwrite existing files, and `edit` requires a single exact text match.
+The allocator resolves links in a configured static source path before launching the Venue. Projected file tools run as the contained worker account and open files relative to an already-open workspace directory. They reject symbolic links in worker-supplied paths and block credential directories, even if selected as the workspace root. They also block `.git-credentials` and `git/credentials` under a Git config directory. File tools support UTF-8 text up to 512 KiB. Calls on the same file path run one at a time. `create` does not overwrite existing files, and `edit` requires a single exact text match. On normal shutdown, the Venue stops accepting calls and gives admitted helpers up to three seconds to finish by default. When the Venue detects custody revocation, it stops helpers without waiting for this drain.
 
 Each Venue creates private SDK state and a private worker home. It removes only the state tree it created, and only after verifying that its processes stopped.
 

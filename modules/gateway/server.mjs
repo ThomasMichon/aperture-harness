@@ -2041,6 +2041,9 @@ export function createGatewayHub({
   }
 
   const requestHandler = (req, res) => {
+    res.once('finish', () => {
+      if (retiring) server.closeIdleConnections?.();
+    });
     const run = (async () => {
       if (retiring) {
         res.writeHead(503, { Connection: 'close' });
@@ -2930,16 +2933,20 @@ export function createGatewayHub({
         server.listen(port, host, () => resolve(server.address()));
       });
     },
-    close() {
+    close({ httpDrainTimeoutMs = 30_000 } = {}) {
       if (closePromise) return closePromise;
+      if (!Number.isSafeInteger(httpDrainTimeoutMs) || httpDrainTimeoutMs < 0 || httpDrainTimeoutMs > 2_147_483_647) {
+        throw new RangeError('httpDrainTimeoutMs must be a non-negative timeout in milliseconds');
+      }
       retiring = true;
       closing = true;
       const retirementDrain = controlPlane?.stopIdleRetirement().catch(err => reportStateError(err, 'idle-session-retirement'));
       const controlDrain = controlPlane?.drain({ timeoutMs: 5000 });
       const brokerDrain = activeWriteBroker?.shutdown?.();
       const httpDrain = new Promise(resolveClose => {
-        const timer = setTimeout(() => server.closeAllConnections?.(), 1000);
+        const timer = setTimeout(() => server.closeAllConnections?.(), httpDrainTimeoutMs);
         timer.unref();
+        // Keep the deadline until the server has flushed the last admitted response.
         server.close(() => { clearTimeout(timer); resolveClose(); });
         server.closeIdleConnections?.();
       });

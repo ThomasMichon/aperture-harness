@@ -17,6 +17,7 @@ function checkSegments(segments) {
   }
   const lower = segments.map(p => p.toLowerCase());
   if (lower.some((p, i) => SENSITIVE.has(p) || (p === 'gh' && lower[i - 1] === '.config')
+      || (p === 'credentials' && lower[i - 1] === 'git')
       || (p === 'github cli' && lower[i - 1] === 'roaming'))) {
     throw new Error('File operation is blocked by the Venue credential boundary');
   }

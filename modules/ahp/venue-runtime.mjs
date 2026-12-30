@@ -275,6 +275,10 @@ export async function drainVenueAttachments(attachments, waitIdleMs = 30_000) {
     attachment.admitting = false;
     for (const execution of attachment.inFlightExecutions) pending.push(execution);
   }
+  return drainVenueExecutions(pending, waitIdleMs);
+}
+
+async function drainVenueExecutions(pending, waitIdleMs) {
   const inFlightAtStart = pending.length;
   if (!inFlightAtStart) return { drained: true, inFlightAtStart, timedOut: false };
   const requestedMs = Number(waitIdleMs);
@@ -1479,17 +1483,23 @@ export async function startVenueRuntime({
       // Close all admissions synchronously BEFORE the first await so no concurrent tool call or
       // attach() can enter while the SDK and process boundary are shutting down!
       runtimeDisposing = true;
-      workspaceFiles.close();
       for (const att of activeAttachments.values()) {
         att.admitting = false;
       }
+      const requestedMs = Number(drainTimeoutMs);
+      const drainMs = Number.isFinite(requestedMs) && requestedMs >= 0 ? requestedMs : 3000;
+      if (!boundary.closed && isCustodyValid()) {
+        // The global registry also holds executions whose attachments are already detaching.
+        const pending = [...inFlightToolCalls.values()].map(call => call.promise);
+        const result = await drainVenueExecutions(pending, drainMs);
+        if (result.timedOut) log({ event: 'venue-tool-drain-timeout', venueId, drainTimeoutMs: drainMs });
+      }
+      workspaceFiles.close();
       if (custodyWatchdog) {
         clearInterval(custodyWatchdog);
         custodyWatchdog = null;
       }
       const errors = [];
-      // Stop admissions, terminate contained processes, and stop SDK BEFORE awaiting in-flight tool drain
-      // so a hanging foreground shell never deadlocks venue.destroy, operator takeover, or allocator shutdown!
       try {
         await boundary.terminateAll();
         if (boundary.verifyStopped().stopped !== true) throw new Error('Venue boundary has not been verified stopped');
@@ -1503,7 +1513,7 @@ export async function startVenueRuntime({
         await Promise.race([
           detach({ force: true }),
           new Promise((_, rejectTimeout) => {
-            timer = setTimeout(() => rejectTimeout(new Error(`detach drain timed out after ${drainTimeoutMs}ms`)), Math.max(100, Number(drainTimeoutMs || 3000)));
+            timer = setTimeout(() => rejectTimeout(new Error(`detach drain timed out after ${drainMs}ms`)), Math.max(100, drainMs));
             timer.unref();
           }),
         ]).finally(() => { if (timer) clearTimeout(timer); });

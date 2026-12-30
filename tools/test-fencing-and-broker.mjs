@@ -1924,15 +1924,17 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
 
   test('workspace root and relative path are checked together for credential stores', () => {
     const root = join(makeTmp('fence-combined-root-'), '.config');
-    for (const path of ['gh/hosts.yml', 'GH/hosts.yml', join(root, 'gh', 'hosts.yml')]) {
+    for (const path of ['gh/hosts.yml', 'GH/hosts.yml', join(root, 'gh', 'hosts.yml'), 'git/credentials', 'custom-xdg/GIT/Credentials']) {
       assert.throws(() => workspaceFileSegments(root, path), /credential boundary/u);
     }
     assert.deepEqual(workspaceFileSegments(root, 'editor/settings.json'), ['editor', 'settings.json']);
+    assert.deepEqual(workspaceFileSegments(root, 'git/config'), ['git', 'config']);
   });
 
   test('descriptor file tools reject traversal and credential paths before touching the filesystem', () => {
     assert.throws(() => executeWorkspaceFileTool(-1, 'view', ['..', 'readme.txt'], {}), /relative file path/u);
     assert.throws(() => executeWorkspaceFileTool(-1, 'view', ['.git', 'config'], {}), /credential boundary/u);
+    assert.throws(() => executeWorkspaceFileTool(-1, 'view', ['custom-xdg', 'git', 'credentials'], {}), /credential boundary/u);
     assert.throws(() => executeWorkspaceFileTool(-1, 'create', ['safe', 'folder/name.txt'], {}), /relative file path/u);
   });
 
@@ -2998,6 +3000,61 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     }
   });
 
+  test('Gateway close drains an admitted artifact upload until its HTTP deadline', async t => {
+    for (const stalled of [false, true]) {
+      await t.test(`[os-boundary] ${stalled ? 'cancels a stalled upload at the configured deadline' : 'lets an admitted upload finish after one second'}`,
+        { timeout: 5000 }, async () => {
+          const reading = Promise.withResolvers();
+          const reply = Promise.withResolvers();
+          let stored = null;
+          const hub = createGatewayHub({
+            artifactStore: {
+              put(body) {
+                stored = body.toString();
+                return { deduplicated: false };
+              },
+            },
+            verifyAuth: async () => ({ ok: true, principal: 'operator', roles: ['admin'] }),
+          });
+          hub.server.once('request', req => {
+            req.on('newListener', event => { if (event === 'data') reading.resolve(); });
+          });
+          const { port } = await hub.listen();
+          const request = httpRequest({
+            hostname: '127.0.0.1', port, path: '/api/v1/artifacts', method: 'POST',
+            headers: { Authorization: 'Bearer test-token', 'Content-Length': '8' },
+            signal: AbortSignal.timeout(3500),
+          }, response => {
+            response.resume();
+            response.once('end', () => reply.resolve(response.statusCode));
+            response.once('error', reply.reject);
+          });
+          request.on('error', reply.reject);
+          let closing;
+          try {
+            request.write('part');
+            await reading.promise;
+            if (stalled) {
+              closing = hub.close({ httpDrainTimeoutMs: 100 });
+              await assert.rejects(reply.promise, { code: 'ECONNRESET' });
+              assert.equal(stored, null);
+            } else {
+              closing = hub.close();
+              const finish = new Promise(resolveFinish => setTimeout(resolveFinish, 1150));
+              await Promise.race([finish, reply.promise]);
+              request.end('done');
+              assert.equal(await reply.promise, 201);
+              assert.equal(stored, 'partdone');
+            }
+            await closing;
+          } finally {
+            request.destroy();
+            await (closing || hub.close());
+          }
+        });
+    }
+  });
+
   test('[os-boundary] Hub retirement cancels broker execution and retains state writer ownership until it settles', async () => {
     const dir = makeTmp('broker-retire-');
     const statePath = join(dir, 'state.json');
@@ -3042,7 +3099,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
   });
 
     const disposedVenues = [];
-  test('production worktree allocator and Gateway hub enforce custody, stop-proof release, and disconnect grace', async () => {
+  test('[os-boundary] production worktree allocator and Gateway hub enforce custody, stop-proof release, and disconnect grace', async () => {
     const dir = makeTmp('prod-wiring-');
     const staticRepo = join(dir, 'static-repo');
     const wtRoot = join(dir, 'worktrees');

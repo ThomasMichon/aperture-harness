@@ -904,6 +904,104 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
     }
   });
 
+  test('[os-boundary] Venue disposal drains both active and already-detaching file tools before terminating', { timeout: 4_000 }, async () => {
+    const activeStarted = Promise.withResolvers();
+    const detachingStarted = Promise.withResolvers();
+    const releaseActive = Promise.withResolvers();
+    const releaseDetaching = Promise.withResolvers();
+    const activeCompleted = Promise.withResolvers();
+    const detachStarted = Promise.withResolvers();
+    const { venue, clients } = await startFixtureVenue(makeTmp('p84-dispose-tool-drain-'), {
+      async execute(_name, { path }) {
+        if (path === 'active.txt') {
+          activeStarted.resolve();
+          await releaseActive.promise;
+        } else {
+          detachingStarted.resolve();
+          await releaseDetaching.promise;
+        }
+        return 'Done';
+      },
+      beforeClose(client, all) {
+        if (client === all[1]) detachStarted.resolve();
+      },
+      onToolComplete(action) {
+        if (action.toolCallId === 'active.txt') activeCompleted.resolve();
+      },
+    });
+    const active = { sessionId: 'active', leaseId: 'lease-active' };
+    const detaching = { sessionId: 'detaching', leaseId: 'lease-detaching' };
+    let detachWork;
+    let disposal;
+    try {
+      await venue.attach(active);
+      await venue.attach(detaching);
+      for (const [index, path] of ['active.txt', 'detaching.txt'].entries()) {
+        clients[index].push({
+          type: 'session/inputNeededSet',
+          request: {
+            kind: 'toolClientExecution', chat: 'chat', turnId: 'turn',
+            toolCall: { toolCallId: path, toolName: 'sample_view', toolInput: { path } },
+          },
+        });
+      }
+      await Promise.all([activeStarted.promise, detachingStarted.promise]);
+      detachWork = venue.detach(detaching);
+      await detachStarted.promise;
+      disposal = venue.dispose({ drainTimeoutMs: 2000 });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.notEqual(venue.processBoundary.closed, true);
+      releaseActive.resolve();
+      await activeCompleted.promise;
+      assert.notEqual(venue.processBoundary.closed, true, 'the detaching tool is still running');
+      releaseDetaching.resolve();
+      await disposal;
+      assert.equal(venue.processBoundary.closed, true);
+    } finally {
+      releaseActive.resolve();
+      releaseDetaching.resolve();
+      await Promise.all([detachWork, disposal || venue.dispose()]);
+    }
+  });
+
+  test('[os-boundary] Venue disposal terminates a file tool that exceeds its drain timeout', { timeout: 4_000 }, async () => {
+    const started = Promise.withResolvers();
+    const finished = Promise.withResolvers();
+    const { venue, clients } = await startFixtureVenue(makeTmp('p84-dispose-tool-timeout-'), {
+      async execute() {
+        started.resolve();
+        await finished.promise;
+        return 'Stopped';
+      },
+    });
+    const boundary = venue.processBoundary;
+    const terminate = boundary.terminateAll.bind(boundary);
+    boundary.terminateAll = async () => {
+      await terminate();
+      finished.resolve();
+    };
+    let disposal;
+    try {
+      await venue.attach({ sessionId: 'worker', leaseId: 'lease-worker' });
+      clients[0].push({
+        type: 'session/inputNeededSet',
+        request: {
+          kind: 'toolClientExecution', chat: 'chat', turnId: 'turn',
+          toolCall: { toolCallId: 'held', toolName: 'sample_view', toolInput: { path: 'note.txt' } },
+        },
+      });
+      await started.promise;
+      disposal = venue.dispose({ drainTimeoutMs: 150 });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.notEqual(boundary.closed, true);
+      await disposal;
+      assert.equal(boundary.closed, true);
+    } finally {
+      finished.resolve();
+      await (disposal || venue.dispose());
+    }
+  });
+
   test('[os-boundary] duplicate detach waits for the old subscription without blocking a replacement lease', { timeout: 4_000 }, async () => {
     const entered = Promise.withResolvers();
     const release = Promise.withResolvers();
