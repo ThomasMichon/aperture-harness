@@ -2322,6 +2322,7 @@ export function openForgeStore(dbPath = ':memory:', {
     explicitBinding = null,
     idempotencyKey = null,
     authorizeClaim = null,
+    assertMergeAllowed = null,
   } = {}) {
     return await withIdempotency({
       principal: actor,
@@ -2332,6 +2333,7 @@ export function openForgeStore(dbPath = ':memory:', {
       assertRemoteOrOfflineAllowed('prs.merge');
       const parsed = parsePrId(prId);
       return await withPrLock(parsed.prId, async () => {
+        assertMergeAllowed?.();
         const row = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(parsed.prId);
         if (!row) throw makeError('not-found', `PR not found: ${parsed.prId}`);
         let pr = JSON.parse(String(row.doc_json));
@@ -2433,7 +2435,9 @@ export function openForgeStore(dbPath = ':memory:', {
             }
             authorizeOwner();
             assertOutgoingVisibility(currentRepo, [mergeTitle], [], pr);
+            assertMergeAllowed?.();
           };
+          assertMergeAllowed?.();
           mergeResult = await runWithForgeRequestContext({ ...getForgeRequestContext(), beforeWrite }, () => adapter.mergePr(repoDesc, parsed.number, {
             method: chosenMethod,
             commitTitle: mergeTitle,

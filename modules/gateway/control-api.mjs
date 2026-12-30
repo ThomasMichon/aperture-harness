@@ -7572,13 +7572,19 @@ export function createControlPlane({
           break;
         }
         case 'prs.merge': {
-          if (store.readOnly || store.standby) {
-            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
-          }
+          const actorKind = Array.isArray(actor.roles) && actor.roles.includes('human') ? 'human' : 'agent';
+          const assertMergeAllowed = () => {
+            if (store.readOnly || store.standby) {
+              throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
+            }
+            if (actorKind === 'agent' && isRecoveryPaused(store)) {
+              throw new StateStoreError('recovery-paused', 'Resume Gateway recovery before merging pull requests as an agent');
+            }
+          };
+          assertMergeAllowed();
           if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
-          const actorKind = Array.isArray(actor.roles) && actor.roles.includes('human') ? 'human' : 'agent';
           const { explicitBinding: _eb, ...safeParams } = params;
           result = await forge.mergePr({
             ...safeParams,
@@ -7587,6 +7593,7 @@ export function createControlPlane({
             operatorConsent: Boolean(params.operatorConsent && admin),
             idempotencyKey: params.idempotencyKey,
             authorizeClaim: authorizePrClaim,
+            assertMergeAllowed,
           });
           emitChange('pr.merged', { prId: result.pr.prId, mergeSha: result.pr.mergeSha, claimSettled: Boolean(result.claim) });
           break;

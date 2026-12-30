@@ -252,8 +252,11 @@ async function recoverForgeCreate(fetchFn, url, headers, marker, requestBody) {
     return found;
   };
   const candidates = await requestPaginatedItems(fetchFn, endpoint.href, {
-    headers, mode: ado ? 'ado' : 'link', preserveMarkers: true,
-    extractItems: data => Array.isArray(data) ? data : data?.value || data?.comments || [],
+    headers, mode: adoPullRequest ? 'ado-offset' : ado ? 'ado' : 'link', preserveMarkers: true,
+    extractItems: data => {
+      if (Array.isArray(data)) return data;
+      return adoPullRequest ? data?.value : data?.value || data?.comments || [];
+    },
   });
   const matching = [];
   if (adoPullRequest) {
@@ -407,6 +410,7 @@ async function requestJson(fetchFn, url, opts = {}) {
 }
 
 const MAX_PAGINATION_PAGES = 50;
+const ADO_OFFSET_PAGE_SIZE = 100;
 
 function requireForgeList(value, label) {
   if (!Array.isArray(value)) {
@@ -417,8 +421,14 @@ function requireForgeList(value, label) {
 
 async function requestPaginatedItems(fetchFn, initialUrl, { headers = {}, extractItems = data => data, mode = 'link', preserveMarkers = false } = {}) {
   const initialOrigin = new URL(initialUrl).origin;
+  const adoOffsetUrl = offset => {
+    const url = new URL(initialUrl);
+    url.searchParams.set('$top', String(ADO_OFFSET_PAGE_SIZE));
+    url.searchParams.set('$skip', String(offset));
+    return url.href;
+  };
   const items = [];
-  let nextUrl = initialUrl;
+  let nextUrl = mode === 'ado-offset' ? adoOffsetUrl(0) : initialUrl;
   let pages = 0;
   while (nextUrl && pages < MAX_PAGINATION_PAGES) {
     pages += 1;
@@ -434,8 +444,14 @@ async function requestPaginatedItems(fetchFn, initialUrl, { headers = {}, extrac
       throw err;
     }
     const { data, headers: resHeaders } = await requestJsonWithMeta(fetchFn, nextUrl, { headers, preserveMarkers });
-    items.push(...requireForgeList(extractItems(data), 'Forge pagination'));
-    if (mode === 'ado') {
+    const page = requireForgeList(extractItems(data), 'Forge pagination');
+    if (mode === 'ado-offset' && page.length > ADO_OFFSET_PAGE_SIZE) {
+      throw Object.assign(new Error('Azure DevOps returned more pull requests than the requested page size'), { code: 'forge-incomplete-snapshot' });
+    }
+    items.push(...page);
+    if (mode === 'ado-offset') {
+      nextUrl = page.length === ADO_OFFSET_PAGE_SIZE ? adoOffsetUrl(items.length) : null;
+    } else if (mode === 'ado') {
       const token = getHeaderValue(resHeaders, 'x-ms-continuationtoken');
       if (token) {
         const u = new URL(initialUrl);

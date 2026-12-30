@@ -122,12 +122,14 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
     } finally { store.close(); }
   });
 
-  test('Azure DevOps creation recovery reads full candidate descriptions without posting twice', async () => {
+  test('Azure DevOps creation recovery finds the marked PR on the second offset page', async () => {
     const repo = normalizeForgeRepo('ado:dev.azure.com/example/web/app');
     const description = 'A'.repeat(450);
     const reads = [];
+    const pages = [];
     let markedDescription;
     let posts = 0;
+    let oversizedPage = true;
     const adapterRegistry = createForgeAdapterRegistry({
       accountBindings: { default: 'example-ado' },
       resolveVaultCredential: async () => ({ token: 'fixture-token' }),
@@ -140,11 +142,20 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         }
         if (target.pathname.endsWith('/pullrequests')) {
           assert.equal(target.searchParams.get('searchCriteria.sourceRefName'), 'refs/heads/feature');
-          return makeJsonResponse(200, { value: [{ pullRequestId: 51 }, { pullRequestId: 52, description: markedDescription.slice(0, 400) }] });
+          assert.equal(target.searchParams.get('searchCriteria.status'), 'all');
+          const skip = target.searchParams.get('$skip');
+          pages.push([target.searchParams.get('$top'), skip]);
+          if (oversizedPage) return makeJsonResponse(200, {
+            value: Array.from({ length: 101 }, (_, index) => ({ pullRequestId: index + 1 })),
+          });
+          const value = skip === '100'
+            ? [{ pullRequestId: 101, description: markedDescription.slice(0, 400) }]
+            : Array.from({ length: 100 }, (_, index) => ({ pullRequestId: index + 1 }));
+          return makeJsonResponse(200, { value });
         }
         const id = Number(target.pathname.split('/').at(-1));
         reads.push(id);
-        return makeJsonResponse(200, { pullRequestId: id, status: 'active', description: id === 52 ? markedDescription : 'Other PR' });
+        return makeJsonResponse(200, { pullRequestId: id, status: 'active', description: id === 101 ? markedDescription : 'Other PR' });
       },
     });
 
@@ -163,10 +174,14 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
       store.upsertRepo(repo);
       const args = { repo: repo.repoKey, title: 'Feature', headRef: 'feature', body: description, idempotencyKey: 'open-key' };
       await assert.rejects(store.openPr(args), /Lost creation response/u);
+      await assert.rejects(store.openPr(args), { code: 'forge-write-unconfirmed' });
+      assert.deepEqual(reads, [], 'An oversized page is rejected before probing any candidates');
+      oversizedPage = false;
       const recovered = await store.openPr(args);
-      assert.equal(recovered.pr.number, 52);
+      assert.equal(recovered.pr.number, 101);
       assert.equal(recovered.pr.body, description);
-      assert.deepEqual(reads, [51, 52]);
+      assert.deepEqual(pages, [['100', '0'], ['100', '0'], ['100', '100']]);
+      assert.deepEqual(reads, Array.from({ length: 101 }, (_, index) => index + 1));
       assert.equal(posts, 1);
     } finally { store.close(); }
   });

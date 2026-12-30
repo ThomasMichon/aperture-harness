@@ -455,6 +455,84 @@ test('prs.merge returns the merged PR and settled claim with or without a resour
   }
 });
 
+test('Safe-Start blocks agent PR merges at entry and before dispatch but allows create recovery', async t => {
+  const state = createGatewayStateStore({ statePath: null });
+  const repoKey = 'github:github.com/example/app';
+  const raw = { number: 1, title: 'Feature', state: 'open', head: { ref: 'feature', sha: 'head-sha' }, base: { ref: 'main' } };
+  let paused = false;
+  let pauseAtWrite = false;
+  let markedBody;
+  let creates = 0;
+  let mergeCredentials = 0;
+  let merges = 0;
+  const adapterRegistry = createForgeAdapterRegistry({
+    accountBindings: { [repoKey]: 'example-forge' },
+    async resolveVaultCredential({ targetUrl }) {
+      if (targetUrl.endsWith('/merge')) {
+        mergeCredentials++;
+        if (pauseAtWrite) paused = true;
+      }
+      return { token: 'fixture-token' };
+    },
+    async fetchFn(url, { method, body }) {
+      const path = new URL(url).pathname;
+      if (path.endsWith('/pulls')) {
+        if (method === 'POST') {
+          creates++;
+          markedBody = JSON.parse(body).body;
+          return new Response(null, { status: 204 });
+        }
+        return Response.json([{ ...raw, body: markedBody }]);
+      }
+      if (path.endsWith('/merge')) {
+        merges++;
+        return Response.json({ merged: true, sha: 'merge-sha' });
+      }
+      if (path === '/graphql') {
+        return Response.json({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: {}, nodes: [] } } } } });
+      }
+      if (path.endsWith('/check-runs')) return Response.json({ check_runs: [] });
+      if (path.endsWith('/status')) return Response.json({ statuses: [] });
+      if (/\/(branches|rules)\//u.test(path)) return Response.json({}, { status: 404 });
+      if (path.endsWith('/reviews') || path.endsWith('/comments')) return Response.json([]);
+      return Response.json(raw);
+    },
+  });
+  const forge = openForgeStore(':memory:', { adapterRegistry });
+  forge.bindGatewayState(state);
+  t.after(() => { forge.close(); state.close(); });
+  state.upsertSession({ sessionId: 'thread-1', machineId: 'example-node', owner: 'writer' });
+  forge.upsertRepo({ repoKey, prProfile: { mergePolicy: 'self-merge', requiredApprovals: 0 } });
+  const control = createControlPlane({
+    stateStore: state, listLiveProviders: () => [], getForgeStore: () => forge,
+    getRecoveryState: () => ({ unattendedAutonomyPaused: paused }),
+  });
+  const dispatch = (op, params) => control.dispatch({ op, params }, { principal: 'writer' });
+  const open = { repo: repoKey, title: raw.title, headRef: raw.head.ref, threadId: 'thread-1', idempotencyKey: 'restore-create' };
+  assert.equal((await dispatch('prs.open', open)).code, 'forge-write-unconfirmed');
+  paused = true;
+  const recovered = await dispatch('prs.open', open);
+  assert.equal(recovered.ok, true, recovered.message);
+  const { pr: { prId }, claim } = recovered.result;
+  assert.equal(creates, 1);
+  assert.equal((await dispatch('prs.get', { prId, refresh: true })).result.pr.state, 'open');
+  assert.equal((await dispatch('prs.list', {})).result.prs.length, 1);
+
+  assert.equal((await dispatch('prs.merge', { prId })).code, 'recovery-paused');
+  assert.equal(mergeCredentials, 0);
+  paused = false;
+  pauseAtWrite = true;
+  assert.equal((await dispatch('prs.merge', { prId })).code, 'recovery-paused');
+  assert.equal(mergeCredentials, 1, 'The second request reached the forge credential boundary');
+  assert.equal(merges, 0);
+  assert.equal(forge.getPrClaim(prId).claimId, claim.claimId);
+  assert.equal(forge.getPrClaim(prId).status, 'active');
+  paused = false;
+  pauseAtWrite = false;
+  assert.equal((await dispatch('prs.merge', { prId })).result.merged, true);
+  assert.equal(merges, 1);
+});
+
 test('generic claim writes reserve Forge PR identities and support legacy claims', async t => {
   const state = createGatewayStateStore({ statePath: null });
   const forge = openForgeStore(':memory:', { allowOfflineSimulation: true });
