@@ -1,0 +1,315 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import {
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync,
+  symlinkSync, writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  buildMachineVenueContainerSpec, buildProjectedContext, parseApertureLoadout,
+} from '../modules/ahp/projected-context.mjs';
+import {
+  discoverKnowledgeApertureFiles, loadKnowledgeBlueprint, loadKnowledgeLoadout, reconcileBlueprintToGateway,
+  saveKnowledgeBlueprint, validateKnowledgeBlueprint,
+} from '../modules/gateway/blueprint.mjs';
+import { createControlPlane } from '../modules/gateway/control-api.mjs';
+import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
+import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
+
+const workspace = fileURLToPath(new URL('../', import.meta.url));
+const sha256 = data => createHash('sha256').update(data).digest('hex');
+const admin = { principal: 'operator', roles: ['admin'], allowedMachines: ['worker-a'] };
+const user = { principal: 'member', machineId: 'worker-a', roles: [], allowedMachines: ['worker-a'] };
+
+function fixture(t) {
+  const root = realpathSync(mkdtempSync(join(process.env.APERTURE_TEST_SANDBOX ?? workspace, '.projected-venues-')));
+  t.after(() => {
+    function unfreeze(path) {
+      const stat = lstatSync(path);
+      if (stat.isSymbolicLink()) return;
+      if (stat.isDirectory()) {
+        chmodSync(path, 0o700);
+        for (const entry of readdirSync(path)) unfreeze(join(path, entry));
+      } else chmodSync(path, 0o600);
+    }
+    unfreeze(root);
+    rmSync(root, { recursive: true, force: true });
+  });
+  return root;
+}
+
+function put(root, path, bytes) {
+  const abs = join(root, ...path.split('/'));
+  mkdirSync(dirname(abs), { recursive: true });
+  writeFileSync(abs, bytes);
+  return abs;
+}
+
+function read(root, path) {
+  return readFileSync(join(root, ...path.split('/')), 'utf8');
+}
+
+function json(root, path) {
+  return JSON.parse(read(root, path));
+}
+
+function machineFixture(t) {
+  const root = fixture(t);
+  const base = join(root, 'base');
+  const home = join(root, 'simulated-home');
+  const sync = join(home, 'sync');
+  const state = join(root, 'adapter-state');
+  const output = join(root, 'machine-context');
+  mkdirSync(sync, { recursive: true });
+  mkdirSync(state);
+  put(base, 'AGENTS.md', 'Base instructions.');
+  const machineFacts = { machineId: 'worker-a', os: 'linux', homeDir: home, syncRoots: [sync], authorizedPaths: [sync] };
+  const args = { targetKind: 'machine-venue', outputDir: output, baseLayer: { rootDir: base }, machineFacts };
+  return { root, base, home, sync, state, output, machineFacts, args };
+}
+
+test('Host projection uses ordered allowlists, scopes, and Knowledge override with exact ownership', t => {
+  const root = fixture(t);
+  const base = join(root, 'base');
+  const suite = join(root, 'suite');
+  const extra = join(root, 'extra');
+  const knowledge = join(root, 'knowledge');
+  const output = join(root, 'host-context');
+  put(base, 'AGENTS.md', 'base');
+  put(base, 'rules/shared.md', 'base');
+  put(base, '.git/config', 'not guidance');
+  put(base, 'rules/.GIT', 'not guidance');
+  put(suite, 'AGENTS.md', 'suite');
+  put(suite, '.github/skills/adopt/SKILL.md', 'adopted');
+  put(suite, '.github/skills/revoked/SKILL.md', 'explicitly disabled');
+  put(suite, '.github/skills/other/SKILL.md', 'not included');
+  put(suite, 'plugins/allowed/plugin.json', '{}');
+  put(suite, 'plugins/private/plugin.json', '{}');
+  put(extra, 'rules/shared.md', 'last consuming suite');
+  put(knowledge, 'aperture/host-overlay/AGENTS.md', 'knowledge');
+  put(knowledge, 'journal/secret.md', 'not host guidance');
+  const loadout = {
+    schemaVersion: 1,
+    consumingSuites: [
+      { id: 'filtered', scopes: { machines: ['worker-a'], profiles: ['planning'] },
+        plugins: { include: ['allowed'] }, skills: { include: ['adopt', 'revoked'], disable: ['revoked'] } },
+      { id: 'precedence' },
+      { id: 'wrong-machine', scopes: { machines: ['worker-b'] } },
+      { id: 'wrong-profile', scopes: { profiles: ['review'] } },
+      { id: 'disabled', enabled: false },
+    ],
+  };
+  const args = {
+    targetKind: 'host', outputDir: output, baseLayer: { rootDir: base, slotOrRef: 'base-slot' },
+    consumingLayers: [{ id: 'precedence', rootDir: extra }, { id: 'filtered', rootDir: suite, sourceRepoKey: 'forge:domain/suite' }],
+    knowledgeLayer: { rootDir: knowledge, sourceRepoKey: 'forge:user/knowledge', blueprintSourceId: 'knowledge' },
+    machineFacts: { machineId: 'worker-a' }, profile: 'planning', loadout,
+  };
+  const first = buildProjectedContext(args);
+  const manifest = json(output, 'harness-provenance.json');
+  assert.equal(first.projectionDigest, manifest.projectionDigest);
+  assert.deepEqual(manifest.layers.map(({ layerIndex, layerKind, id, mappedSubpaths }) => [layerIndex, layerKind, id, mappedSubpaths]), [
+    [1, 'base-suite', 'aperture-harness', ['.']],
+    [2, 'consuming-suite', 'filtered', ['.']],
+    [3, 'consuming-suite', 'precedence', ['.']],
+    [4, 'knowledge-overlay', 'knowledge-overlay', ['aperture/host-overlay']],
+  ]);
+  assert.deepEqual(manifest.files, [
+    { path: '.github/skills/adopt/SKILL.md', ownerLayerId: 'filtered', sourceRepoKey: 'forge:domain/suite',
+      blueprintSourceId: null, sha256: sha256('adopted') },
+    { path: 'AGENTS.md', ownerLayerId: 'knowledge-overlay', sourceRepoKey: 'forge:user/knowledge',
+      blueprintSourceId: 'knowledge', sha256: sha256('knowledge') },
+    { path: 'plugins/allowed/plugin.json', ownerLayerId: 'filtered', sourceRepoKey: 'forge:domain/suite',
+      blueprintSourceId: null, sha256: sha256('{}') },
+    { path: 'rules/shared.md', ownerLayerId: 'precedence', sourceRepoKey: null,
+      blueprintSourceId: null, sha256: sha256('last consuming suite') },
+  ]);
+  assert.deepEqual(readdirSync(join(output, 'rules')), ['shared.md']);
+  assert.deepEqual(readdirSync(output).sort(), ['.github', 'AGENTS.md', 'harness-provenance.json', 'plugins', 'rules']);
+  assert.equal(lstatSync(join(output, 'AGENTS.md')).mode & 0o222, 0);
+  if (process.platform !== 'win32') assert.equal(lstatSync(output).mode & 0o777, 0o555);
+});
+
+test('Projection digest is stable across loadout key order and replacement of a frozen generation', t => {
+  const { args, output, root } = machineFixture(t);
+  const first = buildProjectedContext({ ...args, loadout: { schemaVersion: 1, extra: { b: 1, a: 2 } } });
+  const second = buildProjectedContext({ ...args, loadout: { extra: { a: 2, b: 1 }, schemaVersion: 1 } });
+  assert.equal(first.projectionDigest, second.projectionDigest);
+  assert.equal(json(output, 'harness-provenance.json').projectionDigest, second.projectionDigest);
+  assert.deepEqual(readdirSync(root).filter(name => name.includes('.stage-') || name.includes('.previous-')), []);
+});
+
+test('Machine Venue composes common, OS, and machine guidance without modifying home', t => {
+  const { args, root, output, home, sync, machineFacts } = machineFixture(t);
+  const knowledge = join(root, 'knowledge');
+  put(knowledge, 'aperture/machine-venue/AGENTS.md', 'Common instructions.');
+  put(knowledge, 'aperture/machine-venue/linux/AGENTS.md', 'OS instructions.');
+  put(knowledge, 'aperture/machine-venue/worker-a/AGENTS.md', 'Machine instructions.');
+  const mapPath = 'aperture/machine-venue';
+  put(knowledge, `${mapPath}/linux/setting`, 'os');
+  put(knowledge, `${mapPath}/worker-a/setting`, 'machine');
+  put(knowledge, `${mapPath}/worker-b/private`, 'other machine');
+  put(knowledge, `${mapPath}/win32/private`, 'other platform');
+  const projected = buildProjectedContext({ ...args, knowledgeLayer: { rootDir: knowledge } });
+  assert.deepEqual(projected.provenance.layers[1].mappedSubpaths, [mapPath, `${mapPath}/linux`, `${mapPath}/worker-a`]);
+  const instructions = read(output, 'AGENTS.md');
+  assert.match(instructions, /harness-provenance\.json[\s\S]+Base instructions\.[\s\S]+Common instructions\.[\s\S]+OS instructions\.[\s\S]+Machine instructions\./u);
+  assert.equal(read(output, 'setting'), 'machine');
+  assert.deepEqual(json(output, 'machine-facts.json'), { schemaVersion: 1, ...machineFacts });
+  assert.deepEqual(readdirSync(output).sort(), ['AGENTS.md', 'harness-provenance.json', 'machine-facts.json', 'setting']);
+  assert.throws(() => buildProjectedContext({ ...args, outputDir: join(home, 'projected') }), /home directory/u);
+  put(sync, 'operator-data.txt', 'authorized sync writes remain possible');
+  assert.deepEqual(readdirSync(home), ['sync']);
+  assert.equal(read(sync, 'operator-data.txt'), 'authorized sync writes remain possible');
+});
+
+test('Traversal and a junction or symlink escape are refused before replacing a generation', t => {
+  const { args, root, base, output } = machineFixture(t);
+  const original = buildProjectedContext(args);
+  assert.throws(() => buildProjectedContext({ ...args, baseLayer: { rootDir: base, subpath: '../outside' } }), /Unsafe path/u);
+  assert.throws(() => parseApertureLoadout({
+    schemaVersion: 1, knowledgeOverlay: { machineVenueSubpath: 'inside\\..\\outside' },
+  }), /Unsafe path/u);
+  mkdirSync(join(root, 'outside'));
+  symlinkSync(join(root, 'outside'), join(base, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(() => buildProjectedContext(args), /[Ss]ymlink/u);
+  assert.equal(json(output, 'harness-provenance.json').projectionDigest, original.projectionDigest);
+  assert.equal(existsSync(join(output, 'escape')), false);
+  assert.deepEqual(readdirSync(root).filter(name => name.includes('.stage-') || name.includes('.previous-')), []);
+});
+
+test('The OCI Machine Venue adapter exposes only the read-only projection, its state, and declared data', t => {
+  const { args, output, state, home, sync } = machineFixture(t);
+  buildProjectedContext(args);
+  const options = { machineId: 'worker-a', projectedDir: output, stateDir: state, homeDir: home,
+    authorizedRoots: [sync], image: 'registry.example.org/aperture/venue:1' };
+  const spec = buildMachineVenueContainerSpec(options);
+  assert.deepEqual(spec.mounts, [
+    { source: output, target: '/workspace', readOnly: true },
+    { source: state, target: '/state', readOnly: false },
+    { source: sync, target: '/data/1', readOnly: false },
+  ]);
+  assert.throws(() => buildMachineVenueContainerSpec({ ...options, authorizedRoots: [home] }), /expose home/u);
+  assert.throws(() => buildMachineVenueContainerSpec({ ...options, stateDir: home }), /expose home/u);
+});
+
+test('Refresh rebuilds projected data, commits metadata once and refuses writable or unauthorized Venues', async t => {
+  const { args, base, output } = machineFixture(t);
+  const state = createGatewayStateStore();
+  t.after(() => state.close());
+  const events = [];
+  let assembled;
+  let dirty = true;
+  const cp = createControlPlane({ stateStore: state, listLiveProviders: () => [], onEvent: ev => events.push(ev),
+    refreshProjectedVenue: () => {
+      if (dirty) assembled = buildProjectedContext(args);
+      dirty = false;
+      return assembled;
+    } });
+  function call(op, params, actor = admin) { return cp.dispatch({ op, params }, actor); }
+  reconcileBlueprintToGateway({ blueprint: { machines: [
+    { machineId: 'worker-a', machineVenue: { enabled: true, authorizedPaths: args.machineFacts.authorizedPaths } },
+  ] }, stateStore: state });
+  assert.equal(state.getVenue('worker-a').kind, 'machine-harness');
+  const params = { venueId: 'worker-a' };
+  assert.equal((await call('venues.refresh', params, { ...user, allowedMachines: ['worker-b'] })).code, 'forbidden');
+  const initial = await call('venues.refresh', params);
+  assert.equal(initial.ok, true, JSON.stringify(initial));
+  put(base, 'rules/new.md', 'new guidance');
+  dirty = true;
+  const changed = await call('venues.refresh', params);
+  assert.equal(changed.ok, true, JSON.stringify(changed));
+  const saved = state.getVenue('worker-a');
+  assert.notEqual(saved.projectionDigest, initial.result.projectionDigest);
+  assert.notEqual(saved.customizationNonce, initial.result.customizationNonce);
+  assert.equal(saved.projectionDigest, json(output, 'harness-provenance.json').projectionDigest);
+  assert.equal(read(output, 'rules/new.md'), 'new guidance');
+  assert.deepEqual(saved.authorizedPaths, args.machineFacts.authorizedPaths);
+  assert.deepEqual(saved.provenanceSummary, { layerIds: ['aperture-harness'], fileCount: 3 });
+  assert.equal((await call('venues.refresh', params)).result.unchanged, true);
+  assert.equal(events.filter(event => event.type === 'venue.refreshed').length, 2);
+  assert.equal(events.at(-1).customizationNonce, saved.customizationNonce);
+  state.upsertVenue({ venueId: 'writable', machineId: 'worker-a', kind: 'worktree', prefix: 'src' });
+  const refused = await call('venues.refresh', { venueId: 'writable' });
+  assert.equal(refused.code, 'invalid-input');
+  assert.match(refused.message, /in its own worktree/u);
+  assert.equal(state.getVenue('writable').customizationNonce, undefined);
+});
+
+test('A home escape hatch requires Blueprint opt-in and fresh authorized admin approval', async t => {
+  const state = createGatewayStateStore();
+  t.after(() => state.close());
+  const cp = createControlPlane({ stateStore: state, listLiveProviders: () => [] });
+  const call = (op, params, actor = admin) => cp.dispatch({ op, params }, actor);
+  state.upsertSession({ sessionId: 'session-a', machineId: 'worker-a', owner: admin.principal, status: 'active' });
+  const record = { venueId: 'home-a', machineId: 'worker-a', prefix: 'home_a', kind: 'home-escape-hatch' };
+  const attachment = { venueId: 'home-a', sessionId: 'session-a' };
+  const spoofed = { schemaVersion: 1, homeEscapeHatch: { allowHomeEscapeHatch: true } };
+  assert.equal(dispatchStateRpc(state, { op: 'machines.heartbeat', params: {
+    machineId: 'worker-a', blueprintVenuePolicy: spoofed, metadata: { blueprintVenuePolicy: spoofed },
+  } }, user).ok, true);
+  assert.equal((await call('venues.upsert', { ...record, operatorApproved: true })).code, 'forbidden');
+  reconcileBlueprintToGateway({ blueprint: { machines: [
+    { machineId: 'worker-a', homeEscapeHatch: { allowHomeEscapeHatch: true, requireOperatorApproval: false } },
+  ] }, stateStore: state });
+  assert.equal((await call('venues.upsert', record)).code, 'forbidden');
+  assert.equal((await call('venues.upsert', { ...record, operatorApproved: true }, user)).code, 'forbidden');
+  assert.equal((await call('venues.upsert', { ...record, operatorApproved: true })).ok, true);
+  assert.equal((await call('venues.attach', { ...attachment, venueId: 'worker-a', operatorApproved: true })).code, 'not-found');
+  assert.equal((await call('venues.attach', attachment)).code, 'forbidden');
+  assert.equal((await call('venues.attach', { ...attachment, operatorApproved: true }, user)).code, 'forbidden');
+  assert.deepEqual(state.listAttachments(), []);
+  assert.throws(() => state.attachVenue({ ...attachment, operatorApproved: true }), { code: 'forbidden' });
+  const accepted = await call('venues.attach', { ...attachment, operatorApproved: true });
+  assert.equal(accepted.ok, true, JSON.stringify(accepted));
+  assert.equal(accepted.result.status, 'pending');
+  reconcileBlueprintToGateway({ blueprint: { machines: [{ machineId: 'worker-a' }] }, stateStore: state });
+  assert.equal((await call('venues.attach', { ...attachment, operatorApproved: true })).code, 'forbidden');
+});
+
+test('Only an authorized Knowledge mirror owner can refresh and the Gateway requires a configured builder', async t => {
+  const state = createGatewayStateStore();
+  t.after(() => state.close());
+  state.upsertVenue({ venueId: 'knowledge', machineId: 'worker-a', kind: 'knowledge-ro', prefix: 'knowledge', owner: user.principal });
+  const params = { venueId: 'knowledge' };
+  const options = { stateStore: state, listLiveProviders: () => [] };
+  const noBuilder = createControlPlane(options);
+  assert.equal((await noBuilder.dispatch({ op: 'venues.refresh', params }, user)).code, 'unavailable');
+  const control = createControlPlane({ ...options, refreshProjectedVenue: () => ({ projectionDigest: sha256('new mirror') }) });
+  assert.equal((await control.dispatch({ op: 'venues.refresh', params }, { ...user, principal: 'other' })).code, 'forbidden');
+  const refreshed = await control.dispatch({ op: 'venues.refresh', params }, user);
+  assert.equal(refreshed.result.projectionDigest, sha256('new mirror'));
+  assert.equal(state.getVenue('knowledge').customizationNonce, refreshed.result.customizationNonce);
+});
+
+test('Aperture discovery prefers aperture/ and preserves additive Blueprint and loadout fields', t => {
+  const root = fixture(t);
+  const legacy = put(root, 'config/aperture/blueprint.json', JSON.stringify({ machines: [{ machineId: 'legacy' }] }));
+  assert.equal(discoverKnowledgeApertureFiles(root).blueprintPath, legacy);
+  assert.equal(loadKnowledgeBlueprint(root).machines[0].machineVenue, undefined);
+  const doc = {
+    schemaVersion: 1, nextEdition: { color: 'blue' },
+    osPolicies: { linux: { nextMode: 'quiet', machineVenue: { enabled: true, nextMountType: 'thing' } } },
+    machines: [{ machineId: 'worker-a', machineVenue: { profile: 'planning', nextFeature: true },
+      homeEscapeHatch: { allowHomeEscapeHatch: true, nextConsent: 'prompt' } }],
+  };
+  const path = put(root, 'aperture/blueprint.json', JSON.stringify(doc));
+  const loadout = put(root, 'aperture/loadout.json', '\uFEFF' + JSON.stringify({
+    schemaVersion: 1, consumingSuites: [{ id: 'suite-a', nextSettings: { experimental: true } }],
+  }));
+  assert.deepEqual(discoverKnowledgeApertureFiles(root), { blueprintPath: path, loadoutPath: loadout });
+  assert.equal(loadKnowledgeLoadout(root).consumingSuites[0].nextSettings.experimental, true);
+  const changed = saveKnowledgeBlueprint(root, { machines: [{ machineId: 'worker-a' }] });
+  assert.deepEqual(changed.nextEdition, doc.nextEdition);
+  assert.deepEqual(changed.osPolicies.linux, { nextMode: 'quiet', machineVenue: { nextMountType: 'thing' } });
+  assert.deepEqual(changed.machines[0].machineVenue, { nextFeature: true });
+  assert.deepEqual(changed.machines[0].homeEscapeHatch, { nextConsent: 'prompt' });
+  for (const authorizedPaths of [['relative/path'], ['C:\\sync\\..\\outside'], ['/data/\ninvalid']]) {
+    assert.throws(() => validateKnowledgeBlueprint({ machines: [{ machineId: 'worker-a', machineVenue: { authorizedPaths } }] }), /Unsafe/u);
+  }
+  assert.throws(() => validateKnowledgeBlueprint({ machines: [
+    { machineId: 'worker-a', machineVenue: { consumingSuites: ['../suite'] } },
+  ] }), /Invalid/u);
+});

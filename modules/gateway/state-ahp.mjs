@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto';
+import { validateProjectionPathList } from './projection-policy.mjs';
 import { assertValidName } from './protocol.mjs';
 import { CLAIM_OWNER_KINDS, isConfirmedDeliberateDetach, normalizeThreadHandback, THREAD_STATUSES } from './thread-custody.mjs';
 
 export const HOST_STATUSES = new Set(['online', 'starting', 'draining', 'offline']);
 export const HARNESS_MODES = new Set(['ro-slot', 'resident-sidecar', 'checkout-free']);
 export const VENUE_SOURCE_KINDS = new Set(['static-dir', 'singleton-repo', 'worktree-root', 'container-template', 'codespace']);
-export const VENUE_KINDS = new Set(['static', 'dynamic']);
+export const PROJECTED_VENUE_KINDS = new Set(['machine-harness', 'knowledge-ro']);
+export const VENUE_KINDS = new Set(['static', 'dynamic', 'worktree', 'container', 'codespace', ...PROJECTED_VENUE_KINDS, 'home-escape-hatch']);
 export const VENUE_STATES = new Set(['available', 'assigned', 'claimed', 'proved-usable', 'draining']);
 export const ATTACHMENT_STATUSES = new Set(['pending', 'attached', 'detached', 'failed']);
 export const VENUE_HEALTH_STATES = new Set(['connected', 'reconnecting', 'degraded', 'detached']);
@@ -291,11 +293,36 @@ export function createAhpControlOps({
 
   // --- Venues ---
 
+  function assertHomeEscapeHatch(machineId, approved) {
+    const policy = getDoc().machines[machineId]?.blueprintVenuePolicy;
+    if (!approved || policy?.schemaVersion !== 1 || policy.homeEscapeHatch?.allowHomeEscapeHatch !== true) {
+      throw new StateStoreError('forbidden', 'Home escape hatch requires explicit machine policy and operator approval from an authorized admin');
+    }
+  }
+
+  function projectionFields({ projectionDigest, customizationNonce, provenanceSummary, authorizedPaths }) {
+    if (projectionDigest !== undefined && (typeof projectionDigest !== 'string' || !/^[a-f0-9]{64}$/u.test(projectionDigest))) {
+      throw new StateStoreError('invalid-input', 'projectionDigest must be a SHA-256 hex digest');
+    }
+    if (customizationNonce !== undefined) assertValidId(customizationNonce, 'customizationNonce');
+    let paths;
+    if (authorizedPaths !== undefined) {
+      try { paths = validateProjectionPathList(authorizedPaths, 'authorizedPaths'); }
+      catch (err) { throw new StateStoreError('invalid-input', err.message); }
+    }
+    return {
+      ...(projectionDigest !== undefined ? { projectionDigest } : {}),
+      ...(customizationNonce !== undefined ? { customizationNonce } : {}),
+      ...(provenanceSummary !== undefined ? { provenanceSummary: assertBoundedJson(provenanceSummary, 'provenanceSummary') } : {}),
+      ...(paths !== undefined ? { authorizedPaths: paths } : {}),
+    };
+  }
+
   function upsertVenue({
     venueId,
     sourceId = null,
     machineId,
-    kind = 'static',
+    kind = undefined,
     prefix,
     platform = 'linux',
     workspace = null,
@@ -304,12 +331,15 @@ export function createAhpControlOps({
     venueModelRequests = 0,
     owner = null,
     metadata = undefined,
+    projectionDigest,
+    customizationNonce,
+    provenanceSummary,
+    authorizedPaths,
     expectedRevision = undefined,
-  }) {
+  }, { authorizedHomeApproval = false } = {}) {
     assertWritable();
     assertValidId(venueId, 'venueId');
     assertValidName(machineId, 'machineId');
-    assertValidEnum(kind, VENUE_KINDS, 'venue kind');
     assertValidVenuePrefix(prefix, StateStoreError);
     if (sourceId !== null && sourceId !== undefined) assertValidId(sourceId, 'sourceId');
     if (!Number.isInteger(venueModelRequests) || venueModelRequests !== 0) {
@@ -317,6 +347,21 @@ export function createAhpControlOps({
     }
     const venues = ensureCollection('venues');
     const existing = venues[venueId] || null;
+    kind ??= existing?.kind ?? 'static';
+    assertValidEnum(kind, VENUE_KINDS, 'venue kind');
+    if (kind === 'home-escape-hatch' || existing?.kind === 'home-escape-hatch') {
+      assertHomeEscapeHatch(machineId, authorizedHomeApproval === true);
+      if (existing && (existing.kind !== kind || existing.machineId !== machineId)) {
+        throw new StateStoreError('forbidden', 'A Home escape hatch cannot change machine or Venue kind');
+      }
+    }
+    if (kind === 'machine-harness' && venueId !== machineId) {
+      throw new StateStoreError('invalid-input', 'A Machine Venue uses its machineId as its venueId');
+    }
+    if (existing?.metadata?.blueprintManaged === true && existing.kind === 'machine-harness'
+      && (machineId !== existing.machineId || kind !== existing.kind)) {
+      throw new StateStoreError('forbidden', 'A Blueprint-managed Machine Venue cannot change machine or Venue kind');
+    }
     if (existing) {
       assertCompatibleAhpSchema(existing, `Venue ${venueId}`);
       checkExpectedRevision(existing, expectedRevision, `venues/${venueId}`);
@@ -401,11 +446,13 @@ export function createAhpControlOps({
       ...(tools !== undefined ? { tools: normalizeStringList(tools) } : {}),
       ...(owner !== null ? { owner: String(owner) } : {}),
       ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
+      ...projectionFields({ projectionDigest, customizationNonce, provenanceSummary, authorizedPaths }),
       updatedAt: nowIso,
       revision: (existing?.revision ?? 0) + 1,
     };
 
     const base = existing || {
+      schemaVersion: 1,
       venueId,
       sourceId: sourceId || null,
       machineId,
@@ -430,6 +477,37 @@ export function createAhpControlOps({
       else delete venues[venueId];
     });
     return structuredClone(venues[venueId]);
+  }
+
+  function recordVenueRefresh(venueId, {
+    projectionDigest, provenanceSummary, authorizedPaths, expectedRevision,
+  }) {
+    assertWritable();
+    assertValidId(venueId, 'venueId');
+    const venues = ensureCollection('venues');
+    const existing = venues[venueId];
+    if (!existing) throw new StateStoreError('not-found', `Venue not found: ${venueId}`);
+    assertCompatibleAhpSchema(existing, `Venue ${venueId}`);
+    checkExpectedRevision(existing, expectedRevision, `venues/${venueId}`);
+    if (!PROJECTED_VENUE_KINDS.has(existing.kind)) {
+      throw new StateStoreError('invalid-input', 'Only read-only projected Venues can refresh; update a writable Venue in its own worktree');
+    }
+    if (projectionDigest === undefined) throw new StateStoreError('invalid-input', 'Refresh must return projectionDigest');
+    const patch = projectionFields({ projectionDigest, provenanceSummary, authorizedPaths });
+    if (projectionDigest === existing.projectionDigest && existing.customizationNonce) {
+      return { venue: structuredClone(existing), unchanged: true };
+    }
+    const now = currentIso();
+    venues[venueId] = deepMergePreservingUnknown(existing, {
+      ...patch,
+      schemaVersion: 1,
+      customizationNonce: randomUUID(),
+      refreshedAt: now,
+      updatedAt: now,
+      revision: existing.revision + 1,
+    });
+    commitMutation(() => { venues[venueId] = existing; });
+    return { venue: structuredClone(venues[venueId]), unchanged: false };
   }
 
   function reconcileExpiredAttachmentsForVenue(venueId, now, nowIso) {
@@ -602,7 +680,7 @@ export function createAhpControlOps({
     ttlSec = 1800,
     runtimeConfirmed = false,
     metadata = undefined,
-  }) {
+  }, { authorizedHomeApproval = false } = {}) {
     assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidId(venueId, 'venueId');
@@ -614,6 +692,13 @@ export function createAhpControlOps({
     const venue = venues[venueId];
     if (!venue) throw new StateStoreError('not-found', `Venue not found: ${venueId}`);
     assertCompatibleAhpSchema(venue, `Venue ${venueId}`);
+    if (venue.kind === 'home-escape-hatch') assertHomeEscapeHatch(venue.machineId, authorizedHomeApproval === true);
+    if (venue.kind === 'machine-harness' && venue.metadata?.blueprintManaged === true) {
+      const policy = doc.machines[venue.machineId]?.blueprintVenuePolicy;
+      if (policy?.machineVenue?.enabled !== true || !venue.projectionDigest) {
+        throw new StateStoreError('unavailable', `Machine Venue "${venueId}" is disabled or has no projection; refresh the enabled Machine Venue first`);
+      }
+    }
 
     const now = nowMs();
     const nowIso = currentIso();
@@ -826,6 +911,7 @@ export function createAhpControlOps({
       throw new StateStoreError('conflict', `Lease for attachment "${attachmentId}" is no longer held by session "${existing.sessionId}"`);
     }
     assertCompatibleAhpSchema(venue, `Venue ${existing.venueId}`);
+    if (venue.kind === 'home-escape-hatch') assertHomeEscapeHatch(venue.machineId, true);
     const nowIso = currentIso();
     const prevVenue = venue;
     attachments[attachmentId] = deepMergePreservingUnknown(existing, {
@@ -1651,6 +1737,7 @@ export function createAhpControlOps({
     getVenueSource,
     listVenueSources,
     upsertVenue,
+    recordVenueRefresh,
     transitionVenueState,
     getVenue,
     listVenues,

@@ -70,6 +70,7 @@ export function createGatewayHub({
   computePoolStore = null,
   computePoolStorePath = null,
   getComputeDriver = null,
+  refreshProjectedVenue = null,
   createOciDriver = createLocalOciDriver,
   agendaScheduler = null,
   agendaStorePath = null,
@@ -1269,6 +1270,7 @@ export function createGatewayHub({
 
   const controlPlane = activeStateStore ? createControlPlane({
     stateStore: activeStateStore,
+    refreshProjectedVenue,
     listLiveProviders: filter => listProviders(filter),
     isAuthenticatedProviderPrincipal: ({ service, role, machineId, principal }) => {
       for (const reg of registrations.values()) {

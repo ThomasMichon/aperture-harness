@@ -8,7 +8,7 @@ import { isForgePrClaimResourceId, MAX_PR_WAIT_EVENTS, resolvePrOwningThread } f
 import { assertCustodyOperatorId, normalizeResourceKey } from './resource-fence.mjs';
 import { evaluateRoutineEvidence, MAX_ROUTINE_EXIT_CRITERIA, queryEmptyInbox } from './routines-and-inbox.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
-import { assertValidVenuePrefix } from './state-ahp.mjs';
+import { assertValidVenuePrefix, PROJECTED_VENUE_KINDS, VENUE_KINDS } from './state-ahp.mjs';
 import { assertPublicSessionMetadata, configuredMachineOwnerAllows, isAdminActor } from './state-service.mjs';
 import { StateStoreError, createNdjsonLineParser } from './state-store.mjs';
 import {
@@ -189,7 +189,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
       properties: {
         machineId: { type: 'string' },
         sourceId: { type: 'string' },
-        kind: { type: 'string', enum: ['static', 'dynamic'] },
+        kind: { type: 'string', enum: [...VENUE_KINDS] },
         state: { type: 'string', enum: ['available', 'assigned', 'claimed', 'proved-usable', 'draining'] },
       },
     },
@@ -206,13 +206,18 @@ export const CONTROL_OPERATIONS = Object.freeze([
         venueId: { type: 'string' },
         sourceId: { type: 'string' },
         machineId: { type: 'string' },
-        kind: { type: 'string', enum: ['static', 'dynamic'] },
+        kind: { type: 'string', enum: [...VENUE_KINDS] },
         prefix: { type: 'string' },
         platform: { type: 'string' },
         workspace: { type: 'string' },
         tools: { type: 'array', items: { type: 'string' } },
         state: { type: 'string', enum: ['available', 'assigned', 'claimed', 'proved-usable', 'draining'] },
         venueModelRequests: { type: 'integer' },
+        operatorApproved: { type: 'boolean', description: 'Explicit admin operator approval for a policy-enabled home escape hatch.' },
+        projectionDigest: { type: 'string' },
+        customizationNonce: { type: 'string' },
+        provenanceSummary: { type: 'object' },
+        authorizedPaths: { type: 'array', items: { type: 'string' } },
         metadata: { type: 'object' },
       },
     },
@@ -231,6 +236,17 @@ export const CONTROL_OPERATIONS = Object.freeze([
         sessionId: { type: 'string' },
         ttlSec: { type: 'integer' },
       },
+    },
+  },
+  {
+    op: 'venues.refresh',
+    mcpName: 'aperture_venues_refresh',
+    mutating: true,
+    description: 'Refresh a read-only Machine Venue or Knowledge mirror. Update a writable Venue in its own worktree instead.',
+    inputSchema: {
+      type: 'object',
+      required: ['venueId'],
+      properties: { venueId: { type: 'string' } },
     },
   },
   {
@@ -490,6 +506,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         prefix: { type: 'string' },
         idempotencyKey: { type: 'string' },
         ttlSec: { type: 'integer' },
+        operatorApproved: { type: 'boolean', description: 'Explicit admin operator approval for a policy-enabled home escape hatch.' },
         metadata: { type: 'object' },
       },
     },
@@ -2095,6 +2112,7 @@ export function createControlPlane({
   onRecoveryResume = null,
   statePolicy = {},
   onEvent = null,
+  refreshProjectedVenue = null,
   getForgeStore = null,
   getResourceFence = null,
   getWriteBroker = null,
@@ -2193,7 +2211,7 @@ export function createControlPlane({
     return withKeyedLock(venueLocks, typeof venueId === 'string' ? venueId.trim() : venueId, fn);
   }
 
-  function attachVenueWithComputeGuard(store, params) {
+  function attachVenueWithComputeGuard(store, params, approval) {
     const computeManaged = Boolean(store.getVenue(params.venueId)?.metadata?.computeInstanceId);
     let pools;
     try {
@@ -2207,7 +2225,7 @@ export function createControlPlane({
     if (pools?.hasExclusiveVenueLease(params.venueId)) {
       throw new StateStoreError('exclusive-lease-held', `Venue "${params.venueId}" is held by an exclusive compute lease`);
     }
-    return store.attachVenue(params);
+    return store.attachVenue(params, approval);
   }
 
   function withSessionProvisionLock(sessionId, fn) {
@@ -3884,17 +3902,71 @@ export function createControlPlane({
           break;
         }
         case 'venues.list':
-          result = store.listVenues(params);
+          result = store.listVenues(params).filter(venue => {
+            if (!PROJECTED_VENUE_KINDS.has(venue.kind) && venue.kind !== 'home-escape-hatch') return true;
+            try {
+              assertMachineAuthorized(venue.machineId, actor, admin);
+              assertOwnedOrAdmin(venue, actor, admin, `venue "${venue.venueId}"`);
+              return true;
+            } catch (err) {
+              if (err?.code !== 'forbidden') throw err;
+              return false;
+            }
+          });
           break;
         case 'venues.upsert': {
-          assertMachineAuthorized(params.machineId, actor, admin);
-          const existing = typeof params.venueId === 'string' ? store.getVenue(params.venueId) : null;
-          assertOwnedOrAdmin(existing, actor, admin, `venue "${params.venueId}"`);
-          result = store.upsertVenue({
-            ...params,
-            owner: admin && params.owner ? params.owner : actor.principal,
+          result = await withVenueLock(params.venueId, () => {
+            assertMachineAuthorized(params.machineId, actor, admin);
+            const existing = typeof params.venueId === 'string' ? store.getVenue(params.venueId) : null;
+            if (existing) assertMachineAuthorized(existing.machineId, actor, admin);
+            assertOwnedOrAdmin(existing, actor, admin, `venue "${params.venueId}"`);
+            if (!admin && (PROJECTED_VENUE_KINDS.has(params.kind) || PROJECTED_VENUE_KINDS.has(existing?.kind))) {
+              throw new StateStoreError('forbidden', 'Only an authorized admin can register or update a projected Venue');
+            }
+            return store.upsertVenue({
+              ...params,
+              owner: admin && params.owner ? params.owner : actor.principal,
+            }, { authorizedHomeApproval: admin && params.operatorApproved === true });
           });
           emitChange('venue.upserted', { venueId: result.venueId, machineId: result.machineId });
+          break;
+        }
+        case 'venues.refresh': {
+          result = await withVenueLock(params.venueId, async () => {
+            const venue = store.getVenue(params.venueId);
+            if (!venue) throw new StateStoreError('not-found', `Venue not found: ${params.venueId}`);
+            assertMachineAuthorized(venue.machineId, actor, admin);
+            assertOwnedOrAdmin(venue, actor, admin, `venue "${venue.venueId}"`);
+            if (!PROJECTED_VENUE_KINDS.has(venue.kind)) {
+              throw new StateStoreError('invalid-input', 'Only read-only projected Venues can refresh; update a writable Venue in its own worktree');
+            }
+            const managed = venue.kind === 'machine-harness' && venue.metadata?.blueprintManaged === true;
+            const policy = managed ? store.getMachine(venue.machineId)?.blueprintVenuePolicy?.machineVenue : null;
+            if (managed && policy?.enabled !== true) throw new StateStoreError('forbidden', 'Machine Venue is not enabled in its Blueprint');
+            if (typeof refreshProjectedVenue !== 'function') {
+              throw new StateStoreError('unavailable', 'No projection refresher is configured for this Gateway');
+            }
+            store.assertWritable();
+            const refreshed = await refreshProjectedVenue(venue, { machineVenue: policy, signal });
+            if (managed && !isDeepStrictEqual(policy, store.getMachine(venue.machineId)?.blueprintVenuePolicy?.machineVenue)) {
+              throw new StateStoreError('conflict', 'Machine Venue policy changed during refresh; retry with the current Blueprint');
+            }
+            const provenance = refreshed?.provenance;
+            const { venue: updated, unchanged } = store.recordVenueRefresh(venue.venueId, {
+              projectionDigest: refreshed?.projectionDigest,
+              provenanceSummary: refreshed?.provenanceSummary ?? (provenance ? {
+                layerIds: provenance.layers?.map(layer => layer.id),
+                fileCount: provenance.files?.length,
+              } : undefined),
+              authorizedPaths: managed ? (policy.authorizedPaths ?? []) : refreshed?.authorizedPaths,
+              expectedRevision: venue.revision,
+            });
+            if (!unchanged) emitChange('venue.refreshed', {
+              venueId: updated.venueId, machineId: updated.machineId, projectionDigest: updated.projectionDigest,
+              customizationNonce: updated.customizationNonce, refreshedAt: updated.refreshedAt,
+            });
+            return { ...updated, unchanged };
+          });
           break;
         }
         case 'venues.transition': {
@@ -4099,6 +4171,9 @@ export function createControlPlane({
               if (!v) throw new StateStoreError('not-found', `Venue not found: ${vid}`);
               assertMachineAuthorized(v.machineId, actor, admin);
               assertOwnedOrAdmin(v, actor, admin, `venue "${vid}"`);
+              if (v.kind === 'home-escape-hatch') {
+                throw new StateStoreError('forbidden', 'Attach a home escape hatch separately with explicit admin operator approval');
+              }
               if (v.state === 'draining') {
                 throw new StateStoreError('conflict', `Venue "${vid}" is draining and cannot be attached`);
               }
@@ -7063,7 +7138,7 @@ export function createControlPlane({
               metadata: params.metadata,
               owner: actor.principal,
               runtimeConfirmed: false,
-            });
+            }, { authorizedHomeApproval: admin && params.operatorApproved === true });
             if (reserved.status === 'detached' || reserved.status === 'attached') {
               return reserved;
             }
@@ -8783,6 +8858,9 @@ export function createControlPlane({
           // (including declared machines, sources, existing sources being reassigned, and sources being decommissioned)!
           const affectedMachines = new Set();
           for (const m of validatedBp.machines) affectedMachines.add(m.machineId);
+          for (const m of store.listMachines?.() ?? []) {
+            if (m.blueprintVenuePolicy) affectedMachines.add(m.machineId);
+          }
           const declaredIds = new Set();
           for (const s of validatedBp.venueSources) {
             declaredIds.add(s.sourceId);
@@ -9240,6 +9318,7 @@ export function createGatewayControlClient({
     validateConnections: (params = {}) => call('connections.validate', params),
     instantiateSession: (params) => call('sessions.instantiate', params),
     attachVenue: (params) => call('venues.attach', params),
+    refreshVenue: (params) => call('venues.refresh', params),
     detachVenue: (params) => call('venues.detach', params),
   };
 }
