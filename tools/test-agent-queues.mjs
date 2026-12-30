@@ -1117,6 +1117,23 @@ test('a reopened Bridge ID records a new Task admission instead of reusing the o
   assert.equal(state.getSession(sessionId).admittedThreadId, 'new-task');
 });
 
+test('reopening a terminal session as suspended does not inherit execution-end confirmation', t => {
+  const { state } = controlFixture(t);
+  const start = sessionId => {
+    state.upsertSession({ sessionId, machineId: 'node-a', owner, provider: 'legacy', status: 'idle' });
+    state.updateSessionStatus(sessionId, { status: 'closed' }, { executionEndConfirmed: true });
+  };
+  start('update-reopen');
+  start('upsert-reopen');
+  start('fresh-confirmation');
+  assert.equal(state.updateSessionStatus('update-reopen', { status: 'suspended' }).executionEndConfirmed, false);
+  assert.equal(state.upsertSession({
+    sessionId: 'upsert-reopen', machineId: 'node-a', status: 'suspended',
+  }).executionEndConfirmed, false);
+  assert.equal(state.updateSessionStatus('fresh-confirmation', { status: 'suspended' },
+    { executionEndConfirmed: true }).executionEndConfirmed, true);
+});
+
 for (const force of [false, true]) {
   test(`an accepted close revision can finish cleanup after a ${force ? 'closed' : 'draining'} retry`, async t => {
     let hostAvailable = false;
@@ -1657,6 +1674,55 @@ test('an active principal-bound broker grant prevents a cross-Task activation un
   broker.revokeGrant(grant.grantId);
   const activated = await next();
   assert.equal(activated.result.status, 'active', activated.message);
+});
+
+test('a Bridge provider grant fences a cross-Task switch even when the owner has no grant', async t => {
+  const broker = openWriteBroker(':memory:');
+  t.after(() => broker.close());
+  const bridgePrincipal = 'bridge-provider@example.org';
+  const grant = broker.issueGrant({ actor: bridgePrincipal, repo: 'example/project' });
+  const { state, queue, dispatch } = controlFixture(t, { getWriteBroker: () => broker });
+  state.upsertSession({ sessionId: 'session-a', machineId: 'node-a', owner, provider: 'bridge',
+    status: 'idle', metadata: { bridgeInstanceId: 'bridge-instance' } }, { bridgePrincipal, bridgeQueueStopVerifiable: true });
+  const { item, params } = planSwitch(state, queue);
+  assert.match((await dispatch('agents.queue.next', params)).message, /active broker grants/u);
+  assert.equal(find(queue, item).status, 'queued');
+  broker.revokeGrant(grant.grantId);
+  assert.equal((await dispatch('agents.queue.next', params)).result?.status, 'active');
+});
+
+test('cross-Task next checks all incoming work against dedicated placement before and after the Host reservation', async t => {
+  let queue;
+  let arriveDuringClaim = false;
+  const hostOps = [];
+  const fixture = controlFixture(t, { getForumStore: () => ({
+    getWorkerBinding: () => null,
+    getThread: threadId => threadId === 'task-b'
+      ? { threadId, owner, metadata: { machineId: 'node-a', assignmentMode: 'dedicated' } } : null,
+  }) }, request => {
+    hostOps.push(request.op);
+    if (arriveDuringClaim && request.op === 'session.claimQueueAdmission') add(queue, { threadId: 'task-c', operatorOverride: true });
+    return true;
+  });
+  const { state, dispatch } = fixture;
+  queue = fixture.queue;
+  const item = add(queue, { threadId: 'task-b', assignmentMode: 'dedicated' });
+  const conflicting = add(queue, { threadId: 'task-c', operatorOverride: true });
+  releaseThread(state, state.upsertThread({ threadId: 'task-a', activeSessionId: item.sessionId }));
+  state.upsertThread({ threadId: 'task-b', activeSessionId: 'session-d' });
+  bindFreshSuccessor(state, 'session-d');
+  const next = () => dispatch('agents.queue.next', {
+    sessionId: item.sessionId, successorSessionId: 'session-d', currentThreadId: 'task-a',
+    idempotencyKey: 'exclusive-next', taskSwitchVerified: proof,
+  });
+  assert.equal((await next()).code, 'dedicated-agent-required');
+  assert.deepEqual(hostOps, []);
+  queue.remove({ queueItemId: conflicting.queueItemId, expectedRevision: conflicting.revision, actor: owner });
+  arriveDuringClaim = true;
+  assert.equal((await next()).code, 'dedicated-agent-required');
+  assert.ok(hostOps.includes('session.claimQueueAdmission'));
+  assert.equal(find(queue, item).status, 'queued');
+  assert.deepEqual(queue.list({ sessionId: 'session-d' }), []);
 });
 
 test('cross-Task activation checks outgoing Task custody after the predecessor releases its lease', async t => {

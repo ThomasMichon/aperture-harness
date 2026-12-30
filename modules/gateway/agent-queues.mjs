@@ -690,7 +690,7 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
   }
 
   function next({ sessionId, currentThreadId, taskSwitchVerified, successorSessionId, machineId, actor, authorize,
-    authorizeSuccessor, authorizeTransfer, verifyCurrent, authorizeReplay, idempotencyKey = null, hostClaimId = null,
+    authorizeSuccessor, verifyCurrent, authorizeReplay, idempotencyKey = null, hostClaimId = null,
     sessionCreatedAt = null, readSuccessorIncarnation }) {
     id(sessionId, 'sessionId');
     id(currentThreadId, 'currentThreadId');
@@ -744,13 +744,12 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       const successorCreatedAt = readSuccessorIncarnation?.(successorSessionId);
       if (readSuccessorIncarnation) assertUnusedSuccessor(successorSessionId, successorCreatedAt);
       for (const item of rows) authorize?.(project(item));
-      const successor = authorizeSuccessor?.(successorSessionId, project(row));
+      const successor = authorizeSuccessor?.(successorSessionId, project(row), rows.map(project));
       const targetCreatedAt = successor?.sessionCreatedAt ?? successorCreatedAt ?? null;
       if (!readSuccessorIncarnation || targetCreatedAt !== (successorCreatedAt ?? null)) {
         assertUnusedSuccessor(successorSessionId, targetCreatedAt);
       }
       const activeExecutionRevision = successor == null ? null : integer(successor.executionRevision, 'activeExecutionRevision', 1);
-      for (const item of rows) authorizeTransfer?.(project(item));
       transfer(rows, successorSessionId, {
         machineId: successor?.machineId ?? machineId, sessionCreatedAt: targetCreatedAt,
         actor, reason: 'task-switch', activeId: row.queue_item_id, activeExecutionRevision, fresh: true,

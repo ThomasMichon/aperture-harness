@@ -3101,6 +3101,21 @@ export function createControlPlane({
     }
   }
 
+  function assertQueueTransferAssignments(store, target, actor, admin, items, operatorOverride = false) {
+    if (!operatorOverride && items.some(item => item.assignmentMode === 'dedicated')
+      && new Set(items.map(item => item.threadId)).size > 1) {
+      throw new StateStoreError('dedicated-agent-required', 'The incoming queue contains work for an exclusive agent session');
+    }
+    for (const item of items) {
+      assertQueueTargetOwner(item.owner, target);
+      const requirements = resolveQueueRequirements(store, target, actor, admin, item);
+      if (requirements.dedicatedAgent === true && item.assignmentMode !== 'dedicated' && !operatorOverride) {
+        throw new StateStoreError('dedicated-agent-required', 'This follow-up requires a dedicated agent');
+      }
+      assertQueueAssignmentTask(store, target, actor, admin, { ...item, requirements, operatorOverride });
+    }
+  }
+
   function assertQueueSessionHasNoWork(store, sessionId) {
     const fence = getResourceFence?.();
     if (isAuthorityRestricted?.() || (requireQueueResourceFence && !fence?.listCustody)) {
@@ -3215,9 +3230,9 @@ export function createControlPlane({
     const broker = getWriteBroker?.();
     if (!broker && !requireQueueWriteBroker) return;
     const host = predecessor.metadata?.hostId ? store.getHost(predecessor.metadata.hostId) : null;
-    const principals = [predecessor.owner, predecessor.sessionId, predecessor.agendaProvenance?.agentPrincipal,
+    const principals = [...new Set([predecessor.owner, predecessor.bridgePrincipal, predecessor.sessionId, predecessor.agendaProvenance?.agentPrincipal,
       store.getThread(threadId)?.owner, getForumStore?.()?.getThread?.(threadId)?.owner,
-      host?.owner, host && findHostProvider(host)?.principal].filter(Boolean);
+      host?.owner, host && findHostProvider(host)?.principal].filter(Boolean))];
     let active;
     try { active = broker?.hasUnsettledWriteAuthority?.(principals); }
     catch { /* Treat an unreadable or stale broker as unverifiable authority. */ }
@@ -3489,7 +3504,7 @@ export function createControlPlane({
             }
             if (sameTask) return binding.executionRevision;
           },
-          authorizeSuccessor: (id, candidate) => {
+          authorizeSuccessor: (id, candidate, items) => {
             successor = session(id, { assign: true });
             assertQueueCanExecute(successor);
             const predecessor = session(params.sessionId);
@@ -3513,6 +3528,7 @@ export function createControlPlane({
             }
             assertForumWorkerAuthority(successor.sessionId);
             assertQueueSessionHasNoWork(store, successor.sessionId);
+            assertQueueTransferAssignments(store, successor, actor, admin, items);
             const route = queueAdmissionRoute(store, successor, actor, admin);
             if (!hostClaimId) {
               planned = { item: candidate, targetRevision: successor.revision,
@@ -3526,7 +3542,6 @@ export function createControlPlane({
             store.trackSessionQueue(successor.sessionId);
             return { machineId: successor.machineId, executionRevision: targetBinding.executionRevision, sessionCreatedAt: successor.createdAt };
           },
-          authorizeTransfer: item => assertQueueTargetOwner(item.owner, successor),
         });
         function notifyActivation(item) {
           if (replayed || !item) return;
@@ -3614,13 +3629,7 @@ export function createControlPlane({
             }
             assertForumWorkerAuthority(target.sessionId);
           }
-          for (const item of items) {
-            const requirements = resolveQueueRequirements(store, target, actor, admin, item);
-            if (requirements.dedicatedAgent === true && item.assignmentMode !== 'dedicated' && params.operatorOverride !== true) {
-              throw new StateStoreError('dedicated-agent-required', 'This follow-up requires a dedicated agent');
-            }
-            assertQueueAssignmentTask(store, target, actor, admin, { ...item, requirements, operatorOverride: params.operatorOverride });
-          }
+          assertQueueTransferAssignments(store, target, actor, admin, items, params.operatorOverride === true);
           store.trackSessionQueue(target.sessionId);
         } });
         if (!replayed && result.transferredCount) emitChange('agents.queue_handoff', {

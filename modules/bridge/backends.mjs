@@ -77,6 +77,7 @@ function spawnWorker(command, args, options, spawnFn, createBoundary, platform) 
   let processClosed = false;
   let rootExited = false;
   let boundaryConfirmed = false;
+  let groupStopped = false;
   let stopping;
   const exited = new Promise(resolve => child.once('close', (code, signal) => {
     processClosed = true;
@@ -87,6 +88,7 @@ function spawnWorker(command, args, options, spawnFn, createBoundary, platform) 
     child, exited,
     get rootExited() { return rootExited; },
     tracksGroup,
+    requiresGroupCleanup: grouped && Boolean(child.pid),
     disconnectExitedRoot() {
       if (!tracksGroup && rootExited && !processClosed) {
         child.stdin.destroy();
@@ -95,7 +97,7 @@ function spawnWorker(command, args, options, spawnFn, createBoundary, platform) 
       }
     },
     stop() {
-      if (boundaryConfirmed) return Promise.resolve({ boundaryConfirmed, rootExited: processClosed });
+      if (groupStopped || boundaryConfirmed) return Promise.resolve({ boundaryConfirmed, rootExited, cleanupPending: false });
       stopping ??= (async () => {
         try {
           if (tracksGroup || (tracked && !processClosed && child.exitCode === null && child.signalCode === null)) {
@@ -104,12 +106,13 @@ function spawnWorker(command, args, options, spawnFn, createBoundary, platform) 
             killProcessBestEffort(child);
           }
           if (tracksGroup || !rootExited) await waitForProcessExit(exited);
-          // A Windows child exit alone does not establish an empty process tree.
-          boundaryConfirmed = tracksGroup || !child.pid;
+          groupStopped = tracksGroup;
+          // Neither a process group nor a Windows tree-kill establishes containment.
+          boundaryConfirmed = !child.pid && processClosed;
         } catch {
           if (!tracksGroup && !processClosed) killProcessBestEffort(child);
         }
-        return { boundaryConfirmed, rootExited };
+        return { boundaryConfirmed, rootExited, cleanupPending: grouped && Boolean(child.pid) && !groupStopped };
       })().finally(() => { stopping = null; });
       return stopping;
     },
@@ -215,9 +218,9 @@ export function createStdioNdjsonBackend(spec, {
     parser.halt();
     const detail = stderrTail.trim() ? `: ${stderrTail.trim().slice(-400)}` : '';
     failAll(new BridgeError('backend-exited', `Backend worker exited (code=${code}, signal=${signal})${detail}`));
-    const { boundaryConfirmed, rootExited } = await worker.stop();
-    if (onExit) await onExit({ code, signal, boundaryConfirmed, rootExited, unexpected: !stopping });
-    else if (!stopping && onUnexpectedExit) await onUnexpectedExit({ code, signal, boundaryConfirmed });
+    const proof = await worker.stop();
+    if (onExit) await onExit({ code, signal, ...proof, unexpected: !stopping });
+    else if (!stopping && onUnexpectedExit) await onUnexpectedExit({ code, signal, ...proof });
   }).catch(() => {});
 
   // Optional session init notification (workers may ignore unknown ops or initialize state).
@@ -227,7 +230,7 @@ export function createStdioNdjsonBackend(spec, {
 
   return {
     kind: 'stdio-ndjson',
-    queueStopVerifiable: worker.tracksGroup,
+    verifiableStopBoundary: false,
     get closed() { return closed; },
 
     async send({ turnId = randomUUID(), prompt, metadata: turnMeta = {}, timeoutMs = spec.timeoutMs ?? DEFAULT_TURN_TIMEOUT_MS }) {
@@ -295,19 +298,22 @@ export function createCommandBackend(spec, {
 
   async function settleWorker(turnId, entry) {
     const proof = await entry.worker.stop();
-    if (activeChildren.get(turnId) === entry && (proof.boundaryConfirmed || (!entry.worker.tracksGroup && entry.worker.rootExited))) {
+    if (activeChildren.get(turnId) === entry && proof.rootExited && !proof.cleanupPending) {
       activeChildren.delete(turnId);
       if (!proof.boundaryConfirmed) unconfirmedBoundary = true;
     }
-    if (closed && !exitNotified && !unconfirmedBoundary && activeChildren.size === 0) {
+    if (closed && !exitNotified && activeChildren.size === 0) {
       exitNotified = true;
-      if (onExit) void Promise.resolve().then(() => onExit({ boundaryConfirmed: true, unexpected: false })).catch(() => {});
+      if (onExit) void Promise.resolve().then(() => onExit({
+        boundaryConfirmed: !unconfirmedBoundary, rootExited: true, unexpected: false,
+      })).catch(() => {});
     }
+    return proof;
   }
 
   return {
     kind: 'command',
-    queueStopVerifiable: platform !== 'win32',
+    verifiableStopBoundary: false,
     get closed() { return closed; },
 
     async send({ turnId = randomUUID(), prompt, timeoutMs = spec.timeoutMs ?? DEFAULT_TURN_TIMEOUT_MS }) {
@@ -364,8 +370,10 @@ export function createCommandBackend(spec, {
         });
         child.on('error', err => finish(false, new BridgeError('backend-spawn-error', err.message)));
         void worker.exited.then(async ({ code, signal }) => {
-          await settleWorker(turnId, entry);
-          if (code === 0) {
+          const proof = await settleWorker(turnId, entry);
+          if (proof.cleanupPending) {
+            finish(false, new BridgeError('backend-cleanup-unconfirmed', 'The previous command process group is not confirmed empty'));
+          } else if (code === 0) {
             finish(true, {
               output: outText,
               truncated: outTruncated,
@@ -400,7 +408,8 @@ export function createCommandBackend(spec, {
         entry.worker.disconnectExitedRoot();
       }));
       return { boundaryConfirmed: !unconfirmedBoundary && activeChildren.size === 0,
-        rootExited: [...activeChildren.values()].every(entry => entry.worker.rootExited) };
+        rootExited: [...activeChildren.values()].every(entry => entry.worker.rootExited),
+        cleanupPending: [...activeChildren.values()].some(entry => entry.worker.requiresGroupCleanup) };
     },
   };
 }
@@ -464,8 +473,11 @@ export function createBackendRegistry(configuredBackends = {}, customFactories =
     defaultName(preferred = null) {
       return this.resolveName(preferred, null);
     },
-    supportsQueueStop(name) {
-      return factories.has(name) || process.platform !== 'win32';
+    isCustom(name) {
+      return factories.has(name);
+    },
+    supportsTaskDispatch(name) {
+      return factories.get(name)?.verifiableStopBoundary === true;
     },
     async create(name, ctx) {
       if (factories.has(name)) {

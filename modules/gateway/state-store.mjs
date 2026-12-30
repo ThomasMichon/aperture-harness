@@ -1618,7 +1618,7 @@ export function createGatewayStateStore({
     return saveSessionRecord(sessionId, existing, record);
   }
 
-  function saveSessionRecord(sessionId, previous, record) {
+  function saveSessionRecord(sessionId, previous, record, { freshExecutionEnd = false } = {}) {
     const reopened = previous && ['closed', 'failed', 'error'].includes(previous.status)
       && !['closed', 'failed', 'error'].includes(record.status);
     if (!previous || reopened) {
@@ -1627,6 +1627,7 @@ export function createGatewayStateStore({
         ? new Date(Math.max(priorBirth + 1, Date.parse(record.updatedAt))).toISOString() : record.updatedAt;
       record.queueAwareRevision = record.revision;
       if (reopened) {
+        if (!freshExecutionEnd) record.executionEndConfirmed = false;
         record.admittedThreadId = null;
         record.taskAdmissionAmbiguous = false;
         record.bridgeExecutionEndConfirmed = false;
@@ -1753,7 +1754,9 @@ export function createGatewayStateStore({
       }
       nextSession.agendaProvenance = assertBoundedJson(merged, 'agendaProvenance');
     }
-    return saveSessionRecord(sessionId, existing, nextSession);
+    return saveSessionRecord(sessionId, existing, nextSession, {
+      freshExecutionEnd: executionEndConfirmed === true || hostClosed || compensatedInstantiation,
+    });
   }
 
   function markForumBound(sessionId) {
