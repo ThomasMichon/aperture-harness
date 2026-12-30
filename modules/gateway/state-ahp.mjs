@@ -1386,6 +1386,31 @@ export function createAhpControlOps({
     return normalizeThreadHandback(handback, { updatedBySessionId: sessionId, nowIso });
   }
 
+  function prepareThreadAdmissions(threads, sessionIds, nowIso, incomingId, incomingThreadId) {
+    const sessions = ensureCollection('sessions');
+    const changes = [];
+    for (const sessionId of new Set(sessionIds.filter(Boolean))) {
+      const before = sessions[sessionId];
+      if (!before || before.admittedThreadId || before.taskAdmissionAmbiguous) continue;
+      const records = Object.values(threads);
+      const live = records.filter(thread => thread.activeSessionId === sessionId && thread.status !== 'archived');
+      const prior = live.length || before.admittedThreadId === null ? live
+        : records.filter(thread => thread.previousActiveSessionId === sessionId);
+      const admittedThreadId = prior[0]?.threadId ?? (sessionId === incomingId ? incomingThreadId : null);
+      if (!admittedThreadId && prior.length < 2) continue;
+      assertCurrentAhpSchema(before, `Session "${sessionId}"`, StateStoreError);
+      const after = {
+        ...before, ...(prior.length > 1 ? { taskAdmissionAmbiguous: true } : { admittedThreadId }),
+        updatedAt: nowIso, revision: (before.revision ?? 0) + 1,
+      };
+      changes.push({ sessionId, before, after });
+    }
+    return {
+      apply: () => { for (const change of changes) sessions[change.sessionId] = change.after; },
+      rollback: () => { for (const change of changes) sessions[change.sessionId] = change.before; },
+    };
+  }
+
   function upsertThread({
     threadId = null,
     title = null,
@@ -1419,8 +1444,6 @@ export function createAhpControlOps({
     }
     if (status !== undefined) assertValidEnum(status, THREAD_STATUSES, 'thread status');
     if (status === 'archived') throw new StateStoreError('invalid-input', 'Use threads.archive to archive a Thread');
-    let admissionSession;
-    let admittedThreadId;
     if (activeSessionId !== undefined && activeSessionId !== null) {
       if (existing?.status === 'archived' && status === undefined) {
         throw new StateStoreError('conflict', `Thread "${id}" is archived and cannot hold an execution lease`);
@@ -1431,16 +1454,6 @@ export function createAhpControlOps({
       if (session.status === 'closed' || session.status === 'draining') {
         const label = session.status === 'closed' ? 'Closed' : 'Draining';
         throw new StateStoreError('conflict', `${label} session "${activeSessionId}" cannot hold a Thread execution lease`);
-      }
-      if (!session.admittedThreadId) {
-        assertCurrentAhpSchema(session, `Session "${activeSessionId}"`, StateStoreError);
-        const prior = session.admittedThreadId === null ? [] : Object.values(threads).filter(thread => thread.activeSessionId === activeSessionId
-          || thread.previousActiveSessionId === activeSessionId);
-        if (prior.length > 1) {
-          throw new StateStoreError('conflict', `Cannot establish an admission Task for Session "${activeSessionId}" with multiple past bindings`);
-        }
-        admissionSession = session;
-        admittedThreadId = prior[0]?.threadId ?? id;
       }
     }
     if (existing && activeSessionId !== undefined && activeSessionId !== (existing.activeSessionId ?? null) && !hasRecordRevision) {
@@ -1485,16 +1498,14 @@ export function createAhpControlOps({
       revision: (existing?.revision ?? 0) + 1,
     };
 
+    const admissions = activeSessionId === undefined ? null
+      : prepareThreadAdmissions(threads, [existing?.activeSessionId, activeSessionId], nowIso, activeSessionId, id);
     threads[id] = deepMergePreservingUnknown(base, patch);
-    if (admissionSession) {
-      ensureCollection('sessions')[activeSessionId] = {
-        ...admissionSession, admittedThreadId, updatedAt: nowIso, revision: (admissionSession.revision ?? 0) + 1,
-      };
-    }
+    admissions?.apply();
     commitMutation(() => {
       if (existing) threads[id] = existing;
       else delete threads[id];
-      if (admissionSession) ensureCollection('sessions')[activeSessionId] = admissionSession;
+      admissions?.rollback();
     });
     return structuredClone(threads[id]);
   }
@@ -1534,6 +1545,7 @@ export function createAhpControlOps({
     checkExpectedRevision(existing, expectedRevision, `threads/${threadId}`);
     const nowIso = currentIso();
     const openClaims = listClaims({ threadId }).filter(c => c.status === 'active' || c.status === 'requires-settlement');
+    const admissions = prepareThreadAdmissions(threads, [existing.activeSessionId], nowIso);
     threads[threadId] = deepMergePreservingUnknown(existing, {
       status: 'archived',
       activeSessionId: null,
@@ -1544,7 +1556,11 @@ export function createAhpControlOps({
       updatedAt: nowIso,
       revision: existing.revision + 1,
     });
-    commitMutation(() => { threads[threadId] = existing; });
+    admissions.apply();
+    commitMutation(() => {
+      threads[threadId] = existing;
+      admissions.rollback();
+    });
     return {
       thread: structuredClone(threads[threadId]),
       preservedClaims: openClaims,

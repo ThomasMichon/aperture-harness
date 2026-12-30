@@ -1,6 +1,6 @@
 # Aperture Gateway: Named Tunnel Hub, Global State, Storage & Dual-Tier Fleet SSH
 
-Last revised: 2026-12-27
+Last revised: 2026-12-30
 
 Part of the [Aperture Harness vision](README.md).
 
@@ -38,6 +38,7 @@ As Gateway evolves into the operator's persistent **"thinking machine"** (holdin
 Because the Gateway pod frequently runs on ephemeral or zero-SLA cloud hosts (cloud dev boxes, remote VMs, or personal servers) that can disappear without warning, Gateway produces **scheduled, atomic, self-contained whole-system backup archives** (modeled after Home Assistant OS full backups)—while recognizing that **restoring an archive should make the system immediately usable and repairable without blindly firing unattended background automations**:
 
 - **Consistent archival cut:** Captures a single mutually consistent snapshot inside the archive binding the **active Tier 1 control-plane backend** (PostgreSQL custom-format dump in full pod deployments, or a consistent snapshot of the embedded JSON/SQLite store in bootstrap/minimal deployments) to the exact **Tier 3** Internal Working Wiki commit (`git bundle`), the actual **Tier 2 non-regenerable artifact bytes** cited by that snapshot (excluding rebuildable caches per policy; referenced object bytes are pinned during export, packaged inside the archive, and checksum-verified before restore activation), the **separate SQLite/FTS5 [Session Logging](session-logging.md) analytical catalog and retained sealed blobs/cursors** (respecting configured retention and deletion decisions so restore never resurrects expired or deleted records when current retention evidence cannot be verified), and a checksummed manifest recording exact release versions, active backend kind, `schemaVersion`s, and restore metadata.
+- **Per-agent follow-up queues survive backup and restore:** The archive preserves the queue companion with Tier 1. Restored queues keep their order and waiting blockers, and work already returned for reassignment remains visible.
 - **Encrypted off-host shipping & independent key verification:** Archives are encrypted at rest using a Vault-managed backup key (never storing plaintext credentials in sync roots) and shipped automatically to configured off-host durable sinks (trusted OneDrive/sync folder, external object storage, or secondary host) under rolling retention. Fresh-host key access is verified independently of the lost host.
 - **Safe-start recovery & fresh authority incarnation (`gantry gateway restore <archive>`):**
   - Restore boots Gateway **immediately interactive and repairable**—the Inbox, Forum, CLI, diagnostics, and operator-directed repair agents work right away—under a fresh, non-reused `authorityIncarnation` outside the restored counter space that invalidates stale background leases and attachments from any prior Gateway instance.

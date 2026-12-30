@@ -1514,7 +1514,7 @@ export function createGatewayStateStore({
       machineId,
       provider: String(provider || existing?.provider || 'bridge'),
       status,
-      ...(resetTaskAdmission ? { admittedThreadId: null } : {}),
+      ...(resetTaskAdmission ? { admittedThreadId: null, taskAdmissionAmbiguous: false } : {}),
       ...(existing?.freshQueueAdmission && (
         ['draining', 'closed'].includes(status) || machineId !== existing.machineId
         || (owner !== null && owner !== existing.owner)

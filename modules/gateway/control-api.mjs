@@ -2844,11 +2844,12 @@ export function createControlPlane({
       }
       threads.set(binding.threadId, binding.executionRevision);
     }
-    if (threads.size > 1 || (binding && threads.size && !threads.has(binding.threadId))) {
+    if ((!binding && session.taskAdmissionAmbiguous === true) || threads.size > 1 || (binding && threads.size && !threads.has(binding.threadId))) {
       throw new StateStoreError('task-switch-isolation-required', 'The session has ambiguous Task bindings');
     }
     const [current = null, executionRevision = null] = threads.entries().next().value ?? [];
-    const admitted = binding?.threadId ?? session.admittedThreadId ?? null;
+    const admitted = binding?.threadId
+      ?? (session.admittedThreadId === undefined ? current : session.admittedThreadId);
     return { current, executionRevision, admitted, priorForumTask: binding?.threadId ?? null, priorForumRevision: binding?.executionRevision ?? null };
   }
 
@@ -2935,14 +2936,20 @@ export function createControlPlane({
       throw new StateStoreError('task-switch-isolation-required', 'The successor has no verified AHP Host');
     }
     assertMachineAuthorized(host.machineId, actor, admin);
-    const provider = findHostProvider(host);
-    const admissionInstance = provider?.metadata?.queueAdmissionInstanceId;
-    if (!provider?.registrationId || !provider.capabilities?.includes('ahp-host-queue-admission/1')
-      || typeof admissionInstance !== 'string' || !admissionInstance) {
+    const admissionInstance = host.metadata?.queueAdmissionInstanceId;
+    const admissionGeneration = host.metadata?.hostGeneration;
+    const service = controlServiceForHost(host);
+    const providers = isGatewayStateId(admissionInstance) && Number.isSafeInteger(admissionGeneration) && admissionGeneration >= 1
+      ? (listLiveProviders?.({ service, role: host.role, machineId: host.machineId }) ?? [])
+        .filter(candidate => candidate.metadata?.queueAdmissionInstanceId === admissionInstance
+          && candidate.generation === admissionGeneration && candidate.capabilities?.includes('ahp-host-queue-admission/1'))
+      : [];
+    const provider = findHostProvider(host, service, providers);
+    if (!provider?.registrationId) {
       throw new StateStoreError('task-switch-isolation-required', 'The successor Host cannot verify queue admission');
     }
     return { ...hostRpcRoute(host), registrationId: provider.registrationId, admissionInstance,
-      admissionGeneration: provider.generation,
+      admissionGeneration,
       admissionPrincipal: provider.principal ?? null };
   }
 
@@ -2980,6 +2987,7 @@ export function createControlPlane({
     const providers = listLiveProviders?.({ service: route.service, role: route.role, machineId: route.machineId }) ?? [];
     const provider = providers.find(candidate => candidate.metadata?.hostId === route.providerHostId
         && candidate.metadata?.queueAdmissionInstanceId === route.admissionInstance
+        && (route.admissionGeneration === undefined || candidate.generation === route.admissionGeneration)
         && (candidate.principal ?? null) === route.admissionPrincipal && candidate.registrationId);
     if (provider) {
       const reply = await requestProviderJsonRpc({
@@ -3763,8 +3771,9 @@ export function createControlPlane({
     });
   }
 
-  function isAuthenticatedCurrentHost(host, session, actor, generation) {
-    return session.metadata?.hostId === host.hostId && session.machineId === host.machineId && isAuthenticatedHostProvider(host, actor, generation);
+  function isAuthenticatedCurrentHost(host, session, actor, generation, queueAdmissionInstanceId) {
+    return session.metadata?.hostId === host.hostId && session.machineId === host.machineId
+      && isAuthenticatedHostProvider(host, actor, generation, queueAdmissionInstanceId);
   }
 
   function authorizedMuxSession(store, params, actor, admin) {
@@ -4868,15 +4877,16 @@ export function createControlPlane({
             const host = store.getHost(params.hostId);
             if (!sess || !host) throw new StateStoreError('not-found', 'Session or Host not found');
             assertMachineAuthorized(sess.machineId, actor, admin);
-            if (host.metadata?.hostGeneration !== params.hostGeneration
-              || !isAuthenticatedCurrentHost(host, sess, actor, params.hostGeneration)) {
+            const admissionInstance = host.metadata?.queueAdmissionInstanceId;
+            if (host.metadata?.hostGeneration !== params.hostGeneration || !isGatewayStateId(admissionInstance)
+              || !isAuthenticatedCurrentHost(host, sess, actor, params.hostGeneration, admissionInstance)) {
               throw new StateStoreError('forbidden', 'Only the current authenticated Host may confirm permanent Session loss');
             }
             if (sess.hostLossConfirmed === true && ['draining', 'closed'].includes(sess.status)) {
               reclaimSessionQueue(sess, actor.principal);
               return sess;
             }
-            if (sess.revision !== params.expectedRevision || !['active', 'idle'].includes(sess.status)
+            if (sess.revision !== params.expectedRevision || !['active', 'idle', 'starting'].includes(sess.status)
               || sess.metadata?.hostClosePending === true || sess.metadata?.pendingMigrationTargetHostId
               || sessionProvisionLocks.has(sess.sessionId) || admittedSessionSends.has(sess.sessionId)) {
               throw new StateStoreError('conflict', 'Session state changed during Host rehydration');
@@ -6778,7 +6788,8 @@ export function createControlPlane({
 
             const latestSess = store.getSession(sid) || sess;
             const { remaining, confirmed } = hostOutcome;
-            const hostClosed = latestSess.metadata?.hostCloseAcknowledged === true || (confirmed.size > 0 && remaining.length === 0);
+            const hostClosed = latestSess.hostLossConfirmed === true || latestSess.metadata?.hostCloseAcknowledged === true
+              || (confirmed.size > 0 && remaining.length === 0);
             const terminalBoundary = terminalBoundaryForClose(latestSess, terminalBoundaryFromCloseOutcome(latestSess, hostOutcome),
               hostClosed || !closeTargetIds(latestSess).length ? params.terminalBoundary : null);
             if (hostClosed) releaseForumRetirementLease(store, sid, forumLease);

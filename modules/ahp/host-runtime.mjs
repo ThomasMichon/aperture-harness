@@ -44,6 +44,36 @@ export async function confirmMissingHostSession(baseDir, sessionId, listSessions
   } catch { return false; }
 }
 
+export async function reportMissingHostSession({
+  session, hostId, hostGeneration, getSession, confirmMissing, report,
+  canReport = () => true, retryDelaysMs = [100, 300, 900], delay = ms => sleep(ms, undefined, { ref: false }),
+}) {
+  const { sessionId, revision } = session;
+  if (!Number.isSafeInteger(revision) || revision < 1) return false;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      if (!canReport()) return false;
+      const current = await getSession(sessionId);
+      if (current?.revision !== revision || current.provider !== 'ahp'
+        || !['active', 'idle', 'starting'].includes(current.status) || current.metadata?.hostId !== hostId
+        || current.metadata.hostClosePending === true || current.metadata.pendingMigrationTargetHostId
+        || !canReport() || !await confirmMissing(sessionId) || !canReport()) return false;
+      await report({
+        hostId, hostGeneration, sessionId, expectedRevision: revision, reason: 'durable-session-missing',
+      });
+      return true;
+    } catch (err) {
+      const transient = !err?.code || [
+        'standby-writer', 'concurrent-writer', 'store-unavailable', 'unavailable', 'server-closing',
+        'connection-closed', 'stream-closed', 'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'internal-error',
+      ].includes(err.code);
+      if (!transient || attempt >= retryDelaysMs.length) throw err;
+    }
+    if (!canReport()) return false;
+    await delay(retryDelaysMs[attempt]);
+  }
+}
+
 function assertNotSymlinkIfExists(targetPath, label) {
   const st = lstatSync(targetPath, { throwIfNoEntry: false });
   if (st?.isSymbolicLink()) {
@@ -2241,14 +2271,16 @@ export async function startProductionAhpHost({
         log({ event: 'host-session-rehydrated', hostId, sessionId: s.sessionId, sessionUri: record.sessionUri });
       } catch (err) {
         log({ event: 'host-session-rehydrate-skipped', hostId, sessionId: s.sessionId, reason: err?.message || String(err) });
-        if (checkedSession?.metadata?.hostId === hostId && ['active', 'idle'].includes(checkedSession.status)
-          && !checkedSession.metadata.pendingMigrationTargetHostId && !sessionCache.has(s.sessionId)
-          && await confirmMissingHostSession(absBaseDir, s.sessionId, () => client.listSessions())
-          && !sessionCache.has(s.sessionId)) {
+        if (checkedSession) {
+          const rehydratingClient = client;
           try {
-            await lifecycleAuthorityClient.call('sessions.reportUnrecoverable', {
-              hostId, hostGeneration: generation, sessionId: s.sessionId,
-              expectedRevision: checkedSession.revision, reason: 'durable-session-missing',
+            await reportMissingHostSession({
+              session: checkedSession, hostId, hostGeneration: generation,
+              getSession: sid => stateClient.getSession(sid),
+              confirmMissing: sid => confirmMissingHostSession(absBaseDir, sid, () => rehydratingClient.listSessions()),
+              canReport: () => !hostDisposing && Boolean(rehydratingClient)
+                && client === rehydratingClient && !sessionCache.has(s.sessionId),
+              report: params => lifecycleAuthorityClient.call('sessions.reportUnrecoverable', params),
             });
           } catch (reportError) {
             log({ event: 'host-session-loss-report-failed', hostId, sessionId: s.sessionId, code: reportError.code || 'report-failed' });

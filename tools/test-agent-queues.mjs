@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createQueueTurnAdmission, fenceQueueSessionSends } from '../modules/ahp/queue-turn-admission.mjs';
-import { confirmMissingHostSession } from '../modules/ahp/host-runtime.mjs';
+import { confirmMissingHostSession, reportMissingHostSession } from '../modules/ahp/host-runtime.mjs';
 import { randomBytes } from 'node:crypto';
 import { checkAgentQueueSchema, openAgentQueueStore, snapshotAgentQueueDatabase } from '../modules/gateway/agent-queues.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
@@ -15,8 +15,9 @@ import { createControlMcpHandler } from '../modules/gateway/control-mcp.mjs';
 import { openForumStore } from '../modules/gateway/forum-store.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
-import { createGatewayStateStore, encodeGatewayStateBackup, GATEWAY_STATE_SCHEMA_VERSION,
-  restoreGatewayStateBackup } from '../modules/gateway/state-store.mjs';
+import { createAhpControlOps } from '../modules/gateway/state-ahp.mjs';
+import { createGatewayStateStore, encodeGatewayStateBackup, GATEWAY_STATE_SCHEMA_VERSION, isGatewayStateId,
+  restoreGatewayStateBackup, StateStoreError } from '../modules/gateway/state-store.mjs';
 import { openWriteBroker } from '../modules/gateway/write-broker.mjs';
 import { resolveAgentQueueConfigPath } from '../modules/gateway/authority-store-paths.mjs';
 import { runGatewayStateCli } from '../modules/gateway/state-cli.mjs';
@@ -61,24 +62,27 @@ function controlFixture(t, options, hostRequest = () => true) {
     state.upsertSession({ sessionId, machineId, owner: sessionOwner, status: 'idle', provider: 'ahp' });
   }
   state.upsertHost({ hostId: 'queue-host', machineId: 'node-a', service: 'ahp-host', role: 'provider', status: 'online',
-    metadata: { hostGeneration: 1 } });
+    metadata: { hostGeneration: 1, queueAdmissionInstanceId: 'queue-instance' } });
   const provider = { machineId: 'node-a', service: 'ahp-host', role: 'provider', generation: 1,
     registrationId: 'queue-provider', capabilities: ['ahp-host-queue-admission/1'],
     metadata: { hostId: 'queue-host', queueAdmissionInstanceId: 'queue-instance' }, available: true };
+  const providers = [provider];
   const events = [];
   const control = createControlPlane({
-    stateStore: state, agentQueueStore: queue, listLiveProviders: () => provider.available ? [provider] : [], onEvent: event => events.push(event),
-    openHubStream: async () => {
+    stateStore: state, agentQueueStore: queue, listLiveProviders: () => providers.filter(candidate => candidate.available),
+    onEvent: event => events.push(event),
+    openHubStream: async ({ registrationId } = {}) => {
+      const selected = providers.find(candidate => candidate.registrationId === registrationId) ?? provider;
       let receive;
       let disconnect;
       return {
-        ok: true, providerRegistrationId: provider.registrationId, providerMachineId: provider.machineId,
-        providerRole: provider.role, providerGeneration: provider.generation,
+        ok: true, providerRegistrationId: selected.registrationId, providerMachineId: selected.machineId,
+        providerRole: selected.role, providerGeneration: selected.generation,
         stream: {
           onData: fn => { receive = fn; }, onClose: fn => { disconnect = fn; }, end() {},
           write(data) {
             const request = JSON.parse(data.toString('utf8'));
-            const response = hostRequest(request);
+            const response = hostRequest(request, selected);
             const reply = { ok: response === true, sessionId: request.sessionId, claimId: request.claimId,
               committed: request.committed, ...(response && typeof response === 'object' ? response : {}) };
             queueMicrotask(() => response === 'disconnect' ? disconnect() : receive(Buffer.from(`${JSON.stringify(reply)}\n`)));
@@ -89,7 +93,7 @@ function controlFixture(t, options, hostRequest = () => true) {
     ...options,
   });
   const dispatch = (op, params, actor = operator) => control.dispatch({ op, params }, actor);
-  return { queue, state, events, dispatch, control, provider };
+  return { queue, state, events, dispatch, control, provider, providers };
 }
 
 function bindFreshSuccessor(state, sessionId) {
@@ -442,6 +446,27 @@ test('upsert cannot recreate a missing Session until its old queue can be checke
   assert.equal(find(queue, item).status, 'returned');
 });
 
+test('a machine-scoped admin cannot reclaim another machine’s closed session during reuse', t => {
+  const { queue, state, control } = controlFixture(t);
+  state.upsertSession({ sessionId: 'closed-local', machineId: 'node-a', provider: 'bridge', owner, status: 'closed' });
+  state.upsertSession({ sessionId: 'closed-remote', machineId: 'node-b', provider: 'bridge', owner, status: 'closed' });
+  const item = add(queue, { sessionId: 'closed-remote', machineId: 'node-b' });
+  let reuseCalls = 0;
+  const call = (op, sessionId, extra = {}) => dispatchStateRpc(state, {
+    op, params: { sessionId, status: 'active', ...extra },
+  }, admin, {}, { onSessionReuse(session, caller) {
+    reuseCalls += 1;
+    control.assertSessionQueueReusable(session, caller.principal);
+  } });
+  assert.equal(call('sessions.updateStatus', 'closed-remote').code, 'forbidden');
+  assert.equal(call('sessions.upsert', 'closed-remote', { machineId: 'node-a' }).code, 'forbidden');
+  assert.equal(call('sessions.upsert', 'closed-local', { machineId: 'node-b' }).code, 'forbidden');
+  assert.equal(reuseCalls, 0);
+  assert.equal(find(queue, item).status, 'queued');
+  assert.equal(call('sessions.updateStatus', 'closed-local').ok, true);
+  assert.equal(reuseCalls, 1);
+});
+
 test('an admin cannot change the owner of a session with outstanding queue items', t => {
   const { queue, state, control } = controlFixture(t);
   const item = add(queue);
@@ -597,6 +622,71 @@ test('rebinding a Thread lease cannot change the Session’s admitted Task', asy
   assert.equal(reply.code, 'task-switch-isolation-required');
   assert.equal(state.getSession(item.sessionId).admittedThreadId, 'task-a');
   assert.equal(find(queue, item).status, 'queued');
+});
+
+test('legacy leases resolve the current Task and preserve it before a rebind', async t => {
+  const legacySession = sessionId => ({ sessionId, owner, machineId: 'node-a', status: 'idle', provider: 'ahp', revision: 1 });
+  const legacyThread = (threadId, activeSessionId) => ({ threadId, activeSessionId, status: 'active', revision: 1 });
+  const legacy = {
+    sessions: { legacy: legacySession('legacy'), ambiguous: legacySession('ambiguous') },
+    threads: { original: legacyThread('original', 'legacy'), first: legacyThread('first', 'ambiguous'),
+      second: legacyThread('second', 'ambiguous') },
+  };
+  const state = {
+    ...createAhpControlOps({
+      getDoc: () => legacy, assertOpen() {}, assertWritable() {}, commitMutation() {},
+      currentIso: () => new Date(0).toISOString(),
+      helpers: {
+        StateStoreError,
+        assertValidId(id) { assert.ok(isGatewayStateId(id)); return id; },
+        checkExpectedRevision(record, revision) { if (revision !== undefined) assert.equal(record?.revision, revision); },
+        deepMergePreservingUnknown: (record, patch) => ({ ...record, ...patch }),
+        applyPagination: items => items,
+      },
+    }),
+    assertWritable() {},
+    getSession: id => structuredClone(legacy.sessions[id] ?? null),
+  };
+  const queue = fixture(t);
+  const control = createControlPlane({ stateStore: state, agentQueueStore: queue });
+  const next = (sessionId, currentThreadId, idempotencyKey) => control.dispatch({
+    op: 'agents.queue.next', params: { sessionId, currentThreadId, idempotencyKey },
+  }, operator);
+  assert.equal(state.getSession('legacy').admittedThreadId, undefined);
+  const original = add(queue, { sessionId: 'legacy', threadId: 'original' });
+  assert.equal((await next('legacy', 'original', 'legacy-next')).result.queueItemId, original.queueItemId);
+  setStatus(queue, find(queue, original), 'done');
+  releaseThread(state, state.getThread('original'));
+  state.upsertThread({ threadId: 'different', activeSessionId: 'legacy' });
+  assert.equal(state.getSession('legacy').admittedThreadId, 'original');
+  add(queue, { sessionId: 'legacy', threadId: 'different' });
+  assert.equal((await next('legacy', 'different', 'different-next')).code, 'task-switch-isolation-required');
+  add(queue, { sessionId: 'ambiguous', threadId: 'second' });
+  assert.equal((await next('ambiguous', 'second', 'ambiguous-next')).code, 'task-switch-isolation-required');
+  releaseThread(state, state.getThread('first'));
+  assert.equal(state.getSession('ambiguous').taskAdmissionAmbiguous, true);
+  assert.equal((await next('ambiguous', 'second', 'ambiguous-next')).code, 'task-switch-isolation-required');
+});
+
+test('queue admission routes to the current registered Host, not a stale instance or newer generation', async t => {
+  const contacted = [];
+  const { state, queue, dispatch, provider, providers } = controlFixture(t, {}, (_request, selected) => {
+    contacted.push(selected.registrationId);
+    return true;
+  });
+  const { params } = planSwitch(state, queue);
+  providers.push(
+    { ...provider, registrationId: 'old-instance', registeredAt: '2026-01-01', metadata: { ...provider.metadata, queueAdmissionInstanceId: 'stale' } },
+    { ...provider, registrationId: 'other-generation', generation: 2 },
+  );
+  const next = () => dispatch('agents.queue.next', params);
+  provider.available = false;
+  assert.equal((await next()).code, 'task-switch-isolation-required');
+  assert.deepEqual(contacted, []);
+  provider.available = true;
+  const reply = await next();
+  assert.equal(reply.result.status, 'active', reply.message);
+  assert.deepEqual(contacted, [provider.registrationId, provider.registrationId]);
 });
 
 test('verifies Host admission and cleared predecessor custody, then replays even with the Host offline', async t => {
@@ -807,9 +897,12 @@ test('only authenticated retirement can settle an offline Host’s reservation l
 
 test('confirmed Host loss returns work without skipping coordinated Venue and claim cleanup', async t => {
   let hostCalls = 0;
+  const forum = openForumStore(':memory:');
+  t.after(() => forum.close());
   const { state, queue, dispatch } = controlFixture(t, {
-    isAuthenticatedProviderPrincipal: args => args.principal === 'host-provider' && args.connectionId === 'current-host'
-      && args.generation === 1,
+    getForumStore: () => forum,
+    isAuthenticatedProviderPrincipal: args => args.principal === 'host-provider' && args.generation === 1
+      && args.queueAdmissionInstanceId === { 'current-host': 'queue-instance', 'old-host': 'stale-instance' }[args.connectionId],
   }, () => { hostCalls += 1; return false; });
   const waiting = setStatus(queue, add(queue), 'waiting', { blockerInfo });
   bindFreshSuccessor(state, waiting.sessionId);
@@ -818,6 +911,10 @@ test('confirmed Host loss returns work without skipping coordinated Venue and cl
   const claim = state.upsertClaim({
     sessionId: waiting.sessionId, machineId: 'node-a', owner, resourceId: 'worktree-a', dirtyState: 'clean',
   });
+  forum.createThread({ threadId: waiting.threadId, title: waiting.title, mode: 'Autopilot' });
+  forum.admitExecutionContract({ threadId: waiting.threadId, activeSessionId: waiting.sessionId });
+  state.markForumBound(waiting.sessionId);
+  state.updateSessionStatus(waiting.sessionId, { status: 'starting' });
   const params = { sessionId: waiting.sessionId, hostId: 'queue-host', hostGeneration: 1,
     expectedRevision: state.getSession(waiting.sessionId).revision, reason: 'durable-session-missing' };
   const hostActor = { principal: 'host-provider', machineId: 'node-a', connectionId: 'current-host' };
@@ -836,9 +933,51 @@ test('confirmed Host loss returns work without skipping coordinated Venue and cl
   assert.equal(state.getClaim(claim.claimId).status, 'active');
   const closed = await dispatch('sessions.close', { sessionId: waiting.sessionId, requireHostConfirmation: true });
   assert.equal(closed.result.session.status, 'closed', closed.message);
+  assert.equal(closed.result.hostClosed, true);
+  assert.equal(closed.result.session.hostCloseConfirmed, true);
+  assert.equal(forum.getThread(waiting.threadId).activeSessionId, null);
   assert.deepEqual(closed.result.detachedVenueIds, ['pending-venue']);
   assert.equal(state.getClaim(claim.claimId).status, 'released');
   assert.equal(hostCalls, 0);
+});
+
+test('Host retries a transient starting-session loss report after rechecking revision and absence', async () => {
+  const session = { sessionId: 'session-starting', revision: 4, status: 'starting', provider: 'ahp', metadata: { hostId: 'queue-host' } };
+  const delays = [];
+  const reports = [];
+  let reads = 0;
+  let inspections = 0;
+  const sent = await reportMissingHostSession({
+    session, hostId: 'queue-host', hostGeneration: 1, retryDelaysMs: [2, 4], delay: async ms => { delays.push(ms); },
+    getSession: async () => { reads++; return session; },
+    confirmMissing: async () => { inspections++; return true; },
+    report: async payload => {
+      reports.push(payload);
+      if (reports.length === 1) throw Object.assign(new Error('Connector unavailable'), { code: 'ECONNRESET' });
+    },
+  });
+  assert.equal(sent, true);
+  assert.deepEqual(delays, [2]);
+  assert.equal(reads, 2);
+  assert.equal(inspections, 2);
+  assert.deepEqual(reports, [reports[0], reports[0]]);
+  assert.equal(reports[0].expectedRevision, session.revision);
+});
+
+test('Host drops a loss-report retry when the session revision changes or its state reappears', async () => {
+  const session = { sessionId: 'session-starting', revision: 4, status: 'starting', provider: 'ahp', metadata: { hostId: 'queue-host' } };
+  for (const revised of [true, false]) {
+    let slept = false;
+    let reports = 0;
+    const sent = await reportMissingHostSession({
+      session, hostId: 'queue-host', hostGeneration: 1, retryDelaysMs: [2], delay: async () => { slept = true; },
+      getSession: async () => ({ ...session, revision: slept && revised ? 5 : session.revision }),
+      confirmMissing: async () => !slept,
+      report: async () => { reports++; throw Object.assign(new Error('Gateway is starting'), { code: 'store-unavailable' }); },
+    });
+    assert.equal(sent, false);
+    assert.equal(reports, 1);
+  }
 });
 
 test('a missing Session reclaim notifies scoped subscribers and returns no item metadata', async t => {

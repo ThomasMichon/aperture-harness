@@ -230,7 +230,11 @@ Agent follow-ups live in `<statePath>.agent-queues.sqlite`. Use `agents.queue.li
 
 Supply a new `idempotencyKey` for each `agents.queue.next` or `agents.queue.handoffToSuccessor` request and reuse it only to retry that request. A retry replays the original result, not newly arrived work. The queue retains up to 256 replay results per session, caller, and operation for at most 24 hours; an expired key cannot run again. An empty `next` poll does not consume its key because it activates nothing.
 
-Gateway state backups and encrypted whole-system backups include the queue database when present. They preserve waiting blockers and returned work. Backups with queues use format markers that make older restorers reject them instead of omitting the queue. To back up or restore an offline queue database at a custom path, pass `--agent-queue-store-path`. On Windows, keep Gateway state in an owner-only directory so SQLite can protect its sidecar files. A Gateway that encounters a newer queue schema leaves the database untouched and reports the mismatch under `agentQueues` in its health response.
+Gateway state backups and encrypted whole-system backups include the queue database when present. They preserve waiting blockers and returned work. Backups with queues use format markers that make older restorers reject them instead of omitting the queue.
+
+Use `--agent-queue-store-path` with offline `aperture gateway state backup` to select the source, or with offline `aperture gateway state restore` to select the destination. `gantry gateway backup` accepts the flag as a source override; `gantry gateway restore` does not accept a queue destination override. After a whole-system restore, point Gateway's `agentQueueStorePath` setting at the returned `agentQueueStorePath`, or use the default companion path next to the restored Tier 1 state.
+
+On Windows, keep Gateway state in an owner-only directory so SQLite can protect its sidecar files. A Gateway that encounters a newer queue schema leaves the database untouched and reports the mismatch under `agentQueues` in its health response.
 
 An empty database does not restore a Forum worker's authority. If Gateway state marks a Session as Forum-bound but the binding is missing, restore the matching Forum snapshot or use a fresh Session. Admitting the old Session to a new Thread does not repair the binding.
 

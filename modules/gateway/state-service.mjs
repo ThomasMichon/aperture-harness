@@ -273,10 +273,10 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
       assertPublicSessionMetadata(params.metadata);
       params = { ...params, status: 'closed', metadata: { ...params.metadata, terminalStatus: params.status } };
     }
-    const checkTerminationScope = machineId => {
-      if (terminal && actor.allowedMachines?.length && !actor.allowedMachines.includes('*')
+    const checkSessionMachineScope = machineId => {
+      if (actor.allowedMachines?.length && !actor.allowedMachines.includes('*')
         && !actor.allowedMachines.some(id => String(id).trim().toLowerCase() === machineId?.trim().toLowerCase())) {
-        throw new StateStoreError('forbidden', 'Principal is not authorized for the terminating session machine');
+        throw new StateStoreError('forbidden', 'Principal is not authorized for the session machine');
       }
     };
     let result;
@@ -322,8 +322,8 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
       case 'sessions.upsert': {
         const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
         const existing = typeof params.sessionId === 'string' ? stateStore.getSession(params.sessionId) : null;
-        checkTerminationScope(existing?.machineId ?? machineId);
-        checkTerminationScope(machineId);
+        if (existing) checkSessionMachineScope(existing.machineId);
+        checkSessionMachineScope(machineId);
         if (existing && !admin && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
           throw new StateStoreError('forbidden', `Refusing overwrite of session "${params.sessionId}" owned by another machine/principal`);
         }
@@ -355,7 +355,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
           throw new StateStoreError('forbidden', 'Only an admin can record Agenda session provenance');
         }
         const existing = stateStore.getSession(params.sessionId);
-        checkTerminationScope(existing?.machineId);
+        if (existing) checkSessionMachineScope(existing.machineId);
         if (existing && !admin && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
           throw new StateStoreError(
             'forbidden',
