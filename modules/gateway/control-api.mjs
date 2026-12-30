@@ -3083,6 +3083,36 @@ export function createControlPlane({
       .map(venueId => ({ venueId: String(venueId), prefix: null }));
   }
 
+  function mergeSuspendedVenueDescriptors(store, descriptors) {
+    const merged = new Map();
+    const text = value => typeof value === 'string' ? value.trim() || null : null;
+    for (const descriptor of descriptors) {
+      if (!isPlainObject(descriptor)) continue;
+      const patch = Object.fromEntries(Object.entries(descriptor).filter(([, value]) => value !== undefined));
+      const claimId = text(patch.claimId);
+      const venueId = text(patch.venueId) ?? (claimId ? claimVenueId(store, store.getClaim(claimId)) : null);
+      const repoKey = text(patch.repoKey);
+      if (!venueId && !claimId && !repoKey) continue;
+      const ref = text(patch.ref) ?? text(patch.branch);
+      const key = venueId || claimId || JSON.stringify([repoKey, ref, patch.machineId ?? null, patch.prefix ?? null]);
+      const previous = merged.get(key);
+      const venue = venueId ? store.getVenue(venueId) : null;
+      const disposedClean = previous?.disposedClean === true || venue?.metadata?.disposedClean === true
+        || patch.disposedClean === true || patch.kind === 'reprovision-clean';
+      merged.set(key, {
+        ...previous,
+        ...patch,
+        ...(patch.ref !== undefined || patch.branch !== undefined ? { ref } : {}),
+        venueId,
+        disposedClean,
+        claimId: disposedClean ? null : claimId ?? previous?.claimId ?? null,
+        intendedUpstreamRef: patch.intendedUpstreamRef ?? previous?.intendedUpstreamRef
+          ?? venue?.metadata?.intendedUpstreamRef ?? null,
+      });
+    }
+    return normalizeSuspendedVenueDescriptors([...merged.values()]);
+  }
+
   function persistSuspendedVenueSpec(store, sessionId, attachment) {
     const session = store.getSession(sessionId);
     const saved = new Map(savedSuspendedVenues(session).map(spec => [spec.venueId, spec]));
@@ -4001,7 +4031,7 @@ export function createControlPlane({
             const rawDescriptors = [...venueSpecs.values()].map(sp => {
               const v = store.getVenue(sp.venueId);
               const cl = claimsByVenue.get(sp.venueId) || null;
-              return {
+              return Object.fromEntries(Object.entries({
                 venueId: sp.venueId,
                 prefix: sp.prefix || v?.prefix || null,
                 machineId: v?.machineId || cl?.machineId || null,
@@ -4012,27 +4042,14 @@ export function createControlPlane({
                 intendedUpstreamRef: v?.metadata?.intendedUpstreamRef ?? null,
                 claimId: cl?.claimId || null,
                 disposedClean: Boolean(v?.metadata?.disposedClean),
-              };
+              }).filter(([, value]) => value !== null));
             });
-            const descriptorMap = new Map();
-            for (const descriptor of normalizeSuspendedVenueDescriptors([
-              ...normalizeSuspendedVenueDescriptors(latestBeforeWrite.metadata?.suspendedVenueDescriptors),
+            const savedDescriptors = latestBeforeWrite.metadata?.suspendedVenueDescriptors;
+            const suspendedVenueDescriptors = mergeSuspendedVenueDescriptors(store, [
+              ...(Array.isArray(savedDescriptors) ? savedDescriptors : []),
               ...rawDescriptors,
               ...(Array.isArray(params.venueDescriptors) ? params.venueDescriptors : []),
-            ])) {
-              const vid = descriptor.venueId || (descriptor.claimId ? claimVenueId(store, store.getClaim(descriptor.claimId)) : null);
-              const key = vid || descriptor.claimId || JSON.stringify([descriptor.repoKey, descriptor.ref, descriptor.machineId, descriptor.prefix]);
-              const previous = descriptorMap.get(key);
-              descriptorMap.set(key, {
-                ...previous,
-                ...descriptor,
-                venueId: vid,
-                claimId: descriptor.claimId ?? (descriptor.disposedClean ? null : previous?.claimId ?? null),
-                intendedUpstreamRef: descriptor.intendedUpstreamRef ?? previous?.intendedUpstreamRef
-                  ?? (vid ? store.getVenue(vid)?.metadata?.intendedUpstreamRef : null) ?? null,
-              });
-            }
-            const suspendedVenueDescriptors = [...descriptorMap.values()];
+            ]);
             const transferCompleted = latestBeforeWrite.metadata?.migrationStateTransferred === true;
             const canReconcilePending = Boolean(pendingMigHostId && pendingMigSuspended && transferCompleted);
             const shouldClearPending = !pendingMigHostId || canReconcilePending || !transferCompleted;
@@ -6138,16 +6155,16 @@ export function createControlPlane({
           };
           const existing = store.findClaimForUpsert(params);
           const reportedStatus = ['dirty', 'ahead'].includes(params.dirtyState) ? 'requires-settlement' : 'active';
-          // A draining provider may wait for this report before acknowledging close.
-          const drainingReport = existing?.sessionId && isOpenClaim(existing)
-            && store.getSession(existing.sessionId)?.status === 'draining'
+          // A provider can wait for this report before acknowledging detach or close.
+          const lifecycleReport = existing?.sessionId && isOpenClaim(existing)
+            && (sessionLifecycleLocks.has(existing.sessionId) || store.getSession(existing.sessionId)?.status === 'draining')
             && Object.hasOwn(params, 'dirtyState') && params.resourceId === existing.resourceId
             && (params.resourceKind ?? 'worktree') === existing.resourceKind
             && (params.status === undefined || params.status === reportedStatus)
             && (params.metadata === undefined || isDeepStrictEqual(params.metadata, existing.metadata))
             && ['sessionId', 'threadId', 'ownerKind', 'owner', 'machineId', 'repo', 'branch', 'path', 'venueId']
               .every(key => params[key] === undefined || params[key] === existing[key]);
-          result = drainingReport ? upsert(existing, existing.owner, existing.sessionId) : await withClaimSessionLocks(
+          result = lifecycleReport ? upsert(existing, existing.owner, existing.sessionId) : await withClaimSessionLocks(
             () => [params.sessionId, store.findClaimForUpsert(params)?.sessionId],
             () => upsert(store.findClaimForUpsert(params), admin && params.owner ? params.owner : actor.principal),
           );

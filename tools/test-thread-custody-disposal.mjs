@@ -283,6 +283,8 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       const stopParams = {
         sessionId: 'sess-1', disposeIfClean: true, suspensionExpiresAt: '2000-01-01T00:00:00Z',
         venueDescriptors: [
+          { claimId: clean.claim.claimId, prefix: 'replacement' },
+          { venueId: clean.venue.venueId, disposedClean: false, kind: 'reattach-preserved', repoKey: undefined },
           { claimId: claim.claimId, prefix: 'sample' },
         ],
       };
@@ -294,6 +296,12 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       const stopped = await callOp(dispatcher, 'sessions.stop', stopParams, admin);
       // A failed provider remains fenced until it is returned to service.
       store.transitionVenueState('venue-preserved', { state: 'available' });
+      const cleanDescriptor = stopped.suspendedVenueDescriptors.find(d => d.venueId === clean.venue.venueId);
+      assert.equal(cleanDescriptor.repoKey, 'org/example');
+      assert.equal(cleanDescriptor.ref, 'feat/resume');
+      assert.equal(cleanDescriptor.prefix, 'replacement');
+      assert.equal(cleanDescriptor.disposedClean, true);
+      assert.equal(cleanDescriptor.claimId, null);
       assert.equal(stopped.suspendedVenueDescriptors.find(d => d.claimId === claim.claimId)?.venueId, 'venue-preserved');
       assert.ok(stopped.suspendedVenueDescriptors.some(d => d.claimId === detachedThreadClaim.claimId && d.venueId === 'venue-thread-only'));
       assert.deepEqual(detached, [true, true, true]);
@@ -310,8 +318,11 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       } });
       const resumed = await callOp(dispatcher, 'sessions.resume', { sessionId: 'sess-1' }, admin);
       assert.deepEqual(resumed.attachments.map(a => a.venueId), ['venue-preserved', 'venue-thread-only', 'venue-replacement']);
+      assert.deepEqual(resumed.reprovisioned.map(v => v.sourceVenueId), [clean.venue.venueId]);
+      assert.ok(!resumed.reattachErrors.some(e => e.venueId === clean.venue.venueId));
       assert.equal(resumed.session.metadata.suspensionExpiresAt, null);
       assert.equal(provisionRequests.at(-1).baseRef, 'feat/resume');
+      assert.equal(provisionRequests.at(-1).prefix, 'replacement');
       assert.equal(provisionRequests.at(-1).intendedUpstreamRef, 'refs/remotes/upstream/main');
       assert.deepEqual(resumed.reprovisionRequired.map(d => [d.repoKey, d.ref]), [['github.com/org/clean', 'feat/resume']]);
       assert.equal(store.getClaim(claim.claimId).status, 'requires-settlement');
@@ -785,6 +796,56 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     } finally {
       acknowledge.resolve();
       await close;
+    }
+  });
+
+  test('a Venue can report existing dirtiness while suspension waits for detach', async t => {
+    const store = createGatewayStateStore();
+    t.after(() => store.close());
+    const actor = { principal: 'operator', machineId: 'machine' };
+    const sessionId = 'worker';
+    const venueId = 'venue';
+    store.upsertHost({ hostId: 'host', machineId: 'machine' });
+    store.upsertSession({ sessionId, machineId: 'machine', provider: 'ahp', owner: actor.principal, metadata: { hostId: 'host' } });
+    store.upsertSession({ sessionId: 'other-worker', machineId: 'machine', owner: 'other-owner' });
+    store.upsertVenue({ venueId, machineId: 'machine', prefix: 'sample' });
+    store.attachVenue({ sessionId, venueId, runtimeConfirmed: true });
+    const { claimId } = store.upsertClaim({ sessionId, venueId, owner: actor.principal, resourceId: 'worktree', dirtyState: 'clean' });
+
+    const entered = Promise.withResolvers();
+    const acknowledge = Promise.withResolvers();
+    const plane = createControlPlane({
+      stateStore: store, listLiveProviders: () => [{}],
+      openHubStream: mockProvider(async req => {
+        if (req.op === 'venue.detach') {
+          entered.resolve();
+          await acknowledge.promise;
+          return { ok: true };
+        }
+        assert.equal(req.op, 'session.suspend');
+        return { ok: true, suspended: true, sessionId };
+      }),
+    });
+    const stop = plane.dispatch({ op: 'sessions.stop', params: { sessionId } }, actor);
+    const report = (author, extra = {}) => plane.dispatch({ op: 'claims.upsert', params: {
+      claimId, sessionId, resourceId: 'worktree', dirtyState: 'dirty', ...extra,
+    } }, author);
+    const beforeDetach = request => Promise.race([request, new Promise(resolve => setImmediate(() => resolve(null)))]);
+    let endpointChange;
+    try {
+      await Promise.race([entered.promise, stop.then(result => assert.fail(result.message))]);
+      assert.equal(store.getSession(sessionId).status, 'active');
+      assert.equal((await beforeDetach(report({ ...actor, principal: 'other-owner' })))?.code, 'forbidden');
+      endpointChange = report(actor, { sessionId: 'other-worker' });
+      assert.equal(await beforeDetach(endpointChange), null);
+      assert.equal((await beforeDetach(report(actor)))?.result?.status, 'requires-settlement');
+      acknowledge.resolve();
+      assert.equal((await stop).result?.session.status, 'suspended');
+      assert.equal((await endpointChange).code, 'forbidden');
+      assert.equal(store.getClaim(claimId).dirtyState, 'dirty');
+    } finally {
+      acknowledge.resolve();
+      await Promise.allSettled([stop, endpointChange]);
     }
   });
 
