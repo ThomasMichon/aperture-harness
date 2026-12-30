@@ -416,11 +416,29 @@ export function extractForgeLinkUrls(text, baseUrl = null) {
     }
     return !angle && depth === 0 && end > start ? text.slice(start, end) : null;
   };
-  for (const openings of [/\]\([ \t\r\n]*/gu, /^ {0,3}\[(?:\\[^\r\n]|[^\\\]\r\n])+\]:[ \t]*(?:\r?\n[ \t]*)?/gmu]) {
-    for (const opening of text.matchAll(openings)) {
-      const destination = readDestination(opening.index + opening[0].length);
-      if (destination !== null) add(destination, decodeForgeMarkdown);
+  const addMarkdownDestination = start => {
+    const destination = readDestination(start);
+    if (destination !== null) add(destination, decodeForgeMarkdown);
+  };
+  for (const opening of text.matchAll(/\]\([ \t\r\n]*/gu)) addMarkdownDestination(opening.index + opening[0].length);
+
+  // Match container prefixes separately so a failed label cannot backtrack through their markers.
+  const containerPrefix = /[ \t]*(?:>[ \t]*|(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)*/yu;
+  const afterContainers = start => {
+    containerPrefix.lastIndex = start;
+    containerPrefix.exec(text);
+    return containerPrefix.lastIndex;
+  };
+  const referenceLabel = /\[(?:\\[^\r\n]|[^\\\]\r\n])+\]:[ \t]*/yu;
+  for (const { index } of text.matchAll(/^/gmu)) {
+    referenceLabel.lastIndex = afterContainers(index);
+    if (!referenceLabel.test(text)) continue;
+    let start = referenceLabel.lastIndex;
+    if (text[start] === '\r' || text[start] === '\n') {
+      const newlineLength = text[start] === '\r' && text[start + 1] === '\n' ? 2 : 1;
+      start = afterContainers(start + newlineLength);
     }
+    addMarkdownDestination(start);
   }
   return [...links];
 }

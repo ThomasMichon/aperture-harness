@@ -558,6 +558,9 @@ test('PR guards resolve relative links and reference definitions against the pub
       '[private](/private/service/pull/1)',
       '<a href="/private/service/pull/1">private</a>',
       '[private][repo]\n\n[repo]: https://github.com/private/ser&#9;vice',
+      '> [private][repo]\n>\n> [repo]: /private/service',
+      '- [repo]: /private/service\n- [private][repo]',
+      '> 1. [repo]:\r\n>    </private/ser&#9;vice>',
     ]) await assert.rejects(open(github.repoKey, body), blocked);
     for (const body of [
       '[private](../../../private/service/pulls/1)',
@@ -839,6 +842,91 @@ test('empty or malformed forge merge acknowledgments do not settle claims', asyn
       const result = await store.mergePr({ prId });
       assert.equal(result.pr.state, 'merged');
       assert.equal(result.claim.status, 'settled');
+    } finally { store.close(); }
+  }
+});
+
+test('GitHub thread resolution changes local state only for the requested ID and boolean', async () => {
+  const threadId = 'example-thread';
+  let returnedThread;
+  const adapterRegistry = registry(github, async (url, { body }) => {
+    const path = new URL(url).pathname;
+    if (path === '/graphql') {
+      const { query, variables } = JSON.parse(body);
+      if (query.startsWith('mutation')) {
+        assert.match(query, /thread \{ id isResolved \}/u);
+        assert.equal(variables.id, threadId);
+        const key = query.includes('unresolveReviewThread') ? 'unresolveReviewThread' : 'resolveReviewThread';
+        return response({ data: { [key]: { thread: returnedThread } } });
+      }
+      return response({ data: { repository: { pullRequest: { reviewThreads: {
+        pageInfo: {}, nodes: [{
+          id: threadId, isResolved: false, path: 'example.mjs', line: 1,
+          comments: { pageInfo: {}, nodes: [{ databaseId: 12, body: 'Review note', author: { login: 'reviewer' } }] },
+        }],
+      } } } } });
+    }
+    if (path.endsWith('/check-runs')) return response({ check_runs: [] });
+    if (path.endsWith('/status')) return response({ statuses: [] });
+    if (path.includes('/branches/') || path.includes('/rules/')) return response({}, 404);
+    if (path.endsWith('/reviews') || path.endsWith('/comments')) return response([]);
+    return response(prPayload);
+  });
+  const store = openForgeStore(':memory:', { adapterRegistry });
+  try {
+    store.upsertRepo(github);
+    const { pr: { prId } } = await store.openPr({ repo: github.repoKey, title: 'Feature', headRef: 'feature' });
+    await store.getPr(prId, { refresh: true });
+    for (const resolved of [true, false]) {
+      for (const malformed of [{ id: 'other-thread', isResolved: resolved }, { id: threadId, isResolved: resolved ? 'true' : null }]) {
+        returnedThread = malformed;
+        await assert.rejects(store.resolvePrThread({ prId, threadId, resolved }), { code: 'forge-graphql-error' });
+        const { pr } = await store.getPr(prId);
+        assert.equal(pr.threads[0].resolved, !resolved);
+        assert.equal(pr.unresolvedBlockingCount, resolved ? 1 : 0);
+      }
+      returnedThread = { id: threadId, isResolved: resolved };
+      assert.equal((await store.resolvePrThread({ prId, threadId, resolved })).thread.resolved, resolved);
+    }
+  } finally { store.close(); }
+});
+
+test('Gitea and Azure DevOps require merge confirmation for the requested PR', async () => {
+  for (const repo of [gitea, ado]) {
+    const isAdo = repo.forgeKind === 'ado';
+    const open = isAdo ? { ...adoRevision, pullRequestId: 1, title: 'Feature', status: 'active' } : prPayload;
+    const merged = isAdo ? { pullRequestId: 1, status: 'completed' } : { number: 1, state: 'closed', merged: true };
+    let acknowledgement;
+    let verifyMerge = false;
+    const adapterRegistry = registry(repo, async (url, { method }) => {
+      const path = new URL(url).pathname;
+      if (method === 'PATCH') return response(acknowledgement);
+      if (path.endsWith('/merge')) {
+        verifyMerge = true;
+        return new Response(null, { status: 204 });
+      }
+      if (verifyMerge) {
+        verifyMerge = false;
+        return response(acknowledgement);
+      }
+      if (/\/(?:comments|reviews|statuses|threads|iterations)$/u.test(path)) return response(isAdo ? { value: [] } : []);
+      return response(open);
+    });
+    const store = openForgeStore(':memory:', { adapterRegistry });
+    try {
+      store.upsertRepo({ ...repo, prProfile: { mergePolicy: 'self-merge', requiredApprovals: 0 } });
+      const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1' });
+      acknowledgement = { ...merged, [isAdo ? 'pullRequestId' : 'number']: 2 };
+      await assert.rejects(store.mergePr({ prId }), { code: isAdo ? 'forge-invalid-response' : 'merge-failed' });
+      if (!isAdo) {
+        acknowledgement = { ...merged, state: 'unknown' };
+        await assert.rejects(store.mergePr({ prId }), { code: 'merge-failed' });
+      }
+      const current = await store.getPr(prId);
+      assert.equal(current.pr.state, 'open');
+      assert.equal(current.claim.status, 'active');
+      acknowledgement = merged;
+      assert.equal((await store.mergePr({ prId })).claim.status, 'settled');
     } finally { store.close(); }
   }
 });

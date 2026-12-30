@@ -1858,7 +1858,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         if (path.endsWith('/statuses') || path.endsWith('/threads')) return makeJsonResponse(200, { value: [] });
         if (method === 'PATCH') {
           mergeWrites++;
-          return makeJsonResponse(200, { status: 'completed' });
+          return makeJsonResponse(200, { ...raw, status: 'completed' });
         }
         return makeJsonResponse(200, raw);
       },

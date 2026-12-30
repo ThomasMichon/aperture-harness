@@ -542,6 +542,14 @@ function validateGitHubStylePrRead(forge, number, pr) {
   });
 }
 
+function validateAdoPrRead(number, pr) {
+  validatePrRead('Azure DevOps', number, {
+    nativeNumber: pr?.pullRequestId, state: pr?.status, activeState: 'active', terminalStates: ['abandoned', 'completed'],
+    headSha: pr?.lastMergeSourceCommit?.commitId,
+    baseRef: typeof pr?.targetRefName === 'string' ? pr.targetRefName.replace(/^refs\/heads\//u, '') : null,
+  });
+}
+
 function computeNormalizedPr({
   repo,
   number,
@@ -1099,12 +1107,13 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
         throw err;
       }
       const returnedThread = resolved ? data?.data?.resolveReviewThread?.thread : data?.data?.unresolveReviewThread?.thread;
-      if (!returnedThread || Boolean(returnedThread.isResolved) !== Boolean(resolved)) {
+      if (returnedThread?.id !== threadId || typeof returnedThread?.isResolved !== 'boolean'
+          || returnedThread.isResolved !== Boolean(resolved)) {
         const err = new Error(`GitHub GraphQL did not confirm thread "${threadId}" isResolved=${Boolean(resolved)}`);
         err.code = 'forge-graphql-error';
         throw err;
       }
-      return { threadId: String(returnedThread.id || threadId), resolved: Boolean(returnedThread.isResolved) };
+      return { threadId: returnedThread.id, resolved: returnedThread.isResolved };
     },
     async submitReview(repo, number, { verdict, body = '', comments = [], commitId = null, explicitBinding = null, prAuthor, prAuthorId, checkpoint = runWrite }) {
       const { cred, headers } = await authContextFor(repo, explicitBinding);
@@ -1309,11 +1318,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
       const { headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
       const prData = await requestJson(fetchFn, `${base}/pullrequests/${number}?api-version=7.1`, { headers });
-      validatePrRead('Azure DevOps', number, {
-        nativeNumber: prData?.pullRequestId, state: prData?.status, activeState: 'active', terminalStates: ['abandoned', 'completed'],
-        headSha: prData?.lastMergeSourceCommit?.commitId,
-        baseRef: typeof prData?.targetRefName === 'string' ? prData.targetRefName.replace(/^refs\/heads\//u, '') : null,
-      });
+      validateAdoPrRead(number, prData);
       const threadsRaw = await requestPaginatedItems(fetchFn, `${base}/pullrequests/${number}/threads?api-version=7.1`, {
         headers,
         mode: 'ado',
@@ -1539,7 +1544,9 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
           },
         },
       });
-      return { merged: String(data?.status || '').toLowerCase() === 'completed', sha: data?.lastMergeCommit?.commitId || null, message: 'completed' };
+      const merged = data?.status === 'completed';
+      if (merged) validateAdoPrRead(number, data);
+      return { merged, sha: data?.lastMergeCommit?.commitId || null, message: 'completed' };
     },
   };
 }
@@ -1891,6 +1898,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       if (result?.merged === true) return { merged: true, sha: result.sha || null };
       try {
         const afterPr = await requestJson(fetchFn, `${root}/pulls/${number}`, { headers });
+        validateGitHubStylePrRead('Gitea', number, afterPr);
         return { merged: hasMergeConfirmation(afterPr), sha: afterPr?.merge_commit_sha || null };
       } catch {
         return { merged: false, message: 'Could not verify the pull request state after the merge request' };
