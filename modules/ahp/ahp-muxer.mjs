@@ -261,10 +261,20 @@ export async function connectAhpVenueProjection({
   const transport = await WebSocketTransport.connect(hostUrl);
   const ahp = new AhpClient(transport);
   const liveClients = new Set();
-  let subscription, roster = [], confirmation, closing, deliberatelyClosed = false;
+  const pendingExecutions = new Map(), handledExecutions = new Set();
+  let subscription, roster = [], confirmation, closing, deliberatelyClosed = false, routesReady = false;
+  function restoreRoutes() {
+    if (closing || routesReady) return;
+    routesReady = true;
+    for (const request of pendingExecutions.values()) startExecution(request);
+    pendingExecutions.clear();
+  }
   const muxer = createAhpNonCoreToolMuxer({
     clientId, onError: err => onPublishError(projection, err),
-    onPublished: boundary => onPublished(projection, boundary),
+    onPublished: boundary => {
+      restoreRoutes();
+      onPublished(projection, boundary);
+    },
     async onSnapshot(action) {
       const { promise, resolve, reject } = Promise.withResolvers();
       const { tools, customizations } = action.activeClient;
@@ -286,8 +296,21 @@ export async function connectAhpVenueProjection({
       ...venue, admitting: venue.admitting && liveClients.has(venue.projectionClientId),
     })), { reservedToolNames: [...reservedToolNames, ...roster.flatMap(venue => venue.fallbackTools ?? [])] });
   }
+  function queueExecution(request) {
+    if (closing || request?.kind !== 'toolClientExecution' || request.clientId !== clientId) return;
+    const id = request.toolCall?.toolCallId;
+    if (typeof id !== 'string' || !id || handledExecutions.has(id)) return;
+    if (routesReady) startExecution(request);
+    else pendingExecutions.set(id, request);
+  }
+  function startExecution(request) {
+    handledExecutions.add(request.toolCall.toolCallId);
+    void handleExecution(request).catch(err => {
+      handledExecutions.delete(request.toolCall.toolCallId);
+      onError(err);
+    });
+  }
   async function handleExecution(request) {
-    if (request?.kind !== 'toolClientExecution' || request.clientId !== clientId) return;
     const { toolName, toolCallId, toolInput } = request.toolCall;
     let result;
     try {
@@ -302,6 +325,7 @@ export async function connectAhpVenueProjection({
   }
   function shutdown() {
     closing ??= Promise.resolve().then(async () => {
+      pendingExecutions.clear();
       confirmation?.reject(new Error('Venue projection connection closed'));
       await muxer.close();
       try { await subscription?.close?.(); } catch {}
@@ -315,7 +339,10 @@ export async function connectAhpVenueProjection({
       if (closing) throw new Error('Venue projection connection is closed');
       roster = next;
       applyRoster();
-      if (flush) return muxer.flush();
+      if (flush) return muxer.flush().then(boundary => {
+        restoreRoutes();
+        return boundary;
+      });
     },
     get closed() { return Boolean(closing); },
     close() {
@@ -336,6 +363,7 @@ export async function connectAhpVenueProjection({
     subscription = sub.subscription;
     const state = sub.result?.snapshot?.state;
     for (const active of state?.activeClients ?? []) liveClients.add(active.clientId);
+    for (const request of state?.inputNeeded ?? []) queueExecution(request);
     void (async () => {
       for await (const event of subscription) {
         const action = event.type === 'action' && event.params?.action;
@@ -354,7 +382,11 @@ export async function connectAhpVenueProjection({
         } else if (action?.type === 'session/activeClientRemoved' && liveClients.delete(action.clientId)) {
           if (roster.some(venue => venue.projectionClientId === action.clientId)) applyRoster();
         } else if (action?.type === 'session/inputNeededSet') {
-          void handleExecution(action.request).catch(onError);
+          queueExecution(action.request);
+        } else if (action?.type === 'session/inputNeededRemoved') {
+          for (const [toolCallId, request] of pendingExecutions) {
+            if (request.id === action.id) pendingExecutions.delete(toolCallId);
+          }
         }
       }
     })().catch(onError).finally(async () => {

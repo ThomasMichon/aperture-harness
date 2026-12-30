@@ -381,31 +381,54 @@ test('a namespaced directory URI is the base for its own list and relative child
   assert.deepEqual(reads, [`${plugin.uri}/skills/SKILL.md`]);
 });
 
-test('the Host republishes after a dropped projection, backs off on failure, and cancels recovery on close', async t => {
+test('the Host reconnects with the same client ID, replays a pending call, and cancels recovery on close', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const clients = [], snapshots = [], errors = [];
+  const clients = [], snapshots = [], completions = [], errors = [];
+  const calls = new Map();
+  let submissions = 0, executions = 0;
+  const started = Promise.withResolvers(), finished = Promise.withResolvers();
   const nextTick = () => new Promise(resolve => setImmediate(resolve));
   const roster = [venue('alpha', [tool()], {
     projectionClientId: 'live-alpha', admitting: true, customizations: [plugin],
     resourceRead: ({ uri }) => ({ data: uri, encoding: 'utf-8' }),
+    executor(call) {
+      submissions++;
+      if (!calls.has(call.toolCallId)) {
+        executions++;
+        started.resolve(call);
+        calls.set(call.toolCallId, finished.promise);
+      }
+      return calls.get(call.toolCallId);
+    },
   })];
   let attempts = 0, drops = 0;
+  let pending;
   class Client {
     events = new EventEmitter();
     constructor() { clients.push(this); }
     connect() {}
-    initialize() {}
+    initialize({ clientId }) { this.clientId = clientId; }
     setResourceRequestHandlers(handlers) { this.handlers = handlers; }
+    emit(action) { this.events.emit('action', { type: 'action', params: { action } }); }
     subscribe() {
       const incoming = on(this.events, 'action', { close: ['end'] });
       return {
         subscription: { async *[Symbol.asyncIterator]() { for await (const [event] of incoming) yield event; }, close: () => incoming.return() },
-        result: { snapshot: { state: { activeClients: [{ clientId: 'live-alpha' }] } } },
+        result: { snapshot: { state: { activeClients: [{ clientId: 'live-alpha' }],
+          inputNeeded: this === clients[1] ? [pending, pending, {
+            ...pending, clientId: 'different-client', toolCall: { ...pending.toolCall, toolCallId: 'foreign-call' },
+          }] : [],
+        } } },
       };
     }
     dispatch(_uri, action) {
+      if (action.type === 'chat/toolCallComplete') { completions.push(action); return; }
       snapshots.push(action);
-      this.events.emit('action', { type: 'action', params: { action } });
+      if (this === clients[1]) {
+        assert.equal(submissions, 1, 'replay waits for the restored catalog');
+        this.emit({ type: 'session/inputNeededSet', request: pending });
+      }
+      this.emit(action);
     }
     shutdown() {}
   }
@@ -414,7 +437,7 @@ test('the Host republishes after a dropped projection, backs off on failure, and
     readRoster: () => roster,
     onError: (_id, err) => errors.push(err.message),
     connectProjection: (id, callbacks) => connectAhpVenueProjection({
-      hostUrl: 'in-process', sessionUri: `ahp-session:/${id}`, clientId: `aggregate-${attempts + 1}`, AhpClient: Client,
+      hostUrl: 'in-process', sessionUri: `ahp-session:/${id}`, AhpClient: Client,
       WebSocketTransport: { connect() {
         if (++attempts === 2) throw new Error('transport not ready');
         return { close() {} };
@@ -425,6 +448,13 @@ test('the Host republishes after a dropped projection, backs off on failure, and
   });
   try {
     await lifecycle.refresh('unit', { flush: true });
+    pending = {
+      id: 'tool-input', kind: 'toolClientExecution', clientId: clients[0].clientId,
+      chat: 'ahp-chat:/unit/default', turnId: 'turn',
+      toolCall: { toolCallId: 'pending-call', toolName: 'alpha_query', toolInput: '{"query":"result"}' },
+    };
+    clients[0].emit({ type: 'session/inputNeededSet', request: pending });
+    assert.deepEqual(await started.promise, { name: 'query', arguments: { query: 'result' }, toolCallId: 'pending-call' });
     clients[0].events.emit('end');
     await nextTick();
     assert.equal(drops, 1);
@@ -440,14 +470,25 @@ test('the Host republishes after a dropped projection, backs off on failure, and
     t.mock.timers.tick(1);
     await nextTick();
     assert.equal(snapshots.length, 2);
+    assert.equal(clients[1].clientId, clients[0].clientId);
     assert.deepEqual(sortedNames(snapshots[1]), ['alpha_query']);
     const [{ uri }] = snapshots[1].activeClient.customizations;
     assert.equal((await clients[1].handlers.resourceRead({ uri })).data, plugin.uri);
+    clients[1].emit({ type: 'session/inputNeededSet', request: pending });
+    finished.resolve({ success: true, content: [{ type: 'text', text: 'result' }] });
+    await nextTick();
+    assert.equal(executions, 1);
+    assert.equal(submissions, 2, 'one original submission and one retry with the same call ID');
+    assert.deepEqual(completions, [{
+      type: 'chat/toolCallComplete', turnId: 'turn', toolCallId: 'pending-call',
+      result: { success: true, content: [{ type: 'text', text: 'result' }] },
+    }]);
 
     await lifecycle.close('unit');
     await nextTick();
     assert.equal(drops, 1);
     await lifecycle.refresh('pending', { flush: true });
+    assert.notEqual(clients[2].clientId, clients[1].clientId);
     clients[2].events.emit('error', new Error('subscription lost'));
     await nextTick();
     assert.equal(drops, 2);

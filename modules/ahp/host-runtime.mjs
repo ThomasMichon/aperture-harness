@@ -1462,6 +1462,7 @@ export function createHostVenueProjectionLifecycle({ canRefresh, readRoster, con
           return;
         }
         const projection = await connectProjection(sessionId, {
+          clientId: `aperture-venue-mux-${sessionId}`,
           onUnexpectedClose(lost) {
             if (current(sessionId, entry) && entry.projection === lost) {
               entry.projection = null;
@@ -1607,7 +1608,7 @@ export async function startProductionAhpHost({
     },
     connectProjection(sessionId, callbacks) {
       return connectAhpVenueProjection({
-        hostUrl: host.url, sessionUri: sessionCache.get(sessionId).sessionUri, clientId: `aperture-venue-mux-${randomUUID()}`,
+        hostUrl: host.url, sessionUri: sessionCache.get(sessionId).sessionUri,
         AhpClient: sdkPackages.AhpClient, WebSocketTransport: sdkPackages.WebSocketTransport, ...callbacks,
         onError: err => log({ event: 'host-venue-projection-error', hostId, sessionId, error: err.message }),
         reservedToolNames: AGENT_TOOL_OPS.map(spec => spec.name),
