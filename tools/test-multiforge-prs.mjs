@@ -939,6 +939,12 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
     try {
       store.upsertRepo(repo);
       const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: 'Feature', headRef: 'feature' });
+      const cached = await store.getPr(prId);
+      const complete = remote;
+      remote = { ...identity, state: 'closed' };
+      await assert.rejects(store.updatePr({ prId, state: 'closed' }), { code: 'forge-invalid-response' });
+      assert.deepEqual(await store.getPr(prId), cached);
+      remote = complete;
       assert.deepEqual((await store.updatePr({ prId, title: 'Metadata only' })).pr.checks, checks);
       remote = { ...remote, headSha: 'new-head' };
       assert.deepEqual((await store.updatePr({ prId, title: 'New head' })).pr.checks, []);

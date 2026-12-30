@@ -311,7 +311,7 @@ test('PR reopening holds the previous or replacement Thread lifecycle lock throu
           startWrite();
           await gate;
         }
-        return { ...normalizePrId(repo, number), state: prState };
+        return { ...normalizePrId(repo, number), state: prState, headSha: 'head-sha', baseRef: 'main' };
       },
     };
     const forge = openForgeStore(':memory:', { adapterRegistry: { getAdapter: () => adapter } });
@@ -359,7 +359,7 @@ test('background PR reopening waits for Host teardown and cannot restore a claim
   const refreshing = new Promise(resolveRefreshed => { markRefreshing = resolveRefreshed; });
   const adapter = {
     async openPr(repo) { return { ...normalizePrId(repo, 1), state: 'open' }; },
-    async updatePr(repo, number) { return { ...normalizePrId(repo, number), state: 'closed' }; },
+    async updatePr(repo, number) { return { ...normalizePrId(repo, number), state: 'closed', headSha: 'head-sha', baseRef: 'main' }; },
     async getPr(repo, number) {
       markRefreshing();
       return { ...normalizePrId(repo, number), state: 'open' };
@@ -558,10 +558,17 @@ test('generic claim writes reserve Forge PR identities and support legacy claims
     assert.equal(denied.code, 'forbidden');
     assert.equal(denied.message, 'Manage Forge PR claims through prs.open or prs.update');
   }
+  const release = await dispatch('claims.release', { claimId: claim.claimId, force: true });
+  assert.equal(release.code, 'forbidden');
+  assert.equal(release.message, 'Manage Forge PR claims through prs.open or prs.update');
+  assert.deepEqual(forge.getPrClaim(pr.prId), claim);
   for (const [resourceKind, id] of [['pr', 'pr:example/app#123'], ['worktree', 'example-worktree']]) {
     const reply = await dispatch('claims.upsert', { sessionId, resourceKind, resourceId: id });
     assert.equal(reply.ok, true, reply.message);
     assert.equal(reply.result.resourceId, id);
+    const released = await dispatch('claims.release', { claimId: reply.result.claimId, force: true });
+    assert.equal(released.ok, true, released.message);
+    assert.equal(released.result.status, 'released');
   }
   // Simulate older generic claim data, which did not reserve the Forge namespace.
   state.upsertSession({ sessionId: 'legacy-thread', machineId: 'example-node', owner: actor.principal });
@@ -571,6 +578,10 @@ test('generic claim writes reserve Forge PR identities and support legacy claims
   });
   assert.deepEqual(forge.getPrClaim(pr.prId), claim);
   assert.deepEqual(forge.listPrClaims({ threadId: 'legacy-thread' }), []);
+  const closed = await dispatch('sessions.close', { sessionId, force: true, reason: 'Close the session but keep the PR open' });
+  assert.equal(closed.ok, true, closed.message);
+  assert.ok(closed.result.preservedThreadClaims.some(c => c.claimId === claim.claimId));
+  assert.deepEqual(forge.getPrClaim(pr.prId), claim);
 
   const legacyState = createGatewayStateStore({ statePath: null });
   t.after(() => legacyState.close());

@@ -1677,6 +1677,9 @@ export function openForgeStore(dbPath = ':memory:', {
           prProfile: current.prProfile,
         }), current);
         assertPrSnapshotIdentity(remote, parsed);
+        if (![remote.headSha, remote.baseRef].every(value => typeof value === 'string' && value.trim())) {
+          throw makeError('forge-invalid-response', 'The forge update response lacks the pull request head revision or base branch');
+        }
         // Metadata-only update responses do not include reviews; preserve the recorded reviews and decision.
         const retainedReviews = current.reviews || [];
         const { reviewDecision } = computeReviewDecision(retainedReviews, remote.author || current.author);

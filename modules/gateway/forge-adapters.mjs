@@ -542,19 +542,19 @@ function hasMergeConfirmation(raw) {
   return raw?.merged === true || (typeof raw?.merged_at === 'string' && Number.isFinite(Date.parse(raw.merged_at)));
 }
 
-function validatePrRead(forge, number, { nativeNumber, state, activeState, terminalStates, headSha, baseRef }) {
+function validatePrRead(forge, number, { nativeNumber, state, activeState, terminalStates, headSha, baseRef, requireRevision }) {
   const nonEmpty = value => typeof value === 'string' && value.trim() !== '';
   if (!hasNativeNumericId(nativeNumber) || String(nativeNumber) !== String(number)
       || (state !== activeState && !terminalStates.includes(state))
-      || (state === activeState && (!nonEmpty(headSha) || !nonEmpty(baseRef)))) {
+      || ((requireRevision || state === activeState) && (!nonEmpty(headSha) || !nonEmpty(baseRef)))) {
     throw Object.assign(new Error(`${forge} returned an invalid pull request identity, state, or revision`), { code: 'forge-invalid-response' });
   }
 }
 
-function validateGitHubStylePrRead(forge, number, pr) {
+function validateGitHubStylePrRead(forge, number, pr, { requireRevision = false } = {}) {
   validatePrRead(forge, number, {
     nativeNumber: pr?.number, state: pr?.state, activeState: 'open', terminalStates: ['closed'],
-    headSha: pr?.head?.sha, baseRef: pr?.base?.ref,
+    headSha: pr?.head?.sha, baseRef: pr?.base?.ref, requireRevision,
   });
 }
 
@@ -568,11 +568,12 @@ function readAdoReviewers(pr) {
   return reviewers;
 }
 
-function validateAdoPrRead(number, pr) {
+function validateAdoPrRead(number, pr, { requireRevision = false } = {}) {
   validatePrRead('Azure DevOps', number, {
     nativeNumber: pr?.pullRequestId, state: pr?.status, activeState: 'active', terminalStates: ['abandoned', 'completed'],
     headSha: pr?.lastMergeSourceCommit?.commitId,
     baseRef: typeof pr?.targetRefName === 'string' ? pr.targetRefName.replace(/^refs\/heads\//u, '') : null,
+    requireRevision,
   });
   readAdoReviewers(pr);
 }
@@ -944,7 +945,7 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
         headers,
         body: patch,
       });
-      validateGitHubStylePrRead('GitHub', number, data);
+      validateGitHubStylePrRead('GitHub', number, data, { requireRevision: true });
       return mapPrPayload(repo, data, { prProfile });
     },
     async getPr(repo, number, { explicitBinding = null, prProfile = {} } = {}) {
@@ -1340,7 +1341,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
           ...(state === 'closed' ? { status: 'abandoned' } : (state === 'open' ? { status: 'active' } : {})),
         },
       });
-      validateAdoPrRead(number, data);
+      validateAdoPrRead(number, data, { requireRevision: true });
       return mapAdoPr(repo, data, { prProfile });
     },
     async getPr(repo, number, { explicitBinding = null, prProfile = {} } = {}) {
@@ -1716,7 +1717,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
           ...(baseRef !== undefined ? { base: assertValidBranchName(baseRef, 'baseRef') } : {}),
         },
       });
-      validateGitHubStylePrRead('Gitea', number, data);
+      validateGitHubStylePrRead('Gitea', number, data, { requireRevision: true });
       return mapGiteaPr(repo, data, { prProfile });
     },
     async getPr(repo, number, { explicitBinding = null, prProfile = {} } = {}) {

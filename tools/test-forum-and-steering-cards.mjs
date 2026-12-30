@@ -473,7 +473,7 @@ test('[os-boundary] a PR claim belongs to its Forum Thread, not its worker sessi
   const forum = openForumStore(':memory:');
   const stateStore = createGatewayStateStore({ statePath: null });
   let forgeState = 'open';
-  const prDocument = repo => ({ ...normalizePrId(repo, 1), state: forgeState });
+  const prDocument = repo => ({ ...normalizePrId(repo, 1), state: forgeState, headSha: 'head-sha', baseRef: 'main' });
   const adapter = {
     async openPr(repo) { return prDocument(repo); },
     async updatePr(repo, _number, { state }) { forgeState = state; return prDocument(repo); },

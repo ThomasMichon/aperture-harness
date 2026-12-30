@@ -851,6 +851,10 @@ test('incomplete PR update responses preserve the cached revision and checks acr
       await assert.rejects(store.updatePr({ prId, title: 'Changed' }), { code: 'forge-invalid-response' });
       assert.deepEqual(await store.getPr(prId), cached);
 
+      updateResponse = isAdo ? { pullRequestId: 1, status: 'abandoned' } : { number: 1, state: 'closed' };
+      await assert.rejects(store.updatePr({ prId, state: 'closed' }), { code: 'forge-invalid-response' });
+      assert.deepEqual(await store.getPr(prId), cached);
+
       updateResponse = { ...raw, title: 'Changed' };
       const updated = await store.updatePr({ prId, title: 'Changed' });
       assert.equal(updated.pr.title, 'Changed');
@@ -1504,7 +1508,7 @@ test('forge writes roll back if the Gateway lease fails at commit and never hold
 test('an unfinished PR create retry preserves a newer snapshot and settled claim', { timeout: 5000 }, async () => {
   let posts = 0;
   const { prId, ...identity } = normalizePrId(github, 1);
-  const original = { ...identity, prId, state: 'open', title: 'Feature' };
+  const original = { ...identity, prId, state: 'open', title: 'Feature', headSha: 'head-sha', baseRef: 'main' };
   const refreshStarted = Promise.withResolvers();
   const resumeRefresh = Promise.withResolvers();
   const adapter = {

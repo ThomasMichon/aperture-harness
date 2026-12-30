@@ -2917,6 +2917,17 @@ export function createControlPlane({
     return !claim.forumThreadId && (claim.ownerKind === 'session' || !claim.threadId);
   }
 
+  function isReservedForgeClaim(claim) {
+    return isForgePrClaimResourceId(claim?.resourceId) || claim?.forgeManagedPr === true
+      || Object.hasOwn(claim?.metadata ?? {}, 'forgeManagedPr');
+  }
+
+  function assertUnreservedClaim(claim) {
+    if (isReservedForgeClaim(claim)) {
+      throw new StateStoreError('forbidden', 'Manage Forge PR claims through prs.open or prs.update');
+    }
+  }
+
   function isOpenClaim(claim) {
     return claim.status === 'active' || claim.status === 'requires-settlement';
   }
@@ -5218,7 +5229,9 @@ export function createControlPlane({
             const releaseClean = params.releaseCleanClaims !== false;
             const releasedClaims = [];
             for (const c of sessionOnlyOpen) {
-              if (force || releaseClean) {
+              if (isReservedForgeClaim(c)) {
+                threadOwnedOpen.push(c);
+              } else if (force || releaseClean) {
                 const rel = store.releaseClaim(c.claimId, { force, reason });
                 releasedClaims.push(rel);
               }
@@ -5360,9 +5373,10 @@ export function createControlPlane({
               return { ...blockedByClaims(lateBlocking), session: store.getSession(sid) };
             }
             const latestClaims = store.listClaims({ sessionId: sid });
-            const preservedThreadClaims = listSessionCustody(store, sid, forumLease?.threadId).filter(c => !isStandaloneClaim(c));
+            const preservedThreadClaims = listSessionCustody(store, sid, forumLease?.threadId)
+              .filter(c => !isStandaloneClaim(c) || isReservedForgeClaim(c));
             releaseForumRetirementLease(store, sid, forumLease);
-            for (const c of latestClaims.filter(c => isStandaloneClaim(c) && c.resourceKind !== 'worktree'
+            for (const c of latestClaims.filter(c => isStandaloneClaim(c) && !isReservedForgeClaim(c) && c.resourceKind !== 'worktree'
               && c.status === 'active' && c.dirtyState === 'clean')) {
               store.releaseClaim(c.claimId, { force: false, reason: 'idle-retirement-clean' });
             }
@@ -6625,12 +6639,6 @@ export function createControlPlane({
           result = store.listClaims(params);
           break;
         case 'claims.upsert': {
-          const assertUnreservedClaim = claim => {
-            if (isForgePrClaimResourceId(claim?.resourceId) || claim?.forgeManagedPr === true
-                || Object.hasOwn(claim?.metadata ?? {}, 'forgeManagedPr')) {
-              throw new StateStoreError('forbidden', 'Manage Forge PR claims through prs.open or prs.update');
-            }
-          };
           assertUnreservedClaim(params);
           if (params.forumThreadId != null) {
             throw new StateStoreError('forbidden', 'Create Forum PR claims through prs.open or prs.update');
@@ -6676,6 +6684,7 @@ export function createControlPlane({
         case 'claims.release': {
           const existing = typeof params.claimId === 'string' ? store.getClaim(params.claimId) : null;
           if (!existing) throw new StateStoreError('not-found', `Claim not found: ${params.claimId}`);
+          assertUnreservedClaim(existing);
           assertClaimAuthorized(store, existing, actor, admin);
           if (existing.forumThreadId) authorizePrClaim(existing);
           result = store.releaseClaim(params.claimId, {
