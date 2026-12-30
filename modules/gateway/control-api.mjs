@@ -5235,9 +5235,18 @@ export function createControlPlane({
             const deferIfBusy = op === 'rollout.pauseCheckpoint' || params.deferIfBusy === true;
             const reason = typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : 'rolling-upgrade';
 
-            const targetHosts = targetHostId
+            const rawTargetHosts = targetHostId
               ? [store.getHost(targetHostId)].filter(Boolean)
               : store.listHosts({ machineId: targetMachineId });
+            const activeSessionHostIds = new Set(
+              store.listSessions({})
+                .filter(s => s.provider === 'ahp' && ['active', 'idle', 'starting'].includes(s.status))
+                .map(s => s.metadata?.hostId || s.machineId)
+                .filter(Boolean),
+            );
+            const targetHosts = targetHostId
+              ? rawTargetHosts
+              : rawTargetHosts.filter(h => h.status !== 'offline' || activeSessionHostIds.has(h.hostId));
             if (targetHostId && targetHosts.length === 0) {
               throw new StateStoreError('not-found', `AHP Host not found: ${targetHostId}`);
             }
@@ -5287,7 +5296,10 @@ export function createControlPlane({
             const undrainHost = async (h, releaseErrors) => {
               const svc = hostControlSvc(h);
               const live = listLiveProviders({ service: svc, role: h.role, machineId: h.machineId })[0];
-              if (!live) return true;
+              if (!live) {
+                releaseErrors.push({ hostId: h.hostId, code: 'host-offline', message: `AHP Host "${h.hostId}" offline during host.undrain` });
+                return false;
+              }
               try {
                 const ack = await requestProviderJsonRpc({
                   service: svc,
@@ -5311,7 +5323,10 @@ export function createControlPlane({
             const undrainAllocator = async releaseErrors => {
               if (!targetMachineId) return true;
               const liveAlloc = listLiveProviders({ service: 'venue-allocator', role: 'provider', machineId: targetMachineId })[0];
-              if (!liveAlloc) return true;
+              if (!liveAlloc) {
+                releaseErrors.push({ machineId: targetMachineId, service: 'venue-allocator', code: 'allocator-offline', message: `Venue allocator on "${targetMachineId}" offline during allocator.undrain` });
+                return false;
+              }
               try {
                   const ack = await requestProviderJsonRpc({
                     service: 'venue-allocator',
@@ -5574,7 +5589,17 @@ export function createControlPlane({
                   });
                   releaseErrors.push({ hostId: rh.hostId, code: 'remote-suspend-pending', message: `Kept remote Host "${rh.hostId}" fenced while ${pendingIds.length} session(s) await suspend` });
                 } else {
-                  await undrainHost(rh, releaseErrors);
+                  const okUndrain = await undrainHost(rh, releaseErrors);
+                  if (!okUndrain) {
+                    const freshRh = store.getHost(rh.hostId) || rh;
+                    store.upsertHost({
+                      ...freshRh,
+                      metadata: {
+                        ...(freshRh.metadata || {}),
+                        needsUndrainForMachine: targetMachineId || freshRh.machineId,
+                      },
+                    });
+                  }
                 }
               }
               return {
@@ -5937,7 +5962,9 @@ export function createControlPlane({
 
             const hostIds = new Set(targetHosts.map(h => h.hostId));
             const pausedCandidates = store.listSessions({}).filter(s => {
-              if (s.provider !== 'ahp' || s.status !== 'suspended' || s.metadata?.pauseKind !== 'upgrade') return false;
+              if (s.provider !== 'ahp' || s.metadata?.pauseKind !== 'upgrade') return false;
+              const hasPendingVenues = Array.isArray(s.metadata?.suspendedVenues) && s.metadata.suspendedVenues.length > 0;
+              if (s.status !== 'suspended' && !(s.status === 'active' && hasPendingVenues)) return false;
               if (!admin && s.owner && s.owner !== actor.principal) return false;
               const sHostId = s.metadata?.hostId || s.machineId;
               if (hostIds.size > 0 && hostIds.has(sHostId)) return true;
