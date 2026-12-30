@@ -4113,7 +4113,7 @@ export function createControlPlane({
     }
     // The Forum store owns the worker lease. This record gives custody operations a stable owner, not another lease.
     return existing || store.upsertThread({
-      threadId: forumThread.threadId, owner: forumThread.owner, title: forumThread.title,
+      threadId: forumThread.threadId, owner: forumThread.owner, title: forumThread.metadata?.intakeId ? 'Forum intake task' : forumThread.title,
       metadata: { forumCustodyProjection: true },
     });
   }
@@ -4262,12 +4262,39 @@ export function createControlPlane({
     ].filter(Boolean));
   }
 
-  function intakeThreadMachines(thread, store) {
-    if (!thread) return null;
+  function forumThreadPlacement(thread, store) {
     const activeMachine = thread.activeSessionId ? store.getSession(thread.activeSessionId)?.machineId : null;
     if (thread.activeSessionId && !activeMachine) return null;
-    return [...new Set([thread.machineId, thread.metadata?.machineId, activeMachine]
-      .filter(Boolean).map(machine => String(machine).trim().toLowerCase()).filter(Boolean))];
+    return [thread.machineId, thread.metadata?.machineId, activeMachine].filter(Boolean).map(machine => String(machine).trim().toLowerCase());
+  }
+
+  function forumThreadMachines(thread, store) {
+    const placement = thread && forumThreadPlacement(thread, store);
+    if (!placement) return null;
+    const durable = Array.isArray(thread.metadata?.intakeMachineScope) ? thread.metadata.intakeMachineScope : [];
+    return [...new Set([...placement, ...durable.map(machine => String(machine).trim().toLowerCase())].filter(Boolean))];
+  }
+
+  function assertForumThreadAccess(thread, store, actor, admin) {
+    if (!thread) throw new StateStoreError('not-found', 'Forum thread not found');
+    const machines = forumThreadMachines(thread, store);
+    const restricted = hasIntakeMachineScope(actor);
+    if (!machines && (!admin || restricted)) {
+      throw new StateStoreError('forbidden', 'Cannot authorize the Forum worker’s machine scope');
+    }
+    for (const machineId of machines ?? []) assertMachineAuthorized(machineId, actor, admin);
+    if (thread.owner !== actor.principal && (!admin || (restricted && !machines?.length))) {
+      throw new StateStoreError('forbidden', 'This Forum thread is outside the caller’s scope');
+    }
+    return machines ?? [];
+  }
+
+  function canReadForumThread(thread, store, actor, admin) {
+    try { assertForumThreadAccess(thread, store, actor, admin); return true; }
+    catch (error) {
+      if (error.code === 'forbidden' || error.code === 'not-found') return false;
+      throw error;
+    }
   }
 
   function assertIntakeAccess(item, actor, admin, store, { bind = false, threadScopes = new Map() } = {}) {
@@ -4282,7 +4309,7 @@ export function createControlPlane({
       // Recheck live thread scopes for legacy items and for workers that moved after intake.
       for (const threadId of intakeThreadIds(item)) {
         if (!threadScopes.has(threadId)) {
-          threadScopes.set(threadId, intakeThreadMachines(getForumStore?.()?.getThread(threadId), store));
+          threadScopes.set(threadId, forumThreadMachines(getForumStore?.()?.getThread(threadId), store));
         }
         const scope = threadScopes.get(threadId);
         if (!scope && (!admin || restricted)) {
@@ -4337,21 +4364,27 @@ export function createControlPlane({
   }
 
   function assertIntakeThreadAccess(thread, { owner, machineId }, store, actor, admin) {
-    if (!thread) throw new StateStoreError('not-found', 'Target Forum thread not found');
-    const machines = intakeThreadMachines(thread, store);
-    if (!machines && (!admin || hasIntakeMachineScope(actor))) {
-      throw new StateStoreError('forbidden', 'Cannot authorize the Forum worker’s machine scope');
+    const machines = assertForumThreadAccess(thread, store, actor, admin);
+    if (machineId && (forumThreadPlacement(thread, store) ?? []).some(machine => machine !== machineId.toLowerCase())) {
+      throw new StateStoreError('forbidden', 'The target Forum thread is outside the intake machine scope');
     }
-    for (const targetMachine of machines ?? []) {
-      assertMachineAuthorized(targetMachine, actor, admin);
-      if (machineId && machineId.toLowerCase() !== targetMachine) {
-        throw new StateStoreError('forbidden', 'The target Forum thread is outside the intake machine scope');
-      }
-    }
-    if (thread.owner !== owner && !(admin && owner === actor.principal)) {
+    if (thread.owner !== owner) {
       throw new StateStoreError('forbidden', 'The intake owner cannot submit input to this Forum thread');
     }
-    return machines ?? [];
+    return machines;
+  }
+
+  function forumIntakeScope({ owner, machineId, machineScope }) {
+    return { owner, machineId, machineScope: [...new Set([machineId, ...(machineScope ?? [])].filter(Boolean))].sort() };
+  }
+
+  function assertIntakeDeliveryScope(thread, item, store, actor, admin) {
+    const machines = assertIntakeThreadAccess(thread, item, store, actor, admin);
+    const scope = forumIntakeScope(item);
+    if (scope.machineScope.some(machine => !machines.includes(machine))) {
+      throw new StateStoreError('forbidden', 'The target Forum thread does not cover the full intake machine scope');
+    }
+    return scope;
   }
 
   async function dispatchIntakeRoute(intake, item, forum, store, actor, admin) {
@@ -4377,6 +4410,7 @@ export function createControlPlane({
         owner: item.owner, actor: item.owner, mode: route.proposedMode, initialBody: item.message,
         externalOrigin: { source: item.sourceKind, intakeId: item.intakeId },
         metadata: { ...(item.machineId ? { machineId: item.machineId } : {}), intakeId: item.intakeId,
+          intakeMachineScope: forumIntakeScope(item).machineScope,
           assignmentMode: route.proposedAssignmentMode, priority: route.proposedPriority },
         idempotencyKey,
       });
@@ -4385,9 +4419,9 @@ export function createControlPlane({
       const target = forum.getThread(route.targetThreadId);
       assertIntakeThreadAccess(target, item, store, actor, admin);
       const post = held => {
-        assertIntakeThreadAccess(forum.getThread(route.targetThreadId), item, store, actor, admin);
+        const intakeScope = assertIntakeDeliveryScope(forum.getThread(route.targetThreadId), item, store, actor, admin);
         return forum.postInput({
-          threadId: target.threadId, inputType: route.inputType, actor: item.owner, body: item.message, idempotencyKey,
+          threadId: target.threadId, inputType: route.inputType, actor: item.owner, body: item.message, idempotencyKey, intakeScope,
           stopActiveWritersFn: info => onStopActiveWriters ? onStopActiveWriters(info) : stopForumWorker(info, actor, held),
         });
       };
@@ -8833,6 +8867,11 @@ export function createControlPlane({
           syncForumInbox(store);
           const rs = getRoutinesStoreForInspection?.(false);
           result = rs ? rs.queryInbox(params) : queryEmptyInbox(params);
+          if (!admin && result.items.some(item => /^forum-(?:thread|card):/u.test(item.itemId))) {
+            const forum = getForumStore?.();
+            result.items = result.items.filter(item => !/^forum-(?:thread|card):/u.test(item.itemId)
+              || canReadForumThread(forum?.getThread(item.threadId), store, actor, admin));
+          }
           break;
         }
         case 'inbox.answerSteeringCard': {
@@ -8906,11 +8945,12 @@ export function createControlPlane({
             authorizeReplay: item => assertIntakeAccess(item, actor, admin, store),
             beforeCommit: (route, item) => {
               assertIntakeWritable(store);
-              if (forum && route.routeKind === 'continue_task') {
-                assertIntakeThreadAccess(forum.getThread(route.targetThreadId), item, store, actor, admin);
-              }
               const observedScopes = [...intakeThreadIds(item)].flatMap(threadId => candidateScopes.get(threadId) ?? []);
-              return assertIntakeAccess({ ...item, machineScope: observedScopes }, actor, admin, store, { bind: true });
+              const binding = assertIntakeAccess({ ...item, machineScope: observedScopes }, actor, admin, store, { bind: true });
+              if (forum && route.routeKind === 'continue_task') {
+                assertIntakeDeliveryScope(forum.getThread(route.targetThreadId), { ...item, ...binding }, store, actor, admin);
+              }
+              return binding;
             },
           });
           assertIntakeAccess(result, actor, admin, store);
@@ -8949,10 +8989,11 @@ export function createControlPlane({
             intakeId: item.intakeId, actorPrincipal: actor.principal, expectedRevision: params.expectedRevision, verdict: params.verdict,
             overrideRoute: params.overrideRoute, feedback: params.feedback, answerText: params.answerText, idempotencyKey: params.idempotencyKey,
             beforeCommit: (chosen, current) => {
+              const binding = assertIntakeAccess({ ...current, finalRoute: chosen }, actor, admin, store, { bind: true });
               if (forum && chosen?.routeKind === 'continue_task') {
-                assertIntakeThreadAccess(forum.getThread(chosen.targetThreadId), current, store, actor, admin);
+                assertIntakeDeliveryScope(forum.getThread(chosen.targetThreadId), { ...current, ...binding }, store, actor, admin);
               }
-              return assertIntakeAccess({ ...current, finalRoute: chosen }, actor, admin, store, { bind: true });
+              return binding;
             },
           });
           try {
@@ -9005,15 +9046,14 @@ export function createControlPlane({
         case 'forum.threads.get': {
           const forum = requireForumStore();
           const thr = forum.getThread(params.threadId);
-          if (!thr) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
+          assertForumThreadAccess(thr, store, actor, admin);
           result = { ...thr, ...forum.pageThreadHistory(thr.threadId, { limit: params.historyLimit, cursors: params.historyCursors }) };
           break;
         }
         case 'forum.threads.getAttachment': {
           const forum = requireForumStore();
           const thread = forum.getThread(params.threadId);
-          if (!thread) throw new StateStoreError('not-found', 'Forum thread not found');
-          assertOwnedOrAdmin(thread, actor, admin, `forum thread "${thread.threadId}"`);
+          assertForumThreadAccess(thread, store, actor, admin);
           const attachment = forum.getAttachment(thread.threadId, params.attachmentId);
           if (!attachment) throw new StateStoreError('not-found', 'Forum thread attachment not found');
           const item = attachment.storedInTier2 && getArtifactStore?.()?.get(attachment.sha256, { scopeKey: forumArtifactScope(thread.threadId) });
@@ -9025,7 +9065,8 @@ export function createControlPlane({
         }
         case 'forum.threads.list': {
           const forum = requireForumStore();
-          result = forum.listThreads(params);
+          result = !admin && params.owner && params.owner !== actor.principal
+            ? [] : forum.listThreads({ ...params, owner: admin ? params.owner : actor.principal }, thread => canReadForumThread(thread, store, actor, admin));
           break;
         }
         case 'forum.threads.postInput': {
@@ -9034,10 +9075,10 @@ export function createControlPlane({
           }
           const forum = requireForumStore();
           const target = forum.getThread(params.threadId);
-          if (!target) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
-          assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
+          assertForumThreadAccess(target, store, actor, admin);
           const post = held => forum.postInput({
             ...params,
+            intakeScope: null,
             actor: actor.principal,
             isOperator: admin,
             stopActiveWritersFn: info => onStopActiveWriters ? onStopActiveWriters(info) : stopForumWorker(info, actor, held),
@@ -9052,8 +9093,7 @@ export function createControlPlane({
           }
           const forum = requireForumStore();
           const target = forum.getThread(params.threadId);
-          if (!target) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
-          assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
+          assertForumThreadAccess(target, store, actor, admin);
           result = await withForumWorker(forum, target, store, actor, admin, held => forum.setThreadMode({
             ...params,
             actor: actor.principal,
@@ -9068,8 +9108,7 @@ export function createControlPlane({
           }
           const forum = requireForumStore();
           const target = forum.getThread(params.threadId);
-          if (!target) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
-          assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
+          assertForumThreadAccess(target, store, actor, admin);
           const workerId = typeof params.activeSessionId === 'string' ? params.activeSessionId.trim() : null;
           const admit = () => {
             let newMarker = null;
@@ -9116,8 +9155,7 @@ export function createControlPlane({
           }
           const forum = requireForumStore();
           const target = forum.getThread(params.threadId);
-          if (!target) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
-          assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
+          assertForumThreadAccess(target, store, actor, admin);
           const artStore = typeof getArtifactStore === 'function' ? getArtifactStore() : null;
           result = await withForumWorker(forum, target, store, actor, admin, async held => {
             const attached = forum.attachSanitizedExecutionArtifact({ ...params, artifactStore: artStore, actor: actor.principal });

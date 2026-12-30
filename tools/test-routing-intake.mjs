@@ -373,6 +373,29 @@ test('UNC paths stay out of router prompts, decision excerpts, and feedback', as
   }
 });
 
+test('Colon-adjacent UNC and decoded rooted paths are scrubbed without removing HTTP links', async t => {
+  const intake = openRoutingIntakeStore();
+  t.after(() => intake.close());
+  const links = 'https://docs.example.org/calendar/guide http://docs.example.org/calendar/help';
+  const paths = [
+    String.raw`workspace:\\example.invalid\team\private-note.txt`,
+    String.raw`decoded:\u005cstaging\decoded-note.txt`,
+    'share://storage.example.invalid/team/forward-note.txt',
+  ];
+  const message = `[OMITTED:operator-label] ${paths.join('; ')} ${links}`;
+  let prompt;
+  const item = await intake.submitIntake({ owner: owner.principal, message, router: {
+    route(input) { prompt = input.message; return null; },
+  } });
+  intake.decideIntake({ intakeId: item.intakeId, actorPrincipal: item.owner, expectedRevision: 1, verdict: 'dismissed', feedback: message });
+  const [record] = intake.exportTuningDataset().decisions;
+  for (const text of [prompt, record.messageExcerpt, record.feedback]) {
+    assert.match(text, /\[REDACTED_PATH\]/u);
+    assert.doesNotMatch(text, /example\.invalid|private-note|decoded-note|forward-note/u);
+    assert.ok(text.includes(links));
+  }
+});
+
 test('Policy graduates only the requested category and keeps the confidence and approval gates', async t => {
   const { call, send, forum, events } = fixture(t);
   const policy = { routeKind: 'instant_answer', approvalMode: 'auto_route', minConfidence: 0.9, expectedRevision: 1 };
@@ -491,6 +514,42 @@ test('A dispatched result follows the scope of its newly bound Forum worker', as
   const otherMachine = { ...owner, allowedMachines: ['machine-b'] };
   assert.equal((await send('intake.get', { intakeId: task.intakeId }, otherMachine)).code, 'forbidden');
   assert.equal((await call('intake.tuning.summary', {}, otherMachine)).totalDecisions, 0);
+});
+
+test('Forum dispatch and history retain the intake owner and full machine scope', async t => {
+  const { call, send, forum, intake } = fixture(t);
+  const both = { ...owner, allowedMachines: ['machine-a', 'machine-b'] };
+  const one = { ...owner, allowedMachines: ['machine-a'] };
+  const pending = await intake.submitIntake({
+    ...work, owner: owner.principal, machineId: 'machine-a',
+    beforeCommit: () => ({ machineScope: ['machine-a', 'machine-b'] }),
+  });
+  const unsafe = forum.createThread({ owner: owner.principal, title: 'Unscoped task' });
+  const decision = { intakeId: pending.intakeId, expectedRevision: 1, verdict: 'approved' };
+  const rejected = await send('intake.decide', { ...decision, verdict: 'overridden',
+    overrideRoute: { routeKind: 'continue_task', targetThreadId: unsafe.threadId } }, both);
+  assert.equal(rejected.code, 'forbidden');
+  assert.deepEqual(forum.listInputs(unsafe.threadId), []);
+  const differentOwner = forum.createThread({ owner: other.principal, title: 'Separate owner',
+    metadata: { machineId: 'machine-a', intakeMachineScope: ['machine-a', 'machine-b'] } });
+  const crossOwner = await send('intake.decide', { ...decision, verdict: 'overridden',
+    overrideRoute: { routeKind: 'continue_task', targetThreadId: differentOwner.threadId } }, admin);
+  assert.equal(crossOwner.code, 'forbidden');
+  assert.deepEqual(forum.listInputs(differentOwner.threadId), []);
+
+  const task = await call('intake.decide', decision, both);
+  const { threadId } = task.resultRef;
+  const message = 'A private follow-up';
+  const reply = await call('intake.submit', { message, requirements: { targetThreadId: threadId } }, both);
+  await call('intake.decide', { ...decision, intakeId: reply.intakeId }, both);
+  const history = await call('forum.threads.get', { threadId }, both);
+  assert.equal(history.inputs[0].body, work.message);
+  assert.equal(history.inputs[1].body, message);
+  assert.deepEqual(history.inputs[1].intakeScope, { owner: owner.principal, machineId: null, machineScope: ['machine-a', 'machine-b'] });
+  for (const actor of [one, other]) {
+    assert.equal((await send('forum.threads.get', { threadId }, actor)).code, 'forbidden');
+    assert.ok(!(await call('forum.threads.list', {}, actor)).some(record => record.threadId === threadId));
+  }
 });
 
 test('MCP lists and invokes intake operations from the same control schemas', async t => {

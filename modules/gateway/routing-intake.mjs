@@ -40,10 +40,18 @@ const QUESTION = /^(?:what|why|how|where|when|is|does|can)\b/iu;
 
 const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const probability = value => Number.isFinite(value) && value >= 0 && value <= 1;
-const scrub = (value, limit) => scrubSessionExcerpt(value, 65_536, { redactEmail: true }).text
-  ?.replace(/(^|[\s"'`(=])(?:\\{2,}[^\\/\s"']+\\+|\/\/[^/\s"']+\/)[^\r\n"'`{}[\],;]+/gu, '$1[REDACTED_PATH]')
-  .replace(/(?:\b[a-z]:[\\/]|(?<![\w:/])\/(?=[^/\s]+\/))[^\r\n"'`{}[\],;]+/giu, '[REDACTED_PATH]')
-  .replace(/\p{Cc}/gu, ' ').slice(0, limit) ?? null;
+const redactPaths = text => text
+  .replace(/(^|[\s"'`(=\[{,;]|(?<!\bhttps?):)(?:\\+[^\\/\s"']+\\+|\/+[^/\s"']+\/)(?:(?![ \t]https?:\/\/)[^\r\n"'`{}[\],;])+/giu, '$1[REDACTED_PATH]')
+  .replace(/\b[a-z]:[\\/](?:(?![ \t]https?:\/\/)[^\r\n"'`{}[\],;])+/giu, '[REDACTED_PATH]');
+function scrub(value, limit) {
+  const redactSecrets = text => scrubSessionExcerpt(text, 65_536, { redactEmail: true }).text;
+  const pathSafe = typeof value === 'string' && value.length <= 65_536 ? redactPaths(value) : value;
+  const clean = redactSecrets(pathSafe);
+  // Path removal must not suppress the canonical scrubber's fail-closed credential checks.
+  const original = pathSafe !== value ? redactSecrets(value) : null;
+  if (original === '[OMITTED:AMBIGUOUS_CREDENTIAL_STRUCTURE]') return original.slice(0, limit);
+  return clean == null ? null : redactPaths(clean).replace(/\p{Cc}/gu, ' ').slice(0, limit);
+}
 const datasetId = value => isSafeMetadataIdentifier(value) && !/[\/@]/u.test(value) ? value : null;
 const json = value => value == null ? null : JSON.stringify(value);
 const parse = value => value == null ? null : JSON.parse(value);
