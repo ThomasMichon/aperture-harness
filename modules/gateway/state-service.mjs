@@ -154,11 +154,12 @@ export function configuredMachineOwnerAllows(machineOwners, canonicalMachineId, 
 }
 
 function redactSessionGuidance(store, session, actor, policy, admin, isAuthenticatedProviderPrincipal) {
-  if (!hasGuidanceFields(session) || admin) return session;
+  if (!hasGuidanceFields(session)) return session;
   const machineId = session.machineId?.trim().toLowerCase();
   const scope = actor.allowedMachines;
   if (Array.isArray(scope) && scope.length && !scope.includes('*')
     && !scope.some(id => String(id).trim().toLowerCase() === machineId)) return stripGuidanceFields(session);
+  if (admin) return session;
 
   const granted = configuredMachineOwnerAllows(policy.machineOwners, machineId, actor.principal);
   if (granted !== false) {

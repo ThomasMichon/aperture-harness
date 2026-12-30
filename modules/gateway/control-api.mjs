@@ -2634,8 +2634,8 @@ export function createControlPlane({
     if (!hasGuidanceFields(record)) return record;
     try {
       assertMachineAuthorized(record.machineId, actor, admin);
-      if (!authenticatedHostingProvider) assertOwnedOrAdmin(record, actor, admin, 'guidance record');
-      return record;
+      const owner = Boolean(record.owner && actor?.principal === record.owner);
+      return owner || admin || authenticatedHostingProvider ? record : stripGuidanceFields(record);
     } catch (error) {
       if (error.code !== 'forbidden') throw error;
       return stripGuidanceFields(record);

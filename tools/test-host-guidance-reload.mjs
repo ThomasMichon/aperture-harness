@@ -927,6 +927,7 @@ test('gateway-state keeps guidance private to the in-scope owner, authenticated 
     for (const who of [
       { principal: 'other', machineId: 'machine-a', roles: ['state-reader'], allowedMachines: ['machine-a'] },
       { ...actor, roles: ['state-reader'], allowedMachines: ['machine-b'] },
+      { ...actor, allowedMachines: ['machine-b'] },
       { ...hostActor, connectionId: 'host-new' },
       { ...hostActor, allowedMachines: ['machine-b'] },
     ]) {
@@ -969,6 +970,38 @@ test('control projections omit a standalone reload receipt outside owner and mac
   }
 });
 
+test('control projections keep ownerless session guidance private', async t => {
+  const state = createGatewayStateStore();
+  t.after(() => state.close());
+  const machineId = 'machine-a';
+  const hostActor = { principal: 'svc-host', machineId, connectionId: 'host-old' };
+  const guidance = fingerprints();
+  state.upsertHost({ hostId: 'host-old', machineId, owner: hostActor.principal, guidanceFingerprint: guidance });
+  state.upsertSession({ sessionId, machineId, metadata: { hostId: 'host-old' } });
+  const receipt = { previousDigest: guidance.digest, reason: 'fixture private reason' };
+  state.migrateSessionHost(sessionId, { machineId, status: 'active' }, { guidanceReloadReceipt: receipt });
+  const control = createControlPlane({
+    stateStore: state, listLiveProviders: () => [],
+    isAuthenticatedProviderPrincipal: identity => identity.hostId === 'host-old'
+      && identity.principal === hostActor.principal && identity.connectionId === hostActor.connectionId,
+  });
+  const call = (op, who) => control.dispatch({ op, params: { sessionId } }, who);
+  for (const [op, sessions] of [
+    ['sessions.get', result => [result]],
+    ['sessions.list', result => result],
+    ['observatory.snapshot', result => result.sessions],
+  ]) {
+    const project = async who => sessions((await call(op, who)).result).find(record => record.sessionId === sessionId);
+    for (const who of [{ ...actor, roles: ['state-reader'] }, { ...actor, allowedMachines: ['machine-b'] }]) {
+      const session = await project(who);
+      assert.equal(session.owner, null);
+      assert.deepEqual(Object.keys(session).filter(key => /guidance/iu.test(key)), []);
+    }
+    assert.deepEqual((await project(actor)).guidanceReloadReceipt, receipt);
+  }
+  assert.equal((await call('sessions.get', hostActor)).result.loadedGuidanceFingerprint.digest, guidance.digest);
+});
+
 test('Workbench reconnect uses the reload result while a superseding snapshot is pending', async () => {
   const html = renderObservatoryHtml();
   const reconnect = html.slice(html.indexOf('    async function reconnectChatAfterReload('), html.indexOf("    reloadGuidanceBtn.addEventListener('click'"));
@@ -996,6 +1029,47 @@ test('Workbench reconnect uses the reload result while a superseding snapshot is
   replies.push(Promise.resolve({ sessions: [latest] }));
   await context.reconnectChatAfterReload(sessionId, result);
   assert.deepEqual(connected, ['host-new', 'host-latest']);
+});
+
+test('Workbench preserves an unsent SSO draft only when reconnecting the same session', async () => {
+  const html = renderObservatoryHtml({ authMode: 'sso' });
+  const uiState = html.slice(html.indexOf("    const UI_PREFIX = 'aperture.ui.';"), html.indexOf('    function copyText('));
+  const connect = html.slice(html.indexOf('    async function connectChatSession('), html.indexOf('    function sendPrompt('));
+  const noop = () => {};
+  const element = () => ({ style: {}, classList: { add: noop } });
+  const sockets = [];
+  const storage = new Map([['aperture.ui.draft.other-session', 'stored draft']]);
+  const context = {
+    uiAuthMode: 'sso', launchToken: null, directBearer: null, document: { getElementById: element },
+    window: { location: { protocol: 'https:', host: 'example.org' }, localStorage: {
+      getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),
+    } },
+    WebSocket: class {
+      constructor(url) { sockets.push(url); }
+      addEventListener() {}
+      close() {}
+    },
+    activeSnap: null, activeWsCleanup: null, chatConnectingSessionId: null, chatHostId: 'host-old',
+    chatSessionId: sessionId, chatSessionStatus: 'active', chatLifecycleGeneration: null, chatUri: null,
+    wasUpgradePaused: false, wasSuspended: false, chatWs: null, snapshotSequence: 0,
+    partNodes: new Map(), seenTurnIds: new Set(), transcriptEl: { replaceChildren: noop },
+    chatInputEl: { value: 'unsent prompt' }, chatSendBtn: {}, quickAttachBtn: {},
+    showAlert: noop, updatePrDrawerVisibility: noop, renderSessionList: noop, renderSelectedWorktrees: noop, setWsStatus: noop,
+  };
+  runInNewContext(`${uiState}\n${connect}`, context);
+  const current = { sessionId, provider: 'ahp', status: 'active', metadata: { hostId: 'host-new' } };
+  await context.connectChatSession(current);
+  assert.match(sockets[0], /\/host-new\/ahp$/u);
+  assert.equal(context.chatInputEl.value, 'unsent prompt');
+  context.activeWsCleanup('test disconnect');
+  await context.connectChatSession(current);
+  assert.equal(context.chatInputEl.value, 'unsent prompt');
+  await context.connectChatSession({ ...current, sessionId: 'other-session' });
+  assert.equal(context.chatInputEl.value, '');
+  assert.deepEqual([...storage].filter(([key]) => key.startsWith('aperture.ui.draft.')), [
+    ['aperture.ui.draft.other-session', 'stored draft'],
+  ]);
+  context.activeWsCleanup('test complete');
 });
 
 test('only an authenticated retry can report a failed migrated continuation without flushing again', async t => {

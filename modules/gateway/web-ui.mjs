@@ -1369,8 +1369,9 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       const sessionId = session.sessionId;
       const hostId = session.metadata?.hostId || session.machineId;
       const authoritativeSessionUri = session.metadata?.sessionUri || null;
+      const reconnecting = chatSessionId === sessionId;
 
-      if (chatSessionId === sessionId && chatHostId !== hostId) snapshotSequence++;
+      if (reconnecting && chatHostId !== hostId) snapshotSequence++;
       if (activeWsCleanup) { activeWsCleanup('Session switched'); activeWsCleanup = null; }
       partNodes.clear();
       seenTurnIds.clear();
@@ -1387,7 +1388,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       document.getElementById('chat-shell').classList.add('active');
       updatePrDrawerVisibility();
       transcriptEl.replaceChildren();
-      chatInputEl.value = uiGet('draft.' + sessionId, '');
+      if (!reconnecting) chatInputEl.value = uiGet('draft.' + sessionId, '');
       chatInputEl.disabled = true;
       chatSendBtn.disabled = true;
       chatConnectingSessionId = sessionId;
