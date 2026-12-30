@@ -2,12 +2,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
-  parseApertureLoadout, validateHostDataPath, validateProjectionId, validateProjectionPathList,
+  parseApertureLoadout, validateHostDataPath, validateMachineOverlayName, validateProjectionId, validateProjectionPathList,
 } from './projection-policy.mjs';
 import { normalizeForgeRepo } from './forge-normalize.mjs';
 import { assertValidName } from './protocol.mjs';
 import { assertValidVenuePrefix } from './state-ahp.mjs';
-import { StateStoreError } from './state-store.mjs';
+import { assertBlueprintVenuePolicyVersion, StateStoreError } from './state-store.mjs';
 import {
   mergeVersionedState, readVersionedState, writeVersionedStateAtomic,
 } from '../state-contract.mjs';
@@ -179,10 +179,10 @@ function validateMachineEntry(m, idx) {
   if (!m || typeof m !== 'object' || Array.isArray(m)) {
     throw new Error(`Blueprint machines[${idx}] must be an object`);
   }
-  const machineId = validateProjectionId(m.machineId, `machines[${idx}].machineId`, { pathSegment: true });
+  const machineId = validateMachineOverlayName(m.machineId, `machines[${idx}].machineId`);
   if (m.os !== undefined) validateProjectionId(m.os, `machines[${idx}].os`, { pathSegment: true });
   const os = typeof m.os === 'string' && m.os.trim() ? m.os.trim().toLowerCase() : 'linux';
-  validateProjectionId(os, `machines[${idx}].os`, { pathSegment: true });
+  validateMachineOverlayName(os, `machines[${idx}].os`, { os: true });
   if (m.homeDir !== undefined) validateHostDataPath(m.homeDir, `machines[${idx}].homeDir`);
   const driver = typeof m.driver === 'string' && m.driver.trim() ? m.driver.trim() : 'local';
   const role = typeof m.role === 'string' && m.role.trim() ? m.role.trim() : 'worker';
@@ -237,7 +237,7 @@ function validateOsPolicies(raw) {
   if (raw === undefined) return undefined;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('osPolicies must be an object');
   return Object.fromEntries(Object.entries(raw).map(([os, policy]) => {
-    validateProjectionId(os, 'osPolicies key', { pathSegment: true });
+    validateMachineOverlayName(os, 'osPolicies key', { os: true });
     if (os !== os.toLowerCase() || !policy || typeof policy !== 'object' || Array.isArray(policy)) {
       throw new Error('osPolicies requires lowercase OS keys with object values');
     }
@@ -634,6 +634,17 @@ export function reconcileBlueprintToGateway({
   const machinesUpserted = [];
   const machineVenuesUpserted = [];
   const policies = new Map(bp.machines.map(m => [m.machineId, effectiveVenuePolicy(bp, m)]));
+  const currentMachines = stateStore.listMachines?.() ?? [];
+  const currentById = new Map(currentMachines.map(machine => [machine.machineId, machine]));
+  for (const [machineId, policy] of policies) {
+    const machine = currentById.get(machineId) ?? stateStore.getMachine?.(machineId);
+    if (machine) currentById.set(machineId, machine);
+    assertBlueprintVenuePolicyVersion(machineId, machine?.blueprintVenuePolicy);
+    assertBlueprintVenuePolicyVersion(machineId, policy);
+  }
+  for (const machine of currentMachines) {
+    if (!policies.has(machine.machineId)) assertBlueprintVenuePolicyVersion(machine.machineId, machine.blueprintVenuePolicy);
+  }
   for (const [machineId, policy] of policies) {
     if (policy.machineVenue.enabled !== true) continue;
     const venue = stateStore.getVenue?.(machineId);
@@ -642,13 +653,13 @@ export function reconcileBlueprintToGateway({
     }
   }
   if (typeof stateStore.upsertMachine === 'function') {
-    for (const existing of stateStore.listMachines?.() ?? []) {
+    for (const existing of currentMachines) {
       if (existing.blueprintVenuePolicy?.schemaVersion === 1 && !policies.has(existing.machineId)) {
         stateStore.upsertMachine({ machineId: existing.machineId, status: existing.status, blueprintVenuePolicy: null });
       }
     }
     for (const m of bp.machines) {
-      const existing = typeof stateStore.getMachine === 'function' ? stateStore.getMachine(m.machineId) : null;
+      const existing = currentById.get(m.machineId);
       const blueprintVenuePolicy = policies.get(m.machineId);
       stateStore.upsertMachine({
         machineId: m.machineId,

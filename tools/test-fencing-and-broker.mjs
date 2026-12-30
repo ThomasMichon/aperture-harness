@@ -13,7 +13,7 @@ import {
 } from '../modules/gateway/resource-fence.mjs';
 import { buildWorkerCredentialEnv, openWriteBroker } from '../modules/gateway/write-broker.mjs';
 import {
-  assertWorkspacePathSafe, buildVenueWorkerEnv, createVenueStateDirectories, selectBoundarySafeNativeTools, startVenueRuntime,
+  assertWorkspacePathSafe, buildVenueWorkerEnv, createVenueShellActivityFence, createVenueStateDirectories, selectBoundarySafeNativeTools, startVenueRuntime,
 } from '../modules/ahp/venue-runtime.mjs';
 import { createLinuxVenueProcessBoundary, createVenueProcessBoundary } from '../modules/ahp/process-boundary.mjs';
 import { createWorkspaceFileDispatcher, createWorkspaceFileTools, executeWorkspaceFileTool, workspaceFileSegments } from '../modules/ahp/workspace-file-tools.mjs';
@@ -3297,6 +3297,15 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     assert.ok(fullContainedPolicy.nativeCandidates.includes('bash'));
     assert.ok(fullContainedPolicy.nativeCandidates.includes('read_bash'));
     assert.equal(fullContainedPolicy.nativeCandidates.includes('grep'), false);
+
+    // Enforced cgroup v2 shell-activity fence clears after verified cgroup.kill termination.
+    const fenceDir = join(dir, 'shell-fence');
+    const shellFence = createVenueShellActivityFence(ws, { stateDir: fenceDir });
+    assert.equal(shellFence.verifyQuiescent(), true);
+    shellFence.beforeToolCall('bash');
+    assert.equal(shellFence.verifyQuiescent(), false);
+    shellFence.clear();
+    assert.equal(shellFence.verifyQuiescent(), true);
 
     assert.ok(assertWorkspacePathSafe('src/app.js', ws).includes('workspace'));
     assert.throws(() => assertWorkspacePathSafe('../outside-secret.txt', ws), /escapes workspace/iu);

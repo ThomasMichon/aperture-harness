@@ -1,4 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { canonicalizeJsonSchema, hashJsonSchema, projectVenueTools, CORE_VENUE_TOOL_SCHEMAS } from './venue-tool-muxer.mjs';
+import { isReservedMuxedVenuePrefix } from '../gateway/venue-projection.mjs';
 import { createServer as createHttpServer } from 'node:http';
 import { chmodSync, closeSync, constants, existsSync, fchownSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -276,6 +278,75 @@ export async function drainVenueLeaseTools(sessionId, leaseId, inFlightToolCalls
   if (pending.length) await Promise.allSettled(pending);
 }
 
+export function createVenueToolExecution({
+  sessionId, leaseId, venueId, prefix, isAttached, isCustodyValid, isExpired,
+  onRevoked, onExpired, inFlightToolCalls, completedToolCalls, recordCompletedToolCall,
+  inFlightExecutions, venueSession, workspaceFiles, shellActivity, log = () => {},
+}) {
+  const failure = (message, detail) => ({ success: false, pastTenseMessage: detail, error: { message } });
+  function admissionFailure() {
+    if (!isAttached()) return failure('Venue tool admissions are closed', `Venue ${prefix} detached`);
+    if (!isCustodyValid()) {
+      onRevoked();
+      return failure(`Venue "${venueId}" write custody or authority incarnation has been revoked`, `Venue ${prefix} custody revoked`);
+    }
+    if (isExpired()) {
+      onExpired();
+      return failure(`Venue "${venueId}" attachment lease "${leaseId || ''}" expired`, `Venue ${prefix} lease expired`);
+    }
+    return null;
+  }
+  return async function execute({ toolName, mapped, args, toolCallId }) {
+    const denied = admissionFailure();
+    if (denied) return denied;
+    const cacheKey = JSON.stringify([sessionId, leaseId, toolCallId]);
+    if (completedToolCalls.has(cacheKey)) return completedToolCalls.get(cacheKey);
+    if (inFlightToolCalls.has(cacheKey)) {
+      const replay = await inFlightToolCalls.get(cacheKey).promise;
+      return admissionFailure() ?? replay;
+    }
+
+    let authorizationFailure;
+    const assertToolAuthorized = () => {
+      authorizationFailure = admissionFailure();
+      if (authorizationFailure) throw new Error(authorizationFailure.error.message);
+    };
+    const promise = Promise.resolve().then(async () => {
+      let result;
+      try {
+        assertToolAuthorized();
+        shellActivity.beforeToolCall(mapped.nativeName);
+        log({ event: 'venue-tool-executing', venueId, toolName, nativeName: mapped.nativeName });
+        const sdk = mapped.kind === 'sdk';
+        const raw = sdk
+          ? await venueSession.rpc.tools.execute({ name: mapped.nativeName, arguments: args, toolCallId })
+          : await workspaceFiles.execute(mapped.nativeName, args, { beforeExecute: assertToolAuthorized });
+        const text = sdk && typeof raw?.textResultForLlm === 'string' ? raw.textResultForLlm : sdk ? JSON.stringify(raw) : raw;
+        const success = !sdk || !['failure', 'rejected'].includes(raw?.resultType);
+        result = {
+          success,
+          pastTenseMessage: `Executed ${toolName} on venue ${prefix} (${hostname()})`,
+          content: [{ type: 'text', text }],
+          ...(success ? {} : { error: { message: text } }),
+        };
+        log({ event: 'venue-tool-completed', venueId, toolName, success });
+      } catch (err) {
+        result = authorizationFailure ?? failure(err.message, `Failed ${toolName} on venue ${prefix}`);
+        log({ event: 'venue-tool-error', venueId, toolName, error: err.message });
+      }
+      if (!authorizationFailure) recordCompletedToolCall(cacheKey, result);
+      return result;
+    });
+    inFlightToolCalls.set(cacheKey, { sessionId, leaseId, promise });
+    inFlightExecutions.add(promise);
+    try { return await promise; }
+    finally {
+      inFlightToolCalls.delete(cacheKey);
+      inFlightExecutions.delete(promise);
+    }
+  };
+}
+
 export async function drainVenueAttachments(attachments, waitIdleMs = 30_000) {
   const pending = [];
   for (const attachment of attachments) {
@@ -326,6 +397,7 @@ export function createVenueShellActivityFence(workspace, { stateDir = defaultVen
     return {
       beforeToolCall() {},
       verifyQuiescent: () => false,
+      clear() {},
     };
   }
   const key = createHash('sha256').update(identity).digest('hex');
@@ -356,6 +428,10 @@ export function createVenueShellActivityFence(workspace, { stateDir = defaultVen
       } catch {
         return false;
       }
+    },
+    clear() {
+      recorded = false;
+      try { rmSync(marker, { force: true }); } catch {}
     },
   };
 }
@@ -423,6 +499,7 @@ export async function startVenueRuntime({
   workspace,
   repo = null,
   branch = null,
+  customizations = [],
   baseDir = null,
   sdkDir = null,
   sdkPackages = null,
@@ -482,6 +559,7 @@ export async function startVenueRuntime({
   let workspaceFiles = null;
   const nativeMap = new Map();
   const projectedTools = [];
+  let coreToolSchemas;
   try {
     venueState = createVenueStateDirectories({ baseDir, workerIdentity: boundary.workerIdentity });
     const { stateDir, workerHomeDir } = venueState;
@@ -530,7 +608,7 @@ export async function startVenueRuntime({
         const sdkTool = listedByName.get(shellName);
         if (!sdkTool) continue;
         const prefixed = `${prefix}_${shellName}`;
-        nativeMap.set(prefixed, { nativeName: shellName, kind: 'sdk-shell', tool: sdkTool });
+        nativeMap.set(prefixed, { nativeName: shellName, kind: 'sdk', tool: sdkTool });
         projectedTools.push({
           name: prefixed,
           description: `[Venue ${prefix} on ${hostname()} (${process.platform}),${repoTag}${branchTag} cwd=${workspace}] ${sdkTool.description || ''}`,
@@ -538,6 +616,12 @@ export async function startVenueRuntime({
         });
       }
     }
+    coreToolSchemas = Object.fromEntries([...nativeMap.values()]
+      .filter(({ nativeName }) => Object.hasOwn(CORE_VENUE_TOOL_SCHEMAS, nativeName))
+      .map(({ nativeName, tool }) => [nativeName, {
+        parameters: canonicalizeJsonSchema(tool.parameters),
+        schemaHash: hashJsonSchema(tool.parameters),
+      }]));
 
     venueSession = await venueSdk.createSession({
       workingDirectory: workspace,
@@ -581,6 +665,7 @@ export async function startVenueRuntime({
     repo,
     branch,
     tools: projectedTools.map(t => t.name),
+    coreToolSchemas,
     venueModelRequests,
   });
 
@@ -678,6 +763,7 @@ export async function startVenueRuntime({
         health: desired.health,
         reconnectCount: desired.reconnectCount,
         ...(desired.lastError ? { lastError: desired.lastError } : {}),
+        ...(activeAttachments.get(sessionId)?.projection ? { projection: activeAttachments.get(sessionId).projection } : {}),
       });
       if (desiredAttachments.get(sessionId) !== desired) {
         const expiry = locallyExpiredLeases.get(sessionId)?.get(desired.leaseId);
@@ -753,7 +839,8 @@ export async function startVenueRuntime({
     desired.consecutiveFailures += 1;
     desired.lastError = errorMessage || 'Transport disconnected';
     desired.health = desired.consecutiveFailures >= 3 ? 'degraded' : 'reconnecting';
-    reportVenueHealthAndRenew(sessionId, desired).catch(() => {});
+    const needsPrefixConfirmation = controlClient && isReservedMuxedVenuePrefix(desired.req.prefix || prefix);
+    if (!needsPrefixConfirmation) reportVenueHealthAndRenew(sessionId, desired).catch(() => {});
 
     const delayMs = RECONNECT_BACKOFF_MS[Math.min(desired.consecutiveFailures - 1, RECONNECT_BACKOFF_MS.length - 1)];
     log({ event: 'venue-reconnect-scheduled', venueId, sessionId, attempt: desired.consecutiveFailures, delayMs, health: desired.health });
@@ -761,6 +848,12 @@ export async function startVenueRuntime({
       desired.retryTimer = null;
       if (desiredAttachments.get(sessionId) !== desired) return;
       try {
+        // A legacy prefix may no longer be valid if the Host upgraded while disconnected.
+        if (needsPrefixConfirmation && !await reportVenueHealthAndRenew(sessionId, desired)) {
+          scheduleDesiredReconnect(sessionId, desired, 'Could not confirm the legacy Venue prefix');
+          return;
+        }
+        if (desiredAttachments.get(sessionId) !== desired) return;
         await attach(desired.req, { isReconnect: true });
       } catch (err) {
         if (err.code === 'venue-attach-revoked' && isRevokedLease(sessionId, desired.leaseId)) {
@@ -910,6 +1003,9 @@ export async function startVenueRuntime({
     const hostMachineId = req.hostMachineId || null;
     const requestedSessionUri = req.sessionUri || `ahp-session:/${sessionId}`;
     const effectivePrefix = typeof req.prefix === 'string' && req.prefix.trim() ? req.prefix.trim() : prefix;
+    const projectionMode = req.projectionMode ?? (req.hostCoreSchemas ? 'muxed' : 'prefixed');
+    if (!['muxed', 'prefixed'].includes(projectionMode)) throw new Error('Invalid Venue projection mode');
+    const contractHash = hashJsonSchema(req.hostCoreSchemas);
 
     // Idempotent replay: return existing healthy attachment without interrupting live calls when lease/prefix/route match.
     const existing = activeAttachments.get(sessionId);
@@ -922,12 +1018,16 @@ export async function startVenueRuntime({
       && existing.hostService === hostService
       && existing.hostRole === hostRole
       && existing.hostMachineId === hostMachineId
+      && existing.projection.projectionMode === projectionMode
+      && existing.contractHash === contractHash
     ) {
       return {
         sessionUri: existing.sessionUri,
         clientId: existing.clientId,
         prefix: existing.prefix,
         tools: existing.tools,
+        ...existing.projection,
+        coreToolSchemas,
         venueModelRequests,
         deduplicated: true,
       };
@@ -948,6 +1048,7 @@ export async function startVenueRuntime({
       return await connectAttachment({
         sessionId, leaseId, expiresAtMs, hostService, hostRole, hostMachineId,
         requestedSessionUri, effectivePrefix, existing, isAttachmentCurrent, isCurrent, isReconnect, req, signal: controller.signal,
+        projectionMode, contractHash,
       });
     } catch (err) {
       if (!isCurrent()) throw revokedAttachError();
@@ -962,6 +1063,7 @@ export async function startVenueRuntime({
   async function connectAttachment({
     sessionId, leaseId, expiresAtMs, hostService, hostRole, hostMachineId,
     requestedSessionUri, effectivePrefix, existing, isAttachmentCurrent, isCurrent, isReconnect, req, signal,
+    projectionMode, contractHash,
   }) {
     if (existing) {
       // Tear down previous socket/relay before re-attaching while keeping desired state intact on reconnect.
@@ -982,19 +1084,21 @@ export async function startVenueRuntime({
     const clientId = `aperture-venue-${venueId}-${process.pid}-${randomBytes(6).toString('hex')}`;
 
     // Build projected tool list for the requested prefix (normally matches venue prefix).
-    const activeNativeMap = new Map();
-    const activeTools = [];
-    for (const [, entry] of nativeMap) {
-      const toolName = `${effectivePrefix}_${entry.nativeName}`;
-      activeNativeMap.set(toolName, entry);
-      const repoTag = repo ? ` repo=${repo}` : '';
-      const branchTag = branch ? ` branch=${branch}` : '';
-      activeTools.push({
-        name: toolName,
-        description: `[Venue ${effectivePrefix} on ${hostname()} (${process.platform}),${repoTag}${branchTag} cwd=${workspace}] ${entry.tool.description || ''}`,
-        inputSchema: entry.tool.parameters || { type: 'object', properties: {} },
-      });
-    }
+    const byNativeName = new Map([...nativeMap.values()].map(entry => [entry.nativeName, entry]));
+    const repoTag = repo ? ` repo=${repo}` : '';
+    const branchTag = branch ? ` branch=${branch}` : '';
+    const { tools: activeTools, ...toolProjection } = projectVenueTools({
+      prefix: effectivePrefix, projectionMode, hostCoreSchemas: req.hostCoreSchemas,
+      tools: [...byNativeName.values()].map(({ nativeName, tool }) => ({
+        nativeName, parameters: tool.parameters,
+        definition: {
+          description: `[Venue ${effectivePrefix} on ${hostname()} (${process.platform}),${repoTag}${branchTag} cwd=${workspace}] ${tool.description || ''}`,
+          inputSchema: tool.parameters || { type: 'object', properties: {} },
+        },
+      })),
+    });
+    const projection = { ...toolProjection, projectedTools: activeTools, customizations: structuredClone(customizations), platform: process.platform };
+    const activeNativeMap = new Map(activeTools.map(tool => [tool.name, byNativeName.get(tool.name.slice(effectivePrefix.length + 1))]));
 
     // Authenticated per-attachment loopback WebSocket upgrade relay (prevents local OS user hijacking!).
     const relaySecret = randomBytes(24).toString('hex');
@@ -1119,6 +1223,9 @@ export async function startVenueRuntime({
         clientId,
         prefix: effectivePrefix,
         tools: activeTools.map(t => t.name),
+        projection,
+        contractHash,
+        executeMuxed: nativeCall => handleExecutionRequest({ nativeCall }),
         hostService,
         hostRole,
         hostMachineId,
@@ -1131,81 +1238,42 @@ export async function startVenueRuntime({
         inFlightExecutions: new Set(),
       };
 
-      const leaseExpiredMessage = `Venue "${venueId}" attachment lease "${leaseId || ''}" expired`;
-      function stopForRevokedCustody() {
-        boundary.terminateAll().catch(() => {});
-        return {
-          success: false,
-          pastTenseMessage: `Venue ${effectivePrefix} custody revoked`,
-          error: { message: `Venue "${venueId}" write custody or authority incarnation has been revoked` },
-        };
-      }
+      const executeTool = createVenueToolExecution({
+        sessionId, leaseId, venueId, prefix: effectivePrefix,
+        isAttached: () => attRecord.admitting && isAttachmentCurrent(),
+        isCustodyValid,
+        isExpired: () => attRecord.expiresAtMs !== null && Date.now() >= attRecord.expiresAtMs,
+        onExpired: () => expireLocalLease(sessionId, leaseId).catch(() => {}),
+        onRevoked: () => {
+          boundary.terminateAll().catch(() => {});
+          detach({ sessionId, leaseId }).catch(() => {});
+        },
+        inFlightToolCalls, completedToolCalls, recordCompletedToolCall, inFlightExecutions: attRecord.inFlightExecutions,
+        venueSession, workspaceFiles, shellActivity, log: event => log({ ...event, venueModelRequests }),
+      });
 
       async function handleExecutionRequest(execReq) {
-        const callId = execReq.toolCall?.toolCallId;
+        const direct = execReq.nativeCall;
+        const callId = direct?.toolCallId ?? execReq.toolCall?.toolCallId;
         if (!callId) return;
-        const toolName = execReq.toolCall?.toolName;
-        const mapped = activeNativeMap.get(toolName);
+        const toolName = direct ? `venue_${direct.name}` : execReq.toolCall?.toolName;
+        const mapped = direct
+          ? projection.muxedTools.includes(toolName) && byNativeName.get(direct.name)
+          : activeNativeMap.get(toolName);
+        if (direct && !mapped) throw new Error(`Tool "${direct.name}" is not muxed for this Venue attachment`);
         if (!mapped) return;
 
-        if (!attRecord.admitting || !isAttachmentCurrent()) return;
-        if (!isCustodyValid()) {
-          try {
-            ahp.dispatch(execReq.chat, {
-              type: 'chat/toolCallComplete',
-              turnId: execReq.turnId,
-              toolCallId: callId,
-              result: stopForRevokedCustody(),
-            });
-          } finally {
-            detach({ sessionId, leaseId }).catch(() => {});
+        function complete(result) {
+          if (!direct) {
+            try {
+              ahp.dispatch(execReq.chat, { type: 'chat/toolCallComplete', turnId: execReq.turnId, toolCallId: callId, result });
+            } catch {
+              // A detached Host may no longer accept completions.
+            }
           }
-          return;
+          return result;
         }
-
-        const cacheKey = JSON.stringify([sessionId, leaseId, callId]);
-        if (completedToolCalls.has(cacheKey)) {
-          try {
-            ahp.dispatch(execReq.chat, {
-              type: 'chat/toolCallComplete',
-              turnId: execReq.turnId,
-              toolCallId: callId,
-              result: completedToolCalls.get(cacheKey),
-            });
-          } catch {}
-          return;
-        }
-        if (inFlightToolCalls.has(cacheKey)) {
-          const replayResult = await inFlightToolCalls.get(cacheKey).promise;
-          if (!attRecord.admitting || !isAttachmentCurrent()) return;
-          try {
-            ahp.dispatch(execReq.chat, {
-              type: 'chat/toolCallComplete',
-              turnId: execReq.turnId,
-              toolCallId: callId,
-              result: replayResult,
-            });
-          } catch {}
-          return;
-        }
-
-        const currentExpMs = attRecord.expiresAtMs;
-        if (currentExpMs !== null && Date.now() >= currentExpMs) {
-          ahp.dispatch(execReq.chat, {
-            type: 'chat/toolCallComplete',
-            turnId: execReq.turnId,
-            toolCallId: callId,
-            result: {
-              success: false,
-              pastTenseMessage: `Venue ${effectivePrefix} lease expired`,
-              error: { message: leaseExpiredMessage },
-            },
-          });
-          expireLocalLease(sessionId, leaseId).catch(() => {});
-          return;
-        }
-
-        let parsedArgs = {};
+        let parsedArgs = direct?.arguments ?? {};
         const rawInput = execReq.toolCall?.toolInput;
         if (typeof rawInput === 'string') {
           try { parsedArgs = JSON.parse(rawInput); } catch { parsedArgs = {}; }
@@ -1219,81 +1287,7 @@ export async function startVenueRuntime({
           }
         }
 
-        let revokedResult;
-        const assertToolAuthorized = () => {
-          if (!attRecord.admitting || !isAttachmentCurrent()) throw new Error('Venue tool admissions are closed');
-          if (!isCustodyValid()) {
-            revokedResult = stopForRevokedCustody();
-            throw new Error(revokedResult.error.message);
-          }
-          const expiry = attRecord.expiresAtMs;
-          if (expiry !== null && Date.now() >= expiry) throw new Error(leaseExpiredMessage);
-        };
-        const execPromise = Promise.resolve().then(async () => {
-          log({ event: 'venue-tool-executing', venueId, toolName, nativeName: mapped.nativeName, venueModelRequests });
-          let finalResult;
-          try {
-            assertToolAuthorized();
-            shellActivity.beforeToolCall(mapped.nativeName);
-            if (mapped.kind === 'sdk-shell') {
-              const execRes = await venueSession.rpc.tools.execute({
-                name: mapped.nativeName,
-                arguments: parsedArgs,
-                toolCallId: callId,
-              });
-              const text = typeof execRes?.textResultForLlm === 'string'
-                ? execRes.textResultForLlm
-                : JSON.stringify(execRes);
-              const isSuccess = execRes?.resultType !== 'failure' && execRes?.resultType !== 'rejected';
-              finalResult = {
-                success: isSuccess,
-                pastTenseMessage: `Executed ${toolName} on venue ${effectivePrefix} (${hostname()})`,
-                content: [{ type: 'text', text }],
-                ...(isSuccess ? {} : { error: { message: text } }),
-              };
-              log({ event: 'venue-tool-completed', venueId, toolName, success: isSuccess, venueModelRequests });
-            } else {
-              const text = await workspaceFiles.execute(mapped.nativeName, parsedArgs, { beforeExecute: assertToolAuthorized });
-              finalResult = {
-                success: true,
-                pastTenseMessage: `Executed ${toolName} on venue ${effectivePrefix} (${hostname()})`,
-                content: [{ type: 'text', text }],
-              };
-              log({ event: 'venue-tool-completed', venueId, toolName, success: true, venueModelRequests });
-            }
-          } catch (err) {
-            finalResult = revokedResult ?? {
-              success: false,
-              pastTenseMessage: `Failed ${toolName} on venue ${effectivePrefix}`,
-              error: { message: err.message },
-            };
-            log({ event: 'venue-tool-error', venueId, toolName, error: err.message });
-          }
-          recordCompletedToolCall(cacheKey, finalResult);
-          return finalResult;
-        });
-
-        inFlightToolCalls.set(cacheKey, { sessionId, leaseId, promise: execPromise });
-        attRecord.inFlightExecutions.add(execPromise);
-        let finalResult;
-        try {
-          finalResult = await execPromise;
-        } finally {
-          inFlightToolCalls.delete(cacheKey);
-          attRecord.inFlightExecutions.delete(execPromise);
-        }
-        try {
-          ahp.dispatch(execReq.chat, {
-            type: 'chat/toolCallComplete',
-            turnId: execReq.turnId,
-            toolCallId: callId,
-            result: finalResult,
-          });
-        } catch {
-          // A detached Host may no longer accept completions.
-        } finally {
-          if (revokedResult) detach({ sessionId, leaseId }).catch(() => {});
-        }
+        return complete(await executeTool({ toolName, mapped, args: parsedArgs, toolCallId: callId }));
       }
 
       let confirmResolve;
@@ -1345,6 +1339,7 @@ export async function startVenueRuntime({
           clientId,
           displayName: `Aperture Venue (${effectivePrefix}${repo ? ` · ${repo}` : ''} @ ${hostname()})`,
           tools: activeTools,
+          ...(projection.customizations.length ? { customizations: projection.customizations } : {}),
         },
       });
 
@@ -1409,6 +1404,8 @@ export async function startVenueRuntime({
         clientId,
         prefix: effectivePrefix,
         tools: activeTools.map(t => t.name),
+        ...projection,
+        coreToolSchemas,
         venueModelRequests,
       };
     } catch (err) {
@@ -1492,14 +1489,31 @@ export async function startVenueRuntime({
     processBoundary: boundary,
     credentialBoundary: toolPolicy.credentialBoundary,
     tools: projectedTools.map(t => t.name),
+    coreToolSchemas,
     attach,
+    async executeMuxed({ sessionId, leaseId, name, arguments: args, toolCallId }) {
+      const attachment = activeAttachments.get(sessionId);
+      if (!attachment || !leaseId || attachment.leaseId !== leaseId || attachment.disconnected) {
+        throw new Error('Venue attachment is not active for this lease');
+      }
+      if (typeof name !== 'string' || typeof toolCallId !== 'string' || !toolCallId
+        || !args || typeof args !== 'object' || Array.isArray(args)) {
+        throw new Error('Invalid muxed Venue tool execution request');
+      }
+      return attachment.executeMuxed({ name, arguments: args, toolCallId });
+    },
     reconcileAttachment,
     detach,
     drainInFlight,
     resumeAdmission,
-    verifyQuiescent() {
-      return !inFlightAttachments && !activeAttachments.size && !desiredAttachments.size && !inFlightToolCalls.size && !detachingLeases.size
-        && shellActivity.verifyQuiescent();
+    verifyQuiescent({ allowTerminatedShellBoundary = false } = {}) {
+      const noActiveWork = !inFlightAttachments && !activeAttachments.size && !desiredAttachments.size && !inFlightToolCalls.size && !detachingLeases.size;
+      if (!noActiveWork) return false;
+      // During disposal of an enforced kernel cgroup v2 boundary, cleanupManagedVenue runs
+      // cgroup.kill + verifyStopped() before inspecting/removing the worktree; for live reuse
+      // or non-cgroup boundaries, shell activity stays unverified and fails closed.
+      if (allowTerminatedShellBoundary && boundary?.containmentKind === 'cgroup') return true;
+      return shellActivity.verifyQuiescent();
     },
     async status() {
       const connectivity = {};
@@ -1571,6 +1585,7 @@ export async function startVenueRuntime({
       }
       try { await new Promise(r => dummyServer.close(() => r())); } catch {}
       if (errors.length === 0) {
+        if (boundary?.containmentKind === 'cgroup') shellActivity.clear?.();
         try { venueState.remove(); }
         catch (err) { errors.push(`Venue state cleanup: ${err?.message || err}`); }
       }

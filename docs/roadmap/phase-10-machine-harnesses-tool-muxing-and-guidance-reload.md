@@ -91,7 +91,7 @@ Part of the [Aperture Harness Roadmap](../../ROADMAP.md).
 - **Explicit `~/` escape hatch (`kind: "home-escape-hatch"`):**
   - Must be explicitly declared and operator-approved per machine (`allowHomeEscapeHatch: true` + explicit approval policy); never auto-selected as a fallback when a Machine Venue is unavailable.
 
-Declare a Machine Venue with `machineVenue.enabled: true` in the Blueprint. `osPolicies.<os>` supplies defaults; the individual machine entry overrides them. Machine Venue Knowledge overlays apply common guidance files and directories first, then the matching OS and machine directories. Other machine and OS directories are not projected.
+Declare a Machine Venue with `machineVenue.enabled: true` in the Blueprint. `osPolicies.<os>` supplies defaults; the individual machine entry overrides them. Machine Venue Knowledge overlays apply files from the overlay root, then the `common/` directory, then the matching OS and machine directories. Put shared subdirectories such as `skills/` under `common/`. Other directories at the overlay root are not projected.
 
 Configure the Gateway with a `refreshProjectedVenue(venue, options)` adapter to rebuild the projection and make its new customizations available to the Venue runtime. The Gateway records the returned `projectionDigest` and publishes `venue.refreshed` when that digest changes. Without an adapter, refresh reports that it is unavailable.
 

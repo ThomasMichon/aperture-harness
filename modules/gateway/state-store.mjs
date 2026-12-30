@@ -188,6 +188,13 @@ function mergeBlueprintVenuePolicy(existing, next) {
   return next === null && !Object.keys(updated).length ? null : updated;
 }
 
+export function assertBlueprintVenuePolicyVersion(machineId, policy) {
+  const version = policy?.schemaVersion;
+  if (version !== undefined && version !== 1) {
+    throw new StateStoreError('incompatible-schema', `machines/${machineId}/blueprintVenuePolicy is write-blocked pending version-aware repair`);
+  }
+}
+
 export function isGatewayStateId(value) {
   return typeof value === 'string' && ID_RE.test(value);
 }
@@ -629,7 +636,7 @@ export function createNdjsonLineParser({ maxLineBytes, onLine, onOversized }) {
   };
 }
 
-function applyPagination(items, filter = {}) {
+export function applyPagination(items, filter = {}) {
   const offset = Number.isInteger(filter.offset) && filter.offset > 0 ? filter.offset : 0;
   const limit = Number.isInteger(filter.limit) && filter.limit > 0 ? filter.limit : null;
   if (offset === 0 && limit === null) return items;
@@ -1348,11 +1355,8 @@ export function createGatewayStateStore({
     assertValidName(machineId, 'machineId');
     assertValidEnum(status, MACHINE_STATUSES, 'machine status');
     const existing = doc.machines[machineId] || null;
-    for (const version of [existing?.blueprintVenuePolicy?.schemaVersion, blueprintVenuePolicy?.schemaVersion]) {
-      if (version !== undefined && version !== 1) {
-        throw new StateStoreError('incompatible-schema', `machines/${machineId}/blueprintVenuePolicy is write-blocked pending version-aware repair`);
-      }
-    }
+    assertBlueprintVenuePolicyVersion(machineId, existing?.blueprintVenuePolicy);
+    assertBlueprintVenuePolicyVersion(machineId, blueprintVenuePolicy);
     if (existing) checkExpectedRevision(existing, expectedRevision, `machines/${machineId}`);
     else if (expectedRevision !== undefined && expectedRevision !== 0) {
       checkExpectedRevision(null, expectedRevision, `machines/${machineId}`);

@@ -183,6 +183,21 @@ test('Machine Venue composes common, OS, and machine guidance without modifying 
   assert.equal(read(sync, 'operator-data.txt'), 'authorized sync writes remain possible');
 });
 
+test('Machine overlay names cannot collide with common guidance or another platform', t => {
+  const { args, root, output } = machineFixture(t);
+  const knowledge = join(root, 'knowledge');
+  const overlay = 'aperture/machine-venue';
+  put(knowledge, `${overlay}/skills/private.md`, 'must not be projected');
+  put(knowledge, `${overlay}/common/skills/shared.md`, 'shared guidance');
+  for (const machineId of ['Skills', 'hooks', 'rules', 'linux', 'Win32', 'darwin']) {
+    assert.throws(() => validateKnowledgeBlueprint({ machines: [{ machineId }] }), /reserved overlay name/u);
+    assert.throws(() => buildProjectedContext({ ...args, machineFacts: { ...args.machineFacts, machineId } }), /reserved overlay name/u);
+  }
+  buildProjectedContext({ ...args, knowledgeLayer: { rootDir: knowledge } });
+  assert.equal(existsSync(join(output, 'skills', 'private.md')), false);
+  assert.equal(read(output, 'skills/shared.md'), 'shared guidance');
+});
+
 test('Traversal and a junction or symlink escape are refused before replacing a generation', t => {
   const { args, root, base, output } = machineFixture(t);
   const original = buildProjectedContext(args);
@@ -365,6 +380,20 @@ test('Observatory and Venue listing hide the same owner- or machine-restricted r
   assert.doesNotMatch(JSON.stringify(limited.result), /\/data\/machine-only/u);
 });
 
+test('Venue listing paginates after hiding unauthorized entries', async t => {
+  const f = policyFixture(t);
+  for (const [venueId, owner] of [
+    ['a-hidden', 'another-owner'], ['b-visible', user.principal], ['c-hidden', 'another-owner'], ['d-visible', user.principal],
+  ]) {
+    f.state.upsertVenue({ venueId, machineId: f.venueId, kind: 'knowledge-ro', prefix: venueId.replace('-', '_'), owner });
+  }
+  const page = async params => (await f.dispatch('venues.list', { kind: 'knowledge-ro', ...params }, user)).result.map(v => v.venueId);
+  assert.deepEqual(await page({ limit: 1 }), ['b-visible']);
+  assert.deepEqual(await page({ offset: 1, limit: 1 }), ['d-visible']);
+  assert.deepEqual(await page({ offset: 2, limit: 1 }), []);
+  assert.deepEqual(await page({ offset: -1, limit: 0 }), ['b-visible', 'd-visible']);
+});
+
 test('Refresh applies revoked data paths and provenance changes even when projection bytes are unchanged', async t => {
   const content = sha256('same mirror');
   let metadata = { authorizedPaths: ['/data/keep', '/data/revoked'], provenanceSummary: { layerIds: ['old'] } };
@@ -481,9 +510,13 @@ test('Completed attachment and detachment replays survive revocation but pending
   const first = await reserve('first');
   const attached = f.state.confirmAttachment(first.result.attachmentId);
   f.reconcile(null);
-  assert.deepEqual((await reserve('first')).result, attached);
+  const { capability, ...replayedAttachment } = (await reserve('first')).result;
+  assert.deepEqual(replayedAttachment, attached);
+  assert.equal(capability.venueId, attached.venueId);
   const detached = f.state.detachVenue({ attachmentId: attached.attachmentId, cleanupConfirmed: true });
-  assert.deepEqual((await reserve('first')).result, detached);
+  const { capability: detachedCapability, ...replayedDetach } = (await reserve('first')).result;
+  assert.deepEqual(replayedDetach, detached);
+  assert.equal(detachedCapability.status, 'detached');
   f.reconcile({});
   assert.equal((await reserve('second')).result.status, 'pending');
   f.reconcile(null);
@@ -571,6 +604,46 @@ test('Failed attachment confirmation cleans up only the exact Venue runtime acro
   }
 });
 
+test('Detach retries retain the original registration after failed cleanup and control-plane reconstruction', async t => {
+  const seen = [];
+  let reachable = true;
+  const registrationId = 'original-venue';
+  const replacement = 'replacement-venue';
+  const options = {
+    listLiveProviders: () => [{ registrationId: reachable ? registrationId : replacement, metadata: { venueId: 'worker-a' } }],
+    async openHubStream({ registrationId: selected, providerVenueId }) {
+      seen.push({ selected, providerVenueId });
+      if (selected === registrationId && !reachable) return { ok: false, code: 'provider-not-found' };
+      let onData;
+      return { ok: true, providerRegistrationId: selected ?? replacement, providerVenueId: 'worker-a', stream: {
+        onData: handler => { onData = handler; }, onClose() {}, end() {},
+        write(bytes) {
+          if (JSON.parse(String(bytes)).op === 'venue.attach') {
+            assert.equal(f.state.listAttachments()[0].providerTarget.registrationId, registrationId);
+            reachable = false;
+            f.reconcile(null);
+          }
+          onData(Buffer.from('{"ok":true}\n'));
+        },
+      } };
+    },
+  };
+  const f = policyFixture(t, () => ({ projectionDigest: sha256('projected') }), options);
+  f.reconcile({});
+  assert.equal((await f.refresh()).ok, true);
+  assert.equal((await f.attach()).code, 'unavailable');
+  const [pending] = f.state.listAttachments();
+  const resumedControl = createControlPlane({ ...options, stateStore: f.state });
+  const detach = () => resumedControl.dispatch({ op: 'venues.detach', params: { attachmentId: pending.attachmentId } }, admin);
+  assert.equal((await detach()).code, 'detach-unconfirmed');
+  assert.equal(f.state.getVenue(f.venueId).lease.leaseId, pending.leaseId);
+  assert.equal(f.state.getVenue(f.venueId).state, 'draining');
+  reachable = true;
+  assert.equal((await detach()).result.status, 'detached');
+  assert.equal(f.state.getVenue(f.venueId).lease, null);
+  assert.deepEqual(seen, Array(4).fill({ selected: registrationId, providerVenueId: f.venueId }));
+});
+
 test('Control and state machine read RPCs redact out-of-scope policies, including for scoped admins', async t => {
   const f = policyFixture(t);
   f.reconcile({ authorizedPaths: ['/data/private'], syncRoots: ['/data/sync'] });
@@ -627,6 +700,29 @@ test('Machine writes refuse unsupported nested Blueprint policy schema versions 
   assert.throws(() => state.upsertMachine({ machineId: 'worker-b', blueprintVenuePolicy: { schemaVersion: 2 } }),
     { code: 'incompatible-schema' });
   assert.equal(state.getMachine('worker-b'), null);
+});
+
+test('Blueprint preflights every incompatible policy before removing or updating any machine', t => {
+  const statePath = put(fixture(t), 'gateway-state.json', JSON.stringify({
+    schemaVersion: 1,
+    machines: {
+      'worker-a': { machineId: 'worker-a', status: 'offline', revision: 1,
+        blueprintVenuePolicy: { schemaVersion: 1, machineVenue: { enabled: true } } },
+      'worker-b': { machineId: 'worker-b', status: 'offline', revision: 1,
+        blueprintVenuePolicy: { schemaVersion: 2, machineVenue: { enabled: true } } },
+    },
+  }));
+  const state = createGatewayStateStore({ statePath });
+  t.after(() => state.close());
+  const before = state.listMachines();
+  for (const machines of [
+    [{ machineId: 'new-worker', machineVenue: { enabled: true } }, { machineId: 'worker-b' }],
+    [{ machineId: 'worker-a', machineVenue: { enabled: false } }],
+  ]) {
+    assert.throws(() => reconcileBlueprintToGateway({ stateStore: state, blueprint: { machines } }), { code: 'incompatible-schema' });
+    assert.deepEqual(state.listMachines(), before);
+    assert.deepEqual(state.listVenues(), []);
+  }
 });
 
 test('Standalone custody takeover and release target the exact home Venue provider', async t => {

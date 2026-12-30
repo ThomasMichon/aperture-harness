@@ -1,6 +1,8 @@
 import { posix, win32 } from 'node:path';
 
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/u;
+const COMMON_OVERLAY_NAMES = new Set(['common', 'guidance', 'hooks', 'instructions', 'plugins', 'rules', 'skills']);
+const OS_OVERLAY_NAMES = new Set(['linux', 'win32', 'windows', 'darwin', 'macos', 'freebsd', 'openbsd', 'netbsd', 'aix', 'sunos', 'android']);
 
 export function object(value, label) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${label} must be an object`);
@@ -17,6 +19,14 @@ export function validateProjectionId(value, label, { pathSegment = false } = {})
   if (typeof value !== 'string' || !pattern.test(value)) throw new Error(`Invalid ${label}`);
   if (pathSegment) validatePathSegment(value, label);
   return value;
+}
+
+export function validateMachineOverlayName(value, label, { os = false } = {}) {
+  const name = validateProjectionId(value, label, { pathSegment: true });
+  if (COMMON_OVERLAY_NAMES.has(name.toLowerCase()) || (!os && OS_OVERLAY_NAMES.has(name.toLowerCase()))) {
+    throw new Error(`Invalid ${label}: "${name}" is a reserved overlay name`);
+  }
+  return name;
 }
 
 export function validatePathSegment(value, label) {

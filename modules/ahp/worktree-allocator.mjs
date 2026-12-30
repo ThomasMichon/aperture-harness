@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { venueProjectionOptions } from './venue-tool-muxer.mjs';
 import {
   chownSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
@@ -9,7 +10,8 @@ import { computeWorktreeBranch } from '../gateway/autonomous-compute.mjs';
 import { buildCleanGitEnv } from '../gateway/git-env.mjs';
 import { assertValidVenuePrefix } from '../gateway/state-ahp.mjs';
 import { assertCustodyOperatorId, normalizeResourceKey, openResourceFence } from '../gateway/resource-fence.mjs';
-import { StateStoreError } from '../gateway/state-store.mjs';
+import { createNdjsonLineParser, StateStoreError } from '../gateway/state-store.mjs';
+import { MAX_VENUE_FILE_REQUEST_BYTES } from '../gateway/venue-file-contract.mjs';
 import { assertWorkspaceGitConfigSafe } from '../gateway/write-broker.mjs';
 import { disposeCleanWorktree, verifyWorktreeTrueClean } from '../gateway/worktree-clean-disposal.mjs';
 import { readVersionedState, writeVersionedStateAtomic } from '../state-contract.mjs';
@@ -1894,6 +1896,12 @@ export function createWorktreeAllocator({
         const res = await entry.runtime.attach(req);
         return { ok: true, venueId: entry.venueId, sessionId: req.sessionId, ...res };
       }
+      if (req.op === 'venue.executeMuxed') {
+        if (disposingVenues.has(entry.venueId) || typeof entry.runtime?.executeMuxed !== 'function') {
+          return { ok: false, code: 'venue-unavailable', message: 'Venue is not accepting muxed tool calls' };
+        }
+        return { ok: true, result: await entry.runtime.executeMuxed(req) };
+      }
       if (req.op === 'venue.verifyQuiescent') {
         const quiescent = typeof entry.runtime?.verifyQuiescent === 'function'
           && await entry.runtime.verifyQuiescent() === true;
@@ -1938,7 +1946,8 @@ export function createWorktreeAllocator({
       if (status.attachedSessions?.length || Object.keys(status.connectivity || {}).length) {
         return retain(['venue-still-in-use']);
       }
-      if (typeof entry.runtime.verifyQuiescent === 'function' && await entry.runtime.verifyQuiescent() !== true) {
+      const allowTerminatedShellBoundary = entry.processBoundary?.containmentKind === 'cgroup';
+      if (typeof entry.runtime.verifyQuiescent === 'function' && await entry.runtime.verifyQuiescent({ allowTerminatedShellBoundary }) !== true) {
         return retain(['writers-not-stopped']);
       }
       if (entry.cleanupPending || !makeCustodyValidator(entry.custody)()) return retain(['custody-unavailable']);
@@ -2050,6 +2059,7 @@ export function createWorktreeAllocator({
       const hostRec = hostId ? hostsById.get(hostId) : null;
       const startDetachGen = venueDetachGen.get(v.venueId) || 0;
       try {
+        const attachmentPrefix = assertValidVenuePrefix(att.prefix || v.prefix, StateStoreError, { host: hostRec });
         const entry = await rehydrateVenue({
           venueId: v.venueId,
           sourceId: v.sourceId,
@@ -2077,8 +2087,9 @@ export function createWorktreeAllocator({
         const attachReq = {
           op: 'venue.attach',
           sessionId: att.sessionId,
+          ...venueProjectionOptions(hostRec),
           venueId: v.venueId,
-          prefix: att.prefix || v.prefix,
+          prefix: attachmentPrefix,
           leaseId: att.leaseId,
           expiresAt: att.leaseExpiresAt,
           hostId,
@@ -2259,32 +2270,34 @@ export function createWorktreeAllocator({
   };
 }
 
-function makeNdjsonStreamHandler(handler) {
+export function createInternalAhpRpcStreamHandler(handler) {
   return async function onStream(gwStream, streamMeta) {
     if (streamMeta?.metadata?.via !== 'hub-control') {
       return { ok: false, code: 'forbidden', message: 'Internal AHP control provider requires Hub gateway-control/1 mediation' };
     }
-    let buf = '';
     let chain = Promise.resolve();
-    gwStream.onData(chunk => {
-      buf += (Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)).toString('utf8');
-      let nl;
-      while ((nl = buf.indexOf('\n')) !== -1) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (!line) continue;
+    const reply = result => gwStream.write(Buffer.from(`${JSON.stringify(result)}\n`, 'utf8'));
+    const parser = createNdjsonLineParser({
+      maxLineBytes: MAX_VENUE_FILE_REQUEST_BYTES,
+      onOversized() {
+        reply({ ok: false, code: 'frame-too-large', message: 'AHP control request exceeds the encoded size limit' });
+      },
+      onLine(bytes) {
+        const line = bytes.toString('utf8').trim();
+        if (!line) return;
         chain = chain.then(async () => {
           let req;
           try { req = JSON.parse(line); }
           catch (err) {
-            gwStream.write(Buffer.from(`${JSON.stringify({ ok: false, code: 'invalid-json', message: err.message })}\n`, 'utf8'));
+            reply({ ok: false, code: 'invalid-json', message: err.message });
             return;
           }
-          const reply = await handler(req);
-          gwStream.write(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8'));
+          reply(await handler(req));
         }).catch(() => {});
-      }
+      },
     });
+    gwStream.onData(parser.push);
+    gwStream.onClose?.(parser.halt);
     return { ok: true };
   };
 }
@@ -2314,7 +2327,7 @@ export async function registerWorktreeAllocatorOnGateway({
     generation,
     capabilities: ['venue-allocator/1', 'git-worktree', 'zero-inference', 'venue-allocator.compute-worktree/1'],
     metadata: { worktreesRoot: allocator.worktreesRoot, sourceCount: allocator.sources.length },
-    onStream: makeNdjsonStreamHandler(req => allocator.handleAllocatorRpc(req)),
+    onStream: createInternalAhpRpcStreamHandler(req => allocator.handleAllocatorRpc(req)),
   });
 
   const venueReg = await connector.registerProvider({
@@ -2323,7 +2336,7 @@ export async function registerWorktreeAllocatorOnGateway({
     generation,
     capabilities: ['tools-only', 'ahp/1.0', 'zero-inference'],
     metadata: { dynamicRouter: true },
-    onStream: makeNdjsonStreamHandler(req => allocator.handleVenueRpc(req)),
+    onStream: createInternalAhpRpcStreamHandler(req => allocator.handleVenueRpc(req)),
   });
 
   const registeredSources = [];

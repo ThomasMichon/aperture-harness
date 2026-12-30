@@ -1818,9 +1818,9 @@ test('[os-boundary] Gateway-served HTTP API, SSE events, /ui/ HTML, localhost re
     const okProxyBody = await okProxy.json();
     assert.equal(okProxyBody.result.hostId, 'host-via-proxy');
 
-    // 3) Schema-derived MCP server exposes all CONTROL_OPERATIONS and calls Gateway identically
+    // 3) Schema-derived MCP server exposes the public MCP operations and calls Gateway identically
     const tools = listControlMcpTools();
-    assert.equal(tools.length, CONTROL_OPERATIONS.length);
+    assert.equal(tools.length, CONTROL_OPERATIONS.filter(op => op.mcpName).length);
     const ctrlClient = createGatewayControlClient({ connector: opConn });
     const mcp = createControlMcpHandler({ controlClient: ctrlClient });
 
@@ -1828,7 +1828,7 @@ test('[os-boundary] Gateway-served HTTP API, SSE events, /ui/ HTML, localhost re
     assert.equal(initReply.result.serverInfo.name, 'aperture-gateway-control');
 
     const listReply = await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
-    assert.equal(listReply.result.tools.length, CONTROL_OPERATIONS.length);
+    assert.deepEqual(listReply.result.tools, tools);
 
     const callReply = await mcp({
       jsonrpc: '2.0',
@@ -2728,35 +2728,6 @@ test('[os-boundary] Session lifecycle (stop/resume/close with claim gate), fuzzy
     assert.equal(prov.claim.status, 'active');
     assert.deepEqual(prov.claim.forgeBranch, { repoKey, branch: prov.claim.branch });
 
-    // Simulate Allocator restart (version update) -> new instance has empty managedVenues, reconciles automatically!
-    await alloc1.disposeAll();
-    await allocConn1.close();
-    alloc1 = null;
-
-    allocConn2 = createGatewayConnector({ machineId: 'alloc-lc', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' } });
-    await allocConn2.start();
-    alloc2 = createWorktreeAllocator({
-      machineId: 'alloc-lc',
-      worktreesRoot,
-      hostFenceDir: join(worktreesRoot, '.host-locks'),
-      sources: [{ sourceId: 'demo-repo', repo: 'org/demo-repo', repoKey, path: repoAnchor, kind: 'worktree-root', defaultPrefix: 'demo_repo' }],
-      gitRunner: fakeGit,
-      launchVenue: makeFakeVenue,
-    });
-    await registerWorktreeAllocatorOnGateway({ connector: allocConn2, allocator: alloc2, controlClient: ctrl, generation: 2 });
-
-    // Startup reconciliation restores the on-disk worktree Venue automatically across restarts
-    const recSummary = await alloc2.reconcileActiveAttachments({ controlClient: ctrl });
-    assert.equal(recSummary.attempted, 1);
-    assert.equal(recSummary.connected, 1);
-    assert.equal(alloc2.managedVenues.has(prov.venue.venueId), true);
-
-    // Reject on-demand rehydration of uncontained paths AND worktree-root canonical repo anchors!
-    const escapedRes = await alloc2.handleVenueRpc({ op: 'status', venueId: 'venue-evil', workspace: tmp, prefix: 'evil_wt' });
-    assert.equal(escapedRes.ok, false);
-    const anchorRes = await alloc2.handleVenueRpc({ op: 'status', venueId: 'venue-anchor', sourceId: 'demo-repo', workspace: repoAnchor, prefix: 'demo_repo' });
-    assert.equal(anchorRes.ok, false);
-
     // Stop (Suspend): detaches live Venues, preserves claims, transitions session to suspended
     const stopped = await ctrl.call('sessions.stop', { sessionId: 'sess-lc-1', reason: 'pause-for-lunch' });
     assert.equal(stopped.session.status, 'suspended');
@@ -2810,6 +2781,37 @@ test('[os-boundary] Session lifecycle (stop/resume/close with claim gate), fuzzy
       () => ctrl.call('sessions.resume', { sessionId: 'sess-lc-1' }),
       err => err.code === 'conflict',
     );
+
+    // A replacement allocator can restore a workspace, but its response cannot settle the old runtime's lease.
+    await ctrl.call('sessions.instantiate', { hostId: 'host-lc-1', sessionId: 'sess-lc-restart' });
+    const active = await ctrl.call('venues.attach', { venueId: prov.venue.venueId, sessionId: 'sess-lc-restart' });
+    assert.equal(active.status, 'attached');
+    await alloc1.disposeAll();
+    await allocConn1.close();
+    alloc1 = null;
+    allocConn2 = createGatewayConnector({ machineId: 'alloc-lc', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' } });
+    await allocConn2.start();
+    alloc2 = createWorktreeAllocator({
+      machineId: 'alloc-lc',
+      worktreesRoot,
+      hostFenceDir: join(worktreesRoot, '.host-locks'),
+      sources: [{ sourceId: 'demo-repo', repo: 'org/demo-repo', repoKey, path: repoAnchor, kind: 'worktree-root', defaultPrefix: 'demo_repo' }],
+      gitRunner: fakeGit,
+      launchVenue: makeFakeVenue,
+    });
+    await registerWorktreeAllocatorOnGateway({ connector: allocConn2, allocator: alloc2, controlClient: ctrl, generation: 2 });
+    const recSummary = await alloc2.reconcileActiveAttachments({ controlClient: ctrl });
+    assert.equal(recSummary.attempted, 1);
+    assert.equal(recSummary.connected, 1);
+    assert.equal(alloc2.managedVenues.has(prov.venue.venueId), true);
+    await assert.rejects(() => ctrl.call('sessions.stop', { sessionId: 'sess-lc-restart' }),
+      err => err.code === 'detach-unconfirmed');
+    const [draining] = await ctrl.call('venues.list', { machineId: 'alloc-lc', state: 'draining' });
+    assert.equal(draining.lease.leaseId, active.leaseId);
+    const escapedRes = await alloc2.handleVenueRpc({ op: 'status', venueId: 'venue-evil', workspace: tmp, prefix: 'evil_wt' });
+    assert.equal(escapedRes.ok, false);
+    const anchorRes = await alloc2.handleVenueRpc({ op: 'status', venueId: 'venue-anchor', sourceId: 'demo-repo', workspace: repoAnchor, prefix: 'demo_repo' });
+    assert.equal(anchorRes.ok, false);
 
     // Web UI includes 1-click Copy IDs, Debug JSON, Stop/Resume/Close controls, F5 draft cache, and adaptive health refresh
     const uiHtml = renderObservatoryHtml({ title: 'Lifecycle UI', namespace: 'demo' });
@@ -3118,13 +3120,14 @@ test('[os-boundary] Location-agnostic session state export/import and cross-host
         ] : []),
         { service: 'venue', role: 'provider', machineId: 'alloc-1', generation: 1 },
       ],
-      openHubStream: async ({ service, machineId }) => {
+      openHubStream: async ({ service, machineId, registrationId }) => {
         let onDataCb = null;
         return {
           ok: true,
           providerMachineId: machineId,
           providerRole: 'provider',
           providerGeneration: 1,
+          providerRegistrationId: registrationId ?? `${service}-${machineId}`,
           stream: {
             onData(fn) { onDataCb = fn; },
             onClose() {},

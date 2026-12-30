@@ -7,13 +7,12 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
 import {
   object, optionalBoolean, parseApertureLoadout, validateHostDataPath, validatePathSegment,
-  validateProjectionId, validateProjectionPathList, validateProjectionSubpath,
+  validateMachineOverlayName, validateProjectionId, validateProjectionPathList, validateProjectionSubpath,
 } from '../gateway/projection-policy.mjs';
 
 export { parseApertureLoadout };
 
 const GENERATED = new Set(['harness-provenance.json', 'machine-facts.json']);
-const COMMON_GUIDANCE_DIRS = new Set(['.copilot', '.github', 'guidance', 'hooks', 'instructions', 'plugins', 'rules', 'skills']);
 const EDIT_GUIDANCE = 'Read-only non-Git projection. Commission a writable Worktree Venue for the owning sourceRepoKey to make edits, then reload or refresh.';
 const digest = value => createHash('sha256').update(value).digest('hex');
 const entriesSorted = map => [...map.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
@@ -83,7 +82,7 @@ function selectContribution(suite, parts) {
     && (!filter.include || filter.include.some(value => names.includes(value)));
 }
 
-function readLayer(root, subpath, suite, commonOnly) {
+function readLayer(root, subpath, suite, rootFilesOnly) {
   const selected = subpath ? checkPath(join(root, ...subpath.split('/')), { optional: true }) : { path: root };
   if (!selected) return null;
   if (!contains(root, selected.path)) throw new Error('Projection input escapes its layer root');
@@ -94,7 +93,7 @@ function readLayer(root, subpath, suite, commonOnly) {
       const path = join(directory, name);
       const stat = lstatSync(path);
       if (stat.isSymbolicLink()) throw new Error(`Symlink is not allowed in a projection layer: ${path}`);
-      if (commonOnly && !parents.length && stat.isDirectory() && !COMMON_GUIDANCE_DIRS.has(name.toLowerCase())) continue;
+      if (rootFilesOnly && stat.isDirectory()) continue;
       validatePathSegment(name, 'projection input');
       const parts = [...parents, name];
       if (!selectContribution(suite, parts)) continue;
@@ -116,8 +115,8 @@ function factProjection(raw) {
   const facts = object(raw, 'machineFacts');
   return {
     schemaVersion: 1,
-    machineId: validateProjectionId(facts.machineId, 'machineId', { pathSegment: true }),
-    os: validateProjectionId(facts.os, 'os', { pathSegment: true }),
+    machineId: validateMachineOverlayName(facts.machineId, 'machineId'),
+    os: validateMachineOverlayName(facts.os, 'os', { os: true }),
     homeDir: validateHostDataPath(facts.homeDir, 'machine homeDir'),
     syncRoots: validateProjectionPathList(facts.syncRoots ?? [], 'syncRoots'),
     authorizedPaths: validateProjectionPathList(facts.authorizedPaths ?? [], 'authorizedPaths'),
@@ -219,7 +218,7 @@ export function buildProjectedContext({
   const parsed = parseApertureLoadout(loadout);
   const facts = targetKind === 'machine-venue' ? factProjection(machineFacts) : null;
   const machineId = facts?.machineId ?? machineFacts?.machineId;
-  if (machineId !== undefined) validateProjectionId(machineId, 'machineId', { pathSegment: true });
+  if (machineId !== undefined) validateMachineOverlayName(machineId, 'machineId');
   if (profile !== null) validateProjectionId(profile, 'profile');
   const requestedOutput = localPath(outputDir, 'outputDir');
   const homePaths = [homedir(), machineFacts?.homeDir].filter(path => path && isAbsolute(path))
@@ -314,7 +313,7 @@ export function buildProjectedContext({
   }
   if (knowledgeLayer && parsed.knowledgeOverlay.enabled) {
     const subpath = facts ? parsed.knowledgeOverlay.machineVenueSubpath : parsed.knowledgeOverlay.hostOverlaySubpath;
-    const paths = facts ? [subpath, ...new Set([`${subpath}/${facts.os}`, `${subpath}/${facts.machineId}`])] : [subpath];
+    const paths = facts ? [subpath, ...new Set([`${subpath}/common`, `${subpath}/${facts.os}`, `${subpath}/${facts.machineId}`])] : [subpath];
     addLayer(knowledgeLayer, { id: knowledgeLayer.id ?? 'knowledge-overlay' }, 'knowledge-overlay', paths, {
       optional: true, commonOnly: Boolean(facts),
     });
@@ -348,7 +347,7 @@ export function buildProjectedContext({
 export function buildMachineVenueContainerSpec({
   machineId, projectedDir, authorizedRoots = [], image, stateDir, homeDir = homedir(),
 } = {}) {
-  validateProjectionId(machineId, 'machineId', { pathSegment: true });
+  validateMachineOverlayName(machineId, 'machineId');
   if (typeof image !== 'string' || !image || /^-|[\s\u0000-\u001f\u007f]/u.test(image)) throw new Error('Invalid adapter image');
   if (!Array.isArray(authorizedRoots)) throw new Error('authorizedRoots must be an array');
   const homes = [...new Set([homeDir, homedir()])].map(path => realpathSync(localPath(path, 'homeDir')));
