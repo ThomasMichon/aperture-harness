@@ -13,7 +13,7 @@ import { startProductionAhpHost } from './host-runtime.mjs';
 import { startVenueRuntime } from './venue-runtime.mjs';
 import { createLinuxVenueProcessBoundary, linuxVenueContainmentOptions } from './process-boundary.mjs';
 import {
-  createHostWorkspaceLockManager, createWorktreeAllocator, defaultVenueCustodyPath,
+  createHostWorkspaceLockManager, createInternalAhpRpcStreamHandler, createWorktreeAllocator, defaultVenueCustodyPath,
   isRunningInOciContainer, registerWorktreeAllocatorOnGateway, resolveHostFenceDir, resolveWorkspaceLocation,
 } from './worktree-allocator.mjs';
 
@@ -655,56 +655,38 @@ export async function main(argv) {
         generation: flags.generation ? Number(flags.generation) : Math.floor(Date.now() / 1000),
         capabilities: ['tools-only', 'ahp/1.0', 'zero-inference'],
         metadata: { venueId, prefix: flags.prefix },
-        async onStream(gwStream, streamMeta) {
-          if (streamMeta?.metadata?.via !== 'hub-control') {
-            return { ok: false, code: 'forbidden', message: 'Venue provider requires Hub gateway-control/1 mediation' };
-          }
-          let buf = '';
-          let chain = Promise.resolve();
-          gwStream.onData(chunk => {
-            buf += (Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)).toString('utf8');
-            let nl;
-            while ((nl = buf.indexOf('\n')) !== -1) {
-              const line = buf.slice(0, nl).trim();
-              buf = buf.slice(nl + 1);
-              if (!line) continue;
-              chain = chain.then(async () => {
-                let req;
-                try { req = JSON.parse(line); } catch (err) {
-                  gwStream.write(Buffer.from(`${JSON.stringify({ ok: false, message: err.message })}\n`, 'utf8'));
-                  return;
+        onStream: createInternalAhpRpcStreamHandler(async req => {
+          try {
+            if (['custody.takeover', 'custody.release'].includes(req.op)) {
+              if (retirementRequested) throw new Error('Standalone Venue is shutting down');
+              const operation = custodyOperations.then(async () => {
+                const result = await dispatchStandaloneCustody(custodyAllocator, resourceKey, req);
+                const current = standaloneFence.getCustody(resourceKey);
+                if (current?.ownerKind === 'operator') {
+                  standaloneCustody = current;
+                  runtime = null;
                 }
-                let reply;
-                try {
-                  if (['custody.takeover', 'custody.release'].includes(req.op)) {
-                    if (retirementRequested) throw new Error('Standalone Venue is shutting down');
-                    const operation = custodyOperations.then(async () => {
-                      const result = await dispatchStandaloneCustody(custodyAllocator, resourceKey, req);
-                      const current = standaloneFence.getCustody(resourceKey);
-                      if (current?.ownerKind === 'operator') {
-                        standaloneCustody = current;
-                        runtime = null;
-                      }
-                      if (req.op === 'custody.release' && result.ok) await syncStandaloneWithHub({ custodyOnly: true });
-                      return result;
-                    });
-                    custodyOperations = operation.catch(() => {});
-                    reply = await operation;
-                  } else if (!runtime || !isCustodyValid()) {
-                    reply = { ok: false, code: 'venue-unsettled', message: 'Standalone Venue is not accepting tool calls' };
-                  } else if (req.op === 'status') reply = await runtime.status();
-                  else if (req.op === 'venue.attach') reply = { ok: true, ...(await runtime.attach(req)) };
-                  else if (req.op === 'venue.detach') { await runtime.detach(req); reply = { ok: true, detached: true }; }
-                  else reply = { ok: false, message: `Unsupported op: ${req.op}` };
-                } catch (err) {
-                  reply = { ok: false, message: err.message };
-                }
-                gwStream.write(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8'));
-              }).catch(() => {});
+                if (req.op === 'custody.release' && result.ok) await syncStandaloneWithHub({ custodyOnly: true });
+                return result;
+              });
+              custodyOperations = operation.catch(() => {});
+              return await operation;
             }
-          });
-          return { ok: true };
-        },
+            if (!runtime || !isCustodyValid()) {
+              return { ok: false, code: 'venue-unsettled', message: 'Standalone Venue is not accepting tool calls' };
+            }
+            if (req.op === 'status') return await runtime.status();
+            if (req.op === 'venue.attach') return { ok: true, ...(await runtime.attach(req)) };
+            if (req.op === 'venue.executeMuxed' && req.venueId === venueId) return { ok: true, result: await runtime.executeMuxed(req) };
+            if (req.op === 'venue.detach') {
+              await runtime.detach(req);
+              return { ok: true, detached: true };
+            }
+            return { ok: false, message: `Unsupported op: ${req.op}` };
+          } catch (err) {
+            return { ok: false, message: err.message };
+          }
+        }),
       });
 
       await controlClient.call('venues.upsert', {
@@ -717,7 +699,7 @@ export async function main(argv) {
         tools: runtime?.tools ?? [],
         state: runtime ? 'available' : 'draining',
         venueModelRequests: 0,
-        metadata: { service: venueService, role: venueRole },
+        metadata: { service: venueService, role: venueRole, standaloneProvider: true },
       });
 
       // Publish active standalone custody to Hub and periodically renew lease / pull Hub fencing updates.
