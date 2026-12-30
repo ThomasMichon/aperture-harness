@@ -168,6 +168,9 @@ export function normalizeManagedContainersConfig(raw, { homeDir = homedir(), lab
       const userns = typeof item.userns === 'string' && item.userns.trim()
         ? (SAFE_USERNS_RE.test(item.userns.trim()) ? item.userns.trim() : (() => { throw new Error(`Invalid userns "${item.userns}" for "${id}"`); })())
         : null;
+      const cgroupns = typeof item.cgroupns === 'string' && item.cgroupns.trim()
+        ? (['host', 'private'].includes(item.cgroupns.trim()) ? item.cgroupns.trim() : (() => { throw new Error(`Invalid cgroupns "${item.cgroupns}" for "${id}" (expected "host" or "private")`); })())
+        : null;
       const user = typeof item.user === 'string' && item.user.trim()
         ? (SAFE_USER_RE.test(item.user.trim()) ? item.user.trim() : (() => { throw new Error(`Invalid user "${item.user}" for "${id}"`); })())
         : null;
@@ -218,6 +221,7 @@ export function normalizeManagedContainersConfig(raw, { homeDir = homedir(), lab
         restart,
         logDriver,
         userns,
+        cgroupns,
         user,
         securityOpt,
         mounts,
@@ -275,6 +279,7 @@ export function computeRolloutConfigHash({ spec, slotRevision, baseImageId }) {
     restart: spec.restart,
     logDriver: spec.logDriver,
     userns: spec.userns,
+    cgroupns: spec.cgroupns || null,
     user: spec.user,
     securityOpt: spec.securityOpt,
     mounts: spec.mounts,
@@ -1019,6 +1024,7 @@ export function rolloutOciContainer({
     '--label', `aperture.configHash=${configHash}`,
   ];
   if (spec.logDriver) createArgs.push('--log-driver', spec.logDriver);
+  if (spec.cgroupns) createArgs.push(`--cgroupns=${spec.cgroupns}`);
   createArgs.push(...userArgs);
   for (const opt of spec.securityOpt || []) createArgs.push('--security-opt', opt);
   for (const m of spec.mounts || []) {
