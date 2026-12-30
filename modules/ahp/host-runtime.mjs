@@ -6,6 +6,8 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { createGatewayControlClient, VENUE_ATTACH_SELECTION } from '../gateway/control-api.mjs';
 import { CORE_MUXED_VENUE_TOOLS, CORE_VENUE_TOOL_SCHEMAS, createVenueToolMuxer, VENUE_MUX_CAPABILITY } from './venue-tool-muxer.mjs';
+import { connectAhpVenueProjection } from './ahp-muxer.mjs';
+import { AHP_NON_CORE_MUX_CAPABILITY } from '../gateway/venue-projection.mjs';
 import { isGatewayStateId } from '../gateway/state-store.mjs';
 import { clearSourceTerminal, markSourceTerminal } from '../session-logging/ingest.mjs';
 import { createGatewayStateClient } from '../gateway/state-client.mjs';
@@ -1468,6 +1470,52 @@ export async function startProductionAhpHost({
   const effectiveHarnessMode = harnessMode || (pluginDir ? 'ro-slot' : 'checkout-free');
   const approveAll = async () => ({ kind: 'approved' });
   const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session, published }
+  const venueProjections = new Map();
+  function closeVenueProjection(sessionId) {
+    const entry = venueProjections.get(sessionId);
+    if (!entry) return;
+    venueProjections.delete(sessionId);
+    return entry.tail.catch(() => {}).then(() => entry.projection?.close());
+  }
+  function refreshVenueProjection(sessionId, { flush = false } = {}) {
+    if (!host?.url || !sessionCache.has(sessionId) || closingSessions.has(sessionId)) return;
+    let entry = venueProjections.get(sessionId);
+    if (!entry) {
+      entry = { tail: Promise.resolve(), projection: null };
+      venueProjections.set(sessionId, entry);
+    }
+    const onError = err => log({ event: 'host-venue-projection-error', hostId, sessionId, error: err.message });
+    const update = entry.tail.then(async () => {
+      if (venueProjections.get(sessionId) !== entry) return;
+      const roster = await controlClient.call('venues.muxRoster', { sessionId, hostId, includeProjection: true });
+      if (venueProjections.get(sessionId) !== entry) return;
+      if (!entry.projection || entry.projection.closed) {
+        if (!roster.some(venue => venue.projectionClientId && (venue.tools.length || venue.customizations.length))) return;
+        const rec = sessionCache.get(sessionId);
+        if (!rec || closingSessions.has(sessionId)) return;
+        entry.projection = await connectAhpVenueProjection({
+          hostUrl: host.url, sessionUri: rec.sessionUri, clientId: `aperture-venue-mux-${randomUUID()}`,
+          AhpClient: sdkPackages.AhpClient, WebSocketTransport: sdkPackages.WebSocketTransport, onError,
+          reservedToolNames: AGENT_TOOL_OPS.map(spec => spec.name),
+        });
+      }
+      if (venueProjections.get(sessionId) !== entry) return;
+      return entry.projection.update(roster.map(venue => {
+        const route = { sessionId, hostId, attachmentId: venue.attachmentId, leaseId: venue.leaseId,
+          projectionClientId: venue.projectionClientId };
+        const resource = (method, params) => controlClient.call('venues.readCustomizationResource', { ...route, method, params });
+        return {
+          ...venue,
+          isAdmitting: () => Date.parse(venue.leaseExpiresAt) > Date.now(),
+          executor: call => controlClient.call('venues.executeMuxed', { ...call, ...route, nonCore: true }),
+          resourceList: params => resource('resourceList', params),
+          resourceRead: params => resource('resourceRead', params),
+        };
+      }), { flush });
+    });
+    entry.tail = update.catch(onError);
+    return update;
+  }
   const activities = new WeakMap();
   const closingSessions = new Set();
   const closedReplies = new Map();
@@ -1564,6 +1612,7 @@ export async function startProductionAhpHost({
     activities.get(record?.session)?.dispose();
     if (record?.idempotencyKey) idempotencyMap.delete(record.idempotencyKey);
     detachSessionActivity(sessionId);
+    void closeVenueProjection(sessionId);
     sessionLifecycle.forgetSuspended(sessionId);
   }, {
     lookupSession: sessionId => lookupHostSession(connector, sessionId),
@@ -1680,7 +1729,7 @@ export async function startProductionAhpHost({
     activity.idle = false;
     activity.inFlight += 1;
     const sessionUri = rec?.sessionUri || `ahp-session:/${targetSessionId}`;
-    const runPromise = dispatchAhpContinuationTurn({
+    const runPromise = Promise.resolve(refreshVenueProjection(targetSessionId, { flush: true })).then(() => dispatchAhpContinuationTurn({
       hostUrl: host.url,
       sessionId: targetSessionId,
       sessionUri,
@@ -1689,7 +1738,7 @@ export async function startProductionAhpHost({
       WebSocketTransport: sdkPackages.WebSocketTransport,
       clientId: `aperture-host-cont-${hostId}`,
       onLog: log,
-    });
+    }));
     activeContinuations.add(runPromise);
     try {
       return await runPromise;
@@ -1844,6 +1893,7 @@ export async function startProductionAhpHost({
         });
         if (!record) continue;
         restored += 1;
+        refreshVenueProjection(s.sessionId)?.catch(() => {});
         log({ event: 'host-session-rehydrated', hostId, sessionId: s.sessionId, sessionUri: record.sessionUri });
       } catch (err) {
         log({ event: 'host-session-rehydrate-skipped', hostId, sessionId: s.sessionId, reason: err?.message || String(err) });
@@ -1895,7 +1945,7 @@ export async function startProductionAhpHost({
       harnessMode: effectiveHarnessMode,
       ...(stateVolume ? { stateVolume } : {}),
       workspace: absWorkspace,
-      capabilities: ['ahp/1.0', 'copilot-sdk', 'control-tools', 'dynamic-venues', VENUE_MUX_CAPABILITY],
+      capabilities: ['ahp/1.0', 'copilot-sdk', 'control-tools', 'dynamic-venues', VENUE_MUX_CAPABILITY, AHP_NON_CORE_MUX_CAPABILITY],
       metadata: {
         controlService,
         venueCoreSchemas: CORE_VENUE_TOOL_SCHEMAS,
@@ -1922,6 +1972,7 @@ export async function startProductionAhpHost({
         sessionCache.delete(sid);
         activities.get(record.session)?.dispose();
         detachSessionActivity(sid);
+        await closeVenueProjection(sid);
       }
       return { ok: true, sessionId: sid, suspended: true, resumable: true };
     });
@@ -1946,6 +1997,7 @@ export async function startProductionAhpHost({
         ahpHost = null;
         ahpPort = null;
         for (const sid of [...sessionActivity.keys()]) detachSessionActivity(sid);
+        await Promise.all([...venueProjections.keys()].map(closeVenueProjection));
         sessionCache.clear();
       }
 
@@ -2069,6 +2121,12 @@ export async function startProductionAhpHost({
   async function handleControlRpc(req, metadata) {
     if (!req || typeof req !== 'object') return { ok: false, message: 'Invalid Host control request' };
     try {
+      if (req.op === 'session.refreshVenueProjection') {
+        if (req.hostId !== hostId || typeof req.sessionId !== 'string') return { ok: false, code: 'invalid-input' };
+        // The notification carries no authority: the Gateway roster authenticates every refresh.
+        refreshVenueProjection(req.sessionId)?.catch(() => {});
+        return { ok: true };
+      }
       if (req.op === 'ping') {
         if (!host) {
           try { await ensureHostReady(); } catch (err) {
@@ -2538,6 +2596,7 @@ export async function startProductionAhpHost({
               sessionCache.delete(sid);
               activity?.dispose();
               detachSessionActivity(sid);
+              await closeVenueProjection(sid);
             }
             const terminalBoundary = readTerminalBoundary(sid);
             const reply = { ok: true, sessionId: sid, closed: true, ...quiet, terminalBoundary, ...(retirementId ? { retirementId } : {}) };
@@ -2673,6 +2732,7 @@ export async function startProductionAhpHost({
     controlReg,
     async dispose() {
       for (const sid of [...sessionActivity.keys()]) detachSessionActivity(sid);
+      await Promise.all([...venueProjections.keys()].map(closeVenueProjection));
       sessionLifecycle.dispose();
       try { await upsertHostRecord('offline'); } catch {}
       controlClient.close();

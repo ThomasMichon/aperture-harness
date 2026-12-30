@@ -9,6 +9,9 @@ WORKDIR /app
 COPY modules/state-contract.mjs /app/modules/state-contract.mjs
 COPY modules/excerpt-scrubber.mjs /app/modules/excerpt-scrubber.mjs
 COPY modules/gateway /app/modules/gateway
+COPY modules/ahp/ahp-muxer.mjs /app/modules/ahp/ahp-muxer.mjs
+COPY modules/ahp/venue-tool-muxer.mjs /app/modules/ahp/venue-tool-muxer.mjs
+COPY modules/ahp/workspace-file-tools.mjs /app/modules/ahp/workspace-file-tools.mjs
 COPY modules/session-logging /app/modules/session-logging
 
 # Run strictly as an unprivileged user inside the container.

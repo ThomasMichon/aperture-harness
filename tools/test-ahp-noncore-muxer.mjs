@@ -1,0 +1,314 @@
+import assert from 'node:assert/strict';
+import { EventEmitter, on } from 'node:events';
+import test from 'node:test';
+import { connectAhpVenueProjection, createAhpNonCoreToolMuxer, selectRoutingProperty } from '../modules/ahp/ahp-muxer.mjs';
+import { CORE_VENUE_TOOL_SCHEMAS, VENUE_MUX_CAPABILITY } from '../modules/ahp/venue-tool-muxer.mjs';
+import { createControlPlane } from '../modules/gateway/control-api.mjs';
+import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
+import { AHP_NON_CORE_MUX_CAPABILITY } from '../modules/gateway/venue-projection.mjs';
+
+const schema = { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] };
+const tool = (name = 'query', inputSchema = schema) => ({ name, inputSchema, description: 'Run a query.' });
+const venue = (prefix, tools = [tool()], extra = {}) => ({ venueId: `id-${prefix}`, prefix, leaseId: `lease-${prefix}`, tools, ...extra });
+const plugin = { name: 'Search', id: 'search', type: 'plugin', uri: 'file:///plugins/search', nonce: 'one' };
+const sortedNames = snapshot => snapshot.activeClient.tools.map(({ name }) => name);
+
+function fixture(t) {
+  const snapshots = [];
+  const mux = createAhpNonCoreToolMuxer({ onSnapshot: action => snapshots.push(action) });
+  t.after(() => mux.close());
+  return { mux, snapshots };
+}
+
+test('attach and detach bursts debounce to one active client projection', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { mux, snapshots } = fixture(t);
+  for (const prefix of ['delta', 'gamma', 'beta', 'alpha']) mux.registerVenue(venue(prefix));
+  t.mock.timers.tick(100);
+  mux.detachVenue('id-delta');
+  mux.detachVenue('id-gamma');
+  t.mock.timers.tick(119);
+  await Promise.resolve();
+  assert.equal(snapshots.length, 0);
+  t.mock.timers.tick(1);
+  await Promise.resolve();
+  assert.equal(snapshots.length, 1);
+  assert.equal(snapshots[0].type, 'session/activeClientSet');
+  assert.deepEqual(sortedNames(snapshots[0]), ['venue_query']);
+  assert.match(snapshots[0].activeClient.tools[0].description, /^\[Supported Venues: alpha, beta\]/u);
+  t.mock.timers.reset();
+});
+
+test('all Venues must share one canonical schema cohort; a singleton unfolds', async t => {
+  const { mux, snapshots } = fixture(t);
+  mux.registerVenue(venue('beta', [tool('query', { properties: { query: { description: 'A query.', type: 'string' } }, required: ['query'], type: 'object' })]));
+  mux.registerVenue(venue('alpha'));
+  await mux.flush();
+  assert.deepEqual(sortedNames(snapshots.at(-1)), ['venue_query']);
+  const other = { ...schema, properties: { query: { type: 'number' } } };
+  mux.registerVenue(venue('gamma', [tool('query', other)]));
+  mux.registerVenue(venue('delta', [tool('query', other)]));
+  await mux.flush();
+  assert.deepEqual(sortedNames(snapshots.at(-1)), ['alpha_query', 'beta_query', 'delta_query', 'gamma_query']);
+  mux.detachVenue('id-delta');
+  mux.detachVenue('id-gamma');
+  mux.detachVenue('id-beta');
+  await mux.flush();
+  assert.deepEqual(sortedNames(snapshots.at(-1)), ['alpha_query']);
+});
+
+test('routing preserves the native arguments and refuses opaque or closed schemas', async t => {
+  const { mux, snapshots } = fixture(t);
+  const withVenue = { ...schema, properties: { ...schema.properties, venue: { type: 'integer' } } };
+  const withTwo = { ...withVenue, properties: { ...withVenue.properties, aperture_venue: { type: 'boolean' } },
+    required: ['query', 'venue', 'aperture_venue'] };
+  const withRequiredOnly = { ...withVenue, required: ['query', 'aperture_venue'] };
+  assert.equal(selectRoutingProperty(withVenue), 'aperture_venue');
+  assert.equal(selectRoutingProperty(withRequiredOnly), 'aperture_target_venue');
+  const calls = [];
+  for (const prefix of ['beta', 'alpha']) mux.registerVenue(venue(prefix, [
+    tool('query', withTwo), tool('closed', { ...schema, additionalProperties: false }),
+    tool('opaque', { ...schema, oneOf: [schema] }),
+  ], { executor: call => calls.push({ prefix, ...call }) }));
+  await mux.flush();
+  assert.deepEqual(sortedNames(snapshots.at(-1)), ['alpha_closed', 'alpha_opaque', 'beta_closed', 'beta_opaque', 'venue_query']);
+  const folded = snapshots.at(-1).activeClient.tools.at(-1).inputSchema;
+  assert.deepEqual(folded.required, [...withTwo.required, 'aperture_target_venue']);
+  assert.deepEqual(folded.properties.venue, withTwo.properties.venue);
+  assert.deepEqual(folded.properties.aperture_venue, withTwo.properties.aperture_venue);
+  const args = Object.freeze({ query: 'x', venue: 5, aperture_venue: false, aperture_target_venue: 'beta' });
+  await mux.executeToolCall({ toolName: 'venue_query', arguments: args, toolCallId: 'call-1' });
+  await mux.executeToolCall({ toolName: 'alpha_closed', arguments: { query: 'y' }, toolCallId: 'call-2' });
+  assert.deepEqual(calls, [
+    { prefix: 'beta', name: 'query', arguments: { query: 'x', venue: 5, aperture_venue: false }, toolCallId: 'call-1' },
+    { prefix: 'alpha', name: 'closed', arguments: { query: 'y' }, toolCallId: 'call-2' },
+  ]);
+  await assert.rejects(mux.executeToolCall({
+    toolName: 'venue_query', arguments: { ...args, aperture_target_venue: 'gamma' }, toolCallId: 'call-3',
+  }), /Supporting Venues: alpha, beta/u);
+});
+
+test('static core names stay out of the non-core catalog; ambiguous fallbacks are refused', async t => {
+  const { mux, snapshots } = fixture(t);
+  mux.registerVenue(venue('alpha', [tool('view'), tool('read_bash'), tool('beta_query')]));
+  assert.throws(() => mux.registerVenue(venue('alpha_beta')), /collides/u);
+  mux.registerVenue(venue('beta', [tool('view'), tool('read_bash'), tool()]));
+  mux.registerVenue(venue('gamma'));
+  await mux.flush();
+  assert.deepEqual(sortedNames(snapshots.at(-1)), ['alpha_beta_query', 'venue_query']);
+  assert.throws(() => mux.registerVenue(venue('venue_read', [tool('bash')])), /Invalid or duplicate/u);
+});
+
+test('the same in-flight call is joined, and detaching one Venue cancels only its calls', async t => {
+  const { mux } = fixture(t);
+  const release = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  let invocations = 0, betaInvocations = 0;
+  mux.registerVenue(venue('alpha', [tool()], {
+    executor: (_, { signal }) => {
+      invocations++;
+      started.resolve(signal);
+      return release.promise;
+    },
+  }));
+  mux.registerVenue(venue('beta', [tool()], { executor: () => { betaInvocations++; return release.promise; } }));
+  await mux.flush();
+  const call = (venue, id) => mux.executeToolCall({ toolName: 'venue_query', arguments: { venue, query: 'x' }, toolCallId: id });
+  const a = call('alpha', 'a');
+  const retry = call('alpha', 'a');
+  const beta = call('beta', 'b');
+  const signal = await started.promise;
+  mux.detachVenue('id-alpha');
+  assert.equal(signal.aborted, true);
+  await Promise.all([assert.rejects(a, /detached/u), assert.rejects(retry, /detached/u)]);
+  release.resolve('done');
+  assert.equal(await beta, 'done');
+  await mux.flush();
+  assert.equal(await mux.executeToolCall({ toolName: 'beta_query', arguments: { query: 'x' }, toolCallId: 'b' }), 'done');
+  assert.equal(invocations, 1);
+  assert.equal(betaInvocations, 1);
+});
+
+test('Gateway batches projection refresh and fences tool and resource calls by the attached client and lease', async () => {
+  const store = createGatewayStateStore();
+  const actor = { principal: 'operator@example.org', machineId: 'host-node' };
+  const hostId = 'test-host', sessionId = 'test-session';
+  const requests = [];
+  const api = createControlPlane({
+    stateStore: store,
+    listLiveProviders: ({ service }) => [{
+      registrationId: service === 'ahp-host-control' ? 'host-route' : 'venue-route', generation: 1,
+    }],
+    openHubStream: async () => {
+      let receive;
+      return { ok: true, stream: {
+        onData: cb => { receive = cb; }, onClose() {}, end() {},
+        write(bytes) {
+          const req = JSON.parse(bytes.toString());
+          requests.push(req);
+          const result = req.op === 'venue.attach'
+            ? {
+              projectionMode: 'muxed', projectionClientId: `live-${req.venueId}`, customizations: [plugin],
+              nonCoreTools: [tool()], projectedTools: [], fallbackTools: [],
+            }
+            : { result: req.op === 'venue.readCustomizationResource' ? { data: req.venueId } : req.arguments };
+          queueMicrotask(() => receive(Buffer.from(`${JSON.stringify({ ok: true, ...result })}\n`)));
+        },
+      } };
+    },
+  });
+  const rpc = (op, params = {}) => api.dispatch({ op, params: { sessionId, hostId, ...params } }, actor);
+  try {
+    store.upsertHost({
+      hostId, machineId: actor.machineId, service: 'ahp-host', owner: actor.principal,
+      capabilities: [VENUE_MUX_CAPABILITY, AHP_NON_CORE_MUX_CAPABILITY],
+      metadata: { venueCoreSchemas: CORE_VENUE_TOOL_SCHEMAS, controlService: 'ahp-host-control' },
+    });
+    store.upsertSession({ sessionId, machineId: actor.machineId, provider: 'ahp', status: 'active', owner: actor.principal, metadata: { hostId } });
+    for (const id of ['alpha', 'beta']) store.upsertVenue({
+      venueId: id, prefix: id, machineId: actor.machineId, workspace: '/workspace', owner: actor.principal,
+    });
+    const attached = await rpc('venues.attach', { venueIds: ['alpha', 'beta'] });
+    assert.equal(attached.ok, true, attached.message);
+    assert.equal(attached.result.requiresTurnBoundary, true);
+    assert.equal(requests.filter(req => req.op === 'session.refreshVenueProjection').length, 1);
+    assert.equal(requests.filter(req => req.aggregateVenueProjection === true).length, 2);
+    assert.equal((await rpc('venues.attach', { venueIds: ['alpha', 'beta'] })).result.requiresTurnBoundary, false);
+    const { result: roster } = await rpc('venues.muxRoster', { includeProjection: true });
+    const alpha = roster.find(entry => entry.prefix === 'alpha');
+    const beta = roster.find(entry => entry.prefix === 'beta');
+    const route = ({ attachmentId, leaseId, projectionClientId }) => ({ attachmentId, leaseId, projectionClientId });
+    const call = { ...route(alpha), nonCore: true, name: 'query', arguments: { venue: 'native-value' }, toolCallId: 'id' };
+    assert.deepEqual((await rpc('venues.executeMuxed', call)).result, call.arguments);
+    assert.equal((await rpc('venues.executeMuxed', { ...call, projectionClientId: 'stale-client' })).code, 'conflict');
+    const uri = `aperture-venue://v-${Buffer.from(alpha.venueId).toString('base64url')}/${Buffer.from(plugin.uri).toString('base64url')}`;
+    const resource = { method: 'resourceRead', params: { namespacedUri: uri } };
+    assert.deepEqual((await rpc('venues.readCustomizationResource', { ...route(alpha), ...resource })).result, { data: 'alpha' });
+    assert.equal((await rpc('venues.readCustomizationResource', { ...route(beta), ...resource })).code, 'forbidden');
+    assert.equal(requests.filter(req => req.op === 'venue.readCustomizationResource').length, 1);
+    store.detachVenue({ attachmentId: alpha.attachmentId, cleanupConfirmed: true });
+    assert.equal((await rpc('venues.readCustomizationResource', { ...route(alpha), ...resource })).code, 'conflict');
+  } finally { store.close(); }
+});
+
+test('identical customizations have isolated resource trees and rehydrate with the same or updated nonce', async t => {
+  const { mux, snapshots } = fixture(t);
+  const requested = [];
+  for (const prefix of ['alpha', 'beta']) mux.registerVenue(venue(prefix, [], {
+    customizations: [plugin],
+    resourceList({ uri }) {
+      requested.push([prefix, uri]);
+      return { entries: [{ name: 'SKILL.md', type: 'file', uri: `${uri}/SKILL.md` }] };
+    },
+    resourceRead({ uri }) {
+      requested.push([prefix, uri]);
+      return { encoding: 'utf-8', data: prefix };
+    },
+  }));
+  await mux.flush();
+  const alpha = mux.getCustomizationState('id-alpha').customizations[0];
+  const beta = mux.getCustomizationState('id-beta').customizations[0];
+  assert.notEqual(alpha.id, beta.id);
+  assert.notEqual(alpha.uri, beta.uri);
+  assert.equal(snapshots.at(-1).activeClient.customizations.length, 2);
+  const { entries: [child] } = await mux.resourceList({ uri: alpha.uri });
+  assert.match(child.uri, /^aperture-venue:\/\//u);
+  assert.equal((await mux.resourceRead({ uri: child.uri })).data, 'alpha');
+  assert.equal((await mux.resourceRead({ uri: new URL('SKILL.md', beta.uri).href })).data, 'beta');
+  assert.deepEqual(requested, [
+    ['alpha', plugin.uri], ['alpha', `${plugin.uri}/SKILL.md`], ['beta', `${plugin.uri}/SKILL.md`],
+  ]);
+  for (const uri of ['file:///elsewhere', `${alpha.uri}%2e%2e/secret`, `${alpha.uri}%2fother`, `${alpha.uri}?cross=beta`,
+    alpha.uri.replace(/\/\/[^/]+/u, '//v-dW5rbm93bg'), new URL('../dW5rbm93bg', alpha.uri).href]) {
+    await assert.rejects(mux.resourceRead({ uri }));
+  }
+  mux.markDegraded('id-alpha');
+  assert.equal(mux.getCustomizationState('id-alpha').status, 'degraded');
+  await assert.rejects(mux.resourceRead({ uri: alpha.uri }), /not attached/u);
+  for (const nonce of ['one', 'two']) {
+    mux.registerVenue(venue('alpha', [], {
+      customizations: [{ ...plugin, nonce }],
+      resourceList: () => ({ entries: [{ name: 'SKILL.md', uri: beta.uri }] }),
+      resourceRead: () => ({ encoding: 'utf-8', data: 'reconnected' }),
+    }));
+    await mux.flush();
+    assert.equal(mux.getCustomizationState('id-alpha').status, 'loaded');
+    assert.equal(mux.getCustomizationState('id-alpha').customizations[0].nonce, nonce);
+    assert.equal((await mux.resourceRead({ uri: alpha.uri })).data, 'reconnected');
+    await assert.rejects(mux.resourceList({ uri: alpha.uri }), /Invalid customization root URI|outside/u);
+  }
+});
+
+test('classifies just one boundary for a shared tool or new customization and none for unchanged definitions', async t => {
+  const { mux, snapshots } = fixture(t);
+  mux.setVenues([venue('alpha'), venue('beta')]);
+  assert.equal((await mux.flush()).requiresTurnBoundary, true);
+  mux.registerVenue(venue('gamma', [tool('view')]));
+  assert.equal((await mux.flush()).requiresTurnBoundary, false);
+  mux.registerVenue(venue('gamma', [tool('view')], { customizations: [plugin] }));
+  assert.equal((await mux.flush()).requiresTurnBoundary, true);
+  assert.equal((await mux.flush()).requiresTurnBoundary, false);
+  assert.equal(snapshots.length, 2);
+});
+
+test('the Host AHP projection reads resources and dispatches calls only for its active client', async () => {
+  const events = new EventEmitter();
+  let handlers;
+  const completion = Promise.withResolvers();
+  const actions = [];
+  const emit = action => events.emit('action', { type: 'action', params: { action } });
+  class Client {
+    connect() {}
+    initialize() {}
+    setResourceRequestHandlers(value) { handlers = value; }
+    subscribe() {
+      const incoming = on(events, 'action');
+      return {
+        subscription: { async *[Symbol.asyncIterator]() { for await (const [event] of incoming) yield event; }, close: () => incoming.return() },
+        result: { snapshot: { state: { activeClients: [{ clientId: 'live-alpha' }] } } },
+      };
+    }
+    dispatch(uri, action) {
+      actions.push({ uri, action });
+      if (action.type === 'session/activeClientSet') emit(action);
+      else completion.resolve(action);
+    }
+    shutdown() {}
+  }
+  const connection = await connectAhpVenueProjection({
+    hostUrl: 'in-process', sessionUri: 'ahp-session:/unit', clientId: 'aggregator', AhpClient: Client,
+    WebSocketTransport: { connect: () => ({ close() {} }) },
+  });
+  try {
+    const alpha = venue('alpha', [tool()], {
+      projectionClientId: 'live-alpha', admitting: true, customizations: [plugin],
+      executor: ({ arguments: args }) => ({ success: true, content: [{ type: 'text', text: args.query }] }),
+      resourceRead: ({ uri }) => ({ data: uri, encoding: 'utf-8' }),
+    });
+    const beta = venue('beta', [tool()], {
+      projectionClientId: 'live-beta', admitting: true, customizations: [{ ...plugin, nonce: 'two' }],
+    });
+    await connection.update([alpha, beta], { flush: true });
+    assert.deepEqual(sortedNames(actions[0].action), ['alpha_query']);
+    const uri = actions[0].action.activeClient.customizations[0].uri;
+    assert.equal((await handlers.resourceRead({ uri })).data, plugin.uri);
+    emit({ type: 'session/inputNeededSet', request: {
+      kind: 'toolClientExecution', clientId: 'not-aggregator', chat: 'ahp-chat:/unit/default', turnId: 'turn',
+      toolCall: { toolCallId: 'call', toolName: 'alpha_query', toolInput: '{"query":"result"}' },
+    } });
+    await Promise.resolve();
+    assert.equal(actions.length, 1);
+    emit({ type: 'session/inputNeededSet', request: {
+      kind: 'toolClientExecution', clientId: 'aggregator', chat: 'ahp-chat:/unit/default', turnId: 'turn',
+      toolCall: { toolCallId: 'call', toolName: 'alpha_query', toolInput: '{"query":"result"}' },
+    } });
+    assert.deepEqual((await completion.promise).result.content, [{ type: 'text', text: 'result' }]);
+    emit({ type: 'session/activeClientSet', activeClient: { clientId: 'live-beta', tools: [] } });
+    await new Promise(resolve => setImmediate(resolve));
+    await connection.update([alpha, beta], { flush: true });
+    assert.deepEqual(sortedNames(actions.at(-1).action), ['venue_query']);
+    assert.equal(actions.at(-1).action.activeClient.customizations.length, 2);
+  } finally {
+    await connection.close();
+  }
+});

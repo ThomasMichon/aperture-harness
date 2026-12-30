@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { classifyAttachTurnBoundary, isReservedMuxedVenuePrefix, venueProjectionOptions } from './venue-projection.mjs';
+import { classifyAttachTurnBoundary, isReservedMuxedVenuePrefix, normalizeVenueProjection, venueProjectionOptions } from './venue-projection.mjs';
+import { isNonCoreVenueTool, projectAhpNonCoreCatalog, resolveVenueResourceUri } from '../ahp/ahp-muxer.mjs';
 import { MAX_VENUE_FILE_REQUEST_BYTES } from './venue-file-contract.mjs';
 import { AgendaSchedulerError } from './agenda-scheduler.mjs';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
@@ -520,15 +521,27 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'venues.muxRoster',
     mutating: false,
     description: 'Read the live Venue routes for an authorized Host session.',
-    inputSchema: { type: 'object', required: ['sessionId', 'hostId'], properties: { sessionId: { type: 'string' }, hostId: { type: 'string' } } },
+    inputSchema: { type: 'object', required: ['sessionId', 'hostId'], properties: {
+      sessionId: { type: 'string' }, hostId: { type: 'string' }, includeProjection: { type: 'boolean' },
+    } },
   },
   {
     op: 'venues.executeMuxed',
     mutating: true,
-    description: 'Forward a registered core tool call from its Host to an attached Venue.',
+    description: 'Forward a registered tool call from its Host to an attached Venue.',
     inputSchema: { type: 'object', required: ['sessionId', 'hostId', 'attachmentId', 'leaseId', 'name', 'arguments', 'toolCallId'], properties: {
       sessionId: { type: 'string' }, hostId: { type: 'string' }, attachmentId: { type: 'string' }, leaseId: { type: 'string' },
       name: { type: 'string' }, arguments: { type: 'object' }, toolCallId: { type: 'string' },
+      nonCore: { type: 'boolean' }, projectionClientId: { type: 'string' },
+    } },
+  },
+  {
+    op: 'venues.readCustomizationResource',
+    mutating: false,
+    description: 'List or read a published customization resource for the current Host.',
+    inputSchema: { type: 'object', required: ['sessionId', 'hostId', 'attachmentId', 'leaseId', 'projectionClientId', 'method', 'params'], properties: {
+      sessionId: { type: 'string' }, hostId: { type: 'string' }, attachmentId: { type: 'string' }, leaseId: { type: 'string' },
+      projectionClientId: { type: 'string' }, method: { enum: ['resourceList', 'resourceRead'] }, params: { type: 'object' },
     } },
   },
   {
@@ -1985,6 +1998,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
 ]);
 
 const OP_MAP = new Map(CONTROL_OPERATIONS.map(entry => [entry.op, entry]));
+const CONTROL_TOOL_NAMES = CONTROL_OPERATIONS.flatMap(entry => entry.mcpName ? [entry.mcpName] : []);
 
 function isPlainObject(v) {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
@@ -2906,7 +2920,7 @@ export function createControlPlane({
     return { session, host };
   }
 
-  function venueCapability(store, attachment) {
+  function venueCapability(store, attachment, toolNamesByPrefix) {
     const venue = store.getVenue(attachment.venueId);
     const oldTools = (venue?.tools ?? []).map(name => name.startsWith(`${venue.prefix}_`)
       ? `${attachment.prefix}_${name.slice(venue.prefix.length + 1)}` : name);
@@ -2916,21 +2930,60 @@ export function createControlPlane({
       venue: attachment.prefix, venueId: attachment.venueId, machineId: venue?.machineId ?? null,
       platform: platform === 'windows' ? 'win32' : platform === 'macos' ? 'darwin' : platform,
       kind: venue?.kind ?? null, workspace: venue?.workspace ?? null,
-      supportedTools: attachment.status === 'attached' ? [...(attachment.muxedTools ?? []), ...fallbackTools] : [],
+      supportedTools: attachment.status === 'attached'
+        ? [...(attachment.muxedTools ?? []), ...fallbackTools, ...(toolNamesByPrefix?.get(attachment.prefix) ?? [])] : [],
       fallbackTools, schemaDrift: attachment.schemaDrift ?? [],
       projectionMode: attachment.projectionMode ?? 'prefixed', status: attachment.status,
     };
   }
 
-  function visibleAttachmentCatalog(store, sessionId) {
-    const attachments = store.listAttachments({ sessionId, status: 'attached' });
+  function visibleAttachmentCatalog(store, sessionId, attachments = store.listAttachments({ sessionId, status: 'attached' })) {
+    const direct = attachments.flatMap(att => att.projectedTools ?? (
+      att.fallbackTools ?? store.getVenue(att.venueId)?.tools ?? []
+    ).map(name => ({ name })));
+    const aggregate = projectAhpNonCoreCatalog(attachments.filter(att => att.projectionClientId).map(att => ({
+      ...att,
+      tools: att.nonCoreTools ?? [],
+      admitting: !['reconnecting', 'degraded', 'detached'].includes(att.connectivity?.health),
+    })), [...CONTROL_TOOL_NAMES, ...direct.map(tool => tool.name)]);
     return {
-      tools: attachments.flatMap(att => att.projectedTools ?? (
-        att.fallbackTools ?? store.getVenue(att.venueId)?.tools ?? []
-      ).map(name => ({ name }))),
-      customizations: attachments.toSorted((a, b) => a.attachmentId.localeCompare(b.attachmentId))
-        .flatMap(att => att.customizations ?? []),
+      tools: [...direct, ...aggregate.tools],
+      toolNamesByPrefix: aggregate.toolNamesByPrefix,
+      customizations: attachments.filter(att => !att.projectionClientId)
+        .toSorted((a, b) => a.attachmentId.localeCompare(b.attachmentId))
+        .flatMap(att => att.customizations ?? []).concat(aggregate.customizations),
     };
+  }
+
+  const projectionBatches = new Set();
+  function notifyVenueProjection(store, sessionId, actor) {
+    if (projectionBatches.has(sessionId)) return;
+    const session = store.getSession(sessionId);
+    const host = session?.metadata?.hostId && store.getHost(session.metadata.hostId);
+    if (!venueProjectionOptions(host).aggregateVenueProjection || !host.metadata.controlService) return;
+    const target = suspensionHost(store, session);
+    if (!target) return;
+    void requestProviderJsonRpc({
+      service: host.metadata.controlService, role: host.role, machineId: host.machineId,
+      registrationId: target.registrationId, actor, request: { op: 'session.refreshVenueProjection', sessionId, hostId: host.hostId },
+    }).catch(() => {});
+  }
+
+  function confirmVenueProjection(store, attachment, projection, actor) {
+    projection = normalizeVenueProjection(projection);
+    const active = store.listAttachments({ sessionId: attachment.sessionId, status: 'attached' });
+    if (projection.projectionClientId || active.some(att => att.projectionClientId)) {
+      try {
+        visibleAttachmentCatalog(store, attachment.sessionId, [
+          ...active, { ...attachment, ...projection },
+        ]);
+      } catch (err) {
+        throw new StateStoreError('venue-projection-conflict', err.message);
+      }
+    }
+    const confirmed = store.confirmAttachment(attachment.attachmentId, projection);
+    if (confirmed.projectionClientId || active.some(att => att.projectionClientId)) notifyVenueProjection(store, confirmed.sessionId, actor);
+    return confirmed;
   }
 
   function confirmedVenueProjection(ack, venue, prefix) {
@@ -4365,7 +4418,7 @@ export function createControlPlane({
                   if (venueAck.ok === true) {
                     if (isNewForAttempt) runtimeActiveOrUncertain.add(resAtt.attachmentId);
                     try {
-                      return store.confirmAttachment(resAtt.attachmentId, confirmedVenueProjection(venueAck, v, resAtt.prefix));
+                      return confirmVenueProjection(store, resAtt, confirmedVenueProjection(venueAck, v, resAtt.prefix), actor);
                     } catch (confirmErr) {
                       await callVenueProvider(v, {
                         actor,
@@ -5077,7 +5130,7 @@ export function createControlPlane({
                     timeoutMs: 15_000,
                   });
                   assertAgendaWriter?.();
-                  if (ack.ok === true) return store.confirmAttachment(reserved.attachmentId, confirmedVenueProjection(ack, v, reserved.prefix));
+                  if (ack.ok === true) return confirmVenueProjection(store, reserved, confirmedVenueProjection(ack, v, reserved.prefix), actor);
                   if (ack.explicitRejection) {
                     try { store.detachVenue({ attachmentId: reserved.attachmentId, reason: 'resume-reattach-rejected' }); } catch {}
                     throw new StateStoreError('venue-attach-failed', `Venue "${vid}" rejected reattach: ${ack.message || 'rejected'}`);
@@ -5142,6 +5195,7 @@ export function createControlPlane({
             }
 
             emitChange('session.resumed', { sessionId: sid, hostId: hostRec.hostId, reattachedCount: attachments.length });
+            notifyVenueProjection(store, sid, actor);
             return {
               session: store.getSession(sid) || updatedSess,
               host: hostRec,
@@ -7031,7 +7085,7 @@ export function createControlPlane({
                 });
                 if (ack.ok === true) {
                   try {
-                    return store.confirmAttachment(reserved.attachmentId, confirmedVenueProjection(ack, venue, reserved.prefix));
+                    return confirmVenueProjection(store, reserved, confirmedVenueProjection(ack, venue, reserved.prefix), actor);
                   } catch (confirmErr) {
                     const detAck = await callVenueProvider(venue, {
                       actor,
@@ -7117,6 +7171,7 @@ export function createControlPlane({
             if (idempotencyKey !== undefined && (typeof idempotencyKey !== 'string' || !idempotencyKey.trim())) {
               throw new StateStoreError('invalid-input', 'Batch idempotencyKey must be a non-empty string');
             }
+            projectionBatches.add(requestedWorker);
             const attachments = await Promise.all(targets.map(async ({ venueId, prefix }) => {
               const out = await dispatchInternal({ op: 'venues.attach', params: {
                 ...shared, venueId, ...(prefix !== undefined ? { prefix } : {}),
@@ -7124,14 +7179,18 @@ export function createControlPlane({
               } }, actor, heldSessionId);
               if (!out.ok) return { venueId, ...(prefix ? { venue: prefix } : {}), ok: false, code: out.code, error: out.message };
               return { ...out.result.capability, ok: true, attachmentId: out.result.attachmentId };
-            }));
+            })).finally(() => projectionBatches.delete(requestedWorker));
             const next = visibleAttachmentCatalog(store, requestedWorker);
             const boundary = classifyAttachTurnBoundary({
               previousTools: previous.tools, nextTools: next.tools,
               previousCustomizations: previous.customizations, nextCustomizations: next.customizations,
             });
+            for (const item of attachments) {
+              if (item.ok) item.supportedTools = [...new Set([...item.supportedTools, ...(next.toolNamesByPrefix.get(item.venue) ?? [])])];
+            }
             result = { attachments, requiresTurnBoundary: boundary.requiresTurnBoundary
               || attachments.some(item => item.code === 'venue-attach-uncertain') };
+            if (boundary.requiresTurnBoundary) notifyVenueProjection(store, requestedWorker, actor);
             break;
           }
           result = await withVenueLock(params.venueId, async () => {
@@ -7215,7 +7274,7 @@ export function createControlPlane({
             });
             if (ack.ok === true) {
               try {
-                return store.confirmAttachment(reserved.attachmentId, confirmedVenueProjection(ack, venue, reserved.prefix));
+                return confirmVenueProjection(store, reserved, confirmedVenueProjection(ack, venue, reserved.prefix), actor);
               } catch (confirmErr) {
                 await callVenueProvider(venue, {
                   actor,
@@ -7246,12 +7305,15 @@ export function createControlPlane({
             prefix: result.prefix,
             status: result.status,
           });
-          result = { ...result, capability: venueCapability(store, result) };
+          result = { ...result, capability: venueCapability(store, result,
+            projectionBatches.has(result.sessionId) || !result.projectionClientId
+              ? null : visibleAttachmentCatalog(store, result.sessionId).toolNamesByPrefix) };
           break;
         }
         case 'venues.muxRoster': {
           const { session } = authorizedMuxSession(store, params, actor, admin);
           result = [];
+          const eligible = [];
           for (const att of store.listAttachments({ sessionId: session.sessionId, hostId: params.hostId, status: 'attached' })) {
             if (isReservedMuxedVenuePrefix(att.prefix)) continue;
             const venue = store.getVenue(att.venueId);
@@ -7264,20 +7326,38 @@ export function createControlPlane({
               if (err.code === 'forbidden') continue;
               throw err;
             }
+            eligible.push(att);
+          }
+          const { toolNamesByPrefix } = visibleAttachmentCatalog(store, session.sessionId, eligible);
+          for (const att of eligible) {
             result.push({
-              ...venueCapability(store, att), prefix: att.prefix, leaseId: att.leaseId, attachmentId: att.attachmentId,
+              ...venueCapability(store, att, toolNamesByPrefix), prefix: att.prefix, leaseId: att.leaseId, attachmentId: att.attachmentId,
               muxedTools: att.muxedTools ?? [],
+              ...(params.includeProjection === true ? {
+                projectionClientId: att.projectionClientId,
+                leaseExpiresAt: att.leaseExpiresAt,
+                tools: att.nonCoreTools ?? [],
+                customizations: att.projectionClientId ? att.customizations ?? [] : [],
+                admitting: !['reconnecting', 'degraded', 'detached'].includes(att.connectivity?.health),
+              } : {}),
             });
           }
           break;
         }
-        case 'venues.executeMuxed': {
-          store.assertWritable();
-          if (typeof params.name !== 'string' || !/^[a-z][a-z0-9_]{0,63}$/u.test(params.name)
+        case 'venues.executeMuxed':
+        case 'venues.readCustomizationResource': {
+          const resource = op === 'venues.readCustomizationResource';
+          const nonCore = params.nonCore === true;
+          if (!resource) store.assertWritable();
+          if (typeof params.attachmentId !== 'string' || typeof params.leaseId !== 'string' || !params.leaseId) {
+            throw new StateStoreError('invalid-input', 'Expected a Venue attachment and lease');
+          }
+          if (resource ? (!['resourceList', 'resourceRead'].includes(params.method) || !isPlainObject(params.params)
+            || typeof params.params.namespacedUri !== 'string')
+            : ((nonCore ? !isNonCoreVenueTool(params.name) : typeof params.name !== 'string' || !/^[a-z][a-z0-9_]{0,63}$/u.test(params.name))
             || typeof params.toolCallId !== 'string' || !params.toolCallId || params.toolCallId.length > 256
-            || typeof params.attachmentId !== 'string' || typeof params.leaseId !== 'string' || !params.leaseId
-            || !isPlainObject(params.arguments) || Object.hasOwn(params.arguments, 'venue')) {
-            throw new StateStoreError('invalid-input', 'Invalid muxed Venue tool execution request');
+            || !isPlainObject(params.arguments) || (!nonCore && Object.hasOwn(params.arguments, 'venue')))) {
+            throw new StateStoreError('invalid-input', 'Invalid projected Venue request');
           }
           function currentRoute() {
             const { session, host } = authorizedMuxSession(store, params, actor, admin);
@@ -7289,9 +7369,12 @@ export function createControlPlane({
             }
             assertCurrentAhpSchema(att, `Attachment ${att.attachmentId}`, StateStoreError);
             assertValidVenuePrefix(att.prefix, StateStoreError, { host, reservedCode: 'conflict' });
-            if (att.status !== 'attached' || att.projectionMode !== 'muxed' || att.leaseId !== params.leaseId
-              || !att.muxedTools?.includes(`venue_${params.name}`)
-              || !Object.hasOwn(host.metadata.venueCoreSchemas, params.name)) {
+            const offered = nonCore || resource ? venueProjectionOptions(host).aggregateVenueProjection
+              && att.projectionClientId && att.projectionClientId === params.projectionClientId
+              && !['reconnecting', 'degraded', 'detached'].includes(att.connectivity?.health)
+              && (resource || att.nonCoreTools?.some(tool => tool.name === params.name))
+              : att.muxedTools?.includes(`venue_${params.name}`) && Object.hasOwn(host.metadata.venueCoreSchemas, params.name);
+            if (att.status !== 'attached' || att.projectionMode !== 'muxed' || att.leaseId !== params.leaseId || !offered) {
               throw new StateStoreError('conflict', 'Venue attachment or muxed tool is no longer active');
             }
             const venue = store.getVenue(att.venueId);
@@ -7303,15 +7386,23 @@ export function createControlPlane({
             assertMachineAuthorized(venue.machineId, actor, admin);
             assertOwnedOrAdmin(venue, actor, admin, 'Venue');
             assertOwnedOrAdmin(att, actor, admin, 'Venue attachment');
+            if (resource) {
+              try { resolveVenueResourceUri(att.venueId, att.customizations ?? [], params.params.namespacedUri); }
+              catch { throw new StateStoreError('forbidden', 'Resource URI was not published by this Venue'); }
+            }
             return venue;
           }
           const venue = currentRoute();
           const route = venueProviderRoute(venue);
           const reply = await callVenueProvider(venue, {
-            actor, timeoutMs: MUXED_EXECUTION_TIMEOUT_MS, maxReplyBytes: MAX_CONTROL_REPLY_BYTES,
+            actor, timeoutMs: resource ? 8000 : MUXED_EXECUTION_TIMEOUT_MS, maxReplyBytes: MAX_CONTROL_REPLY_BYTES,
             request: {
-              op: 'venue.executeMuxed', venueId: venue.venueId, sessionId: params.sessionId,
-              leaseId: params.leaseId, name: params.name, arguments: params.arguments, toolCallId: params.toolCallId,
+              op: resource ? 'venue.readCustomizationResource' : 'venue.executeMuxed',
+              venueId: venue.venueId, sessionId: params.sessionId, leaseId: params.leaseId,
+              ...(resource || nonCore ? { projectionClientId: params.projectionClientId } : {}),
+              ...(resource ? { method: params.method, params: params.params } : {
+                name: params.name, arguments: params.arguments, toolCallId: params.toolCallId, ...(nonCore ? { nonCore } : {}),
+              }),
             },
             sendUnderLock: send => withSessionLifecycleLock(params.sessionId, () => {
               if (!isDeepStrictEqual(venueProviderRoute(currentRoute()), route)) {
@@ -7321,6 +7412,7 @@ export function createControlPlane({
             }),
           });
           if (!reply.ok) throw new StateStoreError(reply.code || 'venue-execute-failed', reply.message || 'Venue rejected the tool call');
+          if (resource) currentRoute();
           result = reply.result;
           break;
         }
@@ -7404,6 +7496,7 @@ export function createControlPlane({
             sessionId: result.sessionId,
             venueId: result.venueId,
           });
+          notifyVenueProjection(store, result.sessionId, actor);
           break;
         }
         case 'venues.renew': {
@@ -7423,7 +7516,16 @@ export function createControlPlane({
             if (attSession) assertMachineAuthorized(attSession.machineId, actor, admin);
             const v = store.getVenue(existingAtt.venueId);
             if (v) assertMachineAuthorized(v.machineId, actor, admin);
-            return store.renewAttachmentLease({
+            if (params.projection?.projectionClientId && params.leaseId === existingAtt.leaseId && existingAtt.status === 'attached'
+              && (params.health ?? 'connected') === 'connected') {
+              visibleAttachmentCatalog(store, existingAtt.sessionId, [
+                ...store.listAttachments({ sessionId: existingAtt.sessionId, status: 'attached' })
+                  .filter(att => att.attachmentId !== existingAtt.attachmentId),
+                { ...existingAtt, ...normalizeVenueProjection(params.projection),
+                  connectivity: { health: 'connected' } },
+              ]);
+            }
+            const renewed = store.renewAttachmentLease({
               attachmentId: existingAtt.attachmentId,
               leaseId: typeof params.leaseId === 'string' ? params.leaseId : null,
               ttlSec: params.ttlSec,
@@ -7432,6 +7534,11 @@ export function createControlPlane({
               lastError: typeof params.lastError === 'string' ? params.lastError : undefined,
               projection: params.projection,
             });
+            if ((renewed.projectionClientId || existingAtt.projectionClientId)
+              && (renewed.revision !== existingAtt.revision || renewed.connectivity?.health !== existingAtt.connectivity?.health)) {
+              notifyVenueProjection(store, renewed.sessionId, actor);
+            }
+            return renewed;
           });
           emitChange('venue.health', {
             attachmentId: result.attachmentId,
@@ -9189,7 +9296,7 @@ export function createControlPlane({
           } catch {}
           return;
         }
-        const isWait = ['prs.wait', 'prs.waitReconcile', 'venues.executeMuxed'].includes(req?.op);
+        const isWait = ['prs.wait', 'prs.waitReconcile', 'venues.executeMuxed', 'venues.readCustomizationResource'].includes(req?.op);
         const limit = isWait ? MAX_CONCURRENT_STREAM_WAITS : MAX_QUEUED_STREAM_REQUESTS;
         if ((isWait ? waiting : queued) >= limit) {
           try {
