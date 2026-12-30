@@ -8,8 +8,8 @@ import {
   diffGuidanceFingerprints, readProjectedGuidanceFingerprint,
 } from '../modules/ahp/guidance-reload.mjs';
 import {
-  buildControlToolsForSession, createHostReloadQueue, createHostSessionLifecycle, exportSessionStateFiles,
-  importSessionStateFiles, readHostQuietBoundary, startProductionAhpHost,
+  buildControlToolsForSession, createHostReloadQueue, createHostSessionLifecycle, createSendDeduplicator,
+  exportSessionStateFiles, importSessionStateFiles, readHostQuietBoundary, runHostSessionSend, startProductionAhpHost,
 } from '../modules/ahp/host-runtime.mjs';
 import { buildMachineVenueContainerSpec, buildProjectedContext } from '../modules/ahp/projected-context.mjs';
 import { CORE_VENUE_TOOL_SCHEMAS, VENUE_MUX_CAPABILITY, createVenueToolMuxer, projectVenueTools } from '../modules/ahp/venue-tool-muxer.mjs';
@@ -135,13 +135,14 @@ function fakeStream(provider, replyTo) {
   };
 }
 
-function scheduleReload({ reloadQueue, call, hasLocalSession, dispatchContinuation }) {
+function scheduleReload({ reloadQueue, call, hasLocalSession, dispatchContinuation, rosterClient }) {
   let scheduled;
   const tool = buildControlToolsForSession({
     hostId: 'host-old',
     reloadQueue,
     defineTool: (name, spec) => ({ name, ...spec }),
-    controlClient: { call },
+    controlClient: rosterClient ?? { call() { assert.fail('Reload RPC must not use the Venue control client'); } },
+    reloadControlClient: { call },
     getSessionId: () => sessionId,
     getSession: () => ({}),
     hasLocalSession,
@@ -162,6 +163,58 @@ function scheduleReload({ reloadQueue, call, hasLocalSession, dispatchContinuati
     },
   };
 }
+
+test('terminal reload can wait for source Venue cleanup without occupying the roster stream', async () => {
+  const calls = [];
+  const rosterClient = {
+    async call(op) {
+      assert.equal(op, 'venues.muxRoster');
+      calls.push(op);
+      return [];
+    },
+  };
+  const reload = scheduleReload({
+    rosterClient,
+    async call(op, params) {
+      calls.push(op);
+      if (op === 'hosts.reload') {
+        await rosterClient.call('venues.muxRoster');
+        return { loadedDigest: 'updated', targetHostId: 'host-new' };
+      }
+      assert.equal(op, 'sessions.send');
+      assert.equal(params.flushProjection, true);
+      return { ok: true };
+    },
+  });
+  await reload.queue();
+  await reload.start();
+  assert.deepEqual(calls, ['hosts.reload', 'venues.muxRoster', 'sessions.send']);
+});
+
+test('a continuation waits for Venue publication inside the send deduplication boundary', async () => {
+  const deduper = createSendDeduplicator();
+  const publication = Promise.withResolvers();
+  const publishing = Promise.withResolvers();
+  const calls = [];
+  const send = () => runHostSessionSend(deduper, sessionId, 'reload', false, async () => {
+    calls.push('turn');
+    return { status: 'started' };
+  }, {
+    async refreshProjection() {
+      calls.push('flush');
+      publishing.resolve();
+      await publication.promise;
+    },
+  });
+  const first = send();
+  const retry = send();
+  await Promise.race([publishing.promise, first.then(() => assert.fail('Continuation dispatched before Venue publication'))]);
+  assert.deepEqual(calls, ['flush']);
+  publication.resolve();
+  assert.equal((await first).deduplicated, false);
+  assert.equal((await retry).deduplicated, true);
+  assert.deepEqual(calls, ['flush', 'turn']);
+});
 
 test('a queued terminal reload remains drain work until its redirected continuation settles', async () => {
   const reloadQueue = createHostReloadQueue();
@@ -211,6 +264,7 @@ test('a failed terminal reload recovers the source or pending target before send
     assert.deepEqual(calls.map(call => call.op), status === 'active'
       ? ['hosts.reload', 'sessions.get', 'sessions.send'] : ['hosts.reload', 'sessions.get', 'sessions.resume', 'sessions.send']);
     if (status === 'suspended') assert.equal(calls[2].params.targetHostId ?? null, target);
+    assert.equal(calls.at(-1).params.flushProjection, true);
     assert.match(calls.at(-1).params.text, /Guidance reload did not complete: transfer interrupted/u);
   }
 });
@@ -381,6 +435,33 @@ function reloadFixture(t, { status = 'active', legacySource = false, onRequest =
   });
   return { state, host, providers, calls, opens, dispatch: (op, params = {}) => control.dispatch({ op, params: { sessionId, ...params } }, actor) };
 }
+
+test('the authenticated current Host can acknowledge guidance on an operator-owned session', async t => {
+  const state = createGatewayStateStore();
+  t.after(() => state.close());
+  const machineId = 'machine-a';
+  const hostActor = { principal: 'host-service@example.org', machineId, roles: [] };
+  for (const hostId of ['host-old', 'host-next']) {
+    state.upsertHost({ hostId, machineId, owner: hostActor.principal, guidanceFingerprint: fingerprints() });
+  }
+  state.upsertSession({ sessionId, machineId, owner: actor.principal, metadata: { hostId: 'host-old' } });
+  const next = fingerprints('next');
+  state.reportAvailableGuidance('host-old', { availableGuidanceFingerprint: next });
+  let registeredHost = 'host-next';
+  const control = createControlPlane({
+    stateStore: state, listLiveProviders: () => [],
+    isAuthenticatedProviderPrincipal: identity => identity.hostId === registeredHost && identity.service === 'ahp-host'
+      && identity.role === 'provider' && identity.machineId === machineId && identity.principal === hostActor.principal,
+  });
+  const call = (op, params) => control.dispatch({ op, params }, hostActor);
+  const ack = { sessionId, hostId: 'host-old', digest: next.digest, severity: 'routine' };
+  assert.equal((await call('sessions.get', { sessionId })).result.owner, actor.principal);
+  assert.equal((await call('hosts.ackGuidanceNotice', ack)).code, 'forbidden');
+  assert.equal((await call('hosts.ackGuidanceNotice', { ...ack, hostId: 'host-next' })).code, 'forbidden');
+  registeredHost = 'host-old';
+  assert.equal((await call('hosts.ackGuidanceNotice', ack)).result.acknowledged, true);
+  assert.equal(state.getSession(sessionId).lastGuidanceNotifiedDigest, next.digest);
+});
 
 test('a disconnected legacy Host never sends lifecycle commands to the replacement on its route', async t => {
   const { state, providers, opens, dispatch } = reloadFixture(t, { status: 'suspended', legacySource: true });
@@ -609,6 +690,7 @@ async function exerciseFleet(t, fleet) {
     } });
     return buildControlToolsForSession({
       hostId, muxer, defineTool: (name, options) => ({ name, ...options }), controlClient: { call: rpc },
+      reloadControlClient: { call: rpc },
       getSessionId: () => sessionId, getSession: () => ({}),
       scheduleContinuation: update => {
         update.pendingMap.set(sessionId, { notes: [update.prompt] });
@@ -641,6 +723,7 @@ async function exerciseFleet(t, fleet) {
   await continuations[0].dispatchTurn();
   assert.deepEqual(resumeOps.map(request => request.op), ['session.resume', 'session.send']);
   assert.match(resumeOps[1].text, new RegExp(b.digest, 'u'));
+  assert.equal(resumeOps[1].flushProjection, true);
   assert.equal(readFileSync(join(targetState, transcriptPath), 'utf8'), transcript);
   assert.equal(state.getClaim(claim.claimId).dirtyState, 'dirty');
   assert.equal(state.getSession(sessionId).loadedGuidanceFingerprint.digest, b.digest);

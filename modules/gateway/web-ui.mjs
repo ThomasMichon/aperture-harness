@@ -1032,6 +1032,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     let chatSessionId = null;
     let chatSessionStatus = null;
     let wasUpgradePaused = false;
+    let wasSuspended = false;
+    let chatConnectingSessionId = null;
     let chatHostId = null;
     let chatUri = null;
     let rpcSeq = 1;
@@ -1115,6 +1117,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       quickAttachBtn.disabled = !isActive;
 
       if (!isActive) {
+        wasSuspended = isSuspended;
+        wasUpgradePaused = isUpgradePaused;
         if (activeWsCleanup) {
           activeWsCleanup('Session is ' + (isUpgradePaused ? 'paused for upgrade' : sess.status));
           activeWsCleanup = null;
@@ -1125,14 +1129,15 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           isUpgradePaused ? 'Upgrading · Paused' : (isSuspended ? 'Stopped (Resumable)' : 'Closed (Archived)'),
           isUpgradePaused ? 'accent' : (isSuspended ? 'warn' : ''),
         );
-      } else if (chatHostId !== hostId || (wasUpgradePaused && !chatWs)) {
+      } else if (chatConnectingSessionId !== sess.sessionId
+        && (chatHostId !== hostId || ((wasSuspended || wasUpgradePaused) && !chatWs))) {
+        wasSuspended = false;
         wasUpgradePaused = false;
         connectChatSession(sess);
         return;
       }
 
       if (isUpgradePaused) {
-        wasUpgradePaused = true;
         lifecyclePillEl.textContent = 'upgrading';
         lifecyclePillEl.className = 'pill accent';
         lifecycleBannerEl.className = 'lifecycle-banner show suspended';
@@ -1285,17 +1290,18 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     });
 
     resumeSessionBtn.addEventListener('click', async () => {
-      if (!chatSessionId) return;
+      const sessionId = chatSessionId;
+      if (!sessionId) return;
       resumeSessionBtn.disabled = true;
       showAlert('chat-error', '');
       try {
-        const res = await rpc('sessions.resume', { sessionId: chatSessionId, reattachVenues: true, ttlSec: INTERACTIVE_LEASE_TTL_SEC, agendaAction: true });
+        const res = await rpc('sessions.resume', { sessionId, reattachVenues: true, ttlSec: INTERACTIVE_LEASE_TTL_SEC, agendaAction: true });
         if (res.reattachErrors?.length) {
           showAlert('chat-error', 'Session resumed, but some Venues need manual reattach: ' + res.reattachErrors.map(e => e.venueId + ' (' + e.message + ')').join('; '));
         }
         await refresh();
-        const updated = activeSnap?.sessions?.find(s => s.sessionId === chatSessionId);
-        if (updated) await connectChatSession(updated);
+        const updated = activeSnap?.sessions?.find(s => s.sessionId === sessionId);
+        if (chatSessionId === sessionId && updated && !chatWs) await connectChatSession(updated);
       } catch (err) {
         showAlert('chat-error', 'Resume failed: ' + err.message);
       } finally {
@@ -1342,7 +1348,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
 
     // Strictly READ-ONLY view switcher: viewing a session NEVER mutates server state (never resumes or attaches!).
     async function connectChatSession(session) {
-      if (!session || session.provider !== 'ahp') return;
+      if (!session || session.provider !== 'ahp' || chatConnectingSessionId === session.sessionId) return;
       const sessionId = session.sessionId;
       const hostId = session.metadata?.hostId || session.machineId;
       const authoritativeSessionUri = session.metadata?.sessionUri || null;
@@ -1353,6 +1359,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       chatSessionId = sessionId;
       chatSessionStatus = session.status;
       wasUpgradePaused = session.status === 'suspended' && session.metadata?.pauseKind === 'upgrade';
+      wasSuspended = session.status === 'suspended' && !wasUpgradePaused;
       chatHostId = hostId;
       chatUri = null;
       uiSet('selectedSessionId', sessionId);
@@ -1364,8 +1371,13 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       chatInputEl.value = uiGet('draft.' + sessionId, '');
       chatInputEl.disabled = true;
       chatSendBtn.disabled = true;
-      renderSessionList();
-      renderSelectedWorktrees(activeSnap);
+      chatConnectingSessionId = sessionId;
+      try {
+        renderSessionList();
+        renderSelectedWorktrees(activeSnap);
+      } finally {
+        chatConnectingSessionId = null;
+      }
 
       // Viewing a suspended or closed session is strictly read-only — never connect/resume implicitly!
       if (session.status === 'suspended') {

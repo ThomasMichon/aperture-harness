@@ -1289,13 +1289,14 @@ export function createGatewayHub({
     refreshProjectedVenue,
     reloadHostProvider,
     listLiveProviders: filter => listProviders(filter),
-    isAuthenticatedProviderPrincipal: ({ service, role, machineId, principal }) => {
+    isAuthenticatedProviderPrincipal: ({ hostId, service, role, machineId, principal }) => {
       for (const reg of registrations.values()) {
         const conn = connections.get(reg.connId);
         if (!conn || !conn.authenticated) continue;
         if (service && reg.service !== service) continue;
         if (role && reg.role !== role) continue;
         if (machineId && reg.machineId !== machineId) continue;
+        if (hostId && reg.metadata?.hostId !== hostId) continue;
         if (conn.principal === principal) return true;
       }
       return false;

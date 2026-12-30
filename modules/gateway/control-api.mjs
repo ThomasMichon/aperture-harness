@@ -456,6 +456,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         sessionId: { type: 'string' },
         text: { type: 'string', description: 'Non-empty user message text.' },
         wait: { type: 'boolean', description: 'Wait for the turn to complete (default false).' },
+        flushProjection: { type: 'boolean', description: 'Publish current Venue tools and customizations before starting the turn.' },
         timeoutMs: { type: 'integer', minimum: 1000, maximum: 120000, description: 'Maximum wait for turn completion when wait=true (default 60000).' },
         idempotencyKey: { type: 'string', maxLength: 256, description: 'Optional retry key. Retrying with the same key returns or awaits the original turn instead of sending a duplicate message.' },
       },
@@ -4276,7 +4277,11 @@ export function createControlPlane({
             const session = store.getSession(params.sessionId);
             if (!session) throw new StateStoreError('not-found', `Session not found: ${params.sessionId}`);
             assertMachineAuthorized(session.machineId, actor, admin);
-            assertOwnedOrAdmin(session, actor, admin, `session "${session.sessionId}"`);
+            const currentHostProvider = session.metadata?.hostId === host.hostId && session.machineId === host.machineId
+              && actor.machineId === host.machineId && isAuthenticatedProviderPrincipal?.({
+                hostId: host.hostId, service: host.service, role: host.role, machineId: host.machineId, principal: actor.principal,
+              });
+            if (!currentHostProvider) assertOwnedOrAdmin(session, actor, admin, `session "${session.sessionId}"`);
             result = { acknowledged: store.acknowledgeGuidanceNotice(host.hostId, session.sessionId, params.digest, params.severity) };
           } else {
             result = store.reportAvailableGuidance(host.hostId, params);
@@ -6084,6 +6089,9 @@ export function createControlPlane({
           if (params.wait !== undefined && typeof params.wait !== 'boolean') {
             throw new StateStoreError('invalid-input', 'sessions.send wait must be a boolean');
           }
+          if (params.flushProjection !== undefined && typeof params.flushProjection !== 'boolean') {
+            throw new StateStoreError('invalid-input', 'sessions.send flushProjection must be a boolean');
+          }
           const timeoutMs = params.timeoutMs === undefined ? 60_000 : params.timeoutMs;
           if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 120_000) {
             throw new StateStoreError('invalid-input', 'sessions.send timeoutMs must be an integer between 1000 and 120000');
@@ -6117,8 +6125,9 @@ export function createControlPlane({
             providerHostId: hostRec.hostId,
             actor,
             request: { op: 'session.send', sessionId: sid, text: params.text, wait, timeoutMs, idempotencyKey: scopedIdempotencyKey,
+              ...(params.flushProjection === true ? { flushProjection: true } : {}),
               ...(actor === routinesActor ? { requireAcknowledgement: true } : {}) },
-            timeoutMs: wait ? timeoutMs + 5000 : 5000,
+            timeoutMs: wait || params.flushProjection === true ? timeoutMs + 5000 : 5000,
             maxReplyBytes: MAX_CONTROL_REPLY_BYTES,
             sendUnderLock: send => withSessionLifecycleLock(sid, () => {
               const current = currentChatTarget();
@@ -9957,7 +9966,7 @@ export function createGatewayControlClient({
       ? Math.max(timeoutMs, 65_000)
       : (op === 'prs.wait' || op === 'prs.waitReconcile')
         ? Math.max(timeoutMs, Math.min(60_000, Math.max(50, Number(params.timeoutMs || 5000))) + 10_000)
-        : (op === 'sessions.send' && params.wait === true)
+        : (op === 'sessions.send' && (params.wait === true || params.flushProjection === true))
           ? Math.max(timeoutMs, (Number.isInteger(params.timeoutMs) ? params.timeoutMs : 60_000) + 10_000)
           : (['venues.attach', 'sessions.instantiate', 'sessions.stop', 'sessions.close', 'sessions.retireIdle'].includes(op)
             || (op === 'venues.detach' && params.disposeIfClean === true) ? Math.max(timeoutMs, 25_000) : timeoutMs);

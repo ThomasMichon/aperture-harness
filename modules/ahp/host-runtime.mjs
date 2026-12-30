@@ -589,12 +589,16 @@ export function createSendDeduplicator({ maxEntries = AHP_SEND_DEDUPE_MAX } = {}
   };
 }
 
-export function runHostSessionSend(deduper, sessionId, key, wait, sendTurn) {
-  if (!key) return sendTurn().then(result => ({ result, deduplicated: false }));
-  return deduper.run(sessionId, key, sendTurn, result => {
+export function runHostSessionSend(deduper, sessionId, key, wait, sendTurn, { refreshProjection } = {}) {
+  const dispatch = refreshProjection ? async replayOnly => {
+    if (!replayOnly) await refreshProjection();
+    return sendTurn(replayOnly);
+  } : sendTurn;
+  if (!key) return dispatch().then(result => ({ result, deduplicated: false }));
+  return deduper.run(sessionId, key, dispatch, result => {
     if (!wait) return null;
-    if (result.status === 'dispatched') return () => sendTurn(false);
-    if (result.status === 'started' || result.code === 'turn-timeout') return () => sendTurn(true);
+    if (result.status === 'dispatched') return () => dispatch(false);
+    if (result.status === 'started' || result.code === 'turn-timeout') return () => dispatch(true);
     return null;
   });
 }
@@ -1142,6 +1146,7 @@ export function readHostQuietBoundary(activity, { sessionBusy, pendingReload = f
 export function buildControlToolsForSession({
   defineTool,
   controlClient,
+  reloadControlClient,
   hostId,
   muxer,
   getSessionId,
@@ -1170,6 +1175,7 @@ export function buildControlToolsForSession({
       if (spec.op === 'hosts.reload') {
         const session = getSession?.();
         if (!currentSid || !session) return JSON.stringify({ ok: false, error: 'Session is not active' });
+        if (!reloadControlClient) return JSON.stringify({ ok: false, error: 'Host reload control is unavailable' });
         if (!reloadQueue.has(currentSid)) {
           scheduleContinuation({
             session, sessionId: currentSid, pendingMap: reloadQueue.pending, onLog, onSettled: onContinuationSettled,
@@ -1177,16 +1183,16 @@ export function buildControlToolsForSession({
             dispatchTurn: () => reloadQueue.run(currentSid, async () => {
               let result;
               try {
-                result = await controlClient.call('hosts.reload', {
+                result = await reloadControlClient.call('hosts.reload', {
                   sessionId: currentSid, targetHostId: args.targetHostId, reason: args.reason,
                 });
               } catch (error) {
                 const text = `[Aperture Host] Guidance reload did not complete: ${error.message}`;
                 if (!hasLocalSession(currentSid)) {
-                  const state = await controlClient.call('sessions.get', { sessionId: currentSid });
+                  const state = await reloadControlClient.call('sessions.get', { sessionId: currentSid });
                   const pendingHost = state.metadata?.pendingMigrationTargetHostId;
                   if (pendingHost || state.status === 'suspended' || state.metadata?.hostId === hostId) {
-                    await controlClient.call('sessions.resume', {
+                    await reloadControlClient.call('sessions.resume', {
                       sessionId: currentSid,
                       ...(pendingHost ? { targetHostId: pendingHost } : {}),
                       reattachVenues: true,
@@ -1194,13 +1200,14 @@ export function buildControlToolsForSession({
                   }
                 }
                 if (hasLocalSession(currentSid)) await dispatchContinuation(currentSid, text);
-                else await controlClient.call('sessions.send', { sessionId: currentSid, text });
+                else await reloadControlClient.call('sessions.send', { sessionId: currentSid, text, flushProjection: true });
                 return;
               }
               const digest = result.loadedDigest ?? 'unknown';
               const failed = result.reattachErrors?.length ?? 0;
-              await controlClient.call('sessions.send', {
+              await reloadControlClient.call('sessions.send', {
                 sessionId: currentSid, idempotencyKey: `guidance-reload:${result.targetHostId}:${digest}:${result.session?.lifecycleGeneration ?? ''}`,
+                flushProjection: true,
                 text: `[Aperture Host] Active guidance fingerprint: ${digest}.${failed ? ` ${failed} Venue attachment(s) need attention.` : ''} Continue fulfilling the user's request.`,
               });
             }),
@@ -1700,6 +1707,8 @@ export async function startProductionAhpHost({
   const stateClient = createGatewayStateClient({ connector });
   // Authority callbacks must not wait behind the Host's own rollout.resume request.
   const lifecycleAuthorityClient = createGatewayControlClient({ connector });
+  // Source suspension can wait for a Venue roster request on controlClient.
+  const reloadControlClient = createGatewayControlClient({ connector });
   const guidanceClient = loadedGuidance ? createGatewayControlClient({ connector }) : null;
 
   function withGuidanceNotice(config, getSessionId) {
@@ -2022,6 +2031,7 @@ export async function startProductionAhpHost({
       getSessionId: () => boundSessionId,
       getSession: () => boundSession,
       hasLocalSession: id => sessionCache.has(id),
+      reloadControlClient,
       reloadQueue,
       dispatchContinuation,
       onLog: log,
@@ -2101,6 +2111,7 @@ export async function startProductionAhpHost({
         getSessionId: () => targetSessionId,
         getSession: () => resumedRef,
         hasLocalSession: id => sessionCache.has(id),
+        reloadControlClient,
         reloadQueue,
         dispatchContinuation,
         onLog: log,
@@ -2931,7 +2942,9 @@ export async function startProductionAhpHost({
           });
           const activity = activities.get(rec.session);
           activity.inFlight += 1;
-          const runPromise = runHostSessionSend(sendDeduper, sid, idemKey, req.wait === true, sendTurn);
+          const runPromise = runHostSessionSend(sendDeduper, sid, idemKey, req.wait === true, sendTurn, {
+            refreshProjection: req.flushProjection === true ? () => refreshVenueProjection(sid, { flush: true }) : undefined,
+          });
           activeSendPromises.add(runPromise);
           try {
             const { result: reply, deduplicated } = await runPromise;
@@ -3024,6 +3037,7 @@ export async function startProductionAhpHost({
       hostDisposing = true;
       watcher?.close();
       guidanceClient?.close();
+      reloadControlClient.close();
       for (const sid of [...sessionActivity.keys()]) detachSessionActivity(sid);
       await closeVenueProjections();
       sessionLifecycle.dispose();
