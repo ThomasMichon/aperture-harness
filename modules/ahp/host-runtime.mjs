@@ -1359,7 +1359,8 @@ export function createHostSessionLifecycle({
       const central = await checkLifecycle(sessionId, generation, { authorize, allowLegacy });
       if (central?.ok === false) return central;
       const record = sessionCache.get(sessionId);
-      const quiet = checkQuiet ? (record ? checkQuiet(record) : stoppedLocally.has(sessionId) ? { ahpIdle: true, queuedTurns: 0 } : null) : null;
+      // The authorized lifecycle lock also covers a cold Host with no runtime to disconnect.
+      const quiet = checkQuiet ? (record ? checkQuiet(record) : { ahpIdle: true, queuedTurns: 0 }) : null;
       if (checkQuiet && (!quiet?.ahpIdle || quiet.queuedTurns !== 0)) {
         return { ok: false, code: 'session-not-idle', message: 'Finish the current turn before reloading guidance', ...quiet };
       }

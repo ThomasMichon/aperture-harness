@@ -136,7 +136,7 @@ Configure the Gateway with a `refreshProjectedVenue(venue, options)` adapter to 
 
 Point `aperture ahp host --available-guidance-provenance` at the provenance file for the latest published projection, outside the running Host's pinned workspace. The Host watches that publication path and checks it periodically. Gantry can also publish the fingerprint directly with `hosts.reportAvailableGuidance`, including `severity: "required"` when needed.
 
-Register the replacement with a new `hostId`. `hosts.reload` with `sessionId` selects a Host that already mounts the reported guidance. Use `targetHostId` to select an authorized Host explicitly when multiple Hosts qualify. If the session is busy, wait for the current turn to finish and retry. `hosts.reload` with `hostId` instead stops that Host from accepting new sessions without suspending its existing sessions.
+Register the replacement with a new `hostId`. `hosts.reload` with `sessionId` selects a live Host that already mounts the reported guidance. Use `targetHostId` to select an authorized Host explicitly when multiple Hosts qualify. If the session is busy, wait for the current turn to finish and retry. If a Venue cannot confirm detachment after the session stops, Gateway leaves the session suspended and saves its Venue and claim information for recovery. `hosts.reload` with `hostId` instead stops that Host from accepting new sessions without suspending its existing sessions.
 
 ---
 

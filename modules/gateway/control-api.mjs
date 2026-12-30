@@ -3705,10 +3705,11 @@ export function createControlPlane({
     try {
       const service = typeof host.metadata?.controlService === 'string' && host.metadata.controlService.trim()
         ? host.metadata.controlService.trim() : host.service;
-      const provider = findHostProvider(host, service);
-      if (host.guidanceFingerprint && !registrationId && !provider) return { ok: false, code: 'host-unreachable', notSent: true };
+      const provider = registrationId ? null : findHostProvider(host, service);
+      if (!registrationId && !provider) return { ok: false, code: 'host-unreachable', message: 'No matching Host provider is registered', notSent: true };
       return await requestProviderJsonRpc({
-        service, role: host.role, machineId: host.machineId, registrationId: registrationId ?? provider?.registrationId, actor, timeoutMs,
+        service, role: host.role, machineId: host.machineId, registrationId: registrationId ?? provider?.registrationId,
+        providerHostId: host.hostId, actor, timeoutMs,
         request: { op: operation, sessionId, authorityToken, ...options },
       });
     } finally {
@@ -3952,6 +3953,39 @@ export function createControlPlane({
       });
     }
     return normalizeSuspendedVenueDescriptors([...merged.values()]);
+  }
+
+  function describeSuspendedVenues(store, session, savedVenues, claims, extraDescriptors = []) {
+    const claimsByVenue = new Map();
+    const venueSpecs = new Map(savedVenues.map(spec => [spec.venueId, spec]));
+    for (const claim of claims) {
+      const venueId = claimVenueId(store, claim);
+      if (!venueId) continue;
+      const prior = claimsByVenue.get(venueId);
+      if (!prior || isStandaloneClaim(prior)) claimsByVenue.set(venueId, claim);
+      if (!isStandaloneClaim(claim) && !venueSpecs.has(venueId)
+        && threadHoldsCustodyLease(store, claim.threadId, session.sessionId)) venueSpecs.set(venueId, { venueId });
+    }
+    const rawDescriptors = [...venueSpecs.values()].map(spec => {
+      const venue = store.getVenue(spec.venueId);
+      const claim = claimsByVenue.get(spec.venueId);
+      return Object.fromEntries(Object.entries({
+        venueId: spec.venueId,
+        prefix: spec.prefix || venue?.prefix || null,
+        machineId: venue?.machineId || claim?.machineId || null,
+        sourceId: venue?.sourceId || null,
+        repoKey: (venue?.sourceId ? store.getVenueSource(venue.sourceId)?.metadata?.repoKey : null)
+          || venue?.metadata?.repoKey || venue?.metadata?.repo || claim?.repo || null,
+        ref: venue?.metadata?.branch || venue?.metadata?.ref || claim?.branch || null,
+        intendedUpstreamRef: venue?.metadata?.intendedUpstreamRef ?? null,
+        claimId: claim?.claimId || null,
+        disposedClean: Boolean(venue?.metadata?.disposedClean),
+      }).filter(([, value]) => value !== null));
+    });
+    return mergeSuspendedVenueDescriptors(store, [
+      ...(Array.isArray(session.metadata?.suspendedVenueDescriptors) ? session.metadata.suspendedVenueDescriptors : []),
+      ...rawDescriptors, ...extraDescriptors,
+    ]);
   }
 
   function persistSuspendedVenueSpec(store, sessionId, attachment) {
@@ -4242,7 +4276,7 @@ export function createControlPlane({
                 && (!availableDigest || availableDigest === previousDigest || host.guidanceFingerprint.digest === availableDigest)));
             const candidates = store.listHosts({ machineId: source.machineId, status: 'online' })
               .filter(host => (host.schemaVersion === undefined || host.schemaVersion === 1)
-                && (admin || !host.owner || host.owner === actor.principal) && matches(host));
+                && (admin || !host.owner || host.owner === actor.principal) && matches(host) && Boolean(findHostProvider(host)));
             const registered = (pendingTarget || explicit?.hostId)
               ?? (candidates.length === 1 ? candidates[0].hostId : null);
             if (!registered && candidates.length > 1) {
@@ -4875,6 +4909,7 @@ export function createControlPlane({
           result = await routeOperatorAgendaAction(op, store, sid, actor, admin, params);
           if (result) break;
           const requireHostConfirmation = params.requireHostConfirmation === true;
+          const suspensionExpiresAt = typeof params.suspensionExpiresAt === 'string' ? params.suspensionExpiresAt : null;
           const stop = async () => {
             assertAgendaWriter?.();
             const sess = store.getSession(sid);
@@ -4917,18 +4952,44 @@ export function createControlPlane({
             }
             const lifecycleGeneration = advanceSessionLifecycle(store, sess, assertAgendaWriter);
 
-            if (authority === guidanceReloadAuthority && !hostConfirmed && sess.status !== 'suspended') {
+            const activeAtts = store.listAttachments({ sessionId: sid }).filter(a => a.status === 'attached' || a.status === 'pending');
+            let quietSource = null;
+            if (authority === guidanceReloadAuthority && !hostConfirmed) {
               const source = store.getHost(sess.metadata.hostId);
-              const provider = findHostProvider(source);
-              if (!provider) throw new StateStoreError('host-unreachable', 'Source Host provider is unavailable');
-              const quiet = await requestSessionLifecycle(store, sid, source, actor, 'session.suspend', 5000, provider.registrationId,
+              quietSource = suspensionHost(store, sess);
+              if (!quietSource) throw new StateStoreError('host-unreachable', 'Source Host provider is unavailable');
+              const saved = new Map(savedSuspendedVenues(sess).map(spec => [spec.venueId, spec]));
+              for (const { venueId, prefix } of activeAtts) saved.set(venueId, { ...saved.get(venueId), venueId, prefix });
+              const savedVenues = [...saved.values()];
+              const preservedClaims = listSessionCustody(store, sid);
+              const descriptors = describeSuspendedVenues(store, sess, savedVenues, preservedClaims);
+              const quiet = await requestSessionLifecycle(store, sid, source, actor, 'session.suspend', 5000, quietSource.registrationId,
                 { lifecycleGeneration, requireQuiet: true });
-              if (quiet?.ok !== true || quiet.suspended !== true || quiet.ahpIdle !== true || quiet.queuedTurns !== 0) {
+              if (quiet?.ok !== true || quiet.sessionId !== sid || quiet.suspended !== true || quiet.ahpIdle !== true || quiet.queuedTurns !== 0) {
                 throw new StateStoreError(quiet?.code || 'session-not-idle', quiet?.message || 'Finish the current turn before reloading guidance');
               }
+              // The runtime has stopped. Save all Venue recovery data before contacting any Venue provider.
+              const checkpoint = store.getSession(sid);
+              if (!checkpoint || !['active', 'idle', 'suspended'].includes(checkpoint.status) || checkpoint.metadata?.hostId !== source.hostId
+                || checkpoint.lifecycleGeneration !== lifecycleGeneration) {
+                throw new StateStoreError('conflict', `Session "${sid}" changed before the reload checkpoint`);
+              }
+              store.updateSessionStatus(sid, {
+                status: 'suspended', expectedRevision: checkpoint.revision,
+                metadata: {
+                  hostSuspended: true,
+                  suspendedAt: new Date().toISOString(),
+                  suspensionExpiresAt,
+                  suspendReason: params.reason,
+                  suspendedVenues: savedVenues,
+                  suspendedVenueIds: [...saved.keys()],
+                  suspendedVenueDescriptors: descriptors,
+                },
+              });
+              store.flush();
+              emitChange('session.suspension_checkpointed', { sessionId: sid, hostId: source.hostId });
             }
 
-            const activeAtts = store.listAttachments({ sessionId: sid }).filter(a => a.status === 'attached' || a.status === 'pending');
             const detachedSpecs = [];
             for (const att of activeAtts) {
               await withVenueLock(att.venueId, async () => {
@@ -4997,6 +5058,11 @@ export function createControlPlane({
             let sourceHostSuspended = false;
             let pendingMigSuspended = !pendingMigHostId;
             for (const targetId of hostIdsToSuspend) {
+              if (quietSource && targetId === sess.metadata.hostId) {
+                confirmedHosts.set(targetId, quietSource);
+                sourceHostSuspended = true;
+                continue;
+              }
               const hostRec = store.getHost(targetId);
               if (!hostRec) continue;
               assertMachineAuthorized(hostRec.machineId, actor, admin);
@@ -5005,7 +5071,7 @@ export function createControlPlane({
                 ? hostRec.metadata.controlService.trim()
                 : hostRec.service;
               const target = suspensionHost(store, { ...latestBeforeHost, machineId: hostRec.machineId, metadata: { hostId: targetId } });
-              if (target || listLiveProviders({ service: hostControlService, role: hostRec.role, machineId: hostRec.machineId })[0]) {
+              if (target || findHostProvider(hostRec, hostControlService)) {
                 assertAgendaWriter?.();
                 const suspAck = await requestSessionLifecycle(store, sid, hostRec, actor, 'session.suspend', 5000, target?.registrationId, { lifecycleGeneration });
                 if (suspAck.ok !== true || (requireHostConfirmation && suspAck.suspended !== true)) {
@@ -5039,38 +5105,8 @@ export function createControlPlane({
               throw new StateStoreError('conflict', `Session "${sid}" or its Host changed during suspension; retry to confirm`);
             }
             const preservedClaims = listSessionCustody(store, sid);
-            const claimsByVenue = new Map();
-            const venueSpecs = new Map(savedVenues.map(spec => [spec.venueId, spec]));
-            for (const claim of preservedClaims) {
-              const venueId = claimVenueId(store, claim);
-              if (!venueId) continue;
-              const prior = claimsByVenue.get(venueId);
-              if (!prior || isStandaloneClaim(prior)) claimsByVenue.set(venueId, claim);
-              if (!isStandaloneClaim(claim) && !venueSpecs.has(venueId)
-                && threadHoldsCustodyLease(store, claim.threadId, sid)) venueSpecs.set(venueId, { venueId });
-            }
-            const rawDescriptors = [...venueSpecs.values()].map(sp => {
-              const v = store.getVenue(sp.venueId);
-              const cl = claimsByVenue.get(sp.venueId) || null;
-              return Object.fromEntries(Object.entries({
-                venueId: sp.venueId,
-                prefix: sp.prefix || v?.prefix || null,
-                machineId: v?.machineId || cl?.machineId || null,
-                sourceId: v?.sourceId || null,
-                repoKey: (v?.sourceId ? store.getVenueSource(v.sourceId)?.metadata?.repoKey : null)
-                  || v?.metadata?.repoKey || v?.metadata?.repo || cl?.repo || null,
-                ref: v?.metadata?.branch || v?.metadata?.ref || cl?.branch || null,
-                intendedUpstreamRef: v?.metadata?.intendedUpstreamRef ?? null,
-                claimId: cl?.claimId || null,
-                disposedClean: Boolean(v?.metadata?.disposedClean),
-              }).filter(([, value]) => value !== null));
-            });
-            const savedDescriptors = latestBeforeWrite.metadata?.suspendedVenueDescriptors;
-            const suspendedVenueDescriptors = mergeSuspendedVenueDescriptors(store, [
-              ...(Array.isArray(savedDescriptors) ? savedDescriptors : []),
-              ...rawDescriptors,
-              ...(Array.isArray(params.venueDescriptors) ? params.venueDescriptors : []),
-            ]);
+            const suspendedVenueDescriptors = describeSuspendedVenues(store, latestBeforeWrite, savedVenues, preservedClaims,
+              Array.isArray(params.venueDescriptors) ? params.venueDescriptors : []);
             const transferCompleted = latestBeforeWrite.metadata?.migrationStateTransferred === true;
             const canReconcilePending = Boolean(pendingMigHostId && pendingMigSuspended && transferCompleted);
             const shouldClearPending = !pendingMigHostId || canReconcilePending || !transferCompleted;
@@ -5093,7 +5129,7 @@ export function createControlPlane({
               ...(shouldClearPending ? { migrationStateTransferred: false, migrationTransferId: null } : {}),
               hostSuspended: effectiveHostSuspended,
               suspendedAt: new Date().toISOString(),
-              suspensionExpiresAt: typeof params.suspensionExpiresAt === 'string' ? params.suspensionExpiresAt : null,
+              suspensionExpiresAt,
               suspendReason: typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : 'operator-stop',
               suspendedVenues: savedVenues,
               suspendedVenueIds: savedVenueIds,

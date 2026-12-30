@@ -395,12 +395,14 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
       store.upsertSession({ sessionId, machineId, owner: actor.principal, metadata: hostId ? { hostId } : {} });
     }
     const hostOps = [];
+    const providers = agendaProviders(req => {
+      hostOps.push(req.op);
+      return { ok: true, suspended: true };
+    }, service => service !== 'disconnected-control');
     const api = createControlPlane({
       stateStore: store, getAgendaScheduler: () => sched,
-      ...agendaProviders(req => {
-        hostOps.push(req.op);
-        return { ok: true, suspended: true };
-      }, service => service !== 'disconnected-control'),
+      ...providers,
+      listLiveProviders: filter => providers.listLiveProviders(filter).map(provider => ({ ...provider, metadata: { hostId: 'host' } })),
     });
     const call = (op, params) => api.dispatch({ op, params }, actor);
     const unbound = ['no-host-id', 'removed-host', 'mismatched-host', 'offline-worker', 'starting-worker', 'disconnected-worker'];

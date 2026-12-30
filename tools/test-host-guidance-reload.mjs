@@ -295,6 +295,123 @@ test('turn notice consumption forgets current, stale, and failed tracker entries
   assert.equal(tracker.getStatus(sessionId), null);
 });
 
+function reloadFixture(t, { status = 'active', legacySource = false, onRequest = () => null } = {}) {
+  const state = createGatewayStateStore();
+  t.after(() => state.close());
+  const machineId = 'machine-a';
+  const host = (hostId, guidanceFingerprint = fingerprints('next')) =>
+    state.upsertHost({ hostId, machineId, owner: actor.principal, guidanceFingerprint: guidanceFingerprint ?? undefined });
+  host('host-old', legacySource ? null : fingerprints());
+  host('host-new');
+  state.upsertSession({ sessionId, machineId, owner: actor.principal, status, metadata: { hostId: 'host-old' } });
+  const route = (service, id, metadata) => ({ service, machineId, role: 'provider', registrationId: id, metadata });
+  const providers = [
+    route('ahp-host', 'host-old', { hostId: 'host-old' }),
+    route('ahp-host', 'host-new', { hostId: 'host-new' }),
+    route('venue', 'venue-reg', { venueId: 'worktree' }),
+  ];
+  const calls = [];
+  const opens = [];
+  const control = createControlPlane({
+    stateStore: state,
+    listLiveProviders: (filter = {}) => providers.filter(provider => Object.entries(filter).every(([key, value]) => provider[key] === value)),
+    async openHubStream({ service, registrationId, providerHostId }) {
+      opens.push({ service, registrationId, providerHostId });
+      const provider = providers.find(candidate => candidate.service === service
+        && (!registrationId || candidate.registrationId === registrationId)
+        && (!providerHostId || candidate.metadata.hostId === providerHostId));
+      if (!provider) return { ok: false, code: 'provider-not-found' };
+      return fakeStream(provider, request => {
+        calls.push({ registrationId: provider.registrationId, ...request });
+        const reply = onRequest(request, state);
+        if (reply) return reply;
+        if (request.op === 'session.suspend') return { ok: true, sessionId, suspended: true, ahpIdle: true, queuedTurns: 0 };
+        if (request.op === 'session.state.export') return { ok: true, files: [{ path: 'events.jsonl', dataBase64: 'e30K' }] };
+        return { ok: true, sessionId };
+      });
+    },
+  });
+  return { state, host, providers, calls, opens, dispatch: (op, params = {}) => control.dispatch({ op, params: { sessionId, ...params } }, actor) };
+}
+
+test('a disconnected legacy Host never sends lifecycle commands to the replacement on its route', async t => {
+  const { state, providers, opens, dispatch } = reloadFixture(t, { status: 'suspended', legacySource: true });
+  providers.shift();
+  const reply = await dispatch('sessions.resume');
+  assert.equal(reply.code, 'host-unreachable');
+  assert.deepEqual(opens, []);
+  assert.equal(state.getSession(sessionId).status, 'suspended');
+});
+
+test('reload still verifies quiet when Gateway suspended state is unconfirmed, including a cold Host', async t => {
+  const lifecycle = createHostSessionLifecycle({ sessionCache: new Map() });
+  t.after(() => lifecycle.dispose());
+  const coldAck = await lifecycle.suspend(sessionId, {
+    checkQuiet() { assert.fail('A cold Host has no runtime to inspect'); },
+  });
+  assert.equal(coldAck.ahpIdle, true);
+  assert.equal(coldAck.queuedTurns, 0);
+  let busy = true;
+  const { calls, dispatch } = reloadFixture(t, {
+    status: 'suspended',
+    onRequest(request) {
+      if (request.op !== 'session.suspend' || request.requireQuiet !== true) return null;
+      return busy ? { ok: false, code: 'session-not-idle', ahpIdle: false, queuedTurns: 1 } : coldAck;
+    },
+  });
+  assert.equal((await dispatch('hosts.reload', { targetHostId: 'host-new' })).code, 'session-not-idle');
+  assert.deepEqual(calls.map(request => [request.op, request.requireQuiet]), [['session.suspend', true]]);
+  calls.length = 0;
+  busy = false;
+  const reply = await dispatch('hosts.reload', { targetHostId: 'host-new' });
+  assert.equal(reply.result?.targetHostId, 'host-new', JSON.stringify(reply));
+  assert.deepEqual(calls.map(request => request.op), ['session.suspend', 'session.state.export', 'session.state.import', 'session.resume']);
+});
+
+test('a failed Venue detach leaves a flushed suspended session with its attachment and dirty custody saved', async t => {
+  const { state, dispatch, calls } = reloadFixture(t, {
+    onRequest(request, store) {
+      if (request.op !== 'venue.detach') return null;
+      assert.equal(store.getSession(sessionId).status, 'suspended');
+      return { ok: false, code: 'detach-failed' };
+    },
+  });
+  state.upsertVenue({ venueId: 'worktree', machineId: 'machine-a', kind: 'worktree', prefix: 'repo', owner: actor.principal });
+  const lease = state.attachVenue({ sessionId, venueId: 'worktree', runtimeConfirmed: true });
+  const claim = state.upsertClaim({
+    sessionId, owner: actor.principal, machineId: 'machine-a', resourceKind: 'worktree', resourceId: 'worktree', venueId: 'worktree', dirtyState: 'dirty',
+  });
+  let flushedCheckpoint;
+  const flush = state.flush;
+  state.flush = () => {
+    flushedCheckpoint = state.getSession(sessionId);
+    return flush();
+  };
+  assert.equal((await dispatch('hosts.reload', { targetHostId: 'host-new' })).code, 'detach-unconfirmed');
+  assert.deepEqual(calls.map(request => request.op), ['session.suspend', 'venue.detach']);
+  const checkpoint = state.getSession(sessionId);
+  assert.deepEqual(checkpoint, flushedCheckpoint);
+  assert.equal(checkpoint.status, 'suspended');
+  assert.equal(checkpoint.metadata.hostSuspended, true);
+  assert.equal(checkpoint.metadata.pendingMigrationTargetHostId ?? null, null);
+  assert.deepEqual(checkpoint.metadata.suspendedVenues, [{ venueId: 'worktree', prefix: 'repo' }]);
+  assert.equal(checkpoint.metadata.suspendedVenueDescriptors[0].claimId, claim.claimId);
+  assert.equal(state.getClaim(claim.claimId).dirtyState, 'dirty');
+  assert.equal(state.getVenue('worktree').lease.leaseId, lease.leaseId);
+  const recovered = await dispatch('sessions.resume', { reattachVenues: false });
+  assert.equal(recovered.result?.session.status, 'active', JSON.stringify(recovered));
+  assert.equal(recovered.result.session.metadata.hostId, 'host-old');
+});
+
+test('an online Host record without a live provider does not make reload target selection ambiguous', async t => {
+  const { state, host, calls, dispatch } = reloadFixture(t);
+  assert.equal(host('host-orphaned').status, 'online');
+  state.reportAvailableGuidance('host-old', { availableGuidanceFingerprint: fingerprints('next') });
+  const reply = await dispatch('hosts.reload');
+  assert.equal(reply.result?.targetHostId, 'host-new', JSON.stringify(reply));
+  assert.deepEqual(calls.map(request => request.registrationId), ['host-old', 'host-old', 'host-new', 'host-new']);
+});
+
 function prepareFleet(root) {
   const base = join(root, 'base');
   const worktree = join(root, 'writable-knowledge-worktree');
