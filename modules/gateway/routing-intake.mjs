@@ -332,8 +332,19 @@ const DECISION_ROWS = 'FROM routing_decisions d JOIN intake_items i ON i.intake_
 
 export function openRoutingIntakeStore(dbPath = ':memory:', {
   now = () => Date.now(),
-  withWriterLease = fn => fn(() => {}),
+  withWriterLease: writerLease,
 } = {}) {
+  const unguardedTransaction = fn => fn(() => {});
+  let withWriterLease = unguardedTransaction;
+  function bindWriterLease(guard) {
+    if (typeof guard !== 'function') throw new TypeError('Routing intake writer lease guard must be a function');
+    if (withWriterLease !== unguardedTransaction && withWriterLease !== guard) {
+      throw makeError('conflict', 'Routing intake store is already bound to another Gateway writer lease');
+    }
+    withWriterLease = guard;
+  }
+  if (writerLease !== undefined) bindWriterLease(writerLease);
+
   if (dbPath !== ':memory:') {
     dbPath = resolve(dbPath);
     prepareDatabasePath(dbPath);
@@ -413,6 +424,7 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
     return withWriterLease(assertWritable => {
       db.exec('BEGIN IMMEDIATE');
       try {
+        assertWritable();
         const result = write();
         assertWritable();
         db.exec('COMMIT');
@@ -662,7 +674,7 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
     });
   }
 
-  return { dbPath, submitIntake, getIntake, listIntake, decideIntake, markDispatched, completeInstantAnswer, listRoutingDecisions,
+  return { dbPath, bindWriterLease, submitIntake, getIntake, listIntake, decideIntake, markDispatched, completeInstantAnswer, listRoutingDecisions,
     getTuningSummary, exportTuningDataset, getPolicy, setPolicy, snapshot: destination => snapshot(db, destination),
     close: () => db.close() };
 }

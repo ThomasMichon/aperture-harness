@@ -492,6 +492,7 @@ export function createGatewayHub({
   const ownsIntakeStore = !routingIntakeStore && Boolean(resolvedIntakePath);
   let activeRoutingIntakeStore = routingIntakeStore;
   let routingIntakeStoreError = null;
+  if (activeStateStore?.withWriterLease) activeRoutingIntakeStore?.bindWriterLease?.(activeStateStore.withWriterLease);
   function getRoutingIntakeStore() {
     if (activeRoutingIntakeStore || routingIntakeStoreError || !ownsIntakeStore
       || !activeStateStore || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) return activeRoutingIntakeStore;

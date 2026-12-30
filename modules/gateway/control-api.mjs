@@ -4332,7 +4332,8 @@ export function createControlPlane({
   }
 
   function emitIntakeChange(type, item, store) {
-    emitChange(type, { intakeId: item.intakeId, status: item.status, revision: item.revision }, intakeEventVisibility(item, store));
+    emitChange(type, { intakeId: item.intakeId, status: item.status, revision: item.revision,
+      ...(item.pendingQuiescence ? { pendingQuiescence: true } : {}) }, intakeEventVisibility(item, store));
   }
 
   function assertIntakeThreadAccess(thread, { owner, machineId }, store, actor, admin) {
@@ -4369,6 +4370,7 @@ export function createControlPlane({
     // key and principal on retry, even after a Gateway restart.
     const idempotencyKey = `routing:${item.intakeId}`;
     let resultRef;
+    let pendingQuiescence = false;
     if (route.routeKind === 'new_task') {
       const thread = forum.createThread({
         title: item.title ?? (item.message.split(/\r?\n/u, 1)[0].slice(0, 256).trim() || 'New intake task'),
@@ -4389,10 +4391,12 @@ export function createControlPlane({
           stopActiveWritersFn: info => onStopActiveWriters ? onStopActiveWriters(info) : stopForumWorker(info, actor, held),
         });
       };
-      const { input } = route.inputType === 'steer' ? await withForumWorker(forum, target, store, actor, admin, post) : await post(null);
-      resultRef = { threadId: target.threadId, inputId: input.inputId };
+      const posted = route.inputType === 'steer' ? await withForumWorker(forum, target, store, actor, admin, post) : await post(null);
+      pendingQuiescence = route.inputType === 'steer' && posted.thread?.quiescenceState === 'pending-quiescence';
+      resultRef = { threadId: target.threadId, inputId: posted.input.inputId };
     }
     const binding = assertIntakeAccess({ ...item, resultRef }, actor, admin, store, { bind: true });
+    if (pendingQuiescence) return { ...item, pendingQuiescence };
     const dispatched = intake.markDispatched({ intakeId: item.intakeId, expectedRevision: item.revision, status: 'dispatched', resultRef, binding });
     emitChange(resultRef.inputId ? 'forum.input.posted' : 'forum.thread.created', resultRef, intakeEventVisibility(dispatched, store));
     return dispatched;
@@ -8913,7 +8917,7 @@ export function createControlPlane({
           emitIntakeChange('intake.submitted', result, store);
           if (result.status === 'auto_routed') {
             const dispatched = await dispatchIntakeRoute(intake, result, forum, store, actor, admin);
-            if (dispatched.revision !== result.revision) emitIntakeChange('intake.decided', dispatched, store);
+            if (dispatched.revision !== result.revision || dispatched.pendingQuiescence) emitIntakeChange('intake.decided', dispatched, store);
             result = dispatched;
           }
           break;

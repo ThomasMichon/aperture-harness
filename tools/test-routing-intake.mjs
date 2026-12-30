@@ -196,6 +196,63 @@ test('Retry recovers a Forum write if the intake result was not recorded', async
   assert.equal(store.getTuningSummary().totalDecisions, 1);
 });
 
+test('A pending steer retries Host suspension without duplicating the Forum input', async t => {
+  let confirmed = false;
+  let stops = 0;
+  const { call, stateStore, forum, intake, events } = fixture(t, {
+    onStopActiveWriters: () => { stops++; return { stopped: confirmed }; },
+  });
+  stateStore.upsertSession({ sessionId: 'worker', machineId: 'machine-a' });
+  const { threadId } = forum.createThread({ title: 'Calendar importer', mode: 'Autopilot', owner: owner.principal });
+  forum.admitExecutionContract({ threadId, activeSessionId: 'worker' });
+  const item = await call('intake.submit', { message: `Change the import format instead, thread:${threadId}` });
+  const approval = { intakeId: item.intakeId, expectedRevision: item.revision, verdict: 'approved', idempotencyKey: 'steer-approval' };
+  const pending = await call('intake.decide', approval);
+  assert.equal(pending.pendingQuiescence, true);
+  assert.equal(intake.getIntake(item.intakeId).status, 'approved');
+  assert.equal(forum.getThread(threadId).executionStatus, 'parked');
+  assert.equal(stops, 1);
+  assert.ok(events.some(event => event.type === 'intake.decided' && event.pendingQuiescence));
+
+  confirmed = true;
+  const dispatched = await call('intake.decide', approval);
+  assert.equal(dispatched.status, 'dispatched');
+  assert.equal(forum.getThread(threadId).quiescenceState, 'quiescent');
+  assert.deepEqual(forum.listInputs(threadId).map(input => input.inputId), [dispatched.resultRef.inputId]);
+  assert.deepEqual(await call('intake.decide', approval), dispatched);
+  assert.equal(stops, 2);
+  assert.equal(intake.getTuningSummary().totalDecisions, 1);
+});
+
+test('The Hub fences injected intake writes after its writer lease is lost during Forum dispatch', async t => {
+  const stateStore = createGatewayStateStore();
+  const intake = openRoutingIntakeStore();
+  const forum = openForumStore(':memory:');
+  const injectedForum = {
+    ...forum,
+    async postInput(args) {
+      const input = await forum.postInput(args);
+      stateStore.close();
+      return input;
+    },
+  };
+  const hub = createGatewayHub({ verifyAuth: () => false, stateStore, routingIntakeStore: intake, forumStore: injectedForum });
+  t.after(async () => { await hub.close(); stateStore.close(); intake.close(); forum.close(); });
+  const control = createControlPlane({
+    stateStore, listLiveProviders: () => [], getRoutingIntakeStore: () => hub.routingIntakeStore, getForumStore: () => hub.forumStore,
+  });
+  const { threadId } = forum.createThread({ title: 'Calendar importer', owner: owner.principal });
+  const submit = await control.dispatch({ op: 'intake.submit', params: { message: `See thread:${threadId}` } }, owner);
+  assert.equal(submit.ok, true, submit.message);
+  const { intakeId, revision } = submit.result;
+  const result = await control.dispatch({ op: 'intake.decide', params: { intakeId, expectedRevision: revision, verdict: 'approved', idempotencyKey: 'reply-approval' } }, owner);
+  assert.equal(result.code, 'store-closed');
+  assert.equal(forum.listInputs(threadId).length, 1);
+  const item = intake.getIntake(intakeId);
+  assert.equal(item.status, 'approved');
+  assert.equal(item.resultRef, null);
+});
+
 test('Approved, overridden, and automatic direct answers can be completed without Forum writes', async t => {
   const { call, send, forum, events } = fixture(t);
   const manual = await call('intake.submit', { ...question, machineId: 'machine-a' });
