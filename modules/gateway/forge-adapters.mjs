@@ -917,6 +917,7 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
         headers,
         body: patch,
       });
+      validateGitHubStylePrRead('GitHub', number, data);
       return mapPrPayload(repo, data, { prProfile });
     },
     async getPr(repo, number, { explicitBinding = null, prProfile = {} } = {}) {
@@ -1312,6 +1313,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
           ...(state === 'closed' ? { status: 'abandoned' } : (state === 'open' ? { status: 'active' } : {})),
         },
       });
+      validateAdoPrRead(number, data);
       return mapAdoPr(repo, data, { prProfile });
     },
     async getPr(repo, number, { explicitBinding = null, prProfile = {} } = {}) {
@@ -1687,6 +1689,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
           ...(baseRef !== undefined ? { base: assertValidBranchName(baseRef, 'baseRef') } : {}),
         },
       });
+      validateGitHubStylePrRead('Gitea', number, data);
       return mapGiteaPr(repo, data, { prProfile });
     },
     async getPr(repo, number, { explicitBinding = null, prProfile = {} } = {}) {

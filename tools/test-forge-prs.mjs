@@ -807,6 +807,49 @@ test('GitHub verifies the forge author before approval and keeps acknowledged re
   } finally { store.close(); }
 });
 
+test('incomplete PR update responses preserve the cached revision and checks across forges', async () => {
+  for (const repo of [github, ado, gitea]) {
+    const isAdo = repo.forgeKind === 'ado';
+    const partial = isAdo ? { pullRequestId: 1, status: 'active' } : { number: 1, state: 'open' };
+    const raw = { ...(isAdo ? adoRevision : prPayload), ...partial, title: 'Feature' };
+    let updateResponse = partial;
+    const adapterRegistry = registry(repo, async (url, { method }) => {
+      const path = new URL(url).pathname;
+      if (method === 'PATCH') return response(updateResponse);
+      if (path === '/graphql') {
+        return response({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: {}, nodes: [] } } } } });
+      }
+      if (path.includes('/branches/') || path.includes('/rules/')) return response({}, 404);
+      if (path.endsWith('/check-runs')) {
+        return response({ check_runs: [{ name: 'ci', status: 'completed', conclusion: 'success' }] });
+      }
+      if (path.endsWith('/status')) return response({ statuses: [] });
+      if (path.endsWith('/statuses')) {
+        return response(isAdo ? { value: [{ context: { name: 'ci' }, state: 'succeeded' }] } : [{ context: 'ci', status: 'success' }]);
+      }
+      if (path.endsWith('/threads')) return response({ value: [] });
+      if (path.endsWith('/reviews') || path.endsWith('/comments')) return response([]);
+      return response(raw);
+    });
+    const store = openForgeStore(':memory:', { adapterRegistry });
+    try {
+      store.upsertRepo(repo);
+      const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: raw.title, headRef: 'feature' });
+      const cached = await store.getPr(prId, { refresh: true });
+      assert.equal(cached.pr.headSha, 'head-sha');
+      assert.equal(cached.pr.baseRef, 'main');
+      assert.deepEqual(cached.pr.checks.map(check => [check.name, check.status]), [['ci', 'success']]);
+      await assert.rejects(store.updatePr({ prId, title: 'Changed' }), { code: 'forge-invalid-response' });
+      assert.deepEqual(await store.getPr(prId), cached);
+
+      updateResponse = { ...raw, title: 'Changed' };
+      const updated = await store.updatePr({ prId, title: 'Changed' });
+      assert.equal(updated.pr.title, 'Changed');
+      assert.deepEqual(updated.pr.checks, cached.pr.checks);
+    } finally { store.close(); }
+  }
+});
+
 test('empty or malformed forge merge acknowledgments do not settle claims', async () => {
   for (const repo of [github, gitea]) {
     let remoteMerged = false;
