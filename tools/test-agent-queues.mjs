@@ -14,6 +14,7 @@ import { applySafeStartToSqliteConnection, createWholeSystemBackup, selectBackup
 import { createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { createControlMcpHandler } from '../modules/gateway/control-mcp.mjs';
 import { openForumStore } from '../modules/gateway/forum-store.mjs';
+import { openRoutingIntakeStore } from '../modules/gateway/routing-intake.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
 import { createAhpControlOps } from '../modules/gateway/state-ahp.mjs';
@@ -134,6 +135,28 @@ test('orders by priority then position, pages stably, and rejects a stale reorde
     { queueItemId: c.queueItemId, position: 2, revision: 1 },
   ] });
   assert.deepEqual(keys(queue.list()), keys([c, b, a]));
+});
+
+test('a lost writer fence blocks a queue mutation before writes and rolls back before commit', t => {
+  let failAt = 0;
+  let checks = 0;
+  let itemsAtFailure;
+  const queue = openAgentQueueStore(':memory:', { withWriterLease: write => write(() => {
+    if (++checks === failAt) {
+      itemsAtFailure = queue.list().length;
+      throw Object.assign(new Error('Writer lease lost'), { code: 'concurrent-writer' });
+    }
+  }) });
+  t.after(() => queue.close());
+  for (const [step, written] of [[1, 0], [2, 1]]) {
+    checks = 0;
+    failAt = step;
+    assert.throws(() => add(queue, { idempotencyKey: 'same-request' }), { code: 'concurrent-writer' });
+    assert.equal(itemsAtFailure, written);
+    assert.deepEqual(queue.list(), []);
+  }
+  failAt = 0;
+  assert.equal(add(queue, { idempotencyKey: 'same-request' }).status, 'queued');
 });
 
 test('replays the original enqueue after an update, rejects payload changes, and retains metadata and removal audit', t => {
@@ -499,18 +522,38 @@ test('standby and read-only Gateways refuse to list against a different queue sn
   }
 });
 
-test('enqueue and reassign validate an admitted Task even when the target queue is empty', async t => {
+test('ordinary owners can stage queued follow-ups across Tasks but cannot share a dedicated assignment', async t => {
   const { queue, state, dispatch } = controlFixture(t);
   state.upsertThread({ threadId: 'task-a', activeSessionId: 'session-d' });
-  const item = add(queue, { threadId: 'task-b' });
+  state.upsertThread({ threadId: 'task-b' });
+  const item = add(queue, { threadId: 'task-b', assignmentMode: 'dedicated' });
   const enqueue = { sessionId: 'session-d', threadId: 'task-b', title: 'Unrelated follow-up', assignmentMode: 'dedicated' };
   const reassign = { queueItemId: item.queueItemId, toSessionId: 'session-d', expectedRevision: item.revision };
   assert.equal((await dispatch('agents.queue.enqueue', enqueue)).code, 'dedicated-agent-required');
-  assert.equal((await dispatch('agents.queue.enqueue', { ...enqueue, assignmentMode: 'queued' })).code, 'dedicated-agent-required');
+  const staged = await dispatch('agents.queue.enqueue', { ...enqueue, assignmentMode: 'queued' });
+  assert.equal(staged.result.status, 'queued', staged.message);
+  const ordinary = add(queue, { threadId: 'task-b' });
+  assert.equal((await dispatch('agents.queue.reassign', {
+    ...reassign, queueItemId: ordinary.queueItemId, expectedRevision: ordinary.revision,
+  })).result.sessionId, 'session-d');
   assert.equal((await dispatch('agents.queue.reassign', reassign)).code, 'dedicated-agent-required');
   assert.equal((await dispatch('agents.queue.reassign', { ...reassign, operatorOverride: true })).code, 'forbidden');
   assert.equal((await dispatch('agents.queue.reassign', { ...reassign, operatorOverride: true }, admin)).result.sessionId, 'session-d');
   assert.equal((await dispatch('agents.queue.enqueue', { ...enqueue, operatorOverride: true }, admin)).result.assignmentMode, 'dedicated');
+});
+
+test('enqueue honors a linked intake’s mandatory dedicated assignment', async t => {
+  const intake = openRoutingIntakeStore(':memory:');
+  t.after(() => intake.close());
+  const { dispatch, queue } = controlFixture(t, { routingIntakeStore: intake });
+  const item = await intake.submitIntake({ owner, message: 'Review the intake results', requirements: { dedicatedAgent: true } });
+  const params = { sessionId: 'session-d', threadId: 'task-a', intakeId: item.intakeId, title: 'Review intake' };
+  const omitted = await dispatch('agents.queue.enqueue', params);
+  assert.equal(omitted.code, 'dedicated-agent-required', omitted.message);
+  assert.equal((await dispatch('agents.queue.enqueue', { ...params, requirements: { dedicatedAgent: false } })).code, 'dedicated-agent-required');
+  assert.deepEqual(queue.list(), []);
+  const assigned = await dispatch('agents.queue.enqueue', { ...params, assignmentMode: 'dedicated' });
+  assert.equal(assigned.result.requirements.dedicatedAgent, true, assigned.message);
 });
 
 for (const status of ['suspended', 'idle']) {
@@ -980,6 +1023,7 @@ test('verifies Host admission and cleared predecessor custody, then replays even
   provider.available = false;
   const activation = await callNext();
   assert.equal(activation.ok, true, activation.message);
+  assert.equal(activation.result.activeExecutionRevision, state.getThread(activation.result.threadId).executionRevision);
   assert.deepEqual(hostOps.slice(-3), ['session.claimQueueAdmission', 'session.finishQueueAdmission', 'session.finishQueueAdmission']);
   assert.equal((await dispatch('sessions.close', { sessionId: 'session-a' })).ok, true);
   assert.equal((await dispatch('agents.queue.enqueue', enqueue)).result.queueItemId, item.queueItemId);
@@ -1297,8 +1341,13 @@ test('Host inventory and durable directory must both confirm missing Session sta
 
 test('explicit handoff preserves active work only after the same Task lease moves', async t => {
   const { state, dispatch, queue } = controlFixture(t);
-  const active = setStatus(queue, add(queue), 'active');
-  const claim = state.upsertThread({ threadId: active.threadId, activeSessionId: active.sessionId });
+  const item = add(queue);
+  const claim = state.upsertThread({ threadId: item.threadId, activeSessionId: item.sessionId });
+  const activated = await dispatch('agents.queue.next', {
+    sessionId: item.sessionId, currentThreadId: item.threadId, idempotencyKey: 'activate-a',
+  });
+  const active = activated.result;
+  assert.equal(active.activeExecutionRevision, claim.executionRevision, activated.message);
   state.upsertThread({ threadId: 'task-b', activeSessionId: 'session-e' });
   const handoff = toSessionId => dispatch('agents.queue.handoffToSuccessor', {
     fromSessionId: active.sessionId, toSessionId, idempotencyKey: 'handoff-a',
@@ -1313,6 +1362,31 @@ test('explicit handoff preserves active work only after the same Task lease move
     activeItemId: active.queueItemId, idempotencyKey: 'handoff-a',
   });
   assert.equal(find(queue, active).sessionId, 'session-d');
+  assert.equal(find(queue, active).activeExecutionRevision, claim.executionRevision);
+});
+
+test('a later lease transfer cannot carry active work from an older execution revision', async t => {
+  const { state, dispatch, queue } = controlFixture(t);
+  const item = add(queue);
+  const original = state.upsertThread({ threadId: item.threadId, activeSessionId: item.sessionId });
+  const activated = await dispatch('agents.queue.next', {
+    sessionId: item.sessionId, currentThreadId: item.threadId, idempotencyKey: 'activate-old',
+  });
+  assert.equal(activated.result.activeExecutionRevision, original.executionRevision, activated.message);
+  const advanced = state.upsertThread({ threadId: item.threadId, incrementExecutionRevision: true, expectedRevision: original.revision });
+  state.upsertThread({ threadId: item.threadId, activeSessionId: 'session-d', expectedRevision: advanced.revision });
+  const handoff = () => dispatch('agents.queue.handoffToSuccessor', {
+    fromSessionId: item.sessionId, toSessionId: 'session-d', idempotencyKey: 'handoff-stale',
+  });
+  const blocked = await handoff();
+  assert.equal(blocked.code, 'task-switch-isolation-required');
+  assert.match(blocked.message, /stale Task execution revision/u);
+  assert.deepEqual(find(queue, item), activated.result);
+  const parked = setStatus(queue, activated.result, 'waiting', { blockerInfo });
+  assert.equal(parked.activeExecutionRevision, null);
+  const moved = await handoff();
+  assert.equal(moved.result.transferredCount, 1, moved.message);
+  assert.equal(find(queue, item).status, 'waiting');
 });
 
 test('a draining successor cannot receive queued or waiting work by explicit handoff', async t => {

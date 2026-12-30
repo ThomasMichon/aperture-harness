@@ -2989,11 +2989,38 @@ export function createControlPlane({
     return { current, executionRevision, admitted, priorForumTask: binding?.threadId ?? null, priorForumRevision: binding?.executionRevision ?? null };
   }
 
-  function assertQueueAssignmentTask(store, target, threadId, operatorOverride) {
+  function linkedQueueIntake(intakeId) {
+    if (intakeId == null) return null;
+    const intake = getRoutingIntakeStore?.();
+    if (!intake) {
+      const diagnostic = getRoutingIntakeStoreError?.();
+      if (diagnostic) throw new StateStoreError(diagnostic.code, diagnostic.message);
+      return null;
+    }
+    const item = intake.getIntake(intakeId);
+    if (!item) throw new StateStoreError('not-found', 'Linked intake item not found');
+    return item;
+  }
+
+  function queueTaskNeedsDedicatedAgent(store, threadId, actor, admin) {
+    const forumThread = getForumStore?.()?.getThread(threadId);
+    const thread = forumThread ?? store.getThread(threadId);
+    if (forumThread) assertForumThreadAccess(forumThread, store, actor, admin);
+    else if (thread) assertOwnedOrAdmin(thread, actor, admin, 'Task');
+    if (thread?.metadata?.assignmentMode === 'dedicated') return true;
+    const intake = linkedQueueIntake(thread?.externalOrigin?.intakeId);
+    if (intake) assertIntakeAccess(intake, actor, admin, store);
+    return intake?.requirements?.dedicatedAgent === true;
+  }
+
+  function assertQueueAssignmentTask(store, target, actor, admin, { threadId, assignmentMode, requirements, operatorOverride }) {
     if (operatorOverride === true) return;
     const binding = queueTaskBinding(store, target);
-    if ([binding.admitted, binding.current].some(task => task && task !== threadId)) {
-      throw new StateStoreError('dedicated-agent-required', 'The session is assigned to another Task; use an authorized assignment override');
+    const otherTasks = [...new Set([binding.admitted, binding.current].filter(task => task && task !== threadId))];
+    if (otherTasks.length && (assignmentMode === 'dedicated' || requirements?.dedicatedAgent === true
+      || queueTaskNeedsDedicatedAgent(store, threadId, actor, admin)
+      || otherTasks.some(task => queueTaskNeedsDedicatedAgent(store, task, actor, admin)))) {
+      throw new StateStoreError('dedicated-agent-required', 'This follow-up would share a session with a different dedicated Task');
     }
   }
 
@@ -3241,11 +3268,23 @@ export function createControlPlane({
         if (params.machineId != null) {
           assertQueueMachine(params.machineId, actor, admin);
         }
+        const linkedIntake = linkedQueueIntake(params.intakeId);
+        let requirements = params.requirements;
+        if (linkedIntake) {
+          assertIntakeAccess(linkedIntake, actor, admin, store);
+          assertQueueTargetOwner(linkedIntake.owner, target);
+          if (linkedIntake.requirements?.dedicatedAgent === true) {
+            if (requirements !== undefined && !isPlainObject(requirements)) {
+              throw new StateStoreError('invalid-input', 'requirements must be an object');
+            }
+            requirements = { ...requirements, dedicatedAgent: true };
+          }
+        }
         let replayed = false;
-        const item = queue.enqueue({ ...args, owner, machineId: target.machineId ?? null, onReplay: () => { replayed = true; },
+        const item = queue.enqueue({ ...args, owner, requirements, machineId: target.machineId ?? null, onReplay: () => { replayed = true; },
           requestMachineId: params.machineId ?? null, verifyNew: () => {
             assertQueueSessionLive(target);
-            assertQueueAssignmentTask(store, target, params.threadId, params.operatorOverride);
+            assertQueueAssignmentTask(store, target, actor, admin, { ...params, requirements });
             if (params.machineId != null && params.machineId !== target.machineId) {
               throw new StateStoreError('invalid-input', 'The queue machine must match the session machine');
             }
@@ -3268,7 +3307,8 @@ export function createControlPlane({
         const item = queue.reassign({ ...args, machineId: target.machineId ?? null, authorize: item => {
           authorize(item);
           assertQueueTargetOwner(item.owner, target);
-          assertQueueAssignmentTask(store, target, item.threadId, params.operatorOverride);
+          assertQueueAssignmentTask(store, target, actor, admin, { ...item, assignmentMode: params.assignmentMode ?? item.assignmentMode,
+            operatorOverride: params.operatorOverride });
         } });
         updated({ sessionId: item.sessionId, queueItemId: item.queueItemId });
         return item;
@@ -3324,6 +3364,7 @@ export function createControlPlane({
               assertQueueCanExecute(predecessor);
               assertQueueTargetOwner(candidate.owner, predecessor);
               assertForumWorkerAuthority(predecessor.sessionId);
+              return binding.executionRevision;
             } else if (store.listThreads({ activeSessionId: predecessor.sessionId }).some(thread => thread.status !== 'archived')) {
               throw new StateStoreError('task-switch-isolation-required', 'Release the predecessor Task execution lease before switching Tasks');
             }
@@ -3361,7 +3402,7 @@ export function createControlPlane({
               || !isDeepStrictEqual(route, planned.route)) {
               throw new StateStoreError('stale-revision', 'The successor Session, Task revision, or Host changed during admission');
             }
-            return successor.machineId;
+            return { machineId: successor.machineId, executionRevision: targetBinding.executionRevision };
           },
           authorizeTransfer: item => assertQueueTargetOwner(item.owner, successor),
         });
@@ -3435,10 +3476,12 @@ export function createControlPlane({
           const priorLease = to ? store.getThread(to) : null;
           const from = fromBinding.current ?? fromBinding.priorForumTask
             ?? (priorLease?.previousActiveSessionId === predecessor.sessionId ? to : null);
-          const revision = fromBinding.executionRevision ?? fromBinding.priorForumRevision ?? priorLease?.previousActiveExecutionRevision;
-          if (!from || from !== to || fromBinding.admitted !== to || toBinding.admitted !== to || items.some(item => item.status === 'active'
-            && (item.threadId !== to || revision !== toBinding.executionRevision))) {
+          if (!from || from !== to || fromBinding.admitted !== to || toBinding.admitted !== to) {
             throw new StateStoreError('task-switch-isolation-required', 'Queue handoff requires a verified same-Task successor; use next to switch Tasks');
+          }
+          if (items.some(item => item.status === 'active' && (item.threadId !== to
+            || item.activeExecutionRevision == null || item.activeExecutionRevision !== toBinding.executionRevision))) {
+            throw new StateStoreError('task-switch-isolation-required', 'Park or return active work from an unverified or stale Task execution revision');
           }
           if (carriesActive) assertForumWorkerAuthority(target.sessionId);
         } });
