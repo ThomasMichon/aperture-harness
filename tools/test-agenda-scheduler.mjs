@@ -1396,7 +1396,8 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     const authorId = 'author-session';
     const authorFact = { threadId: 'review-thread', lineageId: 'author-lineage', agentPrincipal: 'author-agent', prHeadSha: head };
     const revise = (sessionId, agendaProvenance, actor = admin, status = 'active') => dispatchStateRpc(store, {
-      op: 'sessions.updateStatus', params: { sessionId, agendaProvenance, status },
+      op: 'sessions.updateStatus', params: { sessionId, agendaProvenance, status,
+        ...(['closed', 'failed', 'error'].includes(status) ? { expectedRevision: store.getSession(sessionId).revision } : {}) },
     }, actor);
     for (const [sessionId, owner, lineageId, agentPrincipal] of [
       [authorId, 'reviewer-owner', 'author-lineage', 'author-agent'],

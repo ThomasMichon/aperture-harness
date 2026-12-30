@@ -375,6 +375,9 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
           );
         }
         assertPublicSessionLifecycle(existing, params);
+        if (terminal && (!Number.isSafeInteger(params.expectedRevision) || params.expectedRevision < 1)) {
+          throw new StateStoreError('invalid-input', 'Terminal session status requires a positive expectedRevision');
+        }
         if (existing?.status === 'closed' && !terminal) onSessionReuse?.(existing, actor);
         const updated = stateStore.updateSessionStatus(params.sessionId, {
           ...params, hostCloseConfirmed: false, retirementNeedsSettlement: undefined,

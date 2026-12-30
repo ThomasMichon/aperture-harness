@@ -64,6 +64,12 @@ export function hasSupportedAhpSchema(record) {
   return record?.schemaVersion === undefined || record.schemaVersion === 1;
 }
 
+// Do not bless a revision written by an older Session writer that preserves unknown fields.
+export function advanceQueueAwareRevision(previous, revision) {
+  return previous?.queueAwareRevision === previous?.revision && previous?.queueAwareRevision !== undefined
+    ? { queueAwareRevision: revision } : {};
+}
+
 export function assertCurrentAhpSchema(record, label, StateStoreError) {
   if (!hasSupportedAhpSchema(record)) {
     throw incompatibleAhpSchemaError(record, label, StateStoreError);
@@ -169,6 +175,7 @@ export function createAhpControlOps({
       previous.push([id, session]);
       doc.sessions[id] = {
         ...session, ...guidanceProjection(loaded, available, severity), loadedGuidanceFingerprint: loaded ?? null,
+        ...advanceQueueAwareRevision(session, session.revision + 1),
         updatedAt: now, revision: session.revision + 1,
       };
     }
@@ -1405,6 +1412,7 @@ export function createAhpControlOps({
       assertCurrentAhpSchema(before, `Session "${sessionId}"`, StateStoreError);
       const after = {
         ...before, ...(prior.length > 1 ? { taskAdmissionAmbiguous: true } : { admittedThreadId }),
+        ...advanceQueueAwareRevision(before, (before.revision ?? 0) + 1),
         updatedAt: nowIso, revision: (before.revision ?? 0) + 1,
       };
       changes.push({ sessionId, before, after });

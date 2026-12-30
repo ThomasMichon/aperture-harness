@@ -15,35 +15,37 @@ function parseOptionalJson(raw, flagName) {
   }
 }
 
-export function upsertOfflineSession(store, params, configuredQueuePath) {
-  return store.withWriterLease(() => {
-    const previous = store.getSession(params.sessionId);
-    if (previous?.status === 'closed' && ['starting', 'active', 'idle', 'suspended', 'draining'].includes(params.status)) {
-      if (params.expectedRevision !== undefined && params.expectedRevision !== previous.revision) {
-        throw new StateStoreError('conflict', 'Session revision changed before reuse');
-      }
+function openOfflineQueue(path, required, withWriterLease) {
+  if (!path) return null;
+  assertNoInterruptedRestore(path);
+  if (lstatSync(path, { throwIfNoEntry: false })) return openAgentQueueStore(path, { withWriterLease });
+  if (required) throw new Error('Configured agent queue SQLite database not found');
+  return null;
+}
+
+export function upsertOfflineSession(store, params, configuredQueuePath, openQueue = openOfflineQueue) {
+  return store.withWriterLease(() => store.upsertSession(params, { beforeWrite(previous) {
+    const terminal = ['closed', 'failed', 'error'].includes(previous?.status);
+    const ownerChanges = previous && params.owner != null && params.owner !== previous.owner;
+    if (!previous || terminal || ownerChanges) {
       const path = resolveAgentQueueStorePath(store.statePath, configuredQueuePath);
       let queue;
       try {
-        if (path) {
-          assertNoInterruptedRestore(path);
-          if (lstatSync(path, { throwIfNoEntry: false })) {
-            queue = openAgentQueueStore(path, { withWriterLease: store.withWriterLease });
-          } else if (configuredQueuePath) {
-            throw new Error('Configured agent queue SQLite database not found');
+        queue = openQueue(path, Boolean(configuredQueuePath), store.withWriterLease);
+        if (queue?.hasNonterminalItems(params.sessionId)) {
+          if (previous && !terminal) {
+            throw new StateStoreError('queue-owner-conflict', 'Return or reassign the session’s outstanding queue work before changing its owner');
           }
-        }
-        if (queue?.hasNonterminalItems(previous.sessionId)) {
           if (!canReclaimSessionQueue(previous)) throw new Error('Prior session execution end is not confirmed');
-          queue.reclaimOrphaned({ sessionId: previous.sessionId, machineId: previous.machineId,
-            actor: previous.owner || 'offline-state-cli', reason: 'session-reused-offline' });
+          queue.reclaimOrphaned({ sessionId: params.sessionId,
+            actor: previous?.owner || 'offline-state-cli', reason: 'session-reused-offline' });
         }
       } catch (err) {
+        if (err.code === 'queue-owner-conflict') throw err;
         throw new StateStoreError('queue-reclaim-pending', `Cannot verify or return the old queue offline; use the live Gateway. ${err.message}`);
       } finally { queue?.close(); }
     }
-    return store.upsertSession(params);
-  });
+  } }));
 }
 
 function parseOptionalInt(raw, flagName) {

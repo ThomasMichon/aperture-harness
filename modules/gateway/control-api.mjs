@@ -14,7 +14,7 @@ import { isAuthorizedHostProvider, selectHostProvider } from './protocol.mjs';
 import { assertCustodyOperatorId, normalizeResourceKey } from './resource-fence.mjs';
 import { evaluateRoutineEvidence, MAX_ROUTINE_EXIT_CRITERIA, queryEmptyInbox } from './routines-and-inbox.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
-import { assertCurrentAhpSchema, assertValidVenuePrefix, PROJECTED_VENUE_KINDS, VENUE_KINDS } from './state-ahp.mjs';
+import { assertCurrentAhpSchema, assertValidVenuePrefix, hasSupportedAhpSchema, PROJECTED_VENUE_KINDS, VENUE_KINDS } from './state-ahp.mjs';
 import { assertPublicSessionMetadata, configuredMachineOwnerAllows, hasGuidanceFields, isAdminActor, redactMachineVenuePolicy, stripGuidanceFields } from './state-service.mjs';
 import { applyPagination, canReclaimSessionQueue, StateStoreError, createNdjsonLineParser, isGatewayStateId } from './state-store.mjs';
 import {
@@ -629,10 +629,10 @@ export const CONTROL_OPERATIONS = Object.freeze([
   {
     op: 'sessions.updateStatus',
     mutating: true,
-    description: 'Report session termination through the coordinated close path.',
+    description: 'Report session termination through the coordinated close path using the observed session revision.',
     inputSchema: {
       type: 'object',
-      required: ['sessionId', 'status'],
+      required: ['sessionId', 'status', 'expectedRevision'],
       properties: {
         sessionId: queueId, status: { type: 'string', enum: ['closed', 'failed', 'error'] },
         expectedRevision: queueRevision, reason: queueReason,
@@ -2989,17 +2989,34 @@ export function createControlPlane({
     return { current, executionRevision, admitted, priorForumTask: binding?.threadId ?? null, priorForumRevision: binding?.executionRevision ?? null };
   }
 
-  function linkedQueueIntake(intakeId) {
-    if (intakeId == null) return null;
+  function linkedQueueIntake(intakeId, threadId) {
+    if (intakeId == null && threadId == null) return null;
     const intake = getRoutingIntakeStore?.();
     if (!intake) {
       const diagnostic = getRoutingIntakeStoreError?.();
       if (diagnostic) throw new StateStoreError(diagnostic.code, diagnostic.message);
       return null;
     }
+    if (intakeId == null) return intake.getTaskIntake(threadId);
     const item = intake.getIntake(intakeId);
     if (!item) throw new StateStoreError('not-found', 'Linked intake item not found');
     return item;
+  }
+
+  function resolveQueueRequirements(store, target, actor, admin, { threadId, intakeId, requirements }) {
+    const thread = getForumStore?.()?.getThread(threadId);
+    const sources = [linkedQueueIntake(intakeId), linkedQueueIntake(thread?.externalOrigin?.intakeId, threadId)].filter(Boolean);
+    let dedicated = false;
+    for (const item of sources) {
+      assertIntakeAccess(item, actor, admin, store);
+      assertQueueTargetOwner(item.owner, target);
+      if (item.requirements?.dedicatedAgent === true) dedicated = true;
+    }
+    if (!dedicated) return requirements;
+    if (requirements !== undefined && !isPlainObject(requirements)) {
+      throw new StateStoreError('invalid-input', 'requirements must be an object');
+    }
+    return { ...requirements, dedicatedAgent: true };
   }
 
   function queueTaskNeedsDedicatedAgent(store, threadId, actor, admin) {
@@ -3008,7 +3025,7 @@ export function createControlPlane({
     if (forumThread) assertForumThreadAccess(forumThread, store, actor, admin);
     else if (thread) assertOwnedOrAdmin(thread, actor, admin, 'Task');
     if (thread?.metadata?.assignmentMode === 'dedicated') return true;
-    const intake = linkedQueueIntake(thread?.externalOrigin?.intakeId);
+    const intake = linkedQueueIntake(thread?.externalOrigin?.intakeId, threadId);
     if (intake) assertIntakeAccess(intake, actor, admin, store);
     return intake?.requirements?.dedicatedAgent === true;
   }
@@ -3040,21 +3057,30 @@ export function createControlPlane({
     }
   }
 
+  function hasTrackedQueueIncarnation(session) {
+    return Number.isSafeInteger(session?.revision) && session.queueAwareRevision === session.revision;
+  }
+
   function reclaimSessionQueue(session, principal, reason = 'session-closed', { retry = true } = {}) {
     try {
       const realSession = stateStore.getSession(session.sessionId);
-      if (!canReclaimSessionQueue(realSession)) return null;
+      if (realSession && !hasSupportedAhpSchema(realSession)) return null;
+      const reclaimAll = canReclaimSessionQueue(realSession);
       const queue = getAgentQueueStore({ create: false, excludeSessionId: session.sessionId });
       if (!queue) {
         if (retry) deferQueueReclaim?.(session.sessionId, principal, reason);
         return null;
       }
+      if (!reclaimAll && (!realSession.createdAt || !queue.hasStaleBindings(session.sessionId, realSession.createdAt))) return null;
       let scopes = [];
-      const result = queue.reclaimOrphaned({ sessionId: session.sessionId, machineId: realSession?.machineId, actor: principal, reason,
+      const result = queue.reclaimOrphaned({ sessionId: session.sessionId, actor: principal,
+        reason: reclaimAll ? reason : 'session-incarnation-replaced',
+        machineId: hasTrackedQueueIncarnation(realSession) ? realSession.machineId : null,
+        sessionCreatedAt: realSession?.createdAt, staleOnly: !reclaimAll,
         onReturnedScopes: returned => { scopes = returned; } });
       queueReclaimComplete?.(session.sessionId);
       if (result.reclaimedCount) emitChange('agents.queue_reclaimed',
-        { sessionId: session.sessionId, reclaimedCount: result.reclaimedCount }, realSession ? [realSession, ...scopes] : scopes);
+        { sessionId: session.sessionId, reclaimedCount: result.reclaimedCount }, scopes);
       return result;
     } catch (err) {
       if (!retry || !deferQueueReclaim) throw err;
@@ -3224,18 +3250,32 @@ export function createControlPlane({
       }
     }
     const scopes = [];
+    function checkQueueIncarnation(bound) {
+      if (!queue.hasNonterminalItems(bound.sessionId)) return;
+      if (!hasTrackedQueueIncarnation(bound) || queue.hasStaleBindings(bound.sessionId, bound.createdAt ?? null)) {
+        throw new StateStoreError('queue-reclaim-pending', 'Outstanding queue work has an unverified session incarnation');
+      }
+    }
+
     const authorize = (item, record = true) => {
-      const bound = item.sessionId && store.getSession(item.sessionId);
+      const current = item.sessionId && store.getSession(item.sessionId);
+      const currentBinding = current && hasTrackedQueueIncarnation(current)
+        && (item.sessionCreatedAt == null || item.sessionCreatedAt === current.createdAt);
+      const bound = currentBinding ? current : null;
       const machineId = bound?.machineId ?? item.machineId;
       assertQueueMachine(machineId, actor, admin);
       if (bound) assertQueueOwner(bound.owner, actor, admin);
       assertQueueOwner(item.owner, actor, admin);
-      if (write && bound) assertCurrentAhpSchema(bound, `Session "${bound.sessionId}"`, StateStoreError);
+      if (write && current) {
+        assertCurrentAhpSchema(current, `Session "${current.sessionId}"`, StateStoreError);
+        if (op !== 'agents.queue.reclaimOrphaned') checkQueueIncarnation(current);
+      }
       if (record) scopes.push({ owner: item.owner, machineId }, ...(bound ? [bound] : []));
       return item;
     };
     const session = (sessionId, options) => {
       const result = queueSession(store, sessionId, actor, admin, { ...options, write });
+      if (write && op !== 'agents.queue.reclaimOrphaned') checkQueueIncarnation(result);
       scopes.push(result);
       return result;
     };
@@ -3268,26 +3308,17 @@ export function createControlPlane({
         if (params.machineId != null) {
           assertQueueMachine(params.machineId, actor, admin);
         }
-        const linkedIntake = linkedQueueIntake(params.intakeId);
-        let requirements = params.requirements;
-        if (linkedIntake) {
-          assertIntakeAccess(linkedIntake, actor, admin, store);
-          assertQueueTargetOwner(linkedIntake.owner, target);
-          if (linkedIntake.requirements?.dedicatedAgent === true) {
-            if (requirements !== undefined && !isPlainObject(requirements)) {
-              throw new StateStoreError('invalid-input', 'requirements must be an object');
-            }
-            requirements = { ...requirements, dedicatedAgent: true };
-          }
-        }
+        const requirements = resolveQueueRequirements(store, target, actor, admin, params);
         let replayed = false;
-        const item = queue.enqueue({ ...args, owner, requirements, machineId: target.machineId ?? null, onReplay: () => { replayed = true; },
+        const item = queue.enqueue({ ...args, owner, requirements, machineId: target.machineId ?? null,
+          sessionCreatedAt: target.createdAt, onReplay: () => { replayed = true; },
           requestMachineId: params.machineId ?? null, verifyNew: () => {
             assertQueueSessionLive(target);
             assertQueueAssignmentTask(store, target, actor, admin, { ...params, requirements });
             if (params.machineId != null && params.machineId !== target.machineId) {
               throw new StateStoreError('invalid-input', 'The queue machine must match the session machine');
             }
+            store.trackSessionQueue(target.sessionId);
           } });
         scopes.push(item);
         if (!replayed) updated({ sessionId: item.sessionId, queueItemId: item.queueItemId });
@@ -3304,11 +3335,16 @@ export function createControlPlane({
         if (params.operatorOverride === true && !admin) {
           throw new StateStoreError('forbidden', 'Dedicated assignment overrides require operator/admin authority');
         }
-        const item = queue.reassign({ ...args, machineId: target.machineId ?? null, authorize: item => {
+        const item = queue.reassign({ ...args, machineId: target.machineId ?? null, sessionCreatedAt: target.createdAt, authorize: item => {
           authorize(item);
           assertQueueTargetOwner(item.owner, target);
-          assertQueueAssignmentTask(store, target, actor, admin, { ...item, assignmentMode: params.assignmentMode ?? item.assignmentMode,
-            operatorOverride: params.operatorOverride });
+        }, resolveRequirements: (item, assignmentMode) => {
+          const requirements = resolveQueueRequirements(store, target, actor, admin, item);
+          assertQueueAssignmentTask(store, target, actor, admin, {
+            ...item, assignmentMode, requirements, operatorOverride: params.operatorOverride,
+          });
+          store.trackSessionQueue(target.sessionId);
+          return requirements;
         } });
         updated({ sessionId: item.sessionId, queueItemId: item.queueItemId });
         return item;
@@ -3331,14 +3367,14 @@ export function createControlPlane({
       }
       case 'agents.queue.next': {
         const key = requireQueueRequestKey(params.idempotencyKey);
-        session(params.sessionId);
+        const initial = session(params.sessionId);
         const needsClaim = Symbol('queue-host-admission');
         let planned;
         let hostClaimId = null;
         let replayClaimId = null;
         let successor;
         let replayed = false;
-        const run = () => queue.next({ ...args, idempotencyKey: key, machineId: null, hostClaimId,
+        const run = () => queue.next({ ...args, idempotencyKey: key, machineId: null, hostClaimId, sessionCreatedAt: initial.createdAt,
           authorizeReplay: (replay, claimId) => {
             replayed = true;
             replayClaimId = claimId;
@@ -3376,12 +3412,13 @@ export function createControlPlane({
             assertQueueTargetOwner(predecessor.owner, successor);
             assertQueueTargetOwner(candidate.owner, successor);
             assertQueueSessionHasNoWork(store, predecessor.sessionId);
+            if (store.listClaims({ threadId: params.currentThreadId }).some(claim => isOpenClaim(claim) && !isStandaloneClaim(claim))) {
+              throw new StateStoreError('task-switch-isolation-required', 'Settle the outgoing Task’s open custody before switching Tasks');
+            }
             assertQueueBrokerAuthorityFenced(store, predecessor, params.currentThreadId);
             const forum = getForumStore?.();
-            const prior = forum?.getWorkerBinding?.(predecessor.sessionId);
-            const priorThread = prior && forum.getThread(prior.threadId);
-            if (priorThread?.activeSessionId === predecessor.sessionId && priorThread.quiescenceState === 'active'
-              && priorThread.executionStatus === 'running') {
+            const priorThread = forum?.getThread(params.currentThreadId);
+            if (priorThread?.activeSessionId === predecessor.sessionId) {
               throw new StateStoreError('task-switch-isolation-required', 'The predecessor still has active Forum execution authority');
             }
             const targetBinding = queueTaskBinding(store, successor);
@@ -3402,7 +3439,8 @@ export function createControlPlane({
               || !isDeepStrictEqual(route, planned.route)) {
               throw new StateStoreError('stale-revision', 'The successor Session, Task revision, or Host changed during admission');
             }
-            return { machineId: successor.machineId, executionRevision: targetBinding.executionRevision };
+            store.trackSessionQueue(successor.sessionId);
+            return { machineId: successor.machineId, executionRevision: targetBinding.executionRevision, sessionCreatedAt: successor.createdAt };
           },
           authorizeTransfer: item => assertQueueTargetOwner(item.owner, successor),
         });
@@ -3460,7 +3498,7 @@ export function createControlPlane({
         const target = session(params.toSessionId);
         assertQueueTargetOwner(predecessor.owner, target);
         let replayed = false;
-        const result = queue.handoffToSuccessor({ ...args, idempotencyKey: key, machineId: target.machineId ?? null,
+        const result = queue.handoffToSuccessor({ ...args, idempotencyKey: key, machineId: target.machineId ?? null, sessionCreatedAt: target.createdAt,
           authorizeReplay: () => { replayed = true; }, verifyHandoff: items => {
           assertQueueSessionLive(target);
           for (const item of items) assertQueueTargetOwner(item.owner, target);
@@ -3484,6 +3522,7 @@ export function createControlPlane({
             throw new StateStoreError('task-switch-isolation-required', 'Park or return active work from an unverified or stale Task execution revision');
           }
           if (carriesActive) assertForumWorkerAuthority(target.sessionId);
+          store.trackSessionQueue(target.sessionId);
         } });
         if (!replayed && result.transferredCount) emitChange('agents.queue_handoff', {
           fromSessionId: params.fromSessionId, toSessionId: target.sessionId, transferredCount: result.transferredCount,
@@ -3498,7 +3537,9 @@ export function createControlPlane({
             throw new StateStoreError('invalid-state', 'Cannot reclaim a queue before session execution ends');
           }
         }
-        const result = queue.reclaimOrphaned({ ...args, machineId: bound?.machineId ?? null, authorize: item => authorize(item, false),
+        const result = queue.reclaimOrphaned({ ...args,
+          machineId: hasTrackedQueueIncarnation(bound) ? bound.machineId : null, sessionCreatedAt: bound?.createdAt,
+          authorize: item => authorize(item, false),
           onReturnedScopes: returned => { for (const scope of returned) scopes.push(scope); } });
         queueReclaimComplete?.(params.sessionId);
         if (result.reclaimedCount) emitChange('agents.queue_reclaimed',
@@ -5177,6 +5218,9 @@ export function createControlPlane({
       if (op === 'sessions.updateStatus') {
         if (!['closed', 'failed', 'error'].includes(params.status)) {
           throw new StateStoreError('invalid-input', 'Use the state service for nonterminal status updates');
+        }
+        if (!Number.isSafeInteger(params.expectedRevision) || params.expectedRevision < 1) {
+          throw new StateStoreError('invalid-input', 'Terminal session status requires a positive expectedRevision');
         }
         const reply = await dispatchRequest({ id: request.id, op: 'sessions.close', params: {
           sessionId: params.sessionId, expectedRevision: params.expectedRevision,

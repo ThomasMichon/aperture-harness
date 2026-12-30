@@ -225,6 +225,7 @@ function project(row) {
   return {
     queueItemId: row.queue_item_id, owner: row.owner, agentKey: row.agent_key, sessionId: row.session_id,
     machineId: row.machine_id, threadId: row.thread_id, intakeId: row.intake_id, title: row.title,
+    sessionCreatedAt: row.session_created_at ?? null,
     priority: row.priority, position: row.position, status: row.status, assignmentMode: row.assignment_mode,
     activeExecutionRevision: row.active_execution_revision ?? null,
     requirements: decode(row.requirements_json), blockerInfo: decode(row.blocker_json), enqueuedBy: row.enqueued_by,
@@ -311,7 +312,7 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
         CREATE TABLE IF NOT EXISTS agent_queue_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS agent_queue_items (
           queue_item_id TEXT PRIMARY KEY,
-          owner TEXT NOT NULL, agent_key TEXT NOT NULL, session_id TEXT, machine_id TEXT,
+          owner TEXT NOT NULL, agent_key TEXT NOT NULL, session_id TEXT, machine_id TEXT, session_created_at TEXT,
           thread_id TEXT NOT NULL, intake_id TEXT, title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 300),
           priority INTEGER NOT NULL DEFAULT 50 CHECK(priority BETWEEN 0 AND 100),
           position INTEGER NOT NULL CHECK(position >= 0),
@@ -361,8 +362,12 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
         if (!requestColumns.has('host_claim_id')) {
           opened.exec('ALTER TABLE agent_queue_next_requests ADD COLUMN host_claim_id TEXT');
         }
-        if (!opened.prepare('PRAGMA table_info(agent_queue_items)').all().some(column => column.name === 'active_execution_revision')) {
+        const itemColumns = new Set(opened.prepare('PRAGMA table_info(agent_queue_items)').all().map(column => column.name));
+        if (!itemColumns.has('active_execution_revision')) {
           opened.exec('ALTER TABLE agent_queue_items ADD COLUMN active_execution_revision INTEGER');
+        }
+        if (!itemColumns.has('session_created_at')) {
+          opened.exec('ALTER TABLE agent_queue_items ADD COLUMN session_created_at TEXT');
         }
         opened.exec(`CREATE INDEX IF NOT EXISTS agent_queue_host_claim_receipt
           ON agent_queue_next_requests(host_claim_id) WHERE host_claim_id IS NOT NULL`);
@@ -428,7 +433,7 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
     owner, sessionId, agentKey = sessionId, machineId = null, threadId, intakeId = null, title,
     requirements = {}, priority = requirements?.priority ?? 50, assignmentMode = 'queued',
     enqueuedBy = owner, actor = enqueuedBy, reason = null, idempotencyKey = null, extra = null,
-    operatorOverride = false, authorize, verifyNew, onReplay, requestMachineId = machineId,
+    operatorOverride = false, authorize, verifyNew, onReplay, requestMachineId = machineId, sessionCreatedAt = null,
   }) {
     const payload = {
       owner: text(owner, 'owner', 1024), sessionId: id(sessionId, 'sessionId'), agentKey: id(agentKey, 'agentKey'),
@@ -456,10 +461,10 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       const queueItemId = randomUUID();
       const time = at();
       db.prepare(`INSERT INTO agent_queue_items
-        (queue_item_id, owner, agent_key, session_id, machine_id, thread_id, intake_id, title, priority, position,
+        (queue_item_id, owner, agent_key, session_id, machine_id, session_created_at, thread_id, intake_id, title, priority, position,
          status, assignment_mode, requirements_json, enqueued_by, reason, idempotency_key, extra_json, enqueue_fingerprint, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(queueItemId, payload.owner, agentKey, sessionId, machineId, threadId, intakeId, payload.title, priority,
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(queueItemId, payload.owner, agentKey, sessionId, machineId, sessionCreatedAt, threadId, intakeId, payload.title, priority,
           nextPosition(sessionId), assignmentMode, JSON.stringify(payload.requirements), payload.enqueuedBy,
           payload.reason, idempotencyKey, extra === null ? null : JSON.stringify(payload.extra),
           enqueueFingerprint, time, time);
@@ -497,7 +502,7 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
     });
   }
   function reassign({ queueItemId, toSessionId, toAgentKey = toSessionId, machineId = null, assignmentMode,
-    operatorOverride = false, expectedRevision, actor, reason = null, authorize }) {
+    operatorOverride = false, expectedRevision, actor, reason = null, authorize, resolveRequirements, sessionCreatedAt = null }) {
     id(toSessionId, 'toSessionId');
     id(toAgentKey, 'toAgentKey');
     if (machineId !== null) id(machineId, 'machineId');
@@ -505,14 +510,20 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
     if (reason !== null) reason = text(reason, 'reason', 500);
     return transaction(() => {
       const row = checkedRow(queueItemId, expectedRevision, authorize);
+      if (row.status === 'active') {
+        throw error('invalid-state', 'Use handoffToSuccessor for active work, or stop and park or return it before reassignment');
+      }
       if (row.status !== 'returned') requireLive(row);
       const mode = assignmentMode === undefined ? row.assignment_mode : assignmentMode;
+      const requirements = resolveRequirements?.(project(row), mode) ?? decode(row.requirements_json);
       checkAssignment({ sessionId: toSessionId, threadId: row.thread_id, assignmentMode: mode,
-        requirements: decode(row.requirements_json), operatorOverride, queueItemId });
+        requirements, operatorOverride, queueItemId });
       const time = at();
-      db.prepare(`UPDATE agent_queue_items SET session_id = ?, agent_key = ?, machine_id = ?, assignment_mode = ?,
-        position = ?, status = 'queued', active_execution_revision = NULL, reason = ?, revision = revision + 1, updated_at = ? WHERE queue_item_id = ?`)
-        .run(toSessionId, toAgentKey, machineId, mode, nextPosition(toSessionId), reason ?? row.reason, time, queueItemId);
+      db.prepare(`UPDATE agent_queue_items SET session_id = ?, agent_key = ?, machine_id = ?, session_created_at = ?, assignment_mode = ?,
+        position = ?, status = 'queued', active_execution_revision = NULL, requirements_json = ?, reason = ?,
+        revision = revision + 1, updated_at = ? WHERE queue_item_id = ?`)
+        .run(toSessionId, toAgentKey, machineId, sessionCreatedAt, mode, nextPosition(toSessionId),
+          queueRequirements(requirements), reason ?? row.reason, time, queueItemId);
       audit(row, 'reassigned', actor, time, toSessionId, { assignmentMode: mode, operatorOverride, reason });
       return get(queueItemId);
     });
@@ -535,14 +546,15 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       const sessionId = status === 'returned' ? null : row.session_id;
       const machineId = status === 'returned' ? resolveMachineId?.(project(row)) ?? row.machine_id : row.machine_id;
       db.prepare(`UPDATE agent_queue_items SET status = ?, session_id = ?, machine_id = ?, blocker_json = ?, reason = ?,
-        active_execution_revision = ?, revision = revision + 1, updated_at = ? WHERE queue_item_id = ?`)
+        session_created_at = ?, active_execution_revision = ?, revision = revision + 1, updated_at = ? WHERE queue_item_id = ?`)
         .run(status, sessionId, machineId, blocker, reason ?? row.reason,
+          sessionId === null ? null : row.session_created_at,
           status === 'active' && row.status === 'active' ? row.active_execution_revision : null, time, queueItemId);
       audit(row, 'status-updated', actor, time, sessionId, { fromStatus: row.status, status, reason });
       return get(queueItemId);
     });
   }
-  function transfer(rows, toSessionId, { machineId, actor, reason, activeId, activeExecutionRevision, fresh = false }) {
+  function transfer(rows, toSessionId, { machineId, actor, reason, activeId, activeExecutionRevision, sessionCreatedAt = null, fresh = false }) {
     if (!rows.length) return;
     const destination = rowsForSession(toSessionId);
     if (fresh && destination.length) throw error('task-switch-isolation-required', 'The successor session must have an empty queue');
@@ -555,11 +567,11 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       throw error('queue-handoff-conflict', 'The successor queue conflicts with the incoming queue');
     }
     const time = at();
-    const write = db.prepare(`UPDATE agent_queue_items SET session_id = ?, machine_id = ?, status = ?, blocker_json = ?,
+    const write = db.prepare(`UPDATE agent_queue_items SET session_id = ?, machine_id = ?, session_created_at = ?, status = ?, blocker_json = ?,
       active_execution_revision = ?, revision = revision + 1, updated_at = ? WHERE queue_item_id = ?`);
     for (const row of rows) {
       const activate = row.queue_item_id === activeId;
-      write.run(toSessionId, machineId ?? null, activate ? 'active' : row.status,
+      write.run(toSessionId, machineId ?? null, sessionCreatedAt, activate ? 'active' : row.status,
         activate ? null : row.blocker_json, activate ? activeExecutionRevision : row.active_execution_revision, time, row.queue_item_id);
       audit(row, 'successor-handoff', actor, time, toSessionId, { reason, activated: activate });
     }
@@ -633,7 +645,8 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
     });
   }
   function next({ sessionId, currentThreadId, taskSwitchVerified, successorSessionId, machineId, actor, authorize,
-    authorizeSuccessor, authorizeTransfer, verifyCurrent, authorizeReplay, idempotencyKey = null, hostClaimId = null }) {
+    authorizeSuccessor, authorizeTransfer, verifyCurrent, authorizeReplay, idempotencyKey = null, hostClaimId = null,
+    sessionCreatedAt = null }) {
     id(sessionId, 'sessionId');
     id(currentThreadId, 'currentThreadId');
     actor = text(actor, 'actor', 1024);
@@ -670,7 +683,8 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
         const time = at();
         const activeExecutionRevision = currentRevision == null ? null : integer(currentRevision, 'activeExecutionRevision', 1);
         db.prepare(`UPDATE agent_queue_items SET status = 'active', blocker_json = NULL, active_execution_revision = ?,
-          revision = revision + 1, updated_at = ? WHERE queue_item_id = ?`).run(activeExecutionRevision, time, row.queue_item_id);
+          session_created_at = COALESCE(?, session_created_at), revision = revision + 1, updated_at = ? WHERE queue_item_id = ?`)
+          .run(activeExecutionRevision, sessionCreatedAt, time, row.queue_item_id);
         audit(row, 'status-updated', actor, time, sessionId, { fromStatus: 'queued', status: 'active' });
         return remember(get(row.queue_item_id));
       }
@@ -690,7 +704,8 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       const activeExecutionRevision = successor == null ? null : integer(successor.executionRevision, 'activeExecutionRevision', 1);
       for (const item of rows) authorizeTransfer?.(project(item));
       transfer(rows, successorSessionId, {
-        machineId: successor?.machineId ?? machineId, actor, reason: 'task-switch', activeId: row.queue_item_id, activeExecutionRevision, fresh: true,
+        machineId: successor?.machineId ?? machineId, sessionCreatedAt: successor?.sessionCreatedAt,
+        actor, reason: 'task-switch', activeId: row.queue_item_id, activeExecutionRevision, fresh: true,
       });
       const activation = remember(get(row.queue_item_id));
       if (hostClaimId) {
@@ -707,7 +722,7 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
     });
   }
   function handoffToSuccessor({ fromSessionId, toSessionId, machineId, actor, reason = null, authorize, verifyHandoff,
-    authorizeReplay, idempotencyKey = null }) {
+    authorizeReplay, idempotencyKey = null, sessionCreatedAt = null }) {
     id(fromSessionId, 'fromSessionId');
     id(toSessionId, 'toSessionId');
     if (fromSessionId === toSessionId) throw invalid('A handoff requires a distinct successor session');
@@ -731,7 +746,7 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       const rows = rowsForSession(fromSessionId);
       for (const row of rows) authorize?.(project(row));
       verifyHandoff?.(rows.map(project));
-      transfer(rows, toSessionId, { machineId, actor, reason });
+      transfer(rows, toSessionId, { machineId, sessionCreatedAt, actor, reason });
       const activeId = rows.find(row => row.status === 'active')?.queue_item_id;
       if (activeId) {
         db.prepare('INSERT OR IGNORE INTO agent_queue_session_starts VALUES (?)').run(toSessionId);
@@ -739,23 +754,27 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       return replayReceipt.remember(summarize(rows.length, activeId));
     });
   }
-  function reclaimOrphaned({ sessionId, actor, reason = null, machineId, authorize, onReturnedScopes }) {
+  function reclaimOrphaned({ sessionId, actor, reason = null, machineId, authorize, onReturnedScopes,
+    sessionCreatedAt = null, staleOnly = false }) {
     actor = text(actor, 'actor', 1024);
     if (reason !== null) reason = text(reason, 'reason', 500);
     if (machineId != null) id(machineId, 'machineId');
     const scopes = new Map();
     const result = transaction(() => {
-      const rows = rowsForSession(sessionId);
+      const stale = row => sessionCreatedAt !== null && row.session_created_at !== null
+        && row.session_created_at !== sessionCreatedAt;
+      const rows = rowsForSession(sessionId).filter(row => !staleOnly || stale(row));
       for (const row of rows) authorize?.(project(row));
       const time = at();
       const write = db.prepare(`UPDATE agent_queue_items SET status = 'returned', session_id = NULL,
-        machine_id = COALESCE(?, machine_id), reason = ?, active_execution_revision = NULL,
+        machine_id = COALESCE(?, machine_id), reason = ?, active_execution_revision = NULL, session_created_at = NULL,
         revision = revision + 1, updated_at = ? WHERE queue_item_id = ?`);
       for (const row of rows) {
-        write.run(machineId ?? null, reason ?? row.reason, time, row.queue_item_id);
+        const returnMachine = stale(row) ? row.machine_id : machineId ?? row.machine_id;
+        write.run(returnMachine, reason ?? row.reason, time, row.queue_item_id);
         audit(row, 'orphaned-returned', actor, time, null, { fromStatus: row.status, reason });
         if (onReturnedScopes) {
-          const scope = { owner: row.owner, machineId: machineId ?? row.machine_id };
+          const scope = { owner: row.owner, machineId: returnMachine };
           scopes.set(JSON.stringify([scope.owner, scope.machineId]), scope);
         }
       }
@@ -789,6 +808,8 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
     dbPath, enqueue, get, list, listUnassigned: ({ owner, limit } = {}) => list({ owner, status: 'returned', limit }),
     hasNonterminalItems: sessionId => Boolean(db.prepare(`SELECT 1 FROM agent_queue_items WHERE session_id = ? AND ${LIVE_SQL} LIMIT 1`)
       .get(id(sessionId, 'sessionId'))),
+    hasStaleBindings: (sessionId, createdAt) => Boolean(db.prepare(`SELECT 1 FROM agent_queue_items
+      WHERE session_id = ? AND ${LIVE_SQL} AND session_created_at <> ? LIMIT 1`).get(id(sessionId, 'sessionId'), createdAt)),
     listBoundSessionIds: () => db.prepare(`SELECT DISTINCT session_id FROM agent_queue_items WHERE ${LIVE_SQL}
       AND session_id IS NOT NULL ORDER BY session_id`).all().map(row => row.session_id),
     recordHostClaim, getHostClaim, deferHostClaim, acknowledgeHostClaim,

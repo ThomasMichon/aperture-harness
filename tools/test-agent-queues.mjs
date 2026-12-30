@@ -335,7 +335,7 @@ for (const [op, status] of [['sessions.close'], ['sessions.updateStatus', 'close
     const queued = add(queue);
     const active = setStatus(queue, add(queue), 'active');
     const waiting = setStatus(queue, add(queue), 'waiting', { blockerInfo });
-    const params = { sessionId: queued.sessionId, ...(status ? { status } : {}) };
+    const params = { sessionId: queued.sessionId, ...(status ? { status, expectedRevision: state.getSession(queued.sessionId).revision } : {}) };
     const reply = await dispatch(op, params);
     assert.equal(reply.ok, true, reply.message);
     assert.equal(state.getSession(queued.sessionId).status, 'closed');
@@ -352,7 +352,7 @@ test('state-service status reporting returns work through its terminal callback'
   state.upsertSession({ sessionId: 'legacy', machineId: 'node-a', owner, provider: 'legacy', status: 'idle' });
   const waiting = setStatus(queue, add(queue, { sessionId: 'legacy' }), 'waiting', { blockerInfo });
   const close = actor => dispatchStateRpc(state, {
-    op: 'sessions.updateStatus', params: { sessionId: waiting.sessionId, status: 'failed' },
+    op: 'sessions.updateStatus', params: { sessionId: waiting.sessionId, status: 'failed', expectedRevision: state.getSession(waiting.sessionId).revision },
   }, actor, {}, { onSessionTerminal: (session, caller) => control.reclaimSessionQueue(session, caller.principal) });
   assert.equal(close({ ...admin, allowedMachines: ['node-b'] }).code, 'forbidden');
   assert.equal(find(queue, waiting).status, 'waiting');
@@ -556,6 +556,38 @@ test('enqueue honors a linked intake’s mandatory dedicated assignment', async 
   assert.equal(assigned.result.requirements.dedicatedAgent, true, assigned.message);
 });
 
+test('enqueue and reassign inherit the Task’s dedicated requirement without intakeId', async t => {
+  const intake = openRoutingIntakeStore(':memory:');
+  const forum = openForumStore(':memory:');
+  t.after(() => intake.close());
+  t.after(() => forum.close());
+  const { dispatch, queue } = controlFixture(t, { routingIntakeStore: intake, getForumStore: () => forum });
+  const { intakeId, revision } = await intake.submitIntake({
+    owner, message: 'Implement a calendar importer', requirements: { dedicatedAgent: true },
+  });
+  const decided = intake.decideIntake({ intakeId, expectedRevision: revision, actorPrincipal: owner, verdict: 'approved' });
+  forum.createThread({ threadId: 'task-a', owner, title: 'Calendar importer', metadata: { machineId: 'node-a' } });
+  intake.markDispatched({ intakeId, expectedRevision: decided.revision, status: 'dispatched', resultRef: { threadId: 'task-a' } });
+  const enqueue = await dispatch('agents.queue.enqueue', { sessionId: 'session-d', threadId: 'task-a', title: 'Review intake' });
+  assert.equal(enqueue.code, 'dedicated-agent-required', enqueue.message);
+  const legacy = add(queue);
+  const params = { queueItemId: legacy.queueItemId, expectedRevision: legacy.revision, toSessionId: 'session-d' };
+  assert.equal((await dispatch('agents.queue.reassign', params)).code, 'dedicated-agent-required');
+  const override = await dispatch('agents.queue.reassign', { ...params, operatorOverride: true }, admin);
+  assert.equal(override.result.requirements.dedicatedAgent, true, override.message);
+});
+
+test('active work cannot be reassigned until the worker parks it', t => {
+  const queue = fixture(t);
+  const active = setStatus(queue, add(queue), 'active');
+  const reassign = expectedRevision => queue.reassign({
+    queueItemId: active.queueItemId, expectedRevision, toSessionId: 'session-d', actor: owner,
+  });
+  assert.throws(() => reassign(active.revision), { code: 'invalid-state', message: /handoffToSuccessor/ });
+  assert.deepEqual(find(queue, active), active);
+  assert.equal(reassign(setStatus(queue, active, 'waiting', { blockerInfo }).revision).status, 'queued');
+});
+
 for (const status of ['suspended', 'idle']) {
   test(`a ${status === 'idle' ? 'pending-close' : status} session can receive waiting work but not active work`, async t => {
     const { queue, state, dispatch } = controlFixture(t);
@@ -582,17 +614,28 @@ for (const status of ['suspended', 'idle']) {
   });
 }
 
-test('a stale revision refuses a live close but replays an already-completed terminal close', async t => {
-  const { state, dispatch } = controlFixture(t);
+test('terminal status requires a current revision and retries cannot close a replacement session', async t => {
+  const { state, dispatch, queue } = controlFixture(t);
   const sessionId = 'session-a';
   const revision = state.getSession(sessionId).revision;
   const close = expectedRevision => dispatch('sessions.updateStatus', { sessionId, status: 'closed', expectedRevision });
+  assert.equal((await close()).code, 'invalid-input');
   assert.equal((await close(revision + 1)).code, 'stale-revision');
   const first = await close(revision);
   assert.equal(first.ok, true, first.message);
   const replay = await close(revision);
   assert.equal(replay.ok, true, replay.message);
   assert.deepEqual(replay.result, first.result);
+  state.upsertSession({ sessionId, machineId: 'node-a', owner, provider: 'bridge', status: 'idle' });
+  const item = add(queue);
+  assert.equal((await close(revision)).code, 'stale-revision');
+  const report = expectedRevision => dispatchStateRpc(state, {
+    op: 'sessions.updateStatus', params: { sessionId, status: 'closed', expectedRevision },
+  }, operator);
+  assert.equal(report().code, 'invalid-input');
+  assert.equal(report(revision).code, 'conflict');
+  assert.equal(state.getSession(sessionId).status, 'idle');
+  assert.equal(find(queue, item).status, 'queued');
 });
 
 for (const force of [false, true]) {
@@ -700,6 +743,48 @@ test('offline upsert fails closed if a reused session’s configured queue canno
   assert.deepEqual(state.getSession(previous.sessionId), previous);
 });
 
+test('offline upsert returns missing-session work in its old scope and protects live ownership', t => {
+  const { state, queue } = controlFixture(t);
+  const orphan = add(queue, { sessionId: 'unrecorded', machineId: 'node-b' });
+  const openQueue = () => ({ ...queue, close() {} });
+  const upsert = params => upsertOfflineSession(state, { machineId: 'node-a', status: 'idle', ...params }, undefined, openQueue);
+  assert.throws(() => upsert({ sessionId: orphan.sessionId, owner, expectedRevision: 1 }), { code: 'conflict' });
+  assert.equal(find(queue, orphan).status, 'queued');
+  upsert({ sessionId: orphan.sessionId, owner });
+  assert.equal(find(queue, orphan).status, 'returned');
+  assert.equal(find(queue, orphan).machineId, 'node-b');
+  const live = add(queue);
+  const change = () => upsert({ sessionId: live.sessionId, owner: 'new-owner@example.org' });
+  assert.throws(change, { code: 'queue-owner-conflict' });
+  assert.equal(state.getSession(live.sessionId).owner, owner);
+  setStatus(queue, live, 'returned');
+  assert.equal(change().owner, 'new-owner@example.org');
+});
+
+test('queue recovery returns only stale incarnations and rejects unverified legacy writes', async t => {
+  const { state, queue, control, dispatch } = controlFixture(t);
+  const { sessionId, createdAt: firstBirth } = state.getSession('session-a');
+  const old = setStatus(queue, add(queue, { sessionId, machineId: 'node-b', sessionCreatedAt: firstBirth }), 'waiting', { blockerInfo });
+  state.updateSessionStatus(sessionId, { status: 'closed' }, { executionEndConfirmed: true });
+  const replacement = state.upsertSession({ sessionId, machineId: 'node-a', owner, status: 'idle' });
+  assert.notEqual(replacement.createdAt, firstBirth);
+  const live = add(queue, { sessionId, sessionCreatedAt: replacement.createdAt });
+  assert.equal(control.reclaimSessionQueue(replacement, owner).reclaimedCount, 1);
+  assert.equal(find(queue, old).status, 'returned');
+  assert.equal(find(queue, old).machineId, 'node-b');
+  assert.deepEqual(find(queue, old).blockerInfo, blockerInfo);
+  assert.deepEqual(find(queue, live), live);
+  const getSession = state.getSession;
+  t.mock.method(state, 'getSession', id => id === sessionId
+    ? { ...getSession(id), revision: replacement.revision + 1, machineId: 'node-b' } : getSession(id));
+  assert.deepEqual(keys((await dispatch('agents.queue.list', { owner })).result.items), [live.queueItemId]);
+  const moved = await dispatch('agents.queue.reassign', {
+    queueItemId: live.queueItemId, expectedRevision: live.revision, toSessionId: 'session-d',
+  });
+  assert.equal(moved.code, 'queue-reclaim-pending');
+  assert.deepEqual(find(queue, live), live);
+});
+
 test('an admin cannot change the owner of a session with outstanding queue items', t => {
   const { queue, state, control } = controlFixture(t);
   const item = add(queue);
@@ -726,7 +811,7 @@ test('a terminal status RPC can outlast the default control timeout and still re
     },
   } });
   t.after(() => client.close());
-  const reply = client.call('sessions.updateStatus', { sessionId: 'session-a', status: 'closed' });
+  const reply = client.call('sessions.updateStatus', { sessionId: 'session-a', status: 'closed', expectedRevision: 1 });
   const request = await sent.promise;
   t.mock.timers.tick(100);
   const result = { sessionId: 'session-a', status: 'closed' };
@@ -908,7 +993,9 @@ test('newer Session schemas allow queue reads but cannot authorize queue writes'
 });
 
 test('legacy leases resolve the current Task and preserve it before a rebind', async t => {
-  const legacySession = sessionId => ({ sessionId, owner, machineId: 'node-a', status: 'idle', provider: 'ahp', revision: 1 });
+  const legacySession = sessionId => ({
+    sessionId, owner, machineId: 'node-a', status: 'idle', provider: 'ahp', revision: 1, queueAwareRevision: 1,
+  });
   const legacyThread = (threadId, activeSessionId) => ({ threadId, activeSessionId, status: 'active', revision: 1 });
   const legacy = {
     sessions: { legacy: legacySession('legacy'), ambiguous: legacySession('ambiguous') },
@@ -1051,6 +1138,36 @@ test('an active principal-bound broker grant prevents a cross-Task activation un
   broker.revokeGrant(grant.grantId);
   const activated = await next();
   assert.equal(activated.result.status, 'active', activated.message);
+});
+
+test('cross-Task activation checks outgoing Task custody after the predecessor releases its lease', async t => {
+  const { state, queue, dispatch } = controlFixture(t);
+  const { item, params } = planSwitch(state, queue);
+  const claim = state.upsertClaim({
+    threadId: params.currentThreadId, owner, machineId: 'node-a', resourceId: 'task-worktree', dirtyState: 'clean',
+  });
+  const next = () => dispatch('agents.queue.next', params);
+  const blocked = await next();
+  assert.equal(blocked.code, 'task-switch-isolation-required');
+  assert.match(blocked.message, /outgoing Task.*custody/);
+  assert.equal(find(queue, item).status, 'queued');
+  state.releaseClaim(claim.claimId);
+  const activated = await next();
+  assert.equal(activated.result.status, 'active', activated.message);
+});
+
+test('cross-Task activation cannot leave a blocked-on-steer Forum lease behind', async t => {
+  const thread = { threadId: 'task-a', activeSessionId: 'session-a', executionStatus: 'blocked-on-steer', executionRevision: 1 };
+  const forum = {
+    getThread: id => id === thread.threadId ? thread : null,
+    getWorkerBinding: id => id === thread.activeSessionId ? thread : null,
+  };
+  const { state, queue, dispatch } = controlFixture(t, { getForumStore: () => forum });
+  const { item, params } = planSwitch(state, queue);
+  const blocked = await dispatch('agents.queue.next', params);
+  assert.equal(blocked.code, 'task-switch-isolation-required');
+  assert.match(blocked.message, /active Forum execution authority/);
+  assert.equal(find(queue, item).status, 'queued');
 });
 
 test('a lost claim reply is reconciled on the reconnected original Host without a client retry', async t => {

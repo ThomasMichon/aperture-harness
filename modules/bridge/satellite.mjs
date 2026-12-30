@@ -369,6 +369,7 @@ export function createBridgeSatellite({
           pendingHandoffContext: params.handoffContext || null,
           nextSeq: 1,
           createdAt: gwRecord.createdAt || nowIso,
+          gatewayRevision: gwRecord.revision,
           updatedAt: gwRecord.updatedAt || nowIso,
           metadata: metaForGateway,
         };
@@ -397,6 +398,15 @@ export function createBridgeSatellite({
       }
     }
     return `${lines.join('\n')}\n\n`;
+  }
+
+  async function reportHostedSessionStatus(entry, patch) {
+    const record = await gwState.updateSessionStatus(entry.sessionId, {
+      ...patch,
+      expectedRevision: entry.gatewayRevision,
+    });
+    entry.gatewayRevision = record.revision;
+    return record;
   }
 
   async function executeTurn(entry, { prompt, metadata = {}, activity = 'running-turn', timeoutMs = undefined, wait = true, kind = 'user', idempotencyKey = null }) {
@@ -449,7 +459,7 @@ export function createBridgeSatellite({
     const turnPromise = (async () => {
       try {
         try {
-          await gwState.updateSessionStatus(entry.sessionId, {
+          await reportHostedSessionStatus(entry, {
             status: 'active',
             activity: entry.activity,
           });
@@ -521,7 +531,7 @@ export function createBridgeSatellite({
         entry.activity = null;
         entry.updatedAt = currentIso();
         try {
-          await gwState.updateSessionStatus(entry.sessionId, {
+          await reportHostedSessionStatus(entry, {
             status: entry.status,
             activity: null,
             ...(statusMetaPatch ? { metadata: statusMetaPatch } : {}),
@@ -543,7 +553,7 @@ export function createBridgeSatellite({
         entry.activity = `error:${errCode}`;
         entry.updatedAt = currentIso();
         try {
-          await gwState.updateSessionStatus(entry.sessionId, {
+          await reportHostedSessionStatus(entry, {
             status: entry.status,
             activity: entry.activity,
           });
@@ -586,7 +596,7 @@ export function createBridgeSatellite({
     entry.updatedAt = currentIso();
     let gwRecord = null;
     try {
-      gwRecord = await gwState.updateSessionStatus(entry.sessionId, {
+      gwRecord = await reportHostedSessionStatus(entry, {
         status,
         activity: entry.activity,
       });

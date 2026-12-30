@@ -15,7 +15,7 @@ import {
   deriveAssetId as deriveAssetIdImpl,
   normalizeAssetPath as normalizeAssetPathImpl,
 } from './state-assets.mjs';
-import { assertCurrentAhpSchema, createAhpControlOps, guidanceFields, hasSupportedAhpSchema } from './state-ahp.mjs';
+import { advanceQueueAwareRevision, assertCurrentAhpSchema, createAhpControlOps, guidanceFields, hasSupportedAhpSchema } from './state-ahp.mjs';
 import { createWorkRoutingOps } from './state-work.mjs';
 import { assertSafeDatabasePaths, secureWindowsDatabasePaths, snapshotForumDatabase, snapshotSqliteDatabase } from './forum-store.mjs';
 import { snapshotComputeDatabase } from './compute-snapshot.mjs';
@@ -1539,7 +1539,7 @@ export function createGatewayStateStore({
     generation = undefined,
     metadata = undefined,
     expectedRevision = undefined,
-  }, { resetTaskAdmission = false } = {}) {
+  }, { resetTaskAdmission = false, beforeWrite } = {}) {
     assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidName(machineId, 'machineId');
@@ -1598,11 +1598,20 @@ export function createGatewayStateStore({
       lastHeartbeatAt: nowIso,
       revision: 0,
     };
-    const prevRecord = existing;
-    return saveSessionRecord(sessionId, prevRecord, deepMergePreservingUnknown(base, patch));
+    const record = deepMergePreservingUnknown(base, patch);
+    beforeWrite?.(existing);
+    return saveSessionRecord(sessionId, existing, record);
   }
 
   function saveSessionRecord(sessionId, previous, record) {
+    if (!previous || (previous.status === 'closed' && record.status !== 'closed')) {
+      const priorBirth = Date.parse(previous?.createdAt);
+      record.createdAt = Number.isFinite(priorBirth)
+        ? new Date(Math.max(priorBirth + 1, Date.parse(record.updatedAt))).toISOString() : record.updatedAt;
+      record.queueAwareRevision = record.revision;
+    } else {
+      Object.assign(record, advanceQueueAwareRevision(previous, record.revision));
+    }
     const threads = doc.threads;
     const cleared = [];
     const pendingHostClose = Array.isArray(record.pendingHostCloseIds) && record.pendingHostCloseIds.length > 0;
@@ -1622,6 +1631,16 @@ export function createGatewayStateStore({
       for (const [id, thread] of cleared) threads[id] = thread;
     });
     return structuredClone(record);
+  }
+
+  function trackSessionQueue(sessionId) {
+    assertWritable();
+    const previous = getSession(sessionId);
+    if (!previous) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
+    assertCurrentAhpSchema(previous, `Session "${sessionId}"`, StateStoreError);
+    if (previous.queueAwareRevision === previous.revision) return;
+    doc.sessions[sessionId] = { ...previous, queueAwareRevision: previous.revision };
+    commitMutation(() => { doc.sessions[sessionId] = previous; }, { durable: true });
   }
 
   function updateSessionStatus(sessionId, {
@@ -1901,6 +1920,7 @@ export function createGatewayStateStore({
     clearForumBindingMarkerAfterRollback,
     migrateSessionHost,
     getSession,
+    trackSessionQueue,
     listSessions,
 
     publishPromotionNomination,

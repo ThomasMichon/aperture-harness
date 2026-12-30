@@ -18,6 +18,7 @@ import {
   GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, configuredMachineOwnerAllows, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
 import { canReclaimSessionQueue, createGatewayStateStore, isGatewayStateId, StateStoreError } from './state-store.mjs';
+import { hasSupportedAhpSchema } from './state-ahp.mjs';
 import { createForgeAdapterRegistry } from './forge-adapters.mjs';
 import { openForgeStore } from './forge-store.mjs';
 import { readRecoveryState, resolveAgentQueueStorePath, UNREADABLE_RECOVERY_STATE } from './authority-store-paths.mjs';
@@ -487,12 +488,15 @@ export function createGatewayHub({
   function retryQueueReclaims(excludeSessionId) {
     if (recoveringQueueOrphans || !activeAgentQueueStore || !controlPlane) return;
     recoveringQueueOrphans = true;
+    const needsReclaim = (sessionId, session) => canReclaimSessionQueue(session)
+      || (session?.createdAt && hasSupportedAhpSchema(session)
+        && activeAgentQueueStore.hasStaleBindings(sessionId, session.createdAt));
     try {
       if (scanQueueOrphans) {
         for (const sessionId of activeAgentQueueStore.listBoundSessionIds()) {
           if (sessionId === excludeSessionId) continue;
           const session = activeStateStore?.getSession(sessionId);
-          if (canReclaimSessionQueue(session) && !pendingQueueReclaims.has(sessionId)) {
+          if (needsReclaim(sessionId, session) && !pendingQueueReclaims.has(sessionId)) {
             pendingQueueReclaims.set(sessionId, { principal: hubMachineId, reason: 'session-closed', after: 0 });
           }
         }
@@ -501,7 +505,7 @@ export function createGatewayHub({
       for (const [sessionId, retry] of pendingQueueReclaims) {
         if (sessionId === excludeSessionId || retry.after > Date.now()) continue;
         const session = activeStateStore?.getSession(sessionId);
-        if (!canReclaimSessionQueue(session)) {
+        if (!needsReclaim(sessionId, session)) {
           continue;
         }
         try {

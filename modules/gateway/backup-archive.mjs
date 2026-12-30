@@ -24,6 +24,7 @@ import { FORGE_SCHEMA_VERSION } from './forge-normalize.mjs';
 import { openRoutinesAndInboxStore, snapshotRoutinesDatabase } from './routines-and-inbox.mjs';
 import { ROUTING_INTAKE_SCHEMA_VERSION, snapshotRoutingIntakeDatabase } from './routing-intake.mjs';
 import { openComputeSnapshotSource, snapshotComputeConnection, validateComputeSnapshot } from './compute-snapshot.mjs';
+import { advanceQueueAwareRevision } from './state-ahp.mjs';
 import { acquireGatewayFileLock, assertNoInterruptedRestore, resumeGuardPath } from './state-store.mjs';
 import { isInteractiveRecoveryTask, readTaskDispatch } from './state-work.mjs';
 import { openSessionLogCatalog } from '../session-logging/catalog.mjs';
@@ -2604,6 +2605,7 @@ export function applySafeStartToSqliteConnection(db, {
             ? r.revision
             : (Number.isInteger(payload.revision) ? payload.revision : 0);
           const nextRev = baseRev + 1;
+          if (r.collection === 'sessions') Object.assign(payload, advanceQueueAwareRevision(payload, nextRev));
           payload.revision = nextRev;
           payload.updatedAt = nowIso;
           if (hasRevisionCol) {
