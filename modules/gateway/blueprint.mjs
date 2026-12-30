@@ -7,6 +7,7 @@ import {
 import { normalizeForgeRepo } from './forge-normalize.mjs';
 import { assertValidName } from './protocol.mjs';
 import { assertValidVenuePrefix } from './state-ahp.mjs';
+import { StateStoreError } from './state-store.mjs';
 import {
   mergeVersionedState, readVersionedState, writeVersionedStateAtomic,
 } from '../state-contract.mjs';
@@ -245,9 +246,18 @@ function validateOsPolicies(raw) {
 
 function effectiveVenuePolicy(blueprint, machine) {
   const os = Object.hasOwn(blueprint.osPolicies ?? {}, machine.os) ? blueprint.osPolicies[machine.os] : {};
+  const machineVenue = { enabled: false, ...os.machineVenue, ...machine.machineVenue };
+  const desiredPolicyDigest = createHash('sha256').update(JSON.stringify({
+    enabled: machineVenue.enabled,
+    syncRoots: machineVenue.syncRoots ?? [],
+    authorizedPaths: machineVenue.authorizedPaths ?? [],
+    profile: machineVenue.profile ?? null,
+    consumingSuites: machineVenue.consumingSuites ?? null,
+  })).digest('hex');
   return {
     schemaVersion: 1,
-    machineVenue: { enabled: false, ...os.machineVenue, ...machine.machineVenue },
+    machineVenue,
+    desiredPolicyDigest,
     homeEscapeHatch: { allowHomeEscapeHatch: false, ...os.homeEscapeHatch, ...machine.homeEscapeHatch, requireOperatorApproval: true },
   };
 }
@@ -618,16 +628,23 @@ export function reconcileBlueprintToGateway({
 
   const machinesUpserted = [];
   const machineVenuesUpserted = [];
-  const declaredMachineIds = new Set(bp.machines.map(m => m.machineId));
+  const policies = new Map(bp.machines.map(m => [m.machineId, effectiveVenuePolicy(bp, m)]));
+  for (const [machineId, policy] of policies) {
+    if (policy.machineVenue.enabled !== true) continue;
+    const venue = stateStore.getVenue?.(machineId);
+    if (venue && (venue.kind !== 'machine-harness' || venue.machineId !== machineId)) {
+      throw new StateStoreError('conflict', `Cannot declare Machine Venue "${machineId}": its handle belongs to a ${venue.kind} Venue on "${venue.machineId}"`);
+    }
+  }
   if (typeof stateStore.upsertMachine === 'function') {
     for (const existing of stateStore.listMachines?.() ?? []) {
-      if (existing.blueprintVenuePolicy && !declaredMachineIds.has(existing.machineId)) {
+      if (existing.blueprintVenuePolicy && !policies.has(existing.machineId)) {
         stateStore.upsertMachine({ machineId: existing.machineId, status: existing.status, blueprintVenuePolicy: null });
       }
     }
     for (const m of bp.machines) {
       const existing = typeof stateStore.getMachine === 'function' ? stateStore.getMachine(m.machineId) : null;
-      const blueprintVenuePolicy = effectiveVenuePolicy(bp, m);
+      const blueprintVenuePolicy = policies.get(m.machineId);
       stateStore.upsertMachine({
         machineId: m.machineId,
         status: existing?.status || 'offline',
@@ -658,7 +675,6 @@ export function reconcileBlueprintToGateway({
           kind: 'machine-harness',
           prefix: `mh_${createHash('sha256').update(m.machineId).digest('hex').slice(0, 12)}`,
           platform: m.os,
-          authorizedPaths: blueprintVenuePolicy.machineVenue.authorizedPaths ?? [],
           metadata: { blueprintManaged: true },
         });
         machineVenuesUpserted.push(m.machineId);

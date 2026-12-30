@@ -2517,6 +2517,19 @@ export function createControlPlane({
     }
   }
 
+  function canReadVenue(venue, actor, admin) {
+    if (!PROJECTED_VENUE_KINDS.has(venue.kind) && venue.kind !== 'home-escape-hatch') return true;
+    if (!actor) return false;
+    try {
+      assertMachineAuthorized(venue.machineId, actor, admin);
+      assertOwnedOrAdmin(venue, actor, admin, `venue "${venue.venueId}"`);
+      return true;
+    } catch (err) {
+      if (err?.code !== 'forbidden') throw err;
+      return false;
+    }
+  }
+
   function assertClaimAuthorized(store, claim, actor, admin) {
     if (!claim) return;
     assertOwnedOrAdmin(claim, actor, admin, `claim "${claim.claimId}"`);
@@ -2626,22 +2639,34 @@ export function createControlPlane({
     return dist.processIdleBatch({ maxJobs, quotaPressureLevel: pressureLevels[Math.max(authoritative, requested)], assertAllowed });
   }
 
-  function buildObservatorySnapshot(filter = {}) {
+  function buildObservatorySnapshot(filter = {}, actor = null, admin = false) {
     const store = requireStore();
     const providers = listLiveProviders(filter.machineId ? { machineId: filter.machineId } : {});
     const machines = store.listMachines(filter.machineId ? { machineId: filter.machineId } : {});
-    const filteredMachines = filter.machineId
-      ? machines.filter(m => m.machineId === filter.machineId)
-      : machines;
+    const filteredMachines = machines.filter(m => !filter.machineId || m.machineId === filter.machineId).map(machine => {
+      const { blueprintVenuePolicy, ...other } = machine;
+      if (!blueprintVenuePolicy) return machine;
+      const venue = store.getVenue(machine.machineId);
+      return canReadVenue(venue?.kind === 'machine-harness' ? venue : {
+        kind: 'machine-harness', machineId: machine.machineId,
+      }, actor, admin) ? machine : other;
+    });
     const hosts = store.listHosts(filter.machineId ? { machineId: filter.machineId } : {}).map(h => ({
       ...h,
       liveProvider: providers.some(p => p.service === h.service && p.role === h.role && p.machineId === h.machineId),
     }));
     const venueSources = store.listVenueSources(filter.machineId ? { machineId: filter.machineId } : {});
-    const venues = store.listVenues(filter.machineId ? { machineId: filter.machineId } : {});
+    const hiddenVenueIds = new Set();
+    const venues = store.listVenues().filter(venue => {
+      if (!canReadVenue(venue, actor, admin)) {
+        hiddenVenueIds.add(venue.venueId);
+        return false;
+      }
+      return !filter.machineId || venue.machineId === filter.machineId;
+    });
     const repos = store.listAssets({ kind: 'repo', ...(filter.machineId ? { machineId: filter.machineId } : {}) });
     const worktrees = store.listAssets({ kind: 'worktree', ...(filter.machineId ? { machineId: filter.machineId } : {}) });
-    const allAttachments = store.listAttachments({});
+    const allAttachments = store.listAttachments({}).filter(attachment => !hiddenVenueIds.has(attachment.venueId));
     const sessions = store.listSessions(filter.machineId ? { machineId: filter.machineId } : {}).map(s => ({
       ...s,
       attachments: allAttachments.filter(a => a.sessionId === s.sessionId && (a.status === 'pending' || a.status === 'attached')),
@@ -3812,7 +3837,7 @@ export function createControlPlane({
           break;
         }
         case 'observatory.snapshot':
-          result = buildObservatorySnapshot(params);
+          result = buildObservatorySnapshot(params, actor, admin);
           break;
         case 'machines.list':
           result = store.listMachines(params);
@@ -3902,17 +3927,7 @@ export function createControlPlane({
           break;
         }
         case 'venues.list':
-          result = store.listVenues(params).filter(venue => {
-            if (!PROJECTED_VENUE_KINDS.has(venue.kind) && venue.kind !== 'home-escape-hatch') return true;
-            try {
-              assertMachineAuthorized(venue.machineId, actor, admin);
-              assertOwnedOrAdmin(venue, actor, admin, `venue "${venue.venueId}"`);
-              return true;
-            } catch (err) {
-              if (err?.code !== 'forbidden') throw err;
-              return false;
-            }
-          });
+          result = store.listVenues(params).filter(venue => canReadVenue(venue, actor, admin));
           break;
         case 'venues.upsert': {
           result = await withVenueLock(params.venueId, () => {
@@ -3940,20 +3955,23 @@ export function createControlPlane({
             if (!PROJECTED_VENUE_KINDS.has(venue.kind)) {
               throw new StateStoreError('invalid-input', 'Only read-only projected Venues can refresh; update a writable Venue in its own worktree');
             }
-            const managed = venue.kind === 'machine-harness' && venue.metadata?.blueprintManaged === true;
-            const policy = managed ? store.getMachine(venue.machineId)?.blueprintVenuePolicy?.machineVenue : null;
-            if (managed && policy?.enabled !== true) throw new StateStoreError('forbidden', 'Machine Venue is not enabled in its Blueprint');
+            const managed = venue.kind === 'machine-harness';
+            const blueprintPolicy = managed ? store.getMachine(venue.machineId)?.blueprintVenuePolicy : null;
+            const policy = blueprintPolicy?.machineVenue ?? null;
+            if (managed && (blueprintPolicy?.schemaVersion !== 1 || policy?.enabled !== true || !blueprintPolicy.desiredPolicyDigest)) {
+              throw new StateStoreError('forbidden', 'Machine Venue has no enabled Blueprint policy; reconcile the Blueprint first');
+            }
             if (typeof refreshProjectedVenue !== 'function') {
               throw new StateStoreError('unavailable', 'No projection refresher is configured for this Gateway');
             }
             store.assertWritable();
-            const refreshed = await refreshProjectedVenue(venue, { machineVenue: policy, signal });
-            if (managed && !isDeepStrictEqual(policy, store.getMachine(venue.machineId)?.blueprintVenuePolicy?.machineVenue)) {
-              throw new StateStoreError('conflict', 'Machine Venue policy changed during refresh; retry with the current Blueprint');
-            }
+            const refreshed = await refreshProjectedVenue(venue, {
+              machineVenue: policy, desiredPolicyDigest: blueprintPolicy?.desiredPolicyDigest, signal,
+            });
             const provenance = refreshed?.provenance;
             const { venue: updated, unchanged } = store.recordVenueRefresh(venue.venueId, {
               projectionDigest: refreshed?.projectionDigest,
+              appliedPolicyDigest: blueprintPolicy?.desiredPolicyDigest,
               provenanceSummary: refreshed?.provenanceSummary ?? (provenance ? {
                 layerIds: provenance.layers?.map(layer => layer.id),
                 fileCount: provenance.files?.length,
@@ -7181,14 +7199,24 @@ export function createControlPlane({
               try {
                 return store.confirmAttachment(reserved.attachmentId);
               } catch (confirmErr) {
-                await requestProviderJsonRpc({
+                const cleanup = await requestProviderJsonRpc({
                   service: venueSvc,
                   role: venueRole,
                   machineId: venue.machineId,
                   actor,
                   request: { op: 'venue.detach', sessionId: reserved.sessionId, venueId: reserved.venueId, leaseId: reserved.leaseId },
                   timeoutMs: 2000,
-                }).catch(() => {});
+                }).catch(() => null);
+                try {
+                  if (cleanup?.ok === true) {
+                    store.detachVenue({
+                      attachmentId: reserved.attachmentId, leaseId: reserved.leaseId,
+                      reason: 'attach-confirmation-failed', cleanupConfirmed: true,
+                    });
+                  } else {
+                    store.transitionVenueState(reserved.venueId, { state: 'draining' });
+                  }
+                } catch {}
                 throw confirmErr;
               }
             }

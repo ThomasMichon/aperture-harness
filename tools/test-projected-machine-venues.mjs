@@ -141,6 +141,24 @@ test('Projection digest is stable across loadout key order and replacement of a 
   assert.deepEqual(readdirSync(root).filter(name => name.includes('.stage-') || name.includes('.previous-')), []);
 });
 
+test('A replacement retains the previous projection until its adapter drains the readers', t => {
+  const { args, base, output } = machineFixture(t);
+  put(base, 'skills/retained/SKILL.md', 'original instructions');
+  const first = buildProjectedContext(args);
+  put(base, 'skills/retained/SKILL.md', 'replacement instructions');
+  const second = buildProjectedContext(args);
+  assert.notEqual(second.projectionDigest, first.projectionDigest);
+  assert.equal(read(output, 'skills/retained/SKILL.md'), 'replacement instructions');
+  assert.equal(read(second.previousDir, 'skills/retained/SKILL.md'), 'original instructions');
+  assert.equal(json(second.previousDir, 'harness-provenance.json').projectionDigest, first.projectionDigest);
+  assert.equal(buildProjectedContext(args).previousDir, null);
+  assert.equal(existsSync(second.previousDir), true);
+  second.retirePrevious();
+  second.retirePrevious();
+  assert.equal(existsSync(second.previousDir), false);
+  assert.equal(read(output, 'skills/retained/SKILL.md'), 'replacement instructions');
+});
+
 test('Machine Venue composes common, OS, and machine guidance without modifying home', t => {
   const { args, root, output, home, sync, machineFacts } = machineFixture(t);
   const knowledge = join(root, 'knowledge');
@@ -282,6 +300,112 @@ test('Only an authorized Knowledge mirror owner can refresh and the Gateway requ
   const refreshed = await control.dispatch({ op: 'venues.refresh', params }, user);
   assert.equal(refreshed.result.projectionDigest, sha256('new mirror'));
   assert.equal(state.getVenue('knowledge').customizationNonce, refreshed.result.customizationNonce);
+});
+
+function policyFixture(t, refreshProjectedVenue) {
+  const state = createGatewayStateStore();
+  t.after(() => state.close());
+  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], refreshProjectedVenue });
+  const venueId = 'worker-a';
+  const sessionId = 'session-a';
+  state.upsertSession({ sessionId, machineId: venueId, status: 'active', owner: admin.principal });
+  const reconcile = (policy, extra = {}) => reconcileBlueprintToGateway({ stateStore: state, blueprint: {
+    machines: policy ? [{ machineId: venueId, machineVenue: { enabled: true, ...policy } }] : [],
+    ...extra,
+  } });
+  const dispatch = (op, params = {}, actor = admin) => control.dispatch({ op, params }, actor);
+  const refresh = () => dispatch('venues.refresh', { venueId });
+  const attach = () => dispatch('venues.attach', { venueId, sessionId });
+  return { state, venueId, sessionId, reconcile, dispatch, refresh, attach };
+}
+
+test('Machine Venue readiness binds attachments to the effective Blueprint policy applied by refresh', async t => {
+  const content = sha256('same projection bytes');
+  const applied = [];
+  const f = policyFixture(t, (_venue, options) => {
+    applied.push(options.desiredPolicyDigest);
+    return { projectionDigest: content };
+  });
+  f.reconcile({ authorizedPaths: ['/data/first'], consumingSuites: ['suite-a'] });
+  const first = await f.refresh();
+  assert.equal(first.result.appliedPolicyDigest, f.state.getMachine(f.venueId).blueprintVenuePolicy.desiredPolicyDigest);
+  f.reconcile({ consumingSuites: ['suite-a'], authorizedPaths: ['/data/first'], nextOption: 'ignored' });
+  assert.equal(f.state.getMachine(f.venueId).blueprintVenuePolicy.desiredPolicyDigest, first.result.appliedPolicyDigest);
+  f.reconcile({ authorizedPaths: [], consumingSuites: ['suite-b'], profile: 'review' });
+  assert.equal((await f.attach()).code, 'unavailable');
+  const updated = await f.refresh();
+  assert.equal(updated.result.projectionDigest, content);
+  assert.notEqual(updated.result.appliedPolicyDigest, first.result.appliedPolicyDigest);
+  assert.deepEqual(applied, [first.result.appliedPolicyDigest, updated.result.appliedPolicyDigest]);
+  assert.deepEqual(updated.result.authorizedPaths, []);
+  assert.equal((await f.attach()).result.status, 'pending');
+});
+
+test('Observatory and Venue listing hide the same owner- or machine-restricted records', async t => {
+  const f = policyFixture(t);
+  f.reconcile({ authorizedPaths: ['/data/machine-only'] });
+  f.state.upsertVenue({ venueId: 'private-mirror', machineId: f.venueId, kind: 'knowledge-ro', prefix: 'mirror',
+    authorizedPaths: ['/data/owner-only'], provenanceSummary: { layerIds: ['private'] }, owner: 'other' });
+  f.state.upsertMachine({ machineId: 'worker-b', blueprintVenuePolicy: {
+    schemaVersion: 1, homeEscapeHatch: { allowHomeEscapeHatch: true },
+  } });
+  f.state.upsertVenue({ venueId: 'private-home', machineId: 'worker-b', kind: 'home-escape-hatch', prefix: 'home_b',
+    authorizedPaths: ['/data/home-only'] }, { authorizedHomeApproval: true });
+  f.state.upsertVenue({ venueId: 'shared-mirror', machineId: f.venueId, kind: 'knowledge-ro', prefix: 'shared' });
+  f.state.attachVenue({ venueId: 'private-mirror', sessionId: f.sessionId, runtimeConfirmed: true });
+  const list = await f.dispatch('venues.list', {}, user);
+  const snapshot = await f.dispatch('observatory.snapshot', {}, user);
+  assert.deepEqual(snapshot.result.venues, list.result);
+  assert.deepEqual(list.result.map(venue => venue.venueId), ['shared-mirror', f.venueId]);
+  assert.deepEqual(snapshot.result.attachments, []);
+  assert.deepEqual(snapshot.result.sessions[0].attachments, []);
+  assert.doesNotMatch(JSON.stringify(snapshot.result), /\/data\/(?:owner|home)-only/u);
+  const otherMachine = { ...user, allowedMachines: ['worker-b'] };
+  const limited = await f.dispatch('observatory.snapshot', {}, otherMachine);
+  assert.doesNotMatch(JSON.stringify(limited.result), /\/data\/machine-only/u);
+});
+
+test('Refresh applies revoked data paths and provenance changes even when projection bytes are unchanged', async t => {
+  const content = sha256('same mirror');
+  let metadata = { authorizedPaths: ['/data/keep', '/data/revoked'], provenanceSummary: { layerIds: ['old'] } };
+  const f = policyFixture(t, () => ({ projectionDigest: content, ...metadata }));
+  const venueId = 'mirror';
+  f.state.upsertVenue({ venueId, machineId: f.venueId, kind: 'knowledge-ro', prefix: 'mirror' });
+  const refresh = () => f.dispatch('venues.refresh', { venueId });
+  const first = await refresh();
+  metadata = { authorizedPaths: ['/data/keep'], provenanceSummary: { layerIds: ['new'] } };
+  const changed = await refresh();
+  assert.equal(changed.result.unchanged, false);
+  assert.notEqual(changed.result.customizationNonce, first.result.customizationNonce);
+  assert.deepEqual(changed.result.authorizedPaths, metadata.authorizedPaths);
+  assert.deepEqual(changed.result.provenanceSummary, metadata.provenanceSummary);
+  const replay = await refresh();
+  assert.equal(replay.result.unchanged, true);
+  assert.equal(replay.result.revision, changed.result.revision);
+});
+
+test('Pending Machine Venue attachment cannot be confirmed after Blueprint removal', async t => {
+  const f = policyFixture(t, () => ({ projectionDigest: sha256('projected') }));
+  f.reconcile({});
+  assert.equal((await f.refresh()).ok, true);
+  const pending = await f.attach();
+  assert.equal(pending.result.status, 'pending');
+  f.reconcile(null);
+  assert.throws(() => f.state.confirmAttachment(pending.result.attachmentId), { code: 'unavailable' });
+  assert.equal(f.state.listAttachments()[0].status, 'pending');
+});
+
+test('Blueprint reconciliation detects an incompatible Machine Venue handle before writing state', t => {
+  const f = policyFixture(t);
+  f.state.upsertVenue({ venueId: 'worker-b', machineId: f.venueId, kind: 'static', prefix: 'static_b' });
+  const machines = f.state.listMachines();
+  const venues = f.state.listVenues();
+  assert.throws(() => f.reconcile(null, { machines: [
+    { machineId: f.venueId, machineVenue: { enabled: true } },
+    { machineId: 'worker-b', machineVenue: { enabled: true } },
+  ] }), { code: 'conflict' });
+  assert.deepEqual(f.state.listMachines(), machines);
+  assert.deepEqual(f.state.listVenues(), venues);
 });
 
 test('Aperture discovery prefers aperture/ and preserves additive Blueprint and loadout fields', t => {

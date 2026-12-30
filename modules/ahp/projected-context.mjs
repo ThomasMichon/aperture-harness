@@ -137,7 +137,7 @@ function removeFrozenTree(root) {
   }
 }
 
-function publishProjection(output, files, provenance) {
+function publishProjection(output, files, provenance, retainPrevious) {
   const parent = dirname(output);
   const current = statIfPresent(output);
   if (current) {
@@ -149,7 +149,7 @@ function publishProjection(output, files, provenance) {
     if (existing.schemaVersion !== 1 || existing.targetKind !== provenance.targetKind || !/^[a-f0-9]{64}$/u.test(existing.projectionDigest)) {
       throw new Error('Refusing to replace a directory that is not a compatible Aperture projection');
     }
-    if (existing.projectionDigest === provenance.projectionDigest) return existing;
+    if (existing.projectionDigest === provenance.projectionDigest) return { provenance: existing, previousDir: null };
   }
   const stage = mkdtempSync(join(parent, `.${basename(output)}.stage-`));
   const backup = join(parent, `.${basename(output)}.previous-${randomUUID()}`);
@@ -177,8 +177,8 @@ function publishProjection(output, files, provenance) {
       if (backedUp) renameSync(backup, output);
       throw err;
     }
-    if (backedUp) removeFrozenTree(backup);
-    return provenance;
+    if (backedUp && !retainPrevious) removeFrozenTree(backup);
+    return { provenance, previousDir: backedUp && retainPrevious ? backup : null };
   } finally {
     removeFrozenTree(stage);
   }
@@ -187,12 +187,14 @@ function publishProjection(output, files, provenance) {
 /**
  * Each layer supplies { rootDir, id?, sourceRepoKey?, blueprintSourceId?, slotOrRef?,
  * subpath?, subpaths?: { host?, 'machine-venue'? } }. Knowledge rootDir is the repo root.
+ * The caller retires the previous generation only after its readers drain.
  */
 export function buildProjectedContext({
   targetKind, outputDir, baseLayer, consumingLayers = [], knowledgeLayer = null,
-  loadout = { schemaVersion: 1 }, machineFacts = null, profile = null,
+  loadout = { schemaVersion: 1 }, machineFacts = null, profile = null, retainPrevious = true,
 } = {}) {
   if (targetKind !== 'host' && targetKind !== 'machine-venue') throw new Error('Invalid projection targetKind');
+  optionalBoolean(retainPrevious, 'retainPrevious');
   const parsed = parseApertureLoadout(loadout);
   const facts = targetKind === 'machine-venue' ? factProjection(machineFacts) : null;
   const machineId = facts?.machineId ?? machineFacts?.machineId;
@@ -312,7 +314,11 @@ export function buildProjectedContext({
     schemaVersion: 1, targetKind, projectionDigest, generatedAt: new Date().toISOString(), layers,
     files: entries.map(([, { bytes, ...file }]) => file), editGuidance: EDIT_GUIDANCE,
   };
-  return { outputDir: output, projectionDigest, provenance: publishProjection(output, entries, provenance) };
+  const published = publishProjection(output, entries, provenance, retainPrevious);
+  return {
+    outputDir: output, projectionDigest, ...published,
+    retirePrevious() { if (published.previousDir) removeFrozenTree(published.previousDir); },
+  };
 }
 
 /** OCI adapter mounts: read-only context, isolated runtime state, and explicitly authorized data. */
