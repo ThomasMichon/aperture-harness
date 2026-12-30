@@ -481,6 +481,39 @@ test('Markdown entities and punctuation escapes cannot hide credentials or priva
   } finally { store.close(); }
 });
 
+test('PR guards check complete HTML and Markdown link URLs as browsers parse them', async () => {
+  let writes = 0;
+  const adapterRegistry = registry(github, async () => {
+    writes++;
+    return response(prPayload);
+  });
+  const store = openForgeStore(':memory:', { adapterRegistry });
+  try {
+    store.upsertRepo({ ...github, visibility: 'public' });
+    store.upsertRepo({ repoKey: 'github:github.com/private/service', visibility: 'private' });
+    const args = { repo: github.repoKey, title: 'Feature', headRef: 'feature' };
+    const { pr: { prId } } = await store.openPr({ ...args, body: 'See https://github.com/private/ser\nvice is a separate word.' });
+    for (const body of [
+      '<a href="https://objects.example.org/report?to&#9;ken=fixture">report</a>',
+      "<video poster='https://objects.example.org/report?to&#10;ken=fixture'></video>",
+      '[report](https://objects.example.org/report(v1)?to&#13;ken=fixture "Report")',
+    ]) {
+      await assert.rejects(store.openPr({ ...args, body }), { code: 'credential-in-content' });
+      await assert.rejects(store.replyToPrThread({ prId, body }), { code: 'credential-in-content' });
+    }
+    for (const body of [
+      '<a href="https://github.com/private/ser&#9;vice">repository</a>',
+      '<form action=https://github.com/private/ser&#10;vice></form>',
+      "<img src='https://github.com/private/ser&#13;vice'>",
+      '[repository](<https://github.com/private/ser&Tab;vice>)',
+    ]) {
+      await assert.rejects(store.openPr({ ...args, body }), { code: 'visibility-violation' });
+      await assert.rejects(store.submitPrReview({ prId, reviewer: 'other', verdict: 'comment', body }), { code: 'visibility-violation' });
+    }
+    assert.equal(writes, 1);
+  } finally { store.close(); }
+});
+
 test('outgoing writes reject recognizable credentials even for private repositories', async () => {
   let writes = 0;
   const adapterRegistry = registry(github, async (_url, { method }) => {

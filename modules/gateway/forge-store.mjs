@@ -12,6 +12,8 @@ import {
   checkCrossRepoLinkVisibility,
   containsForgeCredential,
   decodeForgeMarkdown,
+  extractForgeLinkUrls,
+  normalizeForgeLinkUrl,
   normalizeForgeRepo,
   normalizePrId,
   normalizePrProfile,
@@ -1166,19 +1168,15 @@ export function openForgeStore(dbPath = ':memory:', {
     }
     const canonicalizeUrls = value => value.replace(
       /(?:\b(?:https?|ssh):\/\/|(?<![A-Za-z0-9_./:-])\/\/)(?:[^\s<>"'`()[\]]|\([^\s<>"'`()[\]]*\))+/giu,
-      reference => {
-        try {
-          const url = new URL(reference.startsWith('//') ? `${source.scheme === 'http' ? 'http' : 'https'}:${reference}` : reference);
-          const host = url.protocol === 'ssh:' && url.port === '22' ? url.hostname : url.host;
-          return `${url.protocol}//${host}${url.pathname}${url.search}${url.hash}`;
-        } catch { return reference; }
-      },
+      reference => normalizeForgeLinkUrl(reference, source.scheme) ?? reference,
     );
     const content = fields.filter(value => value != null).flatMap(value => {
-      const markdown = decodeForgeMarkdown(String(value));
+      const raw = String(value);
+      const markdown = decodeForgeMarkdown(raw);
       const decoded = decodeForgeMarkdown(decodeReference(markdown));
       // Parse both the rendered link and the decoded form used to match repository aliases.
       return [
+        ...extractForgeLinkUrls(raw, source.scheme).map(decodeReference),
         decodeReference(canonicalizeUrls(markdown)),
         canonicalizeUrls(decoded),
         canonicalizeUrls(decodeForgeMarkdown(decoded)),

@@ -66,7 +66,7 @@ function applySubmittedBlockingFlags(threads, reviewId, anchors) {
 }
 
 export function gitHubCloudApiHost({ host, port, scheme }) {
-  if (host.endsWith('.ghe.com') || (host === 'github.com' && !port && scheme !== 'http')) {
+  if ((host === 'github.com' || host.endsWith('.ghe.com')) && !port && scheme !== 'http') {
     return `api.${host}`;
   }
   return null;

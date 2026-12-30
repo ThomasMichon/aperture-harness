@@ -357,6 +357,56 @@ export function decodeForgeMarkdown(value) {
   return decodeForgeHtmlReferences(value.replace(/\\([!-/:-@[-`{-~])/gu, '$1'));
 }
 
+export function normalizeForgeLinkUrl(value, scheme = 'https') {
+  const destination = value.replace(/[\t\r\n]/gu, '').replace(/^[\u0000-\u0020]+/u, '');
+  const networkPath = /^[/\\]{2}/u.test(destination);
+  if (!networkPath && !/^[a-z][a-z0-9+.-]*:/iu.test(destination)) return null;
+  try {
+    const url = new URL(networkPath ? `${scheme === 'http' ? 'http' : 'https'}:${destination}` : destination);
+    if (url.protocol === 'ssh:' && url.port === '22') url.port = '';
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+const HTML_LINK_ATTRIBUTES = new Set(['href', 'src', 'action', 'formaction', 'poster', 'cite']);
+
+export function extractForgeLinkUrls(text, scheme = 'https') {
+  const links = new Set();
+  const add = (value, decode) => {
+    const url = normalizeForgeLinkUrl(decode(value), scheme);
+    if (url) links.add(url);
+  };
+  // Extract destinations before decoding. A reference can turn into whitespace or a quote inside a URL.
+  for (const [tag] of text.matchAll(/<[a-z][a-z0-9:-]*(?=[ \t\r\n\f/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/giu)) {
+    for (const [, name, double, single, bare] of tag.matchAll(/[ \t\r\n\f]+([^ \t\r\n\f"'<>/=]+)(?:[ \t\r\n\f]*=[ \t\r\n\f]*(?:"([^"]*)"|'([^']*)'|([^ \t\r\n\f>"']+)))?/gu)) {
+      const value = double ?? single ?? bare;
+      if (value !== undefined && HTML_LINK_ATTRIBUTES.has(name.toLowerCase())) add(value, decodeForgeHtmlReferences);
+    }
+  }
+  for (const [, angle] of text.matchAll(/<((?:\\.|[^<>\r\n\\])*)>/gu)) {
+    add(angle, decodeForgeMarkdown);
+  }
+  for (const opening of text.matchAll(/\]\([ \t\r\n]*/gu)) {
+    const start = opening.index + opening[0].length;
+    if (text[start] === '<') continue; // Already covered by the angle-delimited form.
+    let end = start;
+    let depth = 0;
+    for (; end < text.length; end++) {
+      const char = text[end];
+      if (char === '\\' && /[!-/:-@[-`{-~]/u.test(text[end + 1] ?? '')) end++;
+      else if (char === '(') depth++;
+      else if (char === ')') {
+        if (depth === 0) break;
+        depth--;
+      } else if (/\s/u.test(char)) break;
+    }
+    if (end > start) add(text.slice(start, end), decodeForgeMarkdown);
+  }
+  return [...links];
+}
+
 export function containsForgeCredential(text) {
   const raw = String(text ?? '');
   const hasBasicAuth = value => {
@@ -386,8 +436,11 @@ export function containsForgeCredential(text) {
       const code = parseInt(point || unit || octet, 16);
       return code <= 0x10ffff ? String.fromCodePoint(code) : match;
     });
-  const decoded = decode(raw);
-  return scan(raw) || scan(decoded) || scan(decodeForgeMarkdown(decode(decoded)));
+  const containsCredential = value => {
+    const decoded = decode(value);
+    return scan(value) || scan(decoded) || scan(decodeForgeMarkdown(decode(decoded)));
+  };
+  return containsCredential(raw) || extractForgeLinkUrls(raw).some(containsCredential);
 }
 
 /**

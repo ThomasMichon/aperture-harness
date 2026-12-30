@@ -719,11 +719,13 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
   });
 
   test('GitHub Enterprise Cloud and Server use their distinct REST and GraphQL origins', async () => {
-    for (const [host, expectedRest, expectedGraphql] of [
-      ['tenant.ghe.com', 'https://api.tenant.ghe.com/repos/team/app/pulls/1', 'https://api.tenant.ghe.com/graphql'],
-      ['git.example.org', 'https://git.example.org/api/v3/repos/team/app/pulls/1', 'https://git.example.org/api/graphql'],
+    for (const [origin, expectedRest, expectedGraphql] of [
+      ['https://tenant.ghe.com', 'https://api.tenant.ghe.com/repos/team/app/pulls/1', 'https://api.tenant.ghe.com/graphql'],
+      ['https://tenant.ghe.com:8443', 'https://tenant.ghe.com:8443/api/v3/repos/team/app/pulls/1', 'https://tenant.ghe.com:8443/api/graphql'],
+      ['http://tenant.ghe.com', 'http://tenant.ghe.com/api/v3/repos/team/app/pulls/1', 'http://tenant.ghe.com/api/graphql'],
+      ['https://git.example.org', 'https://git.example.org/api/v3/repos/team/app/pulls/1', 'https://git.example.org/api/graphql'],
     ]) {
-      const repo = normalizeForgeRepo(`https://${host}/team/app`);
+      const repo = normalizeForgeRepo(`${origin}/team/app`);
       const targets = [];
       const adapters = createForgeAdapterRegistry({
         accountBindings: { [repo.repoKey]: 'example-github' },
