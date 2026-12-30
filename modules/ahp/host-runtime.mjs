@@ -1151,7 +1151,6 @@ export function buildControlToolsForSession({
   muxer,
   getSessionId,
   getSession,
-  hasLocalSession = () => Boolean(getSession?.()),
   dispatchContinuation,
   onLog,
   pendingContinuationsMap = pendingContinuations,
@@ -1181,35 +1180,10 @@ export function buildControlToolsForSession({
             session, sessionId: currentSid, pendingMap: reloadQueue.pending, onLog, onSettled: onContinuationSettled,
             prompt: 'Reload Host guidance',
             dispatchTurn: () => reloadQueue.run(currentSid, async () => {
-              let result;
-              try {
-                result = await reloadControlClient.call('hosts.reload', {
-                  sessionId: currentSid, targetHostId: args.targetHostId, reason: args.reason,
-                });
-              } catch (error) {
-                const text = `[Aperture Host] Guidance reload did not complete: ${error.message}`;
-                if (!hasLocalSession(currentSid)) {
-                  const state = await reloadControlClient.call('sessions.get', { sessionId: currentSid });
-                  const pendingHost = state.metadata?.pendingMigrationTargetHostId;
-                  if (pendingHost || state.status === 'suspended' || state.metadata?.hostId === hostId) {
-                    await reloadControlClient.call('sessions.resume', {
-                      sessionId: currentSid,
-                      ...(pendingHost ? { targetHostId: pendingHost } : {}),
-                      reattachVenues: true,
-                    });
-                  }
-                }
-                if (hasLocalSession(currentSid)) await dispatchContinuation(currentSid, text);
-                else await reloadControlClient.call('sessions.send', { sessionId: currentSid, text, flushProjection: true });
-                return;
-              }
-              const digest = result.loadedDigest ?? 'unknown';
-              const failed = result.reattachErrors?.length ?? 0;
-              await reloadControlClient.call('sessions.send', {
-                sessionId: currentSid, idempotencyKey: `guidance-reload:${result.targetHostId}:${digest}:${result.session?.lifecycleGeneration ?? ''}`,
-                flushProjection: true,
-                text: `[Aperture Host] Active guidance fingerprint: ${digest}.${failed ? ` ${failed} Venue attachment(s) need attention.` : ''} Continue fulfilling the user's request.`,
+              const result = await reloadControlClient.call('hosts.reload', {
+                sessionId: currentSid, sourceHostId: hostId, targetHostId: args.targetHostId, reason: args.reason,
               });
+              if (result.continuationError) throw new Error(result.continuationError);
             }),
           });
         }
@@ -2030,7 +2004,6 @@ export async function startProductionAhpHost({
       hostId, muxer,
       getSessionId: () => boundSessionId,
       getSession: () => boundSession,
-      hasLocalSession: id => sessionCache.has(id),
       reloadControlClient,
       reloadQueue,
       dispatchContinuation,
@@ -2110,7 +2083,6 @@ export async function startProductionAhpHost({
         hostId, muxer,
         getSessionId: () => targetSessionId,
         getSession: () => resumedRef,
-        hasLocalSession: id => sessionCache.has(id),
         reloadControlClient,
         reloadQueue,
         dispatchContinuation,

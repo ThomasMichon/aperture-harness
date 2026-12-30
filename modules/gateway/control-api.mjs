@@ -181,6 +181,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
     description: 'Drain a Host generation, or move a quiet session to a Host with updated guidance.',
     inputSchema: { type: 'object', properties: {
       hostId: { type: 'string' }, sessionId: { type: 'string' }, targetHostId: { type: 'string' }, reason: { type: 'string' },
+      sourceHostId: { type: 'string', description: 'For the authenticated current Host: reload and dispatch the continuation in one operation.' },
     } },
   },
   {
@@ -3049,11 +3050,11 @@ export function createControlPlane({
   }
 
   // Resolves a session's owning Host for chat operations after machine and ownership checks.
-  function resolveChatHost(store, sid, actor, admin) {
+  function resolveChatHost(store, sid, actor, admin, reloadScope = null) {
     const sess = store.getSession(sid);
     if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
     assertMachineAuthorized(sess.machineId, actor, admin);
-    assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
+    if (!hasReloadSessionAuthority(reloadScope, sess)) assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
     const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : '';
     const hostRec = hostId ? store.getHost(hostId) : null;
     if (!hostRec) throw new StateStoreError('host-unavailable', `AHP Host for session "${sid}" is not registered`);
@@ -3135,7 +3136,15 @@ export function createControlPlane({
     return dispatchRequest(request, actor, null, heldSessionId);
   }
 
-  function authorizedMuxSession(store, params, actor, admin) {
+  function isAuthenticatedCurrentHost(host, session, actor) {
+    return session.metadata?.hostId === host.hostId && session.machineId === host.machineId
+      && actor.machineId === host.machineId && isAuthenticatedProviderPrincipal?.({
+        hostId: host.hostId, service: host.service, role: host.role, machineId: host.machineId,
+        principal: actor.principal, connectionId: actor.connectionId,
+      });
+  }
+
+  function authorizedMuxSession(store, params, actor, admin, { readRoster = false } = {}) {
     const session = typeof params.sessionId === 'string' && store.getSession(params.sessionId);
     if (!session) throw new StateStoreError('not-found', 'Session not found');
     const host = typeof params.hostId === 'string' && store.getHost(params.hostId);
@@ -3145,7 +3154,7 @@ export function createControlPlane({
     }
     assertMachineAuthorized(session.machineId, actor, admin);
     assertOwnedOrAdmin(host, actor, admin, 'Host');
-    assertOwnedOrAdmin(session, actor, admin, 'session');
+    if (!(readRoster && isAuthenticatedCurrentHost(host, session, actor))) assertOwnedOrAdmin(session, actor, admin, 'session');
     assertForumWorkerAuthority(session.sessionId);
     if (['closed', 'draining', 'suspended'].includes(session.status) || session.metadata?.hostClosePending === true
       || (session.metadata?.pendingMigrationTargetHostId && session.metadata.pendingMigrationTargetHostId !== host.hostId)) {
@@ -3767,6 +3776,11 @@ export function createControlPlane({
 
   const lifecycleCommands = new Map();
   const guidanceReloadAuthority = Symbol('guidance-reload');
+  function hasReloadSessionAuthority(scope, session) {
+    return scope?.delegated === true && scope.sessionId === session.sessionId && scope.sessionOwner === session.owner
+      && scope.sessionHostId === session.metadata?.hostId;
+  }
+
   async function requestSessionLifecycle(store, sessionId, host, actor, operation, timeoutMs, registrationId = null, options = {}) {
     const session = store.getSession(sessionId);
     if (!session) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
@@ -4116,6 +4130,8 @@ export function createControlPlane({
 
       const admin = (op === 'sessions.stop' || op === 'sessions.close') && authority === agendaLifecycleAuthority
         ? true : authorizeControlRequest({ op, actor, refresh: Boolean(params.refresh) }).admin;
+      const reloadScope = authority?.kind === guidanceReloadAuthority && authority.actor === actor
+        && authority.sessionId === heldSessionId && authority.sessionId === params.sessionId ? authority : null;
       const store = requireStore();
       const resolveOwningThread = (threadId, ownerType) =>
         resolvePrOwningThread(threadId, { state: store, forum: getForumStore?.(), ownerType });
@@ -4277,11 +4293,7 @@ export function createControlPlane({
             const session = store.getSession(params.sessionId);
             if (!session) throw new StateStoreError('not-found', `Session not found: ${params.sessionId}`);
             assertMachineAuthorized(session.machineId, actor, admin);
-            const currentHostProvider = session.metadata?.hostId === host.hostId && session.machineId === host.machineId
-              && actor.machineId === host.machineId && isAuthenticatedProviderPrincipal?.({
-                hostId: host.hostId, service: host.service, role: host.role, machineId: host.machineId, principal: actor.principal,
-              });
-            if (!currentHostProvider) assertOwnedOrAdmin(session, actor, admin, `session "${session.sessionId}"`);
+            if (!isAuthenticatedCurrentHost(host, session, actor)) assertOwnedOrAdmin(session, actor, admin, `session "${session.sessionId}"`);
             result = { acknowledged: store.acknowledgeGuidanceNotice(host.hostId, session.sessionId, params.digest, params.severity) };
           } else {
             result = store.reportAvailableGuidance(host.hostId, params);
@@ -4316,7 +4328,9 @@ export function createControlPlane({
           }
           const reason = typeof params.reason === 'string' ? params.reason.trim().slice(0, 256) : 'guidance-reload';
           if (params.hostId !== undefined) {
-            if (params.targetHostId !== undefined) throw new StateStoreError('invalid-input', 'targetHostId requires a sessionId');
+            if (params.targetHostId !== undefined || params.sourceHostId !== undefined) {
+              throw new StateStoreError('invalid-input', 'targetHostId and sourceHostId require a sessionId');
+            }
             const host = authorizeHost(params.hostId);
             const drained = store.drainHostGuidance(host.hostId);
             if (host.revision !== drained.revision) emitChange('host.draining', { hostId: host.hostId, machineId: host.machineId });
@@ -4328,61 +4342,111 @@ export function createControlPlane({
             const session = store.getSession(sid);
             if (!session) throw new StateStoreError('not-found', `Session not found: ${sid}`);
             assertMachineAuthorized(session.machineId, actor, admin);
-            assertOwnedOrAdmin(session, actor, admin, `session "${sid}"`);
+            const delegated = params.sourceHostId !== undefined;
+            if (!delegated) assertOwnedOrAdmin(session, actor, admin, `session "${sid}"`);
             assertCurrentAhpSchema(session, `Session "${sid}"`, StateStoreError);
             const source = authorizeHost(session.metadata?.hostId);
+            if (delegated && (params.sourceHostId !== source.hostId || !isAuthenticatedCurrentHost(source, session, actor))) {
+              throw new StateStoreError('forbidden', 'Only the authenticated current Host can request a reload continuation');
+            }
             if (!['active', 'idle', 'suspended'].includes(session.status) || session.metadata?.hostClosePending === true
               || pendingIdleRetirement(session) || findAgendaAssignment(session)) {
               throw new StateStoreError('conflict', `Session "${sid}" cannot be reloaded in its current lifecycle state`);
             }
             assertForumWorkerAuthority(sid, { resume: true });
-            const explicit = params.targetHostId === undefined ? null : authorizeHost(params.targetHostId);
-            const previousDigest = session.loadedGuidanceFingerprint?.digest ?? source.guidanceFingerprint?.digest ?? null;
-            const availableDigest = source.availableGuidanceFingerprint?.digest;
-            const pendingTarget = session.metadata?.pendingMigrationTargetHostId;
-            if (!pendingTarget && previousDigest && availableDigest === previousDigest && (!explicit || explicit.hostId === source.hostId)) {
-              return { ok: true, session, previousHostId: source.hostId, targetHostId: source.hostId,
-                previousDigest, loadedDigest: previousDigest, reattachedVenues: [], deduplicated: true };
-            }
-            if (pendingTarget && explicit && pendingTarget !== explicit.hostId) {
-              throw new StateStoreError('conflict', `Session "${sid}" already has a pending migration`);
-            }
-            const matches = host => host.hostId !== source.hostId && host.status === 'online'
-              && Boolean(host.guidanceFingerprint?.digest) && host.guidanceFingerprint.digest !== previousDigest
-              && (pendingTarget === host.hostId || (host.guidanceStatus !== 'stale'
-                && (!availableDigest || availableDigest === previousDigest || host.guidanceFingerprint.digest === availableDigest)));
-            const candidates = store.listHosts({ machineId: source.machineId, status: 'online' })
-              .filter(host => (host.schemaVersion === undefined || host.schemaVersion === 1)
-                && (admin || !host.owner || host.owner === actor.principal) && matches(host) && Boolean(findHostProvider(host)));
-            const registered = (pendingTarget || explicit?.hostId)
-              ?? (candidates.length === 1 ? candidates[0].hostId : null);
-            if (!registered && candidates.length > 1) {
-              throw new StateStoreError('conflict', 'Multiple Hosts have updated guidance; specify targetHostId');
-            }
-            const provided = registered ? null : await reloadHostProvider?.({ host: source, session, actor, reason });
-            const targetId = registered ?? provided?.hostId ?? provided;
-            if (!targetId) throw new StateStoreError('guidance-target-unavailable', 'No online Host mounts the available guidance yet');
-            const target = authorizeHost(targetId);
-            const targetProvider = findHostProvider(target);
-            if (!matches(target) || !targetProvider || (target.machineId === source.machineId
-              && (target.metadata?.controlService || target.service) === (source.metadata?.controlService || source.service)
-              && targetProvider.metadata?.hostId !== target.hostId)) {
-              throw new StateStoreError('guidance-target-unavailable', 'Target Host must be online and mount the available guidance in a separate generation');
-            }
             if (admittedSessionSends.has(sid)) throw new StateStoreError('session-not-idle', 'Finish the current turn before reloading guidance');
-            const invoke = async (op, params) => {
-              const reply = await dispatchRequest({ op, params }, actor, null, sid, guidanceReloadAuthority);
-              if (!reply.ok) throw new StateStoreError(reply.code, reply.message);
+            const invoke = async (op, args, sessionHostId = source.hostId) => {
+              const scope = { kind: guidanceReloadAuthority, actor, delegated, sessionId: sid, sessionOwner: session.owner, sessionHostId };
+              const reply = await dispatchRequest({ op, params: { ...args, sessionId: sid } }, actor, null, sid, scope);
+              if (!reply.ok) throw new StateStoreError(reply.code, reply.message, reply.detail);
               return reply.result;
             };
-            if (!pendingTarget) await invoke('sessions.stop', { sessionId: sid, reason, requireHostConfirmation: true });
-            const resumed = await invoke('sessions.resume', {
-              sessionId: sid, targetHostId: target.hostId, reattachVenues: true, expectedGuidanceDigest: target.guidanceFingerprint.digest,
+            const resumeOn = host => invoke('sessions.resume', {
+              targetHostId: host.hostId, reattachVenues: true, expectedGuidanceDigest: host.guidanceFingerprint?.digest,
             });
-            return { ok: true, session: resumed.session, previousHostId: source.hostId, targetHostId: target.hostId,
-              previousDigest, loadedDigest: resumed.session.loadedGuidanceFingerprint?.digest ?? null,
-              reattachedVenues: resumed.attachments.filter(attachment => attachment.status === 'attached'),
-              reattachErrors: resumed.reattachErrors };
+            let target = null;
+            let handoverStarted = false;
+            const handover = async () => {
+              const explicit = params.targetHostId === undefined ? null : authorizeHost(params.targetHostId);
+              const previousDigest = session.loadedGuidanceFingerprint?.digest ?? source.guidanceFingerprint?.digest ?? null;
+              const availableDigest = source.availableGuidanceFingerprint?.digest;
+              const pendingTarget = session.metadata?.pendingMigrationTargetHostId;
+              if (!pendingTarget && previousDigest && availableDigest === previousDigest && (!explicit || explicit.hostId === source.hostId)) {
+                return { ok: true, session, previousHostId: source.hostId, targetHostId: source.hostId,
+                  previousDigest, loadedDigest: previousDigest, reattachedVenues: [], deduplicated: true };
+              }
+              if (pendingTarget && explicit && pendingTarget !== explicit.hostId) {
+                throw new StateStoreError('conflict', `Session "${sid}" already has a pending migration`);
+              }
+              const matches = host => host.hostId !== source.hostId && host.status === 'online'
+                && Boolean(host.guidanceFingerprint?.digest) && host.guidanceFingerprint.digest !== previousDigest
+                && (pendingTarget === host.hostId || (host.guidanceStatus !== 'stale'
+                  && (!availableDigest || availableDigest === previousDigest || host.guidanceFingerprint.digest === availableDigest)));
+              const candidates = store.listHosts({ machineId: source.machineId, status: 'online' })
+                .filter(host => (host.schemaVersion === undefined || host.schemaVersion === 1)
+                  && (admin || !host.owner || host.owner === actor.principal) && matches(host) && Boolean(findHostProvider(host)));
+              const registered = (pendingTarget || explicit?.hostId)
+                ?? (candidates.length === 1 ? candidates[0].hostId : null);
+              if (!registered && candidates.length > 1) {
+                throw new StateStoreError('conflict', 'Multiple Hosts have updated guidance; specify targetHostId');
+              }
+              const provided = registered ? null : await reloadHostProvider?.({ host: source, session, actor, reason });
+              const targetId = registered ?? provided?.hostId ?? provided;
+              if (!targetId) throw new StateStoreError('guidance-target-unavailable', 'No online Host mounts the available guidance yet');
+              target = authorizeHost(targetId);
+              const targetProvider = findHostProvider(target);
+              if (!matches(target) || !targetProvider || (target.machineId === source.machineId
+                && (target.metadata?.controlService || target.service) === (source.metadata?.controlService || source.service)
+                && targetProvider.metadata?.hostId !== target.hostId)) {
+                throw new StateStoreError('guidance-target-unavailable', 'Target Host must be online and mount the available guidance in a separate generation');
+              }
+              handoverStarted = true;
+              if (!pendingTarget) await invoke('sessions.stop', { reason, requireHostConfirmation: true });
+              const resumed = await resumeOn(target);
+              return { ok: true, session: resumed.session, previousHostId: source.hostId, targetHostId: target.hostId,
+                previousDigest, loadedDigest: resumed.session.loadedGuidanceFingerprint?.digest ?? null,
+                reattachedVenues: resumed.attachments.filter(attachment => attachment.status === 'attached'),
+                reattachErrors: resumed.reattachErrors };
+            };
+            let outcome;
+            try {
+              outcome = await handover();
+            } catch (error) {
+              if (delegated) {
+                try {
+                  let current = store.getSession(sid);
+                  if (handoverStarted && current?.metadata?.hostId === source.hostId) {
+                    const pendingHostId = current.metadata.pendingMigrationTargetHostId;
+                    if (pendingHostId && pendingHostId !== target?.hostId) throw new StateStoreError('conflict', 'Reload recovery target changed');
+                    current = (await resumeOn(pendingHostId ? target : source)).session;
+                  }
+                  const currentHostId = current?.metadata?.hostId;
+                  if (currentHostId !== source.hostId && (!handoverStarted || currentHostId !== target?.hostId)) {
+                    throw new StateStoreError('conflict', 'Reload session changed Host');
+                  }
+                  await invoke('sessions.send', {
+                    text: `[Aperture Host] Guidance reload did not complete: ${error.message}`.slice(0, 4000), flushProjection: true,
+                  }, currentHostId);
+                } catch (recoveryError) {
+                  throw new StateStoreError(error.code || 'host-reload-failed', error.message, { recoveryError: recoveryError.message });
+                }
+              }
+              throw error;
+            }
+            if (delegated) {
+              const digest = outcome.loadedDigest ?? 'unknown';
+              const failed = outcome.reattachErrors?.length ?? 0;
+              try {
+                await invoke('sessions.send', {
+                  text: `[Aperture Host] Active guidance fingerprint: ${digest}.${failed ? ` ${failed} Venue attachment(s) need attention.` : ''} Continue fulfilling the user's request.`,
+                  flushProjection: true,
+                  idempotencyKey: `guidance-reload:${outcome.targetHostId}:${digest}:${outcome.session.lifecycleGeneration ?? ''}`,
+                }, outcome.targetHostId);
+              } catch (error) {
+                outcome.continuationError = error.message;
+              }
+            }
+            return outcome;
           });
           break;
         }
@@ -4995,7 +5059,7 @@ export function createControlPlane({
             const sess = store.getSession(sid);
             if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
             assertMachineAuthorized(sess.machineId, actor, admin);
-            assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
+            if (!hasReloadSessionAuthority(reloadScope, sess)) assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
             if (sess.status === 'closed') {
               if (params.confirmHostSuspension) {
                 return { ...await reconcileClosedHosts(store, sess, actor, admin), resumable: false };
@@ -5034,7 +5098,7 @@ export function createControlPlane({
 
             const activeAtts = store.listAttachments({ sessionId: sid }).filter(a => a.status === 'attached' || a.status === 'pending');
             let quietSource = null;
-            if (authority === guidanceReloadAuthority && !hostConfirmed) {
+            if (reloadScope && !hostConfirmed) {
               const source = store.getHost(sess.metadata.hostId);
               quietSource = suspensionHost(store, sess);
               if (!quietSource) throw new StateStoreError('host-unreachable', 'Source Host provider is unavailable');
@@ -5256,7 +5320,7 @@ export function createControlPlane({
             const sess = store.getSession(sid);
             if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
             assertMachineAuthorized(sess.machineId, actor, admin);
-            assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
+            if (!hasReloadSessionAuthority(reloadScope, sess)) assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
             if (sess.status === 'closed'
               || (sess.status === 'draining' && sess.metadata?.hostCloseAcknowledged === true)) {
               throw new StateStoreError('conflict', `Session "${sid}" is closed or closing and cannot be resumed; start a new session instead`);
@@ -5301,7 +5365,7 @@ export function createControlPlane({
             }
             assertMachineAuthorized(hostRec.machineId, actor, admin);
             assertOwnedOrAdmin(hostRec, actor, admin, `host "${hostRec.hostId}"`);
-            if (authority === guidanceReloadAuthority && hostRec.guidanceFingerprint?.digest !== params.expectedGuidanceDigest) {
+            if (reloadScope && hostRec.guidanceFingerprint?.digest !== params.expectedGuidanceDigest) {
               throw new StateStoreError('conflict', 'Target Host guidance changed; retry reload');
             }
             if (migrating && hostRec.status !== 'online') {
@@ -5435,7 +5499,7 @@ export function createControlPlane({
             assertForumWorkerAuthority(sid, { resume: true });
             const resumeAck = await requestSessionLifecycle(store, sid, hostRec, actor, 'session.resume', 10_000, null, {
               lifecycleGeneration, recoverPendingClose: migrating || sess.retirementNeedsSettlement === true,
-              ...(authority === guidanceReloadAuthority ? { expectedGuidanceDigest: params.expectedGuidanceDigest } : {}),
+              ...(reloadScope ? { expectedGuidanceDigest: params.expectedGuidanceDigest } : {}),
             });
             if (!resumeAck.ok) {
               throw new StateStoreError('host-unreachable', `AHP Host "${hostRec.hostId}" failed to resume session "${sid}": ${resumeAck.message || 'unknown error'}`);
@@ -5680,7 +5744,7 @@ export function createControlPlane({
               ahpProxyPath: `/api/v1/hosts/${encodeURIComponent(hostRec.hostId)}/ahp`,
             };
           };
-          result = await (sid === heldSessionId && authority === guidanceReloadAuthority ? resume() : withSessionLifecycleLock(sid, resume));
+          result = await (reloadScope ? resume() : withSessionLifecycleLock(sid, resume));
           break;
         }
         case 'sessions.close': {
@@ -6101,7 +6165,12 @@ export function createControlPlane({
           }
           const wait = params.wait === true;
           function currentChatTarget() {
-            const target = resolveChatHost(store, sid, actor, admin);
+            const target = resolveChatHost(store, sid, actor, admin, reloadScope);
+            if (reloadScope) {
+              if (target.hostRec.hostId !== reloadScope.sessionHostId) throw new StateStoreError('conflict', 'Reload continuation Host changed');
+              assertMachineAuthorized(target.hostRec.machineId, actor, admin);
+              assertOwnedOrAdmin(target.hostRec, actor, admin, `host "${target.hostRec.hostId}"`);
+            }
             assertForumWorkerAuthority(sid);
             if (routineCaller) {
               assertMachineAuthorized(target.sess.machineId, routineCaller, true);
@@ -6129,14 +6198,17 @@ export function createControlPlane({
               ...(actor === routinesActor ? { requireAcknowledgement: true } : {}) },
             timeoutMs: wait || params.flushProjection === true ? timeoutMs + 5000 : 5000,
             maxReplyBytes: MAX_CONTROL_REPLY_BYTES,
-            sendUnderLock: send => withSessionLifecycleLock(sid, () => {
-              const current = currentChatTarget();
-              if (current.hostRec.hostId !== hostRec.hostId || current.hostRec.revision !== hostRec.revision
-                || current.sess.generation !== sess.generation || current.hostControlService !== hostControlService) {
-                throw new StateStoreError('conflict', `Session "${sid}" changed Host or generation; retry the send`);
-              }
-              send();
-            }),
+            sendUnderLock: send => {
+              const admit = () => {
+                const current = currentChatTarget();
+                if (current.hostRec.hostId !== hostRec.hostId || current.hostRec.revision !== hostRec.revision
+                  || current.sess.generation !== sess.generation || current.hostControlService !== hostControlService) {
+                  throw new StateStoreError('conflict', `Session "${sid}" changed Host or generation; retry the send`);
+                }
+                send();
+              };
+              return reloadScope ? admit() : withSessionLifecycleLock(sid, admit);
+            },
           }).finally(() => {
             const count = admittedSessionSends.get(sid) - 1;
             if (count > 0) admittedSessionSends.set(sid, count);
@@ -7776,7 +7848,7 @@ export function createControlPlane({
           break;
         }
         case 'venues.muxRoster': {
-          const { session } = authorizedMuxSession(store, params, actor, admin);
+          const { session } = authorizedMuxSession(store, params, actor, admin, { readRoster: true });
           result = [];
           const eligible = [];
           for (const att of store.listAttachments({ sessionId: session.sessionId, hostId: params.hostId, status: 'attached' })) {
@@ -9960,7 +10032,7 @@ export function createGatewayControlClient({
     // Provision retries and shared release can each make two serial provider calls.
     const defaultOpTimeout = op === 'venues.executeMuxed'
       ? Math.max(timeoutMs, MUXED_EXECUTION_TIMEOUT_MS * 2 + 5000)
-      : ['compute.provision', 'compute.lease.release', 'compute.custody.settle'].includes(op)
+      : (op === 'hosts.reload' && params.sourceHostId !== undefined) || ['compute.provision', 'compute.lease.release', 'compute.custody.settle'].includes(op)
       ? Math.max(timeoutMs, 125_000)
       : ['venues.provision', 'venue.commission', 'compute.lease.exclusive', 'compute.lease.subvenue', 'rollout.pause', 'rollout.pauseCheckpoint', 'rollout.resume', 'sessions.resume', 'hosts.reload'].includes(op)
       ? Math.max(timeoutMs, 65_000)

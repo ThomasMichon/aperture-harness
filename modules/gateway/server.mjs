@@ -1289,14 +1289,14 @@ export function createGatewayHub({
     refreshProjectedVenue,
     reloadHostProvider,
     listLiveProviders: filter => listProviders(filter),
-    isAuthenticatedProviderPrincipal: ({ hostId, service, role, machineId, principal }) => {
+    isAuthenticatedProviderPrincipal: ({ hostId, service, role, machineId, principal, connectionId }) => {
       for (const reg of registrations.values()) {
         const conn = connections.get(reg.connId);
         if (!conn || !conn.authenticated) continue;
         if (service && reg.service !== service) continue;
         if (role && reg.role !== role) continue;
         if (machineId && reg.machineId !== machineId) continue;
-        if (hostId && reg.metadata?.hostId !== hostId) continue;
+        if (hostId && (reg.metadata?.hostId !== hostId || conn.id !== connectionId)) continue;
         if (conn.principal === principal) return true;
       }
       return false;
@@ -1868,7 +1868,7 @@ export function createGatewayHub({
               allowedMachines: conn.allowedMachines,
             };
             const builtinSession = providerReg.builtin === GATEWAY_CONTROL_SERVICE
-              ? controlPlane.createStreamSession({ actor, sendData: sendStreamData, closeStream: closeBuiltInStream })
+              ? controlPlane.createStreamSession({ actor: { ...actor, connectionId: conn.id }, sendData: sendStreamData, closeStream: closeBuiltInStream })
               : createGatewayStateStreamSession({
                   stateStore: activeStateStore,
                   backupOptions: () => ({

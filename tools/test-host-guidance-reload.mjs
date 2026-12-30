@@ -135,7 +135,7 @@ function fakeStream(provider, replyTo) {
   };
 }
 
-function scheduleReload({ reloadQueue, call, hasLocalSession, dispatchContinuation, rosterClient }) {
+function scheduleReload({ reloadQueue, call, rosterClient }) {
   let scheduled;
   const tool = buildControlToolsForSession({
     hostId: 'host-old',
@@ -145,8 +145,6 @@ function scheduleReload({ reloadQueue, call, hasLocalSession, dispatchContinuati
     reloadControlClient: { call },
     getSessionId: () => sessionId,
     getSession: () => ({}),
-    hasLocalSession,
-    dispatchContinuation,
     scheduleContinuation: update => {
       assert.equal(scheduled, undefined, 'A reload is already scheduled');
       update.pendingMap.set(sessionId, { notes: [update.prompt] });
@@ -177,18 +175,15 @@ test('terminal reload can wait for source Venue cleanup without occupying the ro
     rosterClient,
     async call(op, params) {
       calls.push(op);
-      if (op === 'hosts.reload') {
-        await rosterClient.call('venues.muxRoster');
-        return { loadedDigest: 'updated', targetHostId: 'host-new' };
-      }
-      assert.equal(op, 'sessions.send');
-      assert.equal(params.flushProjection, true);
-      return { ok: true };
+      assert.equal(op, 'hosts.reload');
+      assert.equal(params.sourceHostId, 'host-old');
+      await rosterClient.call('venues.muxRoster');
+      return { loadedDigest: 'updated', targetHostId: 'host-new' };
     },
   });
   await reload.queue();
   await reload.start();
-  assert.deepEqual(calls, ['hosts.reload', 'venues.muxRoster', 'sessions.send']);
+  assert.deepEqual(calls, ['hosts.reload', 'venues.muxRoster']);
 });
 
 test('a continuation waits for Venue publication inside the send deduplication boundary', async () => {
@@ -224,8 +219,8 @@ test('a queued terminal reload remains drain work until its redirected continuat
   const reload = scheduleReload({
     reloadQueue,
     async call(op) {
-      if (op === 'hosts.reload') return admitted.promise;
-      assert.equal(op, 'sessions.send');
+      assert.equal(op, 'hosts.reload');
+      await admitted.promise;
       sent.resolve();
       return release.promise;
     },
@@ -236,37 +231,12 @@ test('a queued terminal reload remains drain work until its redirected continuat
   const running = reload.start();
   assert.equal(reloadQueue.size, 1, 'starting reload must not leave a quiet gap');
   assert.equal(reloadQueue.isActive(sessionId), true);
-  admitted.resolve({ loadedDigest: 'new', targetHostId: 'host-new' });
+  admitted.resolve();
   await sent.promise;
   assert.equal(reloadQueue.size, 1, 'confirmation is still in flight');
-  release.resolve();
+  release.resolve({ loadedDigest: 'new', targetHostId: 'host-new' });
   await running;
   assert.equal(reloadQueue.size, 0);
-});
-
-test('a failed terminal reload recovers the source or pending target before sending its failure turn', async () => {
-  for (const [status, target] of [['suspended', null], ['suspended', 'host-new'], ['active', 'host-new']]) {
-    const calls = [];
-    const reload = scheduleReload({
-      hasLocalSession: () => false,
-      dispatchContinuation() { assert.fail('The source runtime is no longer available'); },
-      async call(op, params) {
-        calls.push({ op, params });
-        if (op === 'hosts.reload') throw new Error('transfer interrupted');
-        if (op === 'sessions.get') return { status, metadata: {
-          hostId: status === 'active' ? target : 'host-old', pendingMigrationTargetHostId: status === 'suspended' ? target : null,
-        } };
-        return { ok: true };
-      },
-    });
-    await reload.queue();
-    await reload.start();
-    assert.deepEqual(calls.map(call => call.op), status === 'active'
-      ? ['hosts.reload', 'sessions.get', 'sessions.send'] : ['hosts.reload', 'sessions.get', 'sessions.resume', 'sessions.send']);
-    if (status === 'suspended') assert.equal(calls[2].params.targetHostId ?? null, target);
-    assert.equal(calls.at(-1).params.flushProjection, true);
-    assert.match(calls.at(-1).params.text, /Guidance reload did not complete: transfer interrupted/u);
-  }
 });
 
 test('an idle turn does not let reload suspend active background work or block its own quiet retry', async () => {
@@ -397,12 +367,13 @@ test('turn notice consumption forgets current, stale, and failed tracker entries
   assert.equal(tracker.getStatus(sessionId), null);
 });
 
-function reloadFixture(t, { status = 'active', legacySource = false, onRequest = () => null } = {}) {
+function reloadFixture(t, { status = 'active', legacySource = false, hostOwner = actor.principal, onRequest = () => null } = {}) {
   const state = createGatewayStateStore();
   t.after(() => state.close());
   const machineId = 'machine-a';
   const host = (hostId, guidanceFingerprint = fingerprints('next')) =>
-    state.upsertHost({ hostId, machineId, owner: actor.principal, guidanceFingerprint: guidanceFingerprint ?? undefined });
+    state.upsertHost({ hostId, machineId, owner: hostOwner, guidanceFingerprint: guidanceFingerprint ?? undefined,
+      capabilities: [VENUE_MUX_CAPABILITY], metadata: { venueCoreSchemas: CORE_VENUE_TOOL_SCHEMAS } });
   host('host-old', legacySource ? null : fingerprints());
   host('host-new');
   state.upsertSession({ sessionId, machineId, owner: actor.principal, status, metadata: { hostId: 'host-old' } });
@@ -416,6 +387,9 @@ function reloadFixture(t, { status = 'active', legacySource = false, onRequest =
   const opens = [];
   const control = createControlPlane({
     stateStore: state,
+    isAuthenticatedProviderPrincipal: identity => identity.principal === hostOwner && identity.connectionId === identity.hostId
+      && providers.some(provider => provider.metadata.hostId === identity.hostId
+        && provider.service === identity.service && provider.role === identity.role && provider.machineId === identity.machineId),
     listLiveProviders: (filter = {}) => providers.filter(provider => Object.entries(filter).every(([key, value]) => provider[key] === value)),
     async openHubStream({ service, registrationId, providerHostId }) {
       opens.push({ service, registrationId, providerHostId });
@@ -433,8 +407,72 @@ function reloadFixture(t, { status = 'active', legacySource = false, onRequest =
       });
     },
   });
-  return { state, host, providers, calls, opens, dispatch: (op, params = {}) => control.dispatch({ op, params: { sessionId, ...params } }, actor) };
+  return { state, host, providers, calls, opens,
+    dispatch: (op, params = {}, who = actor) => control.dispatch({ op, params: { sessionId, ...params } }, who) };
 }
+
+test('a service-owned current Host can reload an operator session and direct only its own continuation', async t => {
+  const service = { principal: 'svc-host', machineId: 'machine-a', connectionId: 'host-old', roles: [] };
+  const { state, calls, dispatch } = reloadFixture(t, { hostOwner: service.principal });
+  state.upsertVenue({ venueId: 'worktree', machineId: service.machineId, kind: 'worktree', prefix: 'repo', owner: service.principal });
+  state.attachVenue({ sessionId, hostId: 'host-old', venueId: 'worktree', owner: service.principal, runtimeConfirmed: true });
+  const params = { sourceHostId: 'host-old', targetHostId: 'host-new' };
+  const replacement = { ...service, connectionId: 'host-new' };
+  assert.equal((await dispatch('hosts.reload', params, { ...service, principal: 'unrelated' })).code, 'forbidden');
+  assert.equal((await dispatch('hosts.reload', params, replacement)).code, 'forbidden');
+  assert.equal((await dispatch('hosts.reload', { ...params, sourceHostId: 'host-new' }, replacement)).code, 'forbidden');
+  for (const op of ['sessions.stop', 'sessions.resume', 'sessions.send']) {
+    assert.equal((await dispatch(op, { ...params, text: 'Not delegated' }, service)).code, 'forbidden');
+  }
+  assert.deepEqual(calls, []);
+
+  const reload = scheduleReload({ async call(op, args) {
+    assert.equal(op, 'hosts.reload');
+    assert.equal(args.sourceHostId, 'host-old');
+    const reply = await dispatch(op, { ...args, targetHostId: 'host-new' }, service);
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    return reply.result;
+  } });
+  await reload.queue();
+  await reload.start();
+  const continuation = calls.find(request => request.op === 'session.send');
+  assert.equal(continuation?.registrationId, 'host-new');
+  assert.equal(continuation.flushProjection, true);
+  assert.match(continuation.text, /Active guidance fingerprint/u);
+  const resumed = state.getSession(sessionId);
+  assert.equal(resumed.owner, actor.principal);
+  assert.equal(resumed.metadata.hostId, 'host-new');
+  const roster = await dispatch('venues.muxRoster', { hostId: 'host-new', includeProjection: true }, replacement);
+  assert.equal(roster.result?.[0]?.venueId, 'worktree', JSON.stringify(roster));
+  assert.equal((await dispatch('venues.muxRoster', { hostId: 'host-new' }, service)).code, 'forbidden');
+  assert.equal((await dispatch('sessions.send', { ...params, text: 'No reusable delegation' }, service)).code, 'forbidden');
+  assert.equal((await dispatch('hosts.reload', params, service)).code, 'forbidden');
+});
+
+test('delegated reload recovers the source or fenced replacement and sends the failure turn there', async t => {
+  const service = { principal: 'svc-host', machineId: 'machine-a', connectionId: 'host-old', roles: [] };
+  for (const [failure, recoveredHost] of [['session.state.export', 'host-old'], ['session.resume', 'host-new']]) {
+    let failed = false;
+    const { state, calls, dispatch } = reloadFixture(t, { hostOwner: service.principal, onRequest(request) {
+      if (!failed && request.op === failure) {
+        failed = true;
+        return { ok: false, code: 'host-unreachable', message: 'Fixture handover interrupted' };
+      }
+      return null;
+    } });
+    const reply = await dispatch('hosts.reload', { sourceHostId: 'host-old', targetHostId: 'host-new' }, service);
+    assert.equal(reply.ok, false, JSON.stringify(reply));
+    assert.match(reply.message, /Fixture handover interrupted/u);
+    assert.equal(state.getSession(sessionId).status, 'active');
+    assert.equal(state.getSession(sessionId).metadata.hostId, recoveredHost);
+    assert.equal(state.getSession(sessionId).owner, actor.principal);
+    const sends = calls.filter(request => request.op === 'session.send');
+    assert.equal(sends.length, 1);
+    assert.equal(sends[0].registrationId, recoveredHost);
+    assert.equal(sends[0].flushProjection, true);
+    assert.match(sends[0].text, /Guidance reload did not complete:.*Fixture handover interrupted/u);
+  }
+});
 
 test('the authenticated current Host can acknowledge guidance on an operator-owned session', async t => {
   const state = createGatewayStateStore();
@@ -627,6 +665,9 @@ async function exerciseFleet(t, fleet) {
   const control = createControlPlane({
     stateStore: state,
     refreshProjectedVenue: venue => projections.get(venue.venueId),
+    isAuthenticatedProviderPrincipal: identity => identity.principal === actor.principal && providers.some(provider =>
+      provider.service === identity.service && provider.role === identity.role && provider.machineId === identity.machineId
+      && provider.metadata.hostId === identity.hostId),
     listLiveProviders: (filter = {}) => providers.filter(provider => Object.entries(filter).every(([key, value]) => provider[key] === value)),
     openHubStream: async ({ service, machineId, registrationId, providerVenueId, providerHostId }) => {
       const provider = providers.find(p => p.service === service && p.machineId === machineId
