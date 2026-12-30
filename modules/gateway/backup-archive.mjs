@@ -1006,6 +1006,7 @@ export async function createWholeSystemBackup({
   withConsistentCut = null,
   nowMs = Date.now(),
 } = {}) {
+  if (agentQueueStorePath && !tier1) throw new Error('Agent queue backup requires matching Tier 1 Gateway state');
   const defaultAgendaPath = tier1?.statePath ? `${resolve(tier1.statePath)}.agenda.sqlite` : null;
   const agendaPath = agendaStorePath ? resolve(agendaStorePath) : defaultAgendaPath;
   if (agendaPath) {

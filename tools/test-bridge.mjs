@@ -248,6 +248,47 @@ test('Windows backends drain buffered output then disconnect pipes that outlive 
   }
 });
 
+test('stdio failures stop new turns and wait for root exit and required cleanup', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const [trigger, code] of [
+    ['exit', 'backend-cleanup-unconfirmed'],
+    ['stdin', 'backend-write-error'],
+    ['oversized', 'backend-cleanup-unconfirmed'],
+  ]) {
+    let child;
+    let settled = false;
+    const cleanup = Promise.withResolvers();
+    const backend = createStdioNdjsonBackend({ command: 'fixture' }, {
+      sessionId: 'stdio-shutdown', platform: 'linux',
+      createBoundary: () => ({ registerPid() {}, terminateAll: () => cleanup.promise }),
+      spawnFn() {
+        child = Object.assign(new EventEmitter(), { pid: 42, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+        return child;
+      },
+    });
+    const result = backend.send({ turnId: 'pending', prompt: 'Review', timeoutMs: 1 })
+      .then(() => assert.fail('Unexpected stdio turn success'), err => { settled = true; return err.code; });
+    const exit = () => { child.emit('exit', 1, null); child.emit('close', 1, null); };
+    if (trigger === 'exit') child.emit('exit', 1, null);
+    if (trigger === 'stdin') child.stdin.emit('error', new Error('Prompt pipe closed'));
+    if (trigger === 'oversized') child.stdout.write(Buffer.alloc(4 * 1024 * 1024 + 1));
+    await assert.rejects(backend.send({ prompt: 'Next task' }), { code: 'backend-closed' });
+    await backend.cancel('pending');
+    t.mock.timers.tick(1);
+    await Promise.resolve();
+    assert.equal(settled, false);
+    if (trigger === 'stdin') {
+      cleanup.resolve();
+      await Promise.resolve();
+      assert.equal(settled, false);
+      exit();
+    } else {
+      cleanup.reject(new Error('Process group is still populated'));
+    }
+    assert.equal(await result, code);
+  }
+});
+
 test('zero-exit command cleanup failure is reported and an affected task lease is retained', async t => {
   let child;
   let canStop = false;

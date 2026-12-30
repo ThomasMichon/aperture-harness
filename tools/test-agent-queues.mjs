@@ -2375,6 +2375,13 @@ test('only queue-bearing whole-system archives require a newer reader than autho
   assert.equal(selectBackupManifestVersion({ agentQueues: true, authorityStores: true }), withQueue);
 });
 
+test('whole-system backup rejects a queue without matching Tier 1 state', async () => {
+  await assert.rejects(createWholeSystemBackup({
+    agentQueueStorePath: 'queue-only.sqlite',
+    resolveBackupKey: () => assert.fail('A queue-only backup must fail before resolving a key'),
+  }), /Agent queue backup requires matching Tier 1 Gateway state/u);
+});
+
 test('whole-system backup rejects a queue database that appears during an otherwise queue-free cut', async t => {
   const statePath = join(directory(t), 'state.sqlite');
   await assert.rejects(createWholeSystemBackup({

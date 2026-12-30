@@ -159,6 +159,7 @@ export function createStdioNdjsonBackend(spec, {
   const { child } = worker;
   let closed = false;
   let stopping = false;
+  let shutdownPromise;
   let stderrTail = '';
   const pending = new Map(); // turnId -> { resolve, reject, timer }
 
@@ -170,19 +171,40 @@ export function createStdioNdjsonBackend(spec, {
     }
   }
 
-  // Handle async EPIPE/EOF on stdin without crashing the satellite process.
-  child.stdin.on('error', err => {
+  function clearTurnTimers() {
+    for (const { timer } of pending.values()) clearTimeout(timer);
+  }
+
+  function stopAcceptingTurns() {
     closed = true;
-    failAll(new BridgeError('backend-write-error', `Backend worker stdin error: ${err.message}`));
-    void worker.stop();
-  });
+    parser.halt();
+    clearTurnTimers();
+  }
+
+  function shutdown(error, { drainOutput = false } = {}) {
+    if (drainOutput) clearTurnTimers();
+    else stopAcceptingTurns();
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = worker.stop().then(proof => {
+      stopAcceptingTurns();
+      failAll(proof.rootExited && !proof.cleanupPending ? error
+        : new BridgeError('backend-cleanup-unconfirmed', 'Backend worker root exit or required process-group cleanup was not confirmed'));
+      return proof;
+    }).finally(() => { shutdownPromise = null; });
+    return shutdownPromise;
+  }
+
+  const stdinFailure = err => shutdown(new BridgeError('backend-write-error', `Backend worker stdin error: ${err.message}`));
+  function workerExitError(code, signal) {
+    if (stopping) return new BridgeError('backend-closed', 'Session backend closed');
+    const detail = stderrTail.trim() ? `: ${stderrTail.trim().slice(-400)}` : '';
+    return new BridgeError('backend-exited', `Backend worker exited (code=${code}, signal=${signal})${detail}`);
+  }
 
   const parser = createNdjsonLineParser({
     maxLineBytes: MAX_WORKER_LINE_BYTES,
     onOversized() {
-      const err = new BridgeError('backend-output-too-large', `Backend worker output exceeded ${MAX_WORKER_LINE_BYTES} bytes`);
-      failAll(err);
-      void worker.stop();
+      void shutdown(new BridgeError('backend-output-too-large', `Backend worker output exceeded ${MAX_WORKER_LINE_BYTES} bytes`));
     },
     onLine(lineBuf) {
       const line = lineBuf.toString('utf8').trim();
@@ -208,6 +230,8 @@ export function createStdioNdjsonBackend(spec, {
     },
   });
 
+  child.stdin.on('error', err => void stdinFailure(err));
+  child.once('exit', (code, signal) => void shutdown(workerExitError(code, signal), { drainOutput: true }));
   child.stdout.on('data', chunk => parser.push(chunk));
   child.stderr.on('data', chunk => {
     stderrTail += chunk.toString('utf8');
@@ -216,16 +240,10 @@ export function createStdioNdjsonBackend(spec, {
     }
   });
   child.on('error', err => {
-    closed = true;
-    parser.halt();
-    failAll(new BridgeError('backend-spawn-error', `Backend worker error: ${err.message}`));
+    void shutdown(new BridgeError('backend-spawn-error', `Backend worker error: ${err.message}`));
   });
   void worker.exited.then(async ({ code, signal }) => {
-    closed = true;
-    parser.halt();
-    const detail = stderrTail.trim() ? `: ${stderrTail.trim().slice(-400)}` : '';
-    failAll(new BridgeError('backend-exited', `Backend worker exited (code=${code}, signal=${signal})${detail}`));
-    const proof = await worker.stop();
+    const proof = await shutdown(workerExitError(code, signal));
     if (onExit) await onExit({ code, signal, ...proof, unexpected: !stopping });
     else if (!stopping && onUnexpectedExit) await onUnexpectedExit({ code, signal, ...proof });
   }).catch(() => {});
@@ -233,15 +251,15 @@ export function createStdioNdjsonBackend(spec, {
   // Optional session init notification (workers may ignore unknown ops or initialize state).
   try {
     child.stdin.write(`${JSON.stringify({ op: 'init', sessionId, metadata })}\n`);
-  } catch { /* Handled by error/close listeners. */ }
+  } catch (err) { void stdinFailure(err); }
 
   return {
     kind: 'stdio-ndjson',
     verifiableStopBoundary: false,
-    get closed() { return closed; },
+    get closed() { return closed || worker.rootExited; },
 
     async send({ turnId = randomUUID(), prompt, metadata: turnMeta = {}, timeoutMs = spec.timeoutMs ?? DEFAULT_TURN_TIMEOUT_MS }) {
-      if (closed) throw new BridgeError('backend-closed', 'Session backend worker is closed');
+      if (closed || worker.rootExited) throw new BridgeError('backend-closed', 'Session backend worker is closed');
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           pending.delete(turnId);
@@ -252,38 +270,32 @@ export function createStdioNdjsonBackend(spec, {
         pending.set(turnId, { resolve, reject, timer });
         try {
           child.stdin.write(`${JSON.stringify({ id: turnId, op: 'prompt', sessionId, prompt: String(prompt), metadata: turnMeta })}\n`);
-        } catch (err) {
-          clearTimeout(timer);
-          pending.delete(turnId);
-          reject(new BridgeError('backend-write-error', `Failed to send prompt to worker: ${err.message}`));
-        }
+        } catch (err) { void stdinFailure(err); }
       });
     },
 
     async cancel(turnId) {
+      if (closed || worker.rootExited) return;
       const entry = pending.get(turnId);
       if (entry) {
         clearTimeout(entry.timer);
         pending.delete(turnId);
         entry.reject(new BridgeError('turn-cancelled', `Turn ${turnId} was cancelled`));
       }
-      if (!closed) {
-        try { child.stdin.write(`${JSON.stringify({ op: 'cancel', turnId })}\n`); } catch {}
-      }
+      try { child.stdin.write(`${JSON.stringify({ op: 'cancel', turnId })}\n`); } catch (err) { void stdinFailure(err); }
     },
 
     async close() {
       stopping = true;
       if (!closed) {
-        closed = true;
-        failAll(new BridgeError('backend-closed', 'Session backend closed'));
+        stopAcceptingTurns();
         try { child.stdin.write(`${JSON.stringify({ op: 'close' })}\n`); } catch {}
         try { child.stdin.end(); } catch {}
+        if (!worker.rootExited) {
+          try { await waitForProcessExit(worker.exited, 500); } catch { /* Escalate to a boundary stop. */ }
+        }
       }
-      if (!worker.rootExited) {
-        try { await waitForProcessExit(worker.exited, 500); } catch { /* Escalate to a boundary stop. */ }
-      }
-      const proof = await worker.stop();
+      const proof = await shutdown(new BridgeError('backend-closed', 'Session backend closed'));
       if (!proof.boundaryConfirmed) worker.disconnectExitedRoot();
       return proof;
     },
