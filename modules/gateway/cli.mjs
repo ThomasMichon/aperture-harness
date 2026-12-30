@@ -895,11 +895,19 @@ export async function main(argv) {
       const { assertNoInterruptedRestore } = await import('./state-store.mjs');
       assertNoInterruptedRestore(statePath, relSqlitePath, recoveryStatePath, artifactStoreDir, workingWikiDir,
         forumStorePath, routinesStorePath, agendaStorePath, computePoolStorePath);
-      const authorityPaths = gatewayAuthorityStorePaths({
-        statePath, relationalPath: relSqlitePath, runtimeDir, configPath: cfgPath, recoveryStatePath, postgresRecovery, cfg, flags,
-      });
-      if (!authorityPaths) {
-        console.error(JSON.stringify({ event: 'gateway-authority-unavailable', reason: 'recovery-state-unavailable' }));
+      let authorityPaths = null;
+      try {
+        authorityPaths = gatewayAuthorityStorePaths({
+          statePath, relationalPath: relSqlitePath, runtimeDir, configPath: cfgPath, recoveryStatePath, postgresRecovery, cfg, flags,
+        });
+        if (!authorityPaths) {
+          console.error(JSON.stringify({ event: 'gateway-authority-unavailable', reason: 'recovery-state-unavailable' }));
+        }
+      } catch (err) {
+        console.error(JSON.stringify({
+          event: 'gateway-authority-unavailable', reason: 'authority-path-selection-failed',
+          code: err?.code || 'error', message: err?.message || String(err),
+        }));
       }
       const { resourceFencePath = null, writeBrokerPath = null } = authorityPaths ?? {};
       assertNoInterruptedRestore(resourceFencePath, writeBrokerPath);

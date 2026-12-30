@@ -2762,7 +2762,51 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       child.kill();
       await closed;
     }
+    return stderr;
   }
+
+  test('[os-boundary] Gateway serve diagnoses a missing restored authority database without replacing it', async () => {
+    const dir = makeTmp('authority-recovery-database-missing-');
+    const relationalPath = join(dir, 'state.sqlite');
+    const recoveryStatePath = join(dir, 'recovery-state.json');
+    const configPath = join(dir, 'gateway-config.json');
+    const defaultPaths = gatewayAuthorityStorePaths({ relationalPath });
+    const resourceFencePath = join(dir, 'resource-fence.sqlite');
+    const missingBrokerPath = join(dir, 'write-broker.sqlite');
+    openResourceFence(resourceFencePath, { initialIncarnation: 15 }).close();
+    writeFileSync(recoveryStatePath, JSON.stringify({
+      mode: 'safe-start-recovery', unattendedAutonomyPaused: true, tier1Path: basename(relationalPath),
+      authorityStores: { resourceFence: basename(resourceFencePath), writeBroker: basename(missingBrokerPath) },
+      priorGatewayStoppedOrFenced: true, priorIncarnationGrantsRevoked: true, freshAuthorityIncarnation: 20,
+    }));
+    writeFileSync(configPath, JSON.stringify({
+      port: 0, relationalState: { sqlitePath: relationalPath },
+      auth: { scheme: 'static-tokens', tokens: { 'test-admin': { principal: 'operator', roles: ['admin'] } } },
+    }));
+    const stderr = await withServingGateway(configPath, [], async url => {
+      const health = await fetch(`${url}/healthz`, { signal: AbortSignal.timeout(1000) });
+      assert.equal(health.status, 200);
+      assert.equal((await health.json()).recovery?.mode, 'safe-start-recovery');
+      for (const [route, body] of [
+        ['broker/grants', { actor: 'worker', repo: 'example/repo', allowedOperations: ['pr.comment'], idempotencyKey: 'grant-1' }],
+        ['fence/sync', { machineId: 'box-a' }],
+      ]) {
+        const response = await fetch(`${url}/api/v1/${route}`, {
+          method: 'POST', headers: { Authorization: 'Bearer test-admin', 'Content-Type': 'application/json' },
+          body: JSON.stringify(body), signal: AbortSignal.timeout(1000),
+        });
+        assert.equal(response.status, 503, route);
+        assert.equal((await response.json()).code, 'authority-unavailable', route);
+      }
+    });
+    const diagnostic = stderr.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line))
+      .find(event => event.event === 'gateway-authority-unavailable');
+    assert.equal(diagnostic?.reason, 'authority-path-selection-failed');
+    assert.equal(diagnostic?.message, 'Restored authority database is missing: write-broker.sqlite');
+    for (const path of [missingBrokerPath, ...Object.values(defaultPaths)]) assert.equal(existsSync(path), false);
+    const fence = openResourceFence(resourceFencePath);
+    try { assert.equal(fence.authorityIncarnation, 15); } finally { fence.close(); }
+  });
 
   test('[os-boundary] Gateway serve rejects an explicit recovery document for a different Tier 1 state', async () => {
     const dir = makeTmp('authority-recovery-mismatch-');
