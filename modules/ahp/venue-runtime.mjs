@@ -324,7 +324,6 @@ export function createVenueToolExecution({
           : sdk
           ? await venueSession.rpc.tools.execute({ name: mapped.nativeName, arguments: args, toolCallId })
           : await workspaceFiles.execute(mapped.nativeName, args, { beforeExecute: assertToolAuthorized });
-        if (mapped.executor) assertToolAuthorized();
         const text = typeof raw?.textResultForLlm === 'string' ? raw.textResultForLlm : typeof raw === 'string' ? raw : JSON.stringify(raw);
         const success = !sdk || !['failure', 'rejected'].includes(raw?.resultType);
         result = mapped.executor && typeof raw?.success === 'boolean' ? raw : {
@@ -343,7 +342,10 @@ export function createVenueToolExecution({
     });
     inFlightToolCalls.set(cacheKey, { sessionId, leaseId, promise });
     inFlightExecutions.add(promise);
-    try { return await promise; }
+    try {
+      const result = await promise;
+      return mapped.executor ? admissionFailure() ?? result : result;
+    }
     finally {
       inFlightToolCalls.delete(cacheKey);
       inFlightExecutions.delete(promise);
