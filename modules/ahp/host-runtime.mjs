@@ -5,6 +5,8 @@ import { hostname } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { createGatewayControlClient } from '../gateway/control-api.mjs';
+import { isGatewayStateId } from '../gateway/state-store.mjs';
+import { clearSourceTerminal, markSourceTerminal } from '../session-logging/ingest.mjs';
 import { createGatewayStateClient } from '../gateway/state-client.mjs';
 import { mergeVersionedState, readVersionedState, SUPPORTED_STATE_SCHEMA_VERSION, writeVersionedStateAtomic } from '../state-contract.mjs';
 import { requestVaultOverGatewayStream } from '../vault/client.mjs';
@@ -390,6 +392,7 @@ const AGENT_TOOL_OPS = [
         venueId: { type: 'string' },
         sessionId: { type: 'string' },
         reason: { type: 'string' },
+        disposeIfClean: { type: 'boolean', description: 'Remove a worktree only if the allocator verifies it is safe to dispose.' },
       },
     },
   },
@@ -574,6 +577,12 @@ export async function lookupHostSession(connector, sessionId) {
   }
 }
 
+async function disconnectPreservingState(session) {
+  if (typeof session.disconnect === 'function') await session.disconnect();
+  else if (typeof session.abort === 'function') await session.abort();
+  else throw new Error('Session handle cannot be retired without losing state');
+}
+
 export function createHostSessionCloseGate(sessions, onClosed, { maxClosedIds = 512, lookupSession = null, onTerminalClose } = {}) {
   const closing = new Map();
   const closed = new Set();
@@ -597,8 +606,8 @@ export function createHostSessionCloseGate(sessions, onClosed, { maxClosedIds = 
     assertCanPublish(id);
     const settling = recoverPendingClose && central?.status === 'suspended' && central.retirementNeedsSettlement === true;
     if ((central?.metadata?.hostClosePending === true && !settling)
-      || (central?.status === 'draining' && central.metadata?.hostCloseAcknowledged === true)
-      || (central?.status === 'closed' && !(allowCompensatedCreate && central.metadata?.instantiationFailed === true))) {
+      || central?.status === 'draining'
+      || (central?.status === 'closed' && !(allowCompensatedCreate && central.compensatedInstantiationRevision === central.revision))) {
       throw Object.assign(new Error(`Gateway session "${id}" is closed or closing`), { code: 'session-closed' });
     }
     return central;
@@ -619,7 +628,7 @@ export function createHostSessionCloseGate(sessions, onClosed, { maxClosedIds = 
       if (code) throw Object.assign(new Error(`Session "${id}" is ${code === 'session-closing' ? 'closing' : 'not active'} on this Host`), { code });
       return session;
     },
-    close(id, { terminal = true, preserveState = false, authorize, onConfirmed } = {}) {
+    close(id, { terminal = true, preserveState = terminal, authorize, onConfirmed } = {}) {
       const existing = closing.get(id);
       if (existing) {
         if (!authorize) existing.terminal ||= terminal;
@@ -632,10 +641,9 @@ export function createHostSessionCloseGate(sessions, onClosed, { maxClosedIds = 
         // Resolve the live handle after any in-flight create, resume, or publication finishes.
         const record = sessions.get(id);
         if (record) {
-          if (!preserveState && typeof record.session?.destroy === 'function') await record.session.destroy();
+          if (preserveState) await disconnectPreservingState(record.session);
+          else if (typeof record.session?.destroy === 'function') await record.session.destroy();
           else if (typeof record.session?.disconnect === 'function') await record.session.disconnect();
-          else if (preserveState && typeof record.session?.abort === 'function') await record.session.abort();
-          else if (preserveState) throw new Error('Session handle cannot be retired without losing state');
           if (sessions.get(id) === record) sessions.delete(id);
         }
         onClosed?.(record, id);
@@ -670,8 +678,9 @@ export function hostLifecycleOptions(request, metadata, assertAuthority) {
 
 export function assertDirectSessionResumable(session, sessionId, hostId) {
   const stopped = session.status === 'draining' && session.metadata?.hostCloseAcknowledged === true;
-  if (session.status === 'closed' || session.status === 'suspended' || stopped || session.metadata?.hostClosePending === true) {
-    const status = stopped ? 'stopped pending custody settlement' : session.metadata?.hostClosePending === true ? 'closing' : session.status;
+  const closing = session.status === 'draining' || session.metadata?.hostClosePending === true;
+  if (session.status === 'closed' || session.status === 'suspended' || closing) {
+    const status = stopped ? 'stopped pending custody settlement' : closing ? 'closing' : session.status;
     throw new Error(`Session "${sessionId}" is ${status} and cannot be resumed directly on "${hostId}"`);
   }
 }
@@ -935,6 +944,70 @@ export async function readAhpChatTranscript({ hostUrl, sessionId, sessionUri = n
 }
 
 const pendingContinuations = new Map(); // sessionId -> { notes: string[], scheduled: boolean }
+
+export function trackHostSessionActivity(session) {
+  const activity = { idle: false, inFlight: 0 };
+  const unsubscribers = [
+    session.on('user.message', () => { activity.idle = false; }),
+    session.on('assistant.turn_start', () => { activity.idle = false; }),
+    session.on('session.idle', () => { activity.idle = true; }),
+  ];
+  activity.quietBoundary = () => ({
+    ahpIdle: activity.idle && activity.inFlight === 0,
+    queuedTurns: (pendingContinuations.get(session.sessionId)?.notes.length || 0) + activity.inFlight,
+  });
+  activity.dispose = () => { for (const unsubscribe of unsubscribers) unsubscribe?.(); };
+  return activity;
+}
+
+export async function readHostSessionForAdmission(connector, sessionId, { allowCompensatedCreate = false } = {}) {
+  const session = await lookupHostSession(connector, sessionId);
+  const compensated = allowCompensatedCreate && session?.status === 'closed' && session.compensatedInstantiationRevision === session.revision;
+  if ((session?.status === 'closed' && !compensated) || session?.status === 'draining') {
+    throw Object.assign(new Error(`Session "${sessionId}" is ${session.status}`), { code: 'session-not-active' });
+  }
+  return session;
+}
+
+export function readHostRetirementRecord(baseDir, sessionId, retirementId) {
+  if (!isGatewayStateId(sessionId) || !isGatewayStateId(retirementId)) return null;
+  const path = hostRetirementReplyPath(baseDir, sessionId);
+  if (!existsSync(path)) return null;
+  const record = readVersionedState(path, { label: 'Host retirement reply' });
+  return record.retirementId === retirementId && record.sessionId === sessionId ? record : null;
+}
+
+function hostRetirementReplyPath(baseDir, sessionId) {
+  const dir = join(baseDir, 'retired-sessions');
+  assertNotSymlinkIfExists(dir, 'Host retirement reply directory');
+  const digest = createHash('sha256').update(sessionId).digest('hex');
+  const path = join(dir, `${digest}.json`);
+  assertNotSymlinkIfExists(path, 'Host retirement reply');
+  return path;
+}
+
+export function persistHostRetirementReply(baseDir, sessionId, reply) {
+  const path = hostRetirementReplyPath(baseDir, sessionId);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeVersionedStateAtomic(path, reply, { label: 'Host retirement reply' });
+}
+
+export function captureHostTerminalBoundary(baseDir, sessionId, {
+  sessionStateDir = join(baseDir, 'session-state'),
+  spoolDir = join(baseDir, 'session-logging', 'spool'),
+  scopeKey = 'default',
+} = {}) {
+  if (!isGatewayStateId(sessionId)) return null;
+  const sourcePath = join(realpathSync(sessionStateDir), sessionId, 'events.jsonl');
+  if (realpathSync(sourcePath) !== sourcePath) return null;
+  const cursor = markSourceTerminal({
+    spoolDir, scopeKey, sourceId: sessionId, sourcePath,
+  });
+  return {
+    sourceId: cursor.sourceId, scopeKey: cursor.scopeKey,
+    sourceGeneration: cursor.terminalGeneration, terminalPosition: cursor.terminalPosition,
+  };
+}
 
 /**
  * Coalesces one or more terminal venue tool notifications into ONE post-idle continuation turn
@@ -1277,6 +1350,7 @@ export async function startProductionAhpHost({
   generation = 1,
   workspace,
   baseDir,
+  sessionLogging = undefined,
   pluginDir = null,
   harnessMode = null,
   stateVolume = null,
@@ -1320,21 +1394,38 @@ export async function startProductionAhpHost({
   const effectiveHarnessMode = harnessMode || (pluginDir ? 'ro-slot' : 'checkout-free');
   const approveAll = async () => ({ kind: 'approved' });
   const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session, published }
+  const activities = new WeakMap();
+  const closingSessions = new Set();
+  const closedReplies = new Map();
   const idempotencyMap = new Map(); // idempotencyKey -> sessionId
   const sessionClose = createHostSessionCloseGate(sessionCache, (record, sessionId) => {
+    activities.get(record?.session)?.dispose();
     if (record?.idempotencyKey) idempotencyMap.delete(record.idempotencyKey);
     sessionLifecycle.forgetSuspended(sessionId);
   }, {
     lookupSession: sessionId => lookupHostSession(connector, sessionId),
     onTerminalClose: sessionId => sessionLifecycle.markClosed(sessionId),
   });
+  function readTerminalBoundary(sessionId) {
+    try { return captureHostTerminalBoundary(absBaseDir, sessionId, sessionLogging); }
+    catch (err) {
+      log({ event: 'host-session-terminal-boundary-unavailable', hostId, sessionId, code: err.code || 'capture-failed' });
+      return null;
+    }
+  }
   const withSessionOpLock = sessionClose.run;
   const sessionLifecycle = createHostSessionLifecycle({
     sessionCache, serialize: withSessionOpLock,
     getSessionRecord: sessionId => stateClient.getSession(sessionId),
     getSessionStatus: async sessionId => (await stateClient.getSession(sessionId))?.status,
-    resumeSession: async (sessionId, options) =>
-      resumeManagedSessionUnderLock(sessionId, { publish: true }, await sessionClose.verifyPublication(sessionId, options)),
+    resumeSession: async (sessionId, options) => {
+      const central = await sessionClose.verifyPublication(sessionId, options);
+      if (options?.recoverPendingClose && central?.retirementNeedsSettlement === true) {
+        const { spoolDir = join(absBaseDir, 'session-logging', 'spool'), scopeKey } = sessionLogging ?? {};
+        clearSourceTerminal({ spoolDir, scopeKey, sourceId: sessionId });
+      }
+      return resumeManagedSessionUnderLock(sessionId, { publish: true }, central);
+    },
     onLog: event => log({ hostId, ...event }),
   });
   const activeDecisions = new Set();
@@ -1369,17 +1460,20 @@ export async function startProductionAhpHost({
       throw new Error('AHP Host is not ready to dispatch continuation turn');
     }
     const rec = sessionCache.get(targetSessionId);
+    if (!rec || closingSessions.has(targetSessionId)) throw new Error('Session is no longer available for continuation');
+    const activity = activities.get(rec.session);
+    activity.idle = false;
+    activity.inFlight += 1;
     const sessionUri = rec?.sessionUri || `ahp-session:/${targetSessionId}`;
-    return dispatchAhpContinuationTurn({
-      hostUrl: host.url,
-      sessionId: targetSessionId,
-      sessionUri,
-      prompt: promptText,
-      AhpClient: sdkPackages.AhpClient,
-      WebSocketTransport: sdkPackages.WebSocketTransport,
-      clientId: `aperture-host-cont-${hostId}`,
-      onLog: log,
-    });
+    try {
+      return await dispatchAhpContinuationTurn({
+        hostUrl: host.url, sessionId: targetSessionId, sessionUri, prompt: promptText,
+        AhpClient: sdkPackages.AhpClient, WebSocketTransport: sdkPackages.WebSocketTransport,
+        clientId: `aperture-host-cont-${hostId}`, onLog: log,
+      });
+    } finally {
+      activity.inFlight -= 1;
+    }
   }
 
   async function createManagedSession({ sessionId = null, title = null, modelOverride = null, config = {} } = {}) {
@@ -1416,6 +1510,7 @@ export async function startProductionAhpHost({
     }
     boundSession = session;
     boundSessionId = session.sessionId;
+    activities.set(session, trackHostSessionActivity(session));
     if (!sessionCache.has(session.sessionId)) {
       sessionCache.set(session.sessionId, { sessionId: session.sessionId, sessionUri: `ahp-session:/${session.sessionId}`, session, published: false });
     }
@@ -1475,6 +1570,7 @@ export async function startProductionAhpHost({
         systemMessage: { mode: 'append', content: HOST_SYSTEM_GUIDANCE },
         permissions: { onRequest: approveAll },
       });
+      activities.set(resumedRef, trackHostSessionActivity(resumedRef));
       entry = { sessionId: targetSessionId, sessionUri: `ahp-session:/${targetSessionId}`, session: resumedRef, published: false };
       sessionCache.set(targetSessionId, entry);
     }
@@ -1591,6 +1687,7 @@ export async function startProductionAhpHost({
           return { ok: false, code: 'host-suspend-failed', message: 'Session did not confirm suspension' };
         }
         sessionCache.delete(sid);
+        activities.get(record.session)?.dispose();
       }
       return { ok: true, sessionId: sid, suspended: true, resumable: true };
     });
@@ -1857,23 +1954,30 @@ export async function startProductionAhpHost({
           if (req.op === 'session.suspend') return await sessionLifecycle.suspend(sid, options);
           return await sessionLifecycle.resume(sid, options);
         }
-        const preserveState = req.preserveState === true;
+        if (req.retirementId !== undefined || req.idleOnly === true) {
+          return retireIdleSession(sid, req, options);
+        }
+        const closesLog = req.terminal !== false;
+        // A preserved-state close can still be resumed through Agenda settlement recovery.
+        const terminal = closesLog && req.preserveState !== true;
+        const preserveState = terminal || req.preserveState === true;
         try {
           await sessionClose.close(sid, {
-            terminal: req.terminal !== false && !preserveState, preserveState,
+            terminal, preserveState,
             authorize: async () => {
               const central = await sessionLifecycle.checkLifecycle(sid, options.generation, {
                 ...options, discardUnregistered: req.discardUnregistered === true,
               });
               if (central?.ok === false) throw Object.assign(new Error(central.message), { code: central.code });
             },
-            onConfirmed: preserveState ? () => sessionLifecycle.markClosed(sid) : undefined,
+            onConfirmed: preserveState && !terminal ? () => sessionLifecycle.markClosed(sid) : undefined,
           });
         } catch (err) {
           return { ok: false, code: err.code || 'close-failed', message: err.message };
         }
         log({ event: 'host-session-closed', hostId, sessionId: sid });
-        return { ok: true, sessionId: sid, closed: true };
+        const terminalBoundary = closesLog ? readTerminalBoundary(sid) : null;
+        return { ok: true, sessionId: sid, closed: true, terminalBoundary };
       }
       if (req.op === 'session.state.export') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
@@ -1931,6 +2035,63 @@ export async function startProductionAhpHost({
           return { ok: true, ...(transferId ? { transferId } : {}), ...imported };
         });
       }
+      if (req.op === 'session.quietBoundary') {
+        const rec = sessionCache.get(req.sessionId);
+        if (!rec || closingSessions.has(req.sessionId) || sessionClose.isClosing(req.sessionId)) return { ok: false, code: 'session-not-active' };
+        return { ok: true, ...activities.get(rec.session)?.quietBoundary() };
+      }
+      async function retireIdleSession(sid, req, options) {
+        const retirementId = req.retirementId;
+        if (retirementId !== undefined && !isGatewayStateId(retirementId)) return { ok: false, code: 'invalid-input', message: 'Invalid retirementId' };
+        return await sessionLifecycle.suspend(sid, async () => {
+          const central = await sessionLifecycle.checkLifecycle(sid, options.generation, options);
+          if (central?.ok === false) return { ...central, explicitRejection: true };
+          const durable = retirementId ? readHostRetirementRecord(absBaseDir, sid, retirementId) : null;
+          if (durable?.closed === true) return durable;
+          const replay = closedReplies.get(sid);
+          if (replay && (!retirementId || replay.retirementId === retirementId)) {
+            if (retirementId) {
+              try { persistHostRetirementReply(absBaseDir, sid, replay); }
+              catch (err) { return { ok: false, code: 'retirement-outcome-unconfirmed', message: err.message }; }
+            }
+            return replay;
+          }
+          const rec = sessionCache.get(sid);
+          const activity = activities.get(rec?.session);
+          const quiet = activity?.quietBoundary() || (!rec && durable?.ahpIdle === true && durable.queuedTurns === 0
+            ? { ahpIdle: true, queuedTurns: 0 } : undefined);
+          if (req.idleOnly === true && (!quiet?.ahpIdle || quiet.queuedTurns !== 0)) {
+            return { ok: false, code: 'session-not-idle', explicitRejection: true, ...quiet };
+          }
+          closingSessions.add(sid);
+          try {
+            if (retirementId) persistHostRetirementReply(absBaseDir, sid, {
+              sessionId: sid, retirementId, closed: false, ...quiet,
+            });
+            if (rec) {
+              try {
+                await disconnectPreservingState(rec.session);
+              } catch (err) {
+                return { ok: false, code: 'close-failed', message: `Failed to close session "${sid}": ${err?.message || String(err)}` };
+              }
+              sessionCache.delete(sid);
+              activity?.dispose();
+            }
+            const terminalBoundary = readTerminalBoundary(sid);
+            const reply = { ok: true, sessionId: sid, closed: true, ...quiet, terminalBoundary, ...(retirementId ? { retirementId } : {}) };
+            closedReplies.set(sid, reply);
+            if (closedReplies.size > 256) closedReplies.delete(closedReplies.keys().next().value);
+            if (retirementId) {
+              try { persistHostRetirementReply(absBaseDir, sid, reply); }
+              catch (err) { return { ok: false, code: 'retirement-outcome-unconfirmed', message: err.message }; }
+            }
+            log({ event: 'host-session-closed', hostId, sessionId: sid });
+            return reply;
+          } finally {
+            closingSessions.delete(sid);
+          }
+        }, true);
+      }
       if (req.op === 'session.send' || req.op === 'session.transcript') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: `${req.op} requires sessionId` };
@@ -1947,6 +2108,7 @@ export async function startProductionAhpHost({
         };
         if (req.op === 'session.send') {
           sessionClose.forSend(sid, rec);
+          if (closingSessions.has(sid)) return { ok: false, code: 'session-closing' };
           if (hostDraining) {
             return { ok: false, code: 'host-draining', message: `AHP Host "${hostId}" is briefly paused for upgrade; retry shortly` };
           }
@@ -1961,8 +2123,14 @@ export async function startProductionAhpHost({
           const sendTurn = (replayOnly = false) => sendAhpChatTurn({
             ...ahpArgs, text: req.text, wait: req.wait === true, timeoutMs,
             idempotencyKey: idemKey, requireAcknowledgement: req.requireAcknowledgement === true, replayOnly,
-            beforeDispatch: () => sessionClose.forSend(sid, rec),
+            beforeDispatch: () => {
+              sessionClose.forSend(sid, rec);
+              if (closingSessions.has(sid)) throw Object.assign(new Error(`Session "${sid}" is closing`), { code: 'session-closing' });
+              activity.idle = false;
+            },
           });
+          const activity = activities.get(rec.session);
+          activity.inFlight += 1;
           const runPromise = runHostSessionSend(sendDeduper, sid, idemKey, req.wait === true, sendTurn);
           activeSendPromises.add(runPromise);
           try {
@@ -1970,6 +2138,7 @@ export async function startProductionAhpHost({
             log({ event: 'host-session-send', hostId, sessionId: sid, turnId: reply.turnId, status: reply.status, ok: reply.ok, deduplicated });
             return { ...reply, deduplicated };
           } finally {
+            activity.inFlight -= 1;
             activeSendPromises.delete(runPromise);
           }
         }

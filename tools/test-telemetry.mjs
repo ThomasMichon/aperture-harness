@@ -509,7 +509,7 @@ describe('Phase 6.1 local-first telemetry & portable sync-root ZIP archives', ()
     assert.notEqual(freshWrite.segment, firstSegName, 'Monotonic segment IDs must never be reused after eviction');
   });
 
-  test('regression: destination-scoped chunked sealing across multiple sync roots', () => {
+  test('[os-boundary] regression: destination-scoped chunked sealing across multiple sync roots', () => {
     const stateDir = makeTmp('tel-reg-chunk-');
     const syncA = makeTmp('tel-sync-a-');
     const syncB = makeTmp('tel-sync-b-');

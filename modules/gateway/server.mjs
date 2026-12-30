@@ -2549,6 +2549,7 @@ export function createGatewayHub({
       }
     }
     if (!canRunMaintenance()) return;
+    sweepIdleSessions().catch(err => reportStateError(err, 'idle-session-retirement'));
     if (typeof listSweepThreads === 'function' && activeModeratorCoordinator && !moderatorSweepInFlight && now >= nextModeratorSweepAt) {
       nextModeratorSweepAt = now + moderatorSweepIntervalMs;
       moderatorSweepInFlight = true;
@@ -2565,6 +2566,10 @@ export function createGatewayHub({
   }, Math.min(30_000, Math.max(5_000, Math.floor(heartbeatTimeoutMs / 3))));
   sweepTimer.unref();
   queueMicrotask(() => { try { runComputeProvisionalReconciliation(); } catch {} });
+
+  async function sweepIdleSessions() {
+    await controlPlane?.sweepIdleSessions();
+  }
 
   let closePromise;
   return {
@@ -2584,6 +2589,7 @@ export function createGatewayHub({
     moderatorCoordinator: activeModeratorCoordinator,
     get knowledgeDistiller() { return getEffectiveKnowledgeDistiller(); },
     reconcileLivePresence,
+    sweepIdleSessions,
     listProviders,
     attachStdio(readable, writable) {
       const attached = attachConnection({
@@ -2618,67 +2624,70 @@ export function createGatewayHub({
       stopAgendaDeadlines?.();
       routinesClosing = true;
       controlPlane?.stopRoutineAdmission();
-      if (browserAuthHandler) {
-        try { browserAuthHandler.close(); } catch {}
-      }
-      for (const sse of [...activeSseClients]) {
-        try { sse.close(); } catch {}
-      }
-      for (const proxy of [...activeAhpProxies]) {
-        try { proxy.close(); } catch {}
-      }
-      const departedMachines = new Set();
-      for (const conn of [...connections.values()]) {
-        if (conn.authenticated && conn.machineId) departedMachines.add(conn.machineId);
-        for (const splice of conn.streams.values()) {
-          if (splice.builtinSession) splice.builtinSession.onClose();
-          splice.hubConsumer?.onClose({ code: 'hub-shutdown', reason: 'Gateway is shutting down' });
+      closePromise = (async () => {
+        await controlPlane?.stopIdleRetirement().catch(err => reportStateError(err, 'idle-session-retirement'));
+        if (browserAuthHandler) {
+          try { browserAuthHandler.close(); } catch {}
         }
-        conn.streams.clear();
-        conn.destroy();
-      }
-      connections.clear();
-      registrations.clear();
-      let storeErr = null;
-      closePromise = new Promise((resolve, reject) => {
-        server.close(async () => {
-          try { await controlPlane?.drainRoutines(); } catch {}
-          try { await activeForgeStore?.drain?.(); } catch (err) { storeErr = err; }
-          if (activeStateStore && !activeStateStore.closed) {
-            for (const machineId of departedMachines) {
-              syncMachinePresence(machineId);
+        for (const sse of [...activeSseClients]) {
+          try { sse.close(); } catch {}
+        }
+        for (const proxy of [...activeAhpProxies]) {
+          try { proxy.close(); } catch {}
+        }
+        const departedMachines = new Set();
+        for (const conn of [...connections.values()]) {
+          if (conn.authenticated && conn.machineId) departedMachines.add(conn.machineId);
+          for (const splice of conn.streams.values()) {
+            if (splice.builtinSession) splice.builtinSession.onClose();
+            splice.hubConsumer?.onClose({ code: 'hub-shutdown', reason: 'Gateway is shutting down' });
+          }
+          conn.streams.clear();
+          conn.destroy();
+        }
+        connections.clear();
+        registrations.clear();
+        let storeErr = null;
+        return new Promise((resolve, reject) => {
+          server.close(async () => {
+            try { await controlPlane?.drainRoutines(); } catch {}
+            try { await activeForgeStore?.drain?.(); } catch (err) { storeErr = err; }
+            if (activeStateStore && !activeStateStore.closed) {
+              for (const machineId of departedMachines) {
+                syncMachinePresence(machineId);
+              }
+              try {
+                if (shouldCloseStore) activeStateStore.close();
+                else activeStateStore.flush();
+              } catch (err) {
+                storeErr ??= err;
+              }
             }
-            try {
-              if (shouldCloseStore) activeStateStore.close();
-              else activeStateStore.flush();
-            } catch (err) {
-              storeErr ??= err;
+            // Close owned artifact & routines stores ONLY after active HTTP requests finish draining.
+            if (ownsRoutinesStore && activeRoutinesStore) {
+              try { activeRoutinesStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
             }
-          }
-          // Close owned artifact & routines stores ONLY after active HTTP requests finish draining.
-          if (ownsRoutinesStore && activeRoutinesStore) {
-            try { activeRoutinesStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
-          }
-          routinesReader?.close();
-          if (ownsAgendaScheduler && activeAgendaScheduler) {
-            try { activeAgendaScheduler.close(); } catch (err) { if (!storeErr) storeErr = err; }
-          }
-          if (ownsForumStore && activeForumStore) {
-            try { activeForumStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
-          }
-          if (ownsArtifactStore && activeArtifactStore) {
-            try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
-          }
-          if (ownsForgeStore && activeForgeStore) {
-            try { activeForgeStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
-          }
-          if (ownsComputePoolStore && activeComputePoolStore) {
-            try { activeComputePoolStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
-          }
-          if (storeErr) reject(storeErr);
-          else resolve();
+            routinesReader?.close();
+            if (ownsAgendaScheduler && activeAgendaScheduler) {
+              try { activeAgendaScheduler.close(); } catch (err) { if (!storeErr) storeErr = err; }
+            }
+            if (ownsForumStore && activeForumStore) {
+              try { activeForumStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+            }
+            if (ownsArtifactStore && activeArtifactStore) {
+              try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+            }
+            if (ownsForgeStore && activeForgeStore) {
+              try { activeForgeStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+            }
+            if (ownsComputePoolStore && activeComputePoolStore) {
+              try { activeComputePoolStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+            }
+            if (storeErr) reject(storeErr);
+            else resolve();
+          });
         });
-      });
+      })();
       return closePromise;
     },
   };

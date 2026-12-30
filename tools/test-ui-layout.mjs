@@ -106,12 +106,19 @@ const FIXTURE_SNAPSHOT = {
       updatedAt: '2026-12-29T00:00:00.000Z',
       metadata: { hostId: 'ahp-host-primary', codename: 'cobalt-hinge-1024', sessionUri: 'ahp-session:/sess-demo-0001-abcd-ef01' },
       attachments: [
-        { attachmentId: 'att-1', venueId: 'venue-knowledge-repo-crimson-1234', prefix: 'knowledge_repo', status: 'attached', connectivity: { health: 'connected' } },
+        { attachmentId: 'att-1', sessionId: 'sess-demo-0001-abcd-ef01', venueId: 'venue-knowledge-repo-crimson-1234',
+          prefix: 'knowledge_repo', status: 'attached', connectivity: { health: 'connected' } },
       ],
     },
   ],
+  threads: [
+    { threadId: 'thread-layout', title: 't'.repeat(128), status: 'active', executionRevision: 1 },
+  ],
   claims: [
     { claimId: 'clm-1', sessionId: 'sess-demo-0001-abcd-ef01', venueId: 'venue-knowledge-repo-crimson-1234', status: 'active', resourceKind: 'worktree' },
+    { claimId: 'clm-thread', threadId: 'thread-layout', status: 'requires-settlement', dirtyState: 'dirty', resourceKind: 'pr', resourceId: 'example-pr' },
+    { claimId: 'clm-thread-venue', threadId: 'thread-layout', status: 'active', dirtyState: 'clean', resourceKind: 'worktree',
+      resourceId: 'knowledge-repo-worktree', venueId: 'venue-knowledge-repo-crimson-1234' },
   ],
 };
 
@@ -499,11 +506,63 @@ async function main() {
           // 4. Topology tab (Modes B, A, C)
           await page.click('#tab-topology');
           await page.waitForSelector('#view-topology.active');
+          const custodyEdge = '#topo-svg path[data-edge-id="own:clm-thread"]';
+          await page.waitForSelector(custodyEdge, { state: 'attached' });
+          const threadNode = '[data-topo-node="thread:thread-layout"]';
+          const assertThreadTitleFits = async () => {
+            const fits = await page.locator(`${threadNode} .ep-top > :first-child`).evaluate(title => {
+              const header = title.parentElement;
+              return title.scrollWidth <= title.clientWidth + 1 && header.scrollWidth <= header.clientWidth + 1;
+            });
+            if (!fits) throw new Error('Long Thread title overflows its topology header');
+          };
+          await assertThreadTitleFits();
           report.push(await auditPage(page, `${bName}/${vp.name}/topology-b`));
           await page.click('#topo-mode-a');
+          await page.waitForSelector(`.topo-lanes ${threadNode}`, { state: 'attached' });
+          await assertThreadTitleFits();
+          await page.waitForSelector(custodyEdge, { state: 'attached' });
+          const beforeToggle = await page.locator(custodyEdge).getAttribute('d');
+          await page.locator('.topo-lanes .thread-obligation-drawer summary').click();
+          await page.waitForFunction(({ selector, before }) => {
+            const after = document.querySelector(selector)?.getAttribute('d');
+            return after && after !== before;
+          }, { selector: custodyEdge, before: beforeToggle });
+          await page.locator('.topo-lanes .thread-obligation-drawer summary').click();
+          if (shotDir && (vp.name === '1280x800' || vp.name === '390x844')) {
+            await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-topology-a.png`) });
+          }
           report.push(await auditPage(page, `${bName}/${vp.name}/topology-a`));
           await page.click('#topo-mode-c');
+          await page.waitForSelector(`.topo-orbit-wrap ${threadNode}`);
+          const ownedPr = page.locator('.topo-orbit-wrap [data-topo-node="claim:clm-thread"]');
+          const ownedVenue = page.locator('.topo-orbit-wrap [data-topo-node="venue:venue-knowledge-repo-crimson-1234"]');
+          const venueCustodyEdge = '#topo-svg path[data-edge-id="own:clm-thread-venue"]';
+          const checkOrbitCustody = async () => {
+            await ownedPr.waitFor();
+            await page.waitForSelector(custodyEdge, { state: 'attached' });
+            await page.waitForSelector(venueCustodyEdge, { state: 'attached' });
+            if (await ownedVenue.count() !== 1) throw new Error('Focus Orbit must render each Thread-owned Venue once');
+          };
+          await checkOrbitCustody();
+          await page.waitForSelector('#topo-svg path[data-edge-id="att:att-1"]', { state: 'attached' });
           report.push(await auditPage(page, `${bName}/${vp.name}/topology-c`));
+          const snapshotRoute = async route => {
+            if (route.request().postDataJSON()?.op !== 'observatory.snapshot') return route.fallback();
+            return route.fulfill({ json: { ok: true, result: { ...FIXTURE_SNAPSHOT, sessions: [] } } });
+          };
+          await page.route('**/api/v1/rpc', snapshotRoute);
+          await page.click('#btn-refresh');
+          await page.getByText('No active AHP sessions to inspect.', { exact: false }).waitFor();
+          await checkOrbitCustody();
+          await page.waitForSelector('#topo-svg path[data-edge-id="att:att-1"]', { state: 'detached' });
+          await assertThreadTitleFits();
+          const drawer = page.locator(`.topo-orbit-wrap ${threadNode} .thread-obligation-drawer`);
+          if (!await drawer.evaluate(details => details.open)) await drawer.locator('summary').click();
+          await drawer.getByText('example-pr', { exact: false }).waitFor();
+          report.push(await auditPage(page, `${bName}/${vp.name}/topology-c-retired`));
+          if (shotDir && vp.name === '390x844') await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-topology-c-retired.png`) });
+          await page.unroute('**/api/v1/rpc', snapshotRoute);
 
           // 5. Fleet Observatory tab
           await page.click('#tab-observatory');

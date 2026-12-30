@@ -338,6 +338,16 @@ export function markSourceTerminal({ spoolDir, sourceId, sourcePath, scopeKey = 
   });
 }
 
+export function clearSourceTerminal({ spoolDir, sourceId, scopeKey = 'default' }) {
+  const safeScope = assertSafeId(scopeKey || 'default', 'scopeKey');
+  return withSpoolLock(spoolDir, () => {
+    if (loadSourceCursor(spoolDir, sourceId, safeScope).terminalPosition == null) return;
+    saveSourceCursor(spoolDir, sourceId, {
+      terminalPosition: null, terminalGeneration: null, terminalRetired: false, cleanupConfirmed: false,
+    }, safeScope);
+  });
+}
+
 /**
  * Returns true ONLY once the terminal boundary for `terminalGeneration` is continuously covered
  * from offset 0 through `terminalPosition` by Gateway-acknowledged ranges, surviving un-evicted

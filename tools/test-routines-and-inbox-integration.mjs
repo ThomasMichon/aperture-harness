@@ -97,6 +97,9 @@ test('[os-boundary] Hub retries lost Host acknowledgements and never revives a w
         assert.equal(stateStore.getClaim(claim.claimId).status, 'active');
         closes++;
         if (closes === 1) return; // Host stopped the worker but the reply was lost.
+        assert.throws(() => stateStore.upsertClaim({
+          sessionId: req.sessionId, resourceKind: 'external', resourceId: 'new-output', dirtyState: 'dirty',
+        }), { code: 'conflict' });
         stateStore.upsertClaim({ ...claim, status: undefined, dirtyState: 'dirty' });
         return { ok: true, closed: true, sessionId: req.sessionId };
       }

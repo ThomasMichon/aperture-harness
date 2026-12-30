@@ -133,7 +133,8 @@ export function restoreGatewayStateBackup({ backupPath, statePath, agendaStorePa
 }
 export const COLLECTIONS = Object.freeze([
   'machines', 'sessions', 'tasks', 'handoffs', 'assets',
-  'hosts', 'venueSources', 'venues', 'attachments', 'knowledgePromotionNominations', 'distillationJobs',
+  'hosts', 'venueSources', 'venues', 'attachments', 'threads',
+  'knowledgePromotionNominations', 'distillationJobs',
 ]);
 
 const MACHINE_STATUSES = new Set(['online', 'offline', 'draining', 'unknown']);
@@ -170,8 +171,12 @@ function deepMergePreservingUnknown(base, patch) {
   return out;
 }
 
+export function isGatewayStateId(value) {
+  return typeof value === 'string' && ID_RE.test(value);
+}
+
 function assertValidId(value, label = 'id') {
-  if (typeof value !== 'string' || !ID_RE.test(value)) {
+  if (!isGatewayStateId(value)) {
     throw new StateStoreError('invalid-input', `Invalid ${label}: ${String(value)}`);
   }
   return value;
@@ -646,6 +651,7 @@ function makeEmptyStore(nowIso, version = GATEWAY_STATE_SCHEMA_VERSION) {
     venueSources: Object.create(null),
     venues: Object.create(null),
     attachments: Object.create(null),
+    threads: Object.create(null),
     knowledgePromotionNominations: Object.create(null),
     distillationJobs: Object.create(null),
   };
@@ -1395,7 +1401,7 @@ export function createGatewayStateStore({
     sessionId,
     machineId,
     owner = null,
-    provider = 'bridge',
+    provider = undefined,
     status = 'active',
     title = undefined,
     activity = undefined,
@@ -1452,12 +1458,27 @@ export function createGatewayStateStore({
       revision: 0,
     };
     const prevRecord = existing;
-    doc.sessions[sessionId] = deepMergePreservingUnknown(base, patch);
+    return saveSessionRecord(sessionId, prevRecord, deepMergePreservingUnknown(base, patch));
+  }
+
+  function saveSessionRecord(sessionId, previous, record) {
+    const threads = doc.threads;
+    const cleared = [];
+    const pendingHostClose = Array.isArray(record.pendingHostCloseIds) && record.pendingHostCloseIds.length > 0;
+    if (record.status === 'closed' && !pendingHostClose && threads) {
+      for (const [id, thread] of Object.entries(threads)) {
+        if (thread?.activeSessionId !== sessionId) continue;
+        cleared.push([id, thread]);
+        threads[id] = { ...thread, activeSessionId: null, updatedAt: record.updatedAt, revision: (thread.revision ?? 0) + 1 };
+      }
+    }
+    doc.sessions[sessionId] = record;
     commitMutation(() => {
-      if (prevRecord) doc.sessions[sessionId] = prevRecord;
+      if (previous) doc.sessions[sessionId] = previous;
       else delete doc.sessions[sessionId];
+      for (const [id, thread] of cleared) threads[id] = thread;
     });
-    return structuredClone(doc.sessions[sessionId]);
+    return structuredClone(record);
   }
 
   function updateSessionStatus(sessionId, {
@@ -1514,9 +1535,7 @@ export function createGatewayStateStore({
       }
       nextSession.agendaProvenance = assertBoundedJson(merged, 'agendaProvenance');
     }
-    doc.sessions[sessionId] = nextSession;
-    commitMutation(() => { doc.sessions[sessionId] = existing; });
-    return structuredClone(doc.sessions[sessionId]);
+    return saveSessionRecord(sessionId, existing, nextSession);
   }
 
   function markForumBound(sessionId) {
@@ -1554,9 +1573,7 @@ export function createGatewayStateStore({
       updatedAt: nowIso,
       revision: existing.revision + 1,
     };
-    doc.sessions[sessionId] = deepMergePreservingUnknown(existing, patch);
-    commitMutation(() => { doc.sessions[sessionId] = existing; });
-    return structuredClone(doc.sessions[sessionId]);
+    return saveSessionRecord(sessionId, existing, deepMergePreservingUnknown(existing, patch));
   }
 
   function getSession(sessionId) {

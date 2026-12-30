@@ -1160,6 +1160,41 @@ export function openForumStore(dbPath, {
   }
 
   const writerStops = new Map();
+
+  function getRetirableWorkerLease(sessionId) {
+    const binding = getWorkerBinding(sessionId);
+    const thread = binding?.threadId ? getThread(binding.threadId) : null;
+    if (!thread || thread.activeSessionId !== sessionId || !Number.isSafeInteger(binding.executionRevision)) return null;
+    const fenced = thread.quiescenceState === 'pending-quiescence' && thread.writerFence
+      && binding.executionRevision < thread.executionRevision && binding.executionRevision === thread.contract?.executionRevision;
+    if (binding.executionRevision !== thread.executionRevision && !fenced) return null;
+    return { threadId: thread.threadId, executionRevision: thread.executionRevision, workerExecutionRevision: binding.executionRevision };
+  }
+
+  function retireWorkerLease({ threadId, sessionId, executionRevision, workerExecutionRevision = executionRevision, hasOpenCustody = false }) {
+    return transaction(() => {
+      const lease = getRetirableWorkerLease(sessionId);
+      if (!lease || lease.threadId !== threadId || lease.executionRevision !== executionRevision
+        || lease.workerExecutionRevision !== workerExecutionRevision) return false;
+      const thread = getThread(threadId);
+      const runnable = thread.executionStatus === 'running' || (thread.writerFence?.runnableAfterStop
+        && thread.mode !== 'Discuss' && thread.executionStatus === 'parked');
+      saveThread({
+        ...thread,
+        activeSessionId: null,
+        quiescenceState: 'quiescent',
+        writerFence: null,
+        quiescenceDetail: null,
+        ...(runnable ? { executionStatus: 'queued', statusChip: `Queued · ${thread.mode}` }
+          : thread.writerFence && !thread.deliverableVerified ? { statusChip: `Mode: ${thread.mode} (quiescent)` } : {}),
+        custodyRetained: thread.custodyRetained || hasOpenCustody,
+        custodyUnresolved: thread.custodyUnresolved || hasOpenCustody,
+        updatedAt: currentIso(),
+      });
+      return true;
+    });
+  }
+
   async function finishWriterFence(captured, stopActiveWritersFn) {
     const { threadId, activeSessionId: sessionId, executionRevision, mode, writerFence } = captured;
     const matchesFence = latest => latest?.executionRevision === executionRevision && latest.mode === mode
@@ -1810,6 +1845,8 @@ export function openForumStore(dbPath, {
     pageThreadHistory,
     postInput,
     admitExecutionContract,
+    retireWorkerLease,
+    getRetirableWorkerLease,
     setThreadMode,
     recordDeliverableVerification,
     retryWriterFence: finishWriterFence,
