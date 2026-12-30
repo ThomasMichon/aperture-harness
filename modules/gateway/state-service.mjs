@@ -58,7 +58,7 @@ export function isAdminActor(actor, policy = {}) {
 }
 
 export function assertPublicSessionMetadata(metadata) {
-  for (const key of ['hostClosePending', 'hostCloseAcknowledged']) {
+  for (const key of ['hostClosePending', 'hostCloseAcknowledged', 'terminalLoggingHostId', 'hostCloseForumLease', 'idleRetirement']) {
     if (isPlainObject(metadata) && Object.hasOwn(metadata, key)) {
       throw new StateStoreError('invalid-input', `${key} is reserved for Gateway session teardown`);
     }
@@ -174,6 +174,17 @@ function resolvePrincipalField(requestedPrincipal, actor, admin) {
   return actor.principal;
 }
 
+function assertAhpSessionWritable(session, params) {
+  if (session?.provider === 'ahp' && params.provider !== undefined && params.provider !== 'ahp') {
+    throw new StateStoreError('conflict', `Cannot change the provider of an AHP session "${params.sessionId}"`);
+  }
+  const isAhp = session?.provider === 'ahp' || params.provider === 'ahp';
+  const terminalTransition = ['draining', 'closed'].includes(params.status) || ['draining', 'closed'].includes(session?.status);
+  if (isAhp && terminalTransition) {
+    throw new StateStoreError('conflict', `Use Gateway control to drain or close AHP session "${params.sessionId}"`);
+  }
+}
+
 function assertPublicSessionLifecycle(existing, params, machineId = existing?.machineId) {
   if (!existing?.agendaAssignmentId) return;
   if (params.status !== undefined && params.status !== existing.status) {
@@ -185,8 +196,9 @@ function assertPublicSessionLifecycle(existing, params, machineId = existing?.ma
   }
 }
 
-export function dispatchStateRpc(stateStore, request, actor, policy = {}, { isAutonomyPaused = null, ...backupOptions } = {}) {
+export function dispatchStateRpc(stateStore, request, actor, policy = {}, options = {}) {
   try {
+    const { isAutonomyPaused = null, ...backupOptions } = typeof options === 'function' ? {} : options;
     if (!isPlainObject(request)) {
       throw new StateStoreError('invalid-input', 'Request must be a JSON object');
     }
@@ -204,7 +216,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, { isAu
         result = stateStore.summary();
         break;
       case 'backup.create':
-        result = stateStore.createBackup(params.reason || 'rpc', typeof backupOptions === 'function' ? backupOptions() : backupOptions);
+        result = stateStore.createBackup(params.reason || 'rpc', typeof options === 'function' ? options() : backupOptions);
         break;
 
       case 'machines.list':
@@ -243,6 +255,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, { isAu
         }
         assertPublicSessionLifecycle(existing, params, machineId);
         assertPublicSessionMetadata(params.metadata);
+        assertAhpSessionWritable(existing, params);
         if (!admin && params.metadata?.hostId !== undefined && params.metadata.hostId !== existing?.metadata?.hostId) {
           throw new StateStoreError('forbidden', 'Session Host binding is controlled by Gateway');
         }
@@ -265,6 +278,8 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, { isAu
             `Refusing update to session "${params.sessionId}" owned by another machine/principal`,
           );
         }
+        assertPublicSessionMetadata(params.metadata);
+        assertAhpSessionWritable(existing, params);
         if (!admin && params.metadata?.hostId !== undefined && params.metadata.hostId !== existing?.metadata?.hostId) {
           throw new StateStoreError('forbidden', 'Session Host binding is controlled by Gateway');
         }
@@ -275,7 +290,6 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, { isAu
           );
         }
         assertPublicSessionLifecycle(existing, params);
-        assertPublicSessionMetadata(params.metadata);
         result = stateStore.updateSessionStatus(params.sessionId, {
           ...params, hostCloseConfirmed: false, retirementNeedsSettlement: undefined,
           lifecycleGeneration: undefined, agendaAssignmentId: undefined, settlementRecoveryActive: undefined,

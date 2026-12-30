@@ -2795,6 +2795,7 @@ export function createGatewayHub({
       }
     }
     if (!canRunMaintenance()) return;
+    sweepIdleSessions().catch(err => reportStateError(err, 'idle-session-retirement'));
     if (typeof listSweepThreads === 'function' && activeModeratorCoordinator && !moderatorSweepInFlight && now >= nextModeratorSweepAt) {
       nextModeratorSweepAt = now + moderatorSweepIntervalMs;
       moderatorSweepInFlight = true;
@@ -2874,6 +2875,10 @@ export function createGatewayHub({
     }
   }
 
+  async function sweepIdleSessions() {
+    await controlPlane?.sweepIdleSessions();
+  }
+
   let closePromise;
   return {
     server,
@@ -2900,6 +2905,7 @@ export function createGatewayHub({
     moderatorCoordinator: activeModeratorCoordinator,
     get knowledgeDistiller() { return getEffectiveKnowledgeDistiller(); },
     reconcileLivePresence,
+    sweepIdleSessions,
     listProviders,
     attachStdio(readable, writable) {
       const attached = attachConnection({
@@ -2928,6 +2934,7 @@ export function createGatewayHub({
       if (closePromise) return closePromise;
       retiring = true;
       closing = true;
+      const retirementDrain = controlPlane?.stopIdleRetirement().catch(err => reportStateError(err, 'idle-session-retirement'));
       const controlDrain = controlPlane?.drain({ timeoutMs: 5000 });
       const brokerDrain = activeWriteBroker?.shutdown?.();
       const httpDrain = new Promise(resolveClose => {
@@ -2941,29 +2948,31 @@ export function createGatewayHub({
       stopAgendaDeadlines?.();
       routinesClosing = true;
       controlPlane?.stopRoutineAdmission();
-      if (browserAuthHandler) {
-        try { browserAuthHandler.close(); } catch {}
-      }
-      for (const sse of [...activeSseClients]) {
-        try { sse.close(); } catch {}
-      }
-      server.closeIdleConnections?.();
-      for (const proxy of [...activeAhpProxies]) {
-        try { proxy.close(); } catch {}
-      }
-      const departedMachines = new Set();
-      for (const conn of [...connections.values()]) {
-        if (conn.authenticated && conn.machineId) departedMachines.add(conn.machineId);
-        for (const splice of conn.streams.values()) {
-          if (splice.builtinSession) splice.builtinSession.onClose();
-          splice.hubConsumer?.onClose({ code: 'hub-shutdown', reason: 'Gateway is shutting down' });
-        }
-        conn.streams.clear();
-        conn.destroy();
-      }
-      connections.clear();
-      registrations.clear();
       closePromise = (async () => {
+        // An admitted retirement can still need its Host stream to confirm shutdown.
+        if (retirementDrain) await retirementDrain;
+        if (browserAuthHandler) {
+          try { browserAuthHandler.close(); } catch {}
+        }
+        for (const sse of [...activeSseClients]) {
+          try { sse.close(); } catch {}
+        }
+        server.closeIdleConnections?.();
+        for (const proxy of [...activeAhpProxies]) {
+          try { proxy.close(); } catch {}
+        }
+        const departedMachines = new Set();
+        for (const conn of [...connections.values()]) {
+          if (conn.authenticated && conn.machineId) departedMachines.add(conn.machineId);
+          for (const splice of conn.streams.values()) {
+            if (splice.builtinSession) splice.builtinSession.onClose();
+            splice.hubConsumer?.onClose({ code: 'hub-shutdown', reason: 'Gateway is shutting down' });
+          }
+          conn.streams.clear();
+          conn.destroy();
+        }
+        connections.clear();
+        registrations.clear();
         await Promise.allSettled([controlDrain, brokerDrain, httpDrain, controlPlane?.drainRoutines(), ...activeHttpRequests]);
         let storeErr = null;
         if (activeStateStore && !activeStateStore.closed) {

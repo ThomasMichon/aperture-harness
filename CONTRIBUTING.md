@@ -13,7 +13,7 @@ node tools/test-gateway.mjs
 node tools/test-ssh-and-broker.mjs
 ```
 
-Run `node tools/run-tests.mjs --tier container` for the live routine and Inbox integration tests. The default unit tier does not start their loopback Hub or connectors.
+Run `node tools/run-tests.mjs --tier container` for the routine, Inbox, and Thread custody integration tests. The default unit tier does not run those suites' live Hubs, Git worktrees, or spawned processes.
 
 When modifying web UI markup or styles (`modules/gateway/web-ui.mjs`), also run Playwright UX alignment verification across desktop, narrow, and mobile viewports (Firefox + Chromium/Edge):
 

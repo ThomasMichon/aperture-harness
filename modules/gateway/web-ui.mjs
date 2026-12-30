@@ -245,6 +245,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     .entity-pill { background: var(--panel2); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 7px; padding: 7px 10px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; cursor: pointer; font-size: 12px; min-width: 0; }
     .entity-pill:hover { border-color: #58a6ffaa; }
     .entity-pill .ep-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; font-weight: 600; }
+    .entity-pill .ep-top, .entity-pill .ep-top > :first-child { overflow-wrap: anywhere; word-break: break-word; min-width: 0; }
     .entity-pill .ep-sub { font-size: 11px; color: var(--muted); font-family: ui-monospace, Consolas, monospace; word-break: break-all; }
     .steering-response { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; max-width: 36rem; margin-top: 6px; }
     .steering-response select, .steering-response textarea { width: 100%; min-width: 0; }
@@ -257,8 +258,9 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
 
     /* Design C: Session Focus Orbit */
     .topo-orbit-wrap { position: relative; z-index: 3; display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; max-width: 1160px; margin: 0 auto; }
+    .orbit-custody { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 32px; align-items: start; }
     .orbit-grid { display: grid; grid-template-columns: minmax(220px, 0.9fr) minmax(240px, 1fr) minmax(300px, 1.3fr); gap: 36px; align-items: center; min-height: 260px; }
-    @media (max-width: 900px) { .orbit-grid { grid-template-columns: minmax(0, 1fr); gap: 16px; } }
+    @media (max-width: 900px) { .orbit-grid, .orbit-custody { grid-template-columns: minmax(0, 1fr); gap: 16px; } }
     .orbit-hub { background: #132036; border: 2px solid var(--accent); border-radius: 12px; padding: 16px; display: grid; gap: 8px; min-width: 0; }
     .orbit-obligations { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; display: grid; gap: 10px; min-width: 0; }
 
@@ -1842,6 +1844,14 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       const hostsById = new Map((snap.hosts || []).map(h => [h.hostId, h]));
       const venuesById = new Map((snap.venues || []).map(v => [v.venueId, v]));
       const claims = (snap.claims || []).filter(c => c.status === 'active' || c.status === 'requires-settlement');
+      const threadsById = new Map((snap.threads || []).map(t => [t.threadId, t]));
+      for (const c of claims) {
+        if (c.threadId && !threadsById.has(c.threadId)) {
+          threadsById.set(c.threadId, { threadId: c.threadId, title: c.threadId, status: 'active', executionRevision: 1, activeSessionId: null, handback: null });
+        }
+      }
+      const threads = [...threadsById.values()]
+        .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
       const liveAttachments = [];
       for (const s of ahpSessions) {
         for (const a of (s.attachments || [])) {
@@ -1915,19 +1925,21 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       for (const c of claims) {
         const targetNodeId = c.venueId && resources.has('venue:' + c.venueId) ? ('venue:' + c.venueId) : ('claim:' + c.claimId);
         if (!resources.has(targetNodeId)) continue;
-        if (attachedPairs.has(c.sessionId + '->' + targetNodeId)) continue;
+        if (!c.threadId && attachedPairs.has(c.sessionId + '->' + targetNodeId)) continue;
+        const fromId = c.threadId ? ('thread:' + c.threadId) : ('sess:' + c.sessionId);
         edges.push({
           id: 'own:' + c.claimId,
-          fromNodeId: 'sess:' + c.sessionId,
+          fromNodeId: fromId,
           toNodeId: targetNodeId,
           kind: 'owned-detached',
           color: '#f778ba',
           label: 'owned (' + (c.dirtyState || c.status) + ')',
-          sessionId: c.sessionId,
+          threadId: c.threadId || null,
+          sessionId: c.sessionId || null,
         });
       }
 
-      return { ahpSessions, hostsById, venuesById, claims, resources: [...resources.values()], edges };
+      return { ahpSessions, threads, hostsById, venuesById, claims, resources: [...resources.values()], edges };
     }
 
     function applyHoverIsolation(focusNodeId) {
@@ -2055,10 +2067,92 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       idsRow.style.flexWrap = 'wrap';
       if (r.venue?.venueId) idsRow.append(makeCopyPill('venue: ' + r.venue.venueId, r.venue.venueId, 'Copy Venue ID'));
       if (r.claim?.claimId) idsRow.append(makeCopyPill('claim: ' + r.claim.claimId, r.claim.claimId, 'Copy Claim ID'));
+      if (r.claim?.threadId) idsRow.append(makeCopyPill('thread: ' + r.claim.threadId, r.claim.threadId, 'Copy owning Thread ID'));
       node.append(top, el('div', r.subtitle, 'ep-sub'), idsRow);
       node.addEventListener('mouseenter', () => applyHoverIsolation(r.nodeId));
       node.addEventListener('mouseleave', () => applyHoverIsolation(null));
       return node;
+    }
+
+    function makeThreadNode(t, threadClaims) {
+      const node = el('div', '', 'entity-pill topo-node thread-node');
+      node.setAttribute('data-topo-node', 'thread:' + t.threadId);
+      const hasDirty = threadClaims.some(c => c.dirtyState === 'dirty' || c.dirtyState === 'ahead' || c.status === 'requires-settlement');
+      node.style.borderLeftColor = hasDirty ? '#f778ba' : '#58a6ff';
+      const top = el('div', '', 'ep-top');
+      top.append(
+        el('span', '🧵 ' + (t.title || t.threadId)),
+        el('span', t.status + ' · rev ' + (t.executionRevision || 1), 'pill ' + (hasDirty ? 'bad' : (t.status === 'active' ? 'ok' : ''))),
+      );
+      const sub = el('div', '', 'ep-sub');
+      sub.style.display = 'flex';
+      sub.style.alignItems = 'center';
+      sub.style.gap = '6px';
+      sub.style.flexWrap = 'wrap';
+      sub.append(
+        makeCopyPill(t.threadId, t.threadId, 'Copy Thread ID'),
+        el('span', threadClaims.length + ' open claim(s)'),
+        el('span', t.activeSessionId ? ('lease: ' + t.activeSessionId.slice(0, 8)) : 'idle (0 sessions)'),
+      );
+      node.append(top, sub);
+
+      // Inline Thread Obligation Drawer (durable custody survives session retirement & Thread archival)
+      const drawer = document.createElement('details');
+      drawer.className = 'thread-obligation-drawer';
+      drawer.addEventListener('toggle', () => requestAnimationFrame(drawTopoTendrils));
+      if (hasDirty) drawer.open = true;
+      const summary = document.createElement('summary');
+      summary.className = 'ep-sub';
+      summary.style.cursor = 'pointer';
+      summary.textContent = 'Thread Obligation Drawer (' + threadClaims.length + ' claim(s)' + (t.handback?.summary ? ' · handback ready' : '') + ')';
+      drawer.append(summary);
+
+      if (t.handback?.summary) {
+        const hb = el('div', 'Handback: ' + t.handback.summary, 'ep-sub');
+        hb.style.marginTop = '4px';
+        drawer.append(hb);
+      }
+      if (threadClaims.length === 0) {
+        drawer.append(el('div', 'No open resource custody obligations on this Thread.', 'ep-sub'));
+      } else {
+        for (const c of threadClaims) {
+          const row = el('div', '', 'ep-sub');
+          row.style.display = 'flex';
+          row.style.alignItems = 'center';
+          row.style.justifyContent = 'space-between';
+          row.style.gap = '6px';
+          row.style.marginTop = '4px';
+          const lbl = el('span', (c.repo || c.resourceId) + ' (' + c.resourceKind + ' · ' + c.dirtyState + ')');
+          const relBtn = el('button', 'Release', 'small');
+          relBtn.type = 'button';
+          relBtn.addEventListener('click', async ev => {
+            ev.stopPropagation();
+            try {
+              await rpc('claims.release', { claimId: c.claimId, reason: 'operator-thread-drawer-release' });
+              await refresh();
+            } catch (err) {
+              window.alert('Cannot release claim: ' + err.message);
+            }
+          });
+          row.append(lbl, relBtn);
+          drawer.append(row);
+        }
+      }
+      node.append(drawer);
+      node.addEventListener('mouseenter', () => applyHoverIsolation('thread:' + t.threadId));
+      node.addEventListener('mouseleave', () => applyHoverIsolation(null));
+      return node;
+    }
+
+    function makeThreadGroup(model, className) {
+      const box = el('div', '', className);
+      const header = el('div', '', 'machine-hdr');
+      header.append(el('span', '🧵 Durable Threads (Custody Owners)'), el('span', model.threads.length + ' thread(s)', 'pill'));
+      box.append(header);
+      for (const thread of model.threads) {
+        box.append(makeThreadNode(thread, model.claims.filter(c => c.threadId === thread.threadId)));
+      }
+      return box;
     }
 
     function renderTopology() {
@@ -2081,7 +2175,11 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         // DESIGN B: Split Machine Tree (Left: Host Compute) + Center Tendril Rail + (Right: Target Venues & Cloud)
         const grid = el('div', '', 'topo-split');
         const leftCol = el('div', '', 'topo-col');
-        leftCol.append(el('div', 'Host Machines → Containers → Agent Sessions', 'topo-col-title'));
+        leftCol.append(el('div', 'Threads (Custody Owners) & Host Compute → Sessions', 'topo-col-title'));
+
+        if (model.threads.length > 0) {
+          leftCol.append(makeThreadGroup(model, 'machine-box'));
+        }
 
         const hostMachines = new Map();
         for (const h of (activeSnap.hosts || [])) {
@@ -2151,6 +2249,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       } else if (topoMode === 'a') {
         // DESIGN A: Spatial Machine Swimlanes + Curved SVG Tendrils
         const lanes = el('div', '', 'topo-lanes');
+        if (model.threads.length > 0) lanes.append(makeThreadGroup(model, 'machine-box lane-card'));
         const allMachines = new Set([
           ...(activeSnap.hosts || []).map(h => h.machineId),
           ...model.resources.filter(r => !r.external).map(r => r.machineId),
@@ -2191,11 +2290,14 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       } else {
         // DESIGN C: Session-Centric Focus Orbit + Unsettled Obligations
         const focused = model.ahpSessions.find(s => s.sessionId === topoFocusSessionId) || model.ahpSessions[0];
+        const wrap = el('div', '', 'topo-orbit-wrap');
+        const resourcesById = new Map(model.resources.map(resource => [resource.nodeId, resource]));
+        const shownTargets = new Set();
+        const threadEdges = model.edges.filter(e => e.kind === 'owned-detached' && e.threadId);
+        currentTopoEdges = [...threadEdges];
         if (!focused) {
-          canvas.replaceChildren(el('div', 'No active AHP sessions to inspect. Create one in Workspaces & Chat first.', 'pill'));
-          currentTopoEdges = [];
+          wrap.append(el('div', 'No active AHP sessions to inspect. Create one in Workspaces & Chat first.', 'pill'));
         } else {
-          const wrap = el('div', '', 'topo-orbit-wrap');
           const grid = el('div', '', 'orbit-grid');
           const hostId = focused.metadata?.hostId || focused.machineId;
           const hostRec = model.hostsById.get(hostId);
@@ -2227,14 +2329,17 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           const liveAtts = (focused.attachments || []).filter(a => a.status === 'attached' || a.status === 'pending');
           if (liveAtts.length === 0) rightBox.append(el('div', 'No live Venues attached.', 'pill warn'));
           for (const a of liveAtts) {
-            const r = model.resources.find(item => item.nodeId === 'venue:' + a.venueId);
-            if (r) rightBox.append(makeResourceNode(r));
+            const nodeId = 'venue:' + a.venueId;
+            const r = resourcesById.get(nodeId);
+            if (!r || shownTargets.has(nodeId)) continue;
+            rightBox.append(makeResourceNode(r));
+            shownTargets.add(nodeId);
           }
 
-          currentTopoEdges = [
+          currentTopoEdges.push(
             { id: 'lin:' + hostId, fromNodeId: 'host:' + hostId, toNodeId: 'sess:' + focused.sessionId, kind: 'live', color: '#58a6ff', sessionId: focused.sessionId },
             ...model.edges.filter(e => e.sessionId === focused.sessionId && e.kind !== 'owned-detached'),
-          ];
+          );
           grid.append(lineageBox, hubCard, rightBox);
           wrap.append(grid);
 
@@ -2273,8 +2378,27 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
             }
           }
           wrap.append(oblBox);
-          canvas.replaceChildren(wrap);
         }
+        if (model.threads.length > 0) {
+          const group = makeThreadGroup(model, 'machine-box');
+          const targets = el('div', '', 'topo-col');
+          for (const { toNodeId } of threadEdges) {
+            if (shownTargets.has(toNodeId)) continue;
+            const target = resourcesById.get(toNodeId);
+            if (!target) continue;
+            targets.append(makeResourceNode(target));
+            shownTargets.add(toNodeId);
+          }
+          if (targets.childElementCount > 0) {
+            targets.prepend(el('div', 'Thread-Owned Resources', 'topo-col-title'));
+            const custody = el('div', '', 'orbit-custody');
+            custody.append(group, targets);
+            wrap.prepend(custody);
+          } else {
+            wrap.prepend(group);
+          }
+        }
+        canvas.replaceChildren(wrap);
       }
 
       requestAnimationFrame(() => drawTopoTendrils());

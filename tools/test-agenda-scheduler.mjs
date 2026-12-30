@@ -1140,7 +1140,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
 
   test('Only confirmed terminal Host closes queue lifecycle generation pruning', async t => {
     const records = new Map(['terminal', 'cleanup', 'failed'].map(id => [id, { status: 'active', lifecycleGeneration: 2 }]));
-    const cache = new Map([['failed', { session: { destroy: async () => { throw new Error('not closed'); } } }]]);
+    const cache = new Map([['failed', { session: { disconnect: async () => { throw new Error('not closed'); } } }]]);
     const checked = [];
     const lifecycle = createHostSessionLifecycle({
       sessionCache: cache, getSessionRecord: id => records.get(id),

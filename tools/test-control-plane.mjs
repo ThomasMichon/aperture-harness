@@ -2458,6 +2458,7 @@ test('[os-boundary] Location-agnostic session state export/import and cross-host
 
     const rpcLog = [];
     let targetOnline = true;
+    let targetCloseAcknowledged = false;
     const cp = createControlPlane({
       stateStore: store,
       listLiveProviders: () => [
@@ -2487,6 +2488,15 @@ test('[os-boundary] Location-agnostic session state export/import and cross-host
               if (req.op === 'session.state.export') reply = { ok: true, ...exported };
               else if (req.op === 'session.state.import') reply = { ok: true, written: req.files.length, totalBytes: exported.totalBytes };
               else if (req.op === 'session.resume') reply = { ok: true, sessionId: req.sessionId, sessionUri: `ahp-session:/${req.sessionId}` };
+              else if (req.op === 'session.close') reply = {
+                ok: machineId !== 'node-b' || targetCloseAcknowledged,
+                closed: machineId !== 'node-b' || targetCloseAcknowledged,
+                sessionId: req.sessionId,
+                terminalBoundary: {
+                  sourceId: req.sessionId, scopeKey: 'default', sourceGeneration: 1,
+                  terminalPosition: machineId === 'node-b' ? 64 : 32,
+                },
+              };
               else if (req.op === 'venue.attach') reply = { ok: true, attached: true, prefix: req.prefix, tools: ['repo_one_view'] };
               setImmediate(() => onDataCb && onDataCb(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8')));
             },
@@ -2536,6 +2546,23 @@ test('[os-boundary] Location-agnostic session state export/import and cross-host
       ['node-a:session.state.export', 'node-b:session.state.import', 'node-b:session.resume', 'alloc-1:venue.attach'],
     );
     assert.ok(rpcLog[1].transferId && rpcLog[1].transferId.length >= 16, 'session.state.import must receive a unique transferId');
+
+    // An interrupted post-transfer migration must retain its fence until both Hosts acknowledge close.
+    store.migrateSessionHost(sid, { machineId: 'node-a', status: 'suspended', metadata: {
+      hostId: 'host-a', pendingMigrationTargetHostId: 'host-b', migrationStateTransferred: true, migrationTransferId: 'tx-close',
+    } });
+    const retire = await cp.dispatch({ op: 'sessions.retireIdle', params: { sessionId: sid } }, actor);
+    assert.equal(retire.result.evaluation.reason, 'session-migration-pending');
+    const close = () => cp.dispatch({ op: 'sessions.close', params: { sessionId: sid } }, actor);
+    assert.equal((await close()).code, 'host-unreachable');
+    assert.equal(store.getSession(sid).status, 'draining');
+    assert.equal(store.getSession(sid).metadata.pendingMigrationTargetHostId, 'host-b');
+    targetCloseAcknowledged = true;
+    const closed = await close();
+    assert.equal(closed.ok, true, closed.message);
+    assert.equal(closed.result.session.metadata.terminalBoundary.terminalPosition, 64);
+    assert.equal(closed.result.session.metadata.pendingMigrationTargetHostId, null);
+    assert.equal(closed.result.session.metadata.migrationStateTransferred, false);
     store.close();
   } finally {
     rmSync(tmp, { recursive: true, force: true });

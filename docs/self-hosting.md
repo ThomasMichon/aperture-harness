@@ -559,6 +559,42 @@ For backups created before the recovery hold was added, do not start the Hub on 
 
 ---
 
+### 8.3 Detach or resume a worktree Venue
+
+Set `disposeIfClean: true` on `venues.detach` or `sessions.stop` to let the allocator remove a worktree after its Venue stops writing to it. The allocator checks the Git ref selected at provisioning. It keeps the worktree and its ownership claim if it finds local changes, commits missing from the verified ref, or any other reason it cannot confirm safe removal.
+
+Before asking the allocator to remove a worktree during `sessions.stop`, the Gateway saves the Venue information needed to resume it. If a later detach fails, retry the stop. The earlier worktree remains in the saved list for replacement on resume.
+
+The allocator ignores Git environment overrides. Immediately before removal, it checks again for in-progress Git operations, undeclared ignored files, and `assume-unchanged` or `skip-worktree` flags that can hide local edits from `git status`. If the allocator cannot recover the repository anchor after a restart, it leaves the worktree and reports that disposal is unconfirmed.
+
+If `sessions.close` retained a worktree claim, an explicit `venues.detach` with `disposeIfClean: true` can still settle it after the session closes. The allocator must confirm removal before the Gateway releases the claim.
+
+When a Venue detaches, it stops accepting new tool calls and cancels reconnects for that lease. It waits for admitted tool calls and subscription cleanup before confirming detach, even on a retry. The Venue keeps a bounded set of recent revocations and rejects lease IDs at or below its revocation cutoff. If it cannot prove a lease is newer, get a fresh lease from the Gateway.
+Local expiry also stops the projection, but a later Gateway renewal can restore the same lease. A deliberate detach cannot be undone by renewal.
+
+The external cache pool limits stored bytes and artifact count separately for each combination of trust scope, platform, and toolchain. Even an empty artifact takes one entry. If a write would exceed either limit, the pool evicts the least recently used entries in that scope only.
+
+`sessions.resume` reattaches preserved Venues and provisions replacements for cleanly removed worktrees when the saved repository and ref are available. The saved checkout ref reconstructs the worktree; the original upstream ref still controls whether it is safe to remove. If a replacement cannot be attached, the response lists its repository and ref in `reprovisionRequired`. The session keeps those descriptors for a later attempt.
+
+The Host disconnects the runtime without deleting its logs, then marks the log terminal. If the Session Logging producer uses nondefault paths, pass `--session-state-dir`, `--session-log-spool-dir`, and `--session-log-scope` to `aperture ahp host` to make it use the same source and cursor as the producer. If the Host cannot report a boundary, a close request can supply one with the session ID as `sourceId` and the producer's exact `scopeKey`.
+
+The Gateway automatically checks whether detached sessions can be retired. It pauses these checks during Safe-Start Recovery. An active session can retire when the Host confirms it is idle and has no queued turns. An open standalone worktree claim blocks retirement until the allocator verifies and disposes of the worktree, or the claim is explicitly settled or transferred. Suspended sessions stay resumable unless their explicit suspension deadline expires.
+
+If the Gateway restarts during idle retirement, its next sweep retries the recorded close request. The current Host can return its saved acknowledgment without reopening the session. After it confirms a Forum worker closed, the Gateway releases that worker's Forum lease. The Thread keeps its contract and resource claims, and can admit a replacement worker.
+
+If `sessions.close` cannot confirm whether the Host closed the session, the Gateway leaves it `draining` and blocks new work. Retry `sessions.close` to confirm the outcome.
+
+While a session is `draining`, the Host refuses reconnects, but an authorized reporter can update the dirtiness of an existing claim without changing its owner or resource. If a standalone claim becomes dirty before the Host acknowledges idle retirement, the session stays `draining`. Settle the claim, then retry `sessions.retireIdle`.
+
+After a forced close, retry `sessions.close` when the remaining Hosts are available. The Gateway blocks `/state` reclamation until every pending Host confirms closure, even if the log receipt is complete. If session state moved to a new Host, only that Host can report the terminal log boundary. If it confirmed closure without a boundary, supply the fallback `terminalBoundary` after all Hosts confirm closure. Verified log batches can cover records intentionally omitted by sanitization, but unresolved gaps still block reclamation.
+
+To save a Thread handback, pass the current worker's `sessionId` and the Thread's current `revision` as `expectedRevision` to `threads.handback` or `threads.upsert`. If you also pass `expectedExecutionRevision`, it must match the current execution generation. For a Forum Thread, use `threads.handback` with the custody record's `revision` and the Forum Thread's `executionRevision`; both are required. Save the handback before moving the execution lease to another worker.
+
+To assign or clear an existing Thread's worker lease, pass its current `revision` as `expectedRevision`. Use `threads.archive` to archive a Thread, and pass `expectedRevision` if it has a worker lease. If the change conflicts, read the Thread again before deciding whether to retry.
+Supply a stable `threadId` when creating a Thread, and reuse it if you retry the request.
+
+A worktree provisioned for a Forum worker belongs to the worker's current Forum Thread. The topology shows the worker and execution revision from the Forum store, and Focus Orbit still shows Thread-owned resources and their connections when no worker is active. After the Host confirms closure, `sessions.close` releases the worker's Forum lease, including on a retry. The Thread keeps its worktree claims and can admit a replacement worker.
+
 ## 9. End-to-End Verification Checklist
 
 1. **Minimal `/healthz`:** `curl -sS https://gateway.example.com/healthz` returns strictly `{"ok":true}`.

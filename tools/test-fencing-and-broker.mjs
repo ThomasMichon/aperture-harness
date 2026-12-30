@@ -1314,7 +1314,10 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       recoverProcessBoundary: boundaryId => createVenueProcessBoundary({
         boundaryId, verifyContainmentEmptyFn: () => boundaryStopped,
       }),
-      async gitRunner(args) { mkdirSync(args.at(-2)); return { status: 0 }; },
+      async gitRunner(args) {
+        if (args.includes('add')) mkdirSync(args.at(-2));
+        return { status: 0 };
+      },
       async launchVenue() { launched += 1; return {}; },
     });
     try {
@@ -1363,7 +1366,10 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       ],
       workerIdentity: { uid: 65534, gid: 65534 },
       chownCreatedDirectory: (...args) => ownership.push(args),
-      async gitRunner(args) { mkdirSync(args.at(-2)); return { status: 0 }; },
+      async gitRunner(args) {
+        if (args.includes('add')) mkdirSync(args.at(-2));
+        return { status: 0 };
+      },
       async launchVenue() { return { async dispose() {} }; },
     });
     try {
@@ -1464,6 +1470,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         worktreesRoot, hostFenceDir,
         sources: [{ sourceId: 'repo', repo: 'example/repo', kind: 'worktree-root', path: repo }],
         async gitRunner(args) {
+          if (args.includes('rev-parse')) return { status: 0, stdout: 'refs/heads/main\n' };
           assert.ok(args.includes('add'));
           mkdirSync(args.at(-2));
           return { status: 0 };
