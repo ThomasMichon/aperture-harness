@@ -9,6 +9,7 @@ import { normalizeResourceKey, openResourceFence } from '../gateway/resource-fen
 import { resolveConnectorAuthOnDemand } from '../gateway/cli.mjs';
 import { createGatewayConnector } from '../gateway/connector.mjs';
 import { createGatewayControlClient } from '../gateway/control-api.mjs';
+import { isHomeWorkspace } from '../gateway/projection-policy.mjs';
 import { startProductionAhpHost } from './host-runtime.mjs';
 import { startVenueRuntime } from './venue-runtime.mjs';
 import { createLinuxVenueProcessBoundary, linuxVenueContainmentOptions } from './process-boundary.mjs';
@@ -394,14 +395,19 @@ export async function main(argv) {
     const connOpts = resolveConnectorOptions(flags, fallbackMachineId);
     const custodyOptions = resolveVenueCustodyOptions(flags, connOpts, container);
     const effectiveMachineId = connOpts.machineId;
-    const connector = createGatewayConnector(connOpts);
-    await connector.start();
-    const controlClient = createGatewayControlClient({ connector });
 
     // Resolve the realpath of the workspace on the host FIRST so symlinks/junctions always collapse
     // to the exact same canonical custody key, then acquire BOTH local DB custody AND the shared
     // host-wide workspace lock used by createWorktreeAllocator().
     const venueWorkspace = resolveWorkspaceLocation(resolve(flags.workspace)).path;
+    const home = resolveWorkspaceLocation(homedir()).path;
+    const homeVenue = isHomeWorkspace(venueWorkspace, { platform: { os: process.platform, homeDir: home } });
+    if (homeVenue && flags['operator-approved'] !== true) {
+      throw new Error('A home workspace requires explicit admin operator approval (--operator-approved) and enabled machine policy');
+    }
+    const connector = createGatewayConnector(connOpts);
+    await connector.start();
+    const controlClient = createGatewayControlClient({ connector });
     const venueId = typeof flags['venue-id'] === 'string' ? flags['venue-id']
       : `venue-${flags.prefix}-${createHash('sha256').update(venueWorkspace).digest('hex').slice(0, 12)}`;
     const standaloneFence = openResourceFence(custodyOptions.fencePath, { localMachineId: effectiveMachineId });
@@ -678,6 +684,9 @@ export async function main(argv) {
             if (req.op === 'status') return await runtime.status();
             if (req.op === 'venue.attach') return { ok: true, ...(await runtime.attach(req)) };
             if (req.op === 'venue.executeMuxed' && req.venueId === venueId) return { ok: true, result: await runtime.executeMuxed(req) };
+            if (req.op === 'venue.readCustomizationResource' && req.venueId === venueId) {
+              return { ok: true, result: await runtime.readCustomizationResource(req) };
+            }
             if (req.op === 'venue.detach') {
               await runtime.detach(req);
               return { ok: true, detached: true };
@@ -692,7 +701,8 @@ export async function main(argv) {
       await controlClient.call('venues.upsert', {
         venueId,
         machineId: effectiveMachineId,
-        kind: 'static',
+        kind: homeVenue ? 'home-escape-hatch' : 'static',
+        ...(homeVenue ? { operatorApproved: true } : {}),
         prefix: flags.prefix,
         platform: process.platform === 'win32' ? 'windows' : (process.platform === 'darwin' ? 'macos' : 'linux'),
         workspace: venueWorkspace,

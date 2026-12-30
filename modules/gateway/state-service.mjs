@@ -137,6 +137,23 @@ export function configuredMachineOwnerAllows(machineOwners, canonicalMachineId, 
   return matched ? true : null;
 }
 
+export function redactMachineVenuePolicy(store, machine, actor, policy, admin) {
+  if (!machine || machine.blueprintVenuePolicy == null) return machine;
+  const machineId = machine.machineId.trim().toLowerCase();
+  const scope = actor?.allowedMachines;
+  const inScope = !Array.isArray(scope) || !scope.length || scope.includes('*')
+    || scope.some(id => String(id).trim().toLowerCase() === machineId);
+  if (actor && inScope) {
+    const granted = configuredMachineOwnerAllows(policy?.machineOwners, machineId, actor.principal);
+    if (admin || (granted ?? (!machine.principal || machine.principal === actor.principal))) {
+      const venue = store.getVenue?.(machine.machineId);
+      if (admin || venue?.kind !== 'machine-harness' || !venue.owner || venue.owner === actor.principal) return machine;
+    }
+  }
+  const { blueprintVenuePolicy: _privatePolicy, ...publicMachine } = machine;
+  return publicMachine;
+}
+
 function resolveTargetMachine(stateStore, requestedMachineId, actor, admin, policy = {}, fieldName = 'machineId') {
   const target = requestedMachineId || actor.machineId;
   if (!admin && target !== actor.machineId) {
@@ -220,14 +237,15 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
         break;
 
       case 'machines.list':
-        result = stateStore.listMachines(params.filter || params);
+        result = stateStore.listMachines(params.filter || params)
+          .map(machine => redactMachineVenuePolicy(stateStore, machine, actor, policy, admin));
         break;
       case 'machines.get':
-        result = stateStore.getMachine(params.machineId);
+        result = redactMachineVenuePolicy(stateStore, stateStore.getMachine(params.machineId), actor, policy, admin);
         break;
       case 'machines.heartbeat': {
         const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
-        result = stateStore.upsertMachine({
+        const machine = stateStore.upsertMachine({
           machineId,
           principal: resolvePrincipalField(params.principal, actor, admin),
           status: params.status ?? 'online',
@@ -238,6 +256,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
           metadata: params.metadata,
           expectedRevision: params.expectedRevision,
         });
+        result = redactMachineVenuePolicy(stateStore, machine, actor, policy, admin);
         break;
       }
 

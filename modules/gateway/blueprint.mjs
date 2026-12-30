@@ -1,9 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
+import {
+  parseApertureLoadout, validateHostDataPath, validateMachineOverlayName, validateProjectionId, validateProjectionPathList,
+} from './projection-policy.mjs';
 import { normalizeForgeRepo } from './forge-normalize.mjs';
 import { assertValidName } from './protocol.mjs';
-import { assertValidVenuePrefix } from './state-ahp.mjs';
+import { assertCurrentAhpSchema, assertValidVenuePrefix } from './state-ahp.mjs';
+import { assertBlueprintVenuePolicyVersion, StateStoreError } from './state-store.mjs';
 import {
   mergeVersionedState, readVersionedState, writeVersionedStateAtomic,
 } from '../state-contract.mjs';
@@ -175,8 +179,11 @@ function validateMachineEntry(m, idx) {
   if (!m || typeof m !== 'object' || Array.isArray(m)) {
     throw new Error(`Blueprint machines[${idx}] must be an object`);
   }
-  const machineId = assertValidMachineId(m.machineId, `machines[${idx}].machineId`);
+  const machineId = validateMachineOverlayName(m.machineId, `machines[${idx}].machineId`);
+  if (m.os !== undefined) validateProjectionId(m.os, `machines[${idx}].os`, { pathSegment: true });
   const os = typeof m.os === 'string' && m.os.trim() ? m.os.trim().toLowerCase() : 'linux';
+  validateMachineOverlayName(os, `machines[${idx}].os`, { os: true });
+  if (m.homeDir !== undefined) validateHostDataPath(m.homeDir, `machines[${idx}].homeDir`);
   const driver = typeof m.driver === 'string' && m.driver.trim() ? m.driver.trim() : 'local';
   const role = typeof m.role === 'string' && m.role.trim() ? m.role.trim() : 'worker';
   const allowedEngines = Array.isArray(m.allowedEngines)
@@ -194,6 +201,68 @@ function validateMachineEntry(m, idx) {
     role,
     allowedEngines,
     capabilities,
+    ...validateVenuePolicy(m, `machines[${idx}]`),
+  };
+}
+
+function validateVenuePolicy(value, label) {
+  const out = {};
+  for (const [name, booleans] of [
+    ['machineVenue', ['enabled']],
+    ['homeEscapeHatch', ['allowHomeEscapeHatch', 'requireOperatorApproval']],
+  ]) {
+    const policy = value[name];
+    if (policy === undefined) continue;
+    if (!policy || typeof policy !== 'object' || Array.isArray(policy)) throw new Error(`${label}.${name} must be an object`);
+    for (const key of booleans) {
+      if (policy[key] !== undefined && typeof policy[key] !== 'boolean') throw new Error(`${label}.${name}.${key} must be boolean`);
+    }
+    out[name] = { ...policy };
+  }
+  const venue = out.machineVenue;
+  if (venue) {
+    for (const key of ['syncRoots', 'authorizedPaths']) {
+      if (venue[key] !== undefined) venue[key] = validateProjectionPathList(venue[key], `${label}.machineVenue.${key}`);
+    }
+    if (venue.profile !== undefined) validateProjectionId(venue.profile, `${label}.machineVenue.profile`);
+    if (venue.consumingSuites !== undefined) {
+      if (!Array.isArray(venue.consumingSuites)) throw new Error(`${label}.machineVenue.consumingSuites must be an array`);
+      venue.consumingSuites = venue.consumingSuites.map(id => validateProjectionId(id, `${label}.machineVenue.consumingSuites`));
+    }
+  }
+  return out;
+}
+
+function validateOsPolicies(raw) {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('osPolicies must be an object');
+  return Object.fromEntries(Object.entries(raw).map(([os, policy]) => {
+    validateMachineOverlayName(os, 'osPolicies key', { os: true });
+    if (os !== os.toLowerCase() || !policy || typeof policy !== 'object' || Array.isArray(policy)) {
+      throw new Error('osPolicies requires lowercase OS keys with object values');
+    }
+    return [os, { ...policy, ...validateVenuePolicy(policy, `osPolicies.${os}`) }];
+  }));
+}
+
+function effectiveVenuePolicy(blueprint, machine) {
+  const os = Object.hasOwn(blueprint.osPolicies ?? {}, machine.os) ? blueprint.osPolicies[machine.os] : {};
+  const machineVenue = { enabled: false, ...os.machineVenue, ...machine.machineVenue };
+  const desiredPolicyDigest = createHash('sha256').update(JSON.stringify({
+    os: machine.os,
+    homeDir: machine.homeDir ?? null,
+    enabled: machineVenue.enabled,
+    syncRoots: machineVenue.syncRoots ?? [],
+    authorizedPaths: machineVenue.authorizedPaths ?? [],
+    profile: machineVenue.profile ?? null,
+    consumingSuites: machineVenue.consumingSuites ?? null,
+  })).digest('hex');
+  return {
+    schemaVersion: 1,
+    machineVenue,
+    desiredPolicyDigest,
+    ...(machine.homeDir !== undefined ? { homeDir: machine.homeDir } : {}),
+    homeEscapeHatch: { allowHomeEscapeHatch: false, ...os.homeEscapeHatch, ...machine.homeEscapeHatch, requireOperatorApproval: true },
   };
 }
 
@@ -400,6 +469,7 @@ export function validateKnowledgeBlueprint(rawDoc) {
   return {
     ...rawDoc,
     schemaVersion: ver,
+    ...(rawDoc.osPolicies !== undefined ? { osPolicies: validateOsPolicies(rawDoc.osPolicies) } : {}),
     machines,
     venueSources,
     ociTemplates,
@@ -414,8 +484,40 @@ export function computeBlueprintDigest(blueprint) {
   return createHash('sha256').update(JSON.stringify(normalized), 'utf8').digest('hex');
 }
 
+export function discoverKnowledgeApertureFiles(knowledgeRoot) {
+  const root = resolve(knowledgeRoot);
+  const find = name => {
+    for (const segments of [['aperture'], ['config', 'aperture'], []]) {
+      let path = root;
+      try {
+        for (const segment of [...segments, name]) {
+          path = resolve(path, segment);
+          const stat = lstatSync(path);
+          if (stat.isSymbolicLink()) throw new Error(`Symbolic link is not allowed in Knowledge Aperture discovery: ${path}`);
+          if (segment === name && stat.isFile()) return path;
+          if (!stat.isDirectory()) break;
+        }
+      } catch (err) {
+        if (err.code !== 'ENOENT') throw err;
+      }
+    }
+    return null;
+  };
+  return { blueprintPath: find('blueprint.json'), loadoutPath: find('loadout.json') };
+}
+
+function resolveKnowledgeFile(path, field) {
+  const abs = resolve(path);
+  if (existsSync(abs) && statSync(abs).isDirectory()) {
+    const found = discoverKnowledgeApertureFiles(abs)[field];
+    if (!found) throw new Error(`Knowledge ${field === 'loadoutPath' ? 'loadout' : 'Blueprint'} file not found under: ${abs}`);
+    return found;
+  }
+  return abs;
+}
+
 export function loadKnowledgeBlueprint(blueprintPath) {
-  const abs = resolve(blueprintPath);
+  const abs = resolveKnowledgeFile(blueprintPath, 'blueprintPath');
   if (!existsSync(abs)) {
     throw new Error(`Knowledge Blueprint file not found: ${abs}`);
   }
@@ -424,6 +526,12 @@ export function loadKnowledgeBlueprint(blueprintPath) {
     label: 'knowledge-blueprint',
   });
   return validateKnowledgeBlueprint(raw);
+}
+
+export function loadKnowledgeLoadout(loadoutPath) {
+  const loadout = parseApertureLoadout(readFileSync(resolveKnowledgeFile(loadoutPath, 'loadoutPath')));
+  assertTreeContainsNoSecrets(loadout, 'loadout');
+  return loadout;
 }
 
 function mergeEntriesById(existingArr, nextArr, idKey) {
@@ -447,7 +555,7 @@ function mergeEntriesById(existingArr, nextArr, idKey) {
 }
 
 export function saveKnowledgeBlueprint(blueprintPath, blueprintDoc) {
-  const abs = resolve(blueprintPath);
+  const abs = resolveKnowledgeFile(blueprintPath, 'blueprintPath');
   const validated = validateKnowledgeBlueprint(blueprintDoc);
   const existing = existsSync(abs)
     ? readVersionedState(abs, { supportedVersion: BLUEPRINT_SCHEMA_VERSION, label: 'knowledge-blueprint' })
@@ -457,6 +565,20 @@ export function saveKnowledgeBlueprint(blueprintPath, blueprintDoc) {
     : validated;
   // Merge retained entries by stable ID so N+1 fields on entries survive while removed entries are cleanly dropped!
   merged.machines = mergeEntriesById(existing?.machines, validated.machines, 'machineId');
+  for (const [index, machine] of validated.machines.entries()) {
+    if (machine.homeDir === undefined) delete merged.machines[index].homeDir;
+    replaceKnownVenuePolicyFields(merged.machines[index], machine);
+  }
+  if (existing?.osPolicies || validated.osPolicies) {
+    merged.osPolicies = Object.fromEntries([...new Set([
+      ...Object.keys(existing?.osPolicies ?? {}), ...Object.keys(validated.osPolicies ?? {}),
+    ])].map(os => {
+      const next = Object.hasOwn(validated.osPolicies ?? {}, os) ? validated.osPolicies[os] : {};
+      const current = merged.osPolicies[os];
+      replaceKnownVenuePolicyFields(current, next);
+      return [os, current];
+    }));
+  }
   merged.venueSources = mergeEntriesById(existing?.venueSources, validated.venueSources, 'sourceId');
   merged.ociTemplates = mergeEntriesById(existing?.ociTemplates, validated.ociTemplates, 'templateId');
   merged.computeProfiles = mergeEntriesById(existing?.computeProfiles, validated.computeProfiles, 'profileId');
@@ -470,6 +592,19 @@ export function saveKnowledgeBlueprint(blueprintPath, blueprintDoc) {
     label: 'knowledge-blueprint',
   });
   return finalDoc;
+}
+
+function replaceKnownVenuePolicyFields(merged, next) {
+  for (const [group, fields] of [
+    ['machineVenue', ['enabled', 'syncRoots', 'authorizedPaths', 'profile', 'consumingSuites']],
+    ['homeEscapeHatch', ['allowHomeEscapeHatch', 'requireOperatorApproval']],
+  ]) {
+    if (!merged[group]) continue;
+    for (const key of fields) {
+      if (!Object.hasOwn(next[group] ?? {}, key)) delete merged[group][key];
+    }
+    if (!Object.keys(merged[group]).length && next[group] === undefined) delete merged[group];
+  }
 }
 
 /**
@@ -497,9 +632,36 @@ export function reconcileBlueprintToGateway({
   const reconciledAt = new Date(nowMs).toISOString();
 
   const machinesUpserted = [];
+  const machineVenuesUpserted = [];
+  const policies = new Map(bp.machines.map(m => [m.machineId, effectiveVenuePolicy(bp, m)]));
+  const currentMachines = stateStore.listMachines?.() ?? [];
+  const currentById = new Map(currentMachines.map(machine => [machine.machineId, machine]));
+  for (const [machineId, policy] of policies) {
+    const machine = currentById.get(machineId) ?? stateStore.getMachine?.(machineId);
+    if (machine) currentById.set(machineId, machine);
+    assertBlueprintVenuePolicyVersion(machineId, machine?.blueprintVenuePolicy);
+    assertBlueprintVenuePolicyVersion(machineId, policy);
+  }
+  for (const machine of currentMachines) {
+    if (!policies.has(machine.machineId)) assertBlueprintVenuePolicyVersion(machine.machineId, machine.blueprintVenuePolicy);
+  }
+  for (const [machineId, policy] of policies) {
+    if (policy.machineVenue.enabled !== true) continue;
+    const venue = stateStore.getVenue?.(machineId);
+    assertCurrentAhpSchema(venue, `Venue ${machineId}`, StateStoreError);
+    if (venue && (venue.kind !== 'machine-harness' || venue.machineId !== machineId)) {
+      throw new StateStoreError('conflict', `Cannot declare Machine Venue "${machineId}": its handle belongs to a ${venue.kind} Venue on "${venue.machineId}"`);
+    }
+  }
   if (typeof stateStore.upsertMachine === 'function') {
+    for (const existing of currentMachines) {
+      if (existing.blueprintVenuePolicy?.schemaVersion === 1 && !policies.has(existing.machineId)) {
+        stateStore.upsertMachine({ machineId: existing.machineId, status: existing.status, blueprintVenuePolicy: null });
+      }
+    }
     for (const m of bp.machines) {
-      const existing = typeof stateStore.getMachine === 'function' ? stateStore.getMachine(m.machineId) : null;
+      const existing = currentById.get(m.machineId);
+      const blueprintVenuePolicy = policies.get(m.machineId);
       stateStore.upsertMachine({
         machineId: m.machineId,
         status: existing?.status || 'offline',
@@ -508,6 +670,7 @@ export function reconcileBlueprintToGateway({
           os: m.os,
         },
         providers: existing?.providers || [],
+        blueprintVenuePolicy,
         metadata: {
           ...(existing?.metadata || {}),
           blueprintManaged: true,
@@ -521,6 +684,22 @@ export function reconcileBlueprintToGateway({
         },
       });
       machinesUpserted.push(m.machineId);
+      const machineVenue = stateStore.getVenue?.(m.machineId);
+      if (blueprintVenuePolicy.machineVenue.enabled === true && stateStore.upsertVenue
+        && (!machineVenue || machineVenue.platform !== m.os)) {
+        stateStore.upsertVenue(machineVenue ? {
+          venueId: machineVenue.venueId, machineId: machineVenue.machineId,
+          kind: machineVenue.kind, prefix: machineVenue.prefix, platform: m.os,
+        } : {
+          venueId: m.machineId,
+          machineId: m.machineId,
+          kind: 'machine-harness',
+          prefix: `mh_${createHash('sha256').update(m.machineId).digest('hex').slice(0, 12)}`,
+          platform: m.os,
+          metadata: { blueprintManaged: true },
+        });
+        machineVenuesUpserted.push(m.machineId);
+      }
     }
   }
 
@@ -610,6 +789,7 @@ export function reconcileBlueprintToGateway({
     blueprintDigest: digest,
     reconciledAt,
     machinesUpserted,
+    machineVenuesUpserted,
     sourcesUpserted,
     sourcesDecommissioned,
     preservedLiveVenues,
