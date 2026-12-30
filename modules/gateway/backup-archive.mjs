@@ -1902,13 +1902,20 @@ async function validateArchivedForge(path) {
         status: 'pending-reconciliation',
       }));
     const pendingCreates = db.prepare(`
-      SELECT principal, idempotency_key, request_hash FROM pr_idempotency
+      SELECT principal, idempotency_key, request_hash,
+        json_type(response_json, '$._progress.open') = 'object' AS acknowledged,
+        json_extract(response_json, '$._progress.open.headSha') AS archived_head_sha,
+        json_extract(response_json, '$._progress.open.state') AS archived_state
+      FROM pr_idempotency
       WHERE op = 'prs.open' AND (json_type(response_json, '$._pending.open') IS NOT NULL
         OR json_type(response_json, '$._progress.open') IS NOT NULL)
       ORDER BY principal, idempotency_key
     `);
     return [...openPrs, ...Array.from(pendingCreates.iterate(), row => ({
       itemId: forgeCreateItemId(row), kind: 'pr-create', status: 'pending-reconciliation',
+      ...(row.acknowledged ? {
+        archivedCreateBaseline: { headSha: row.archived_head_sha || null, state: row.archived_state || 'open' },
+      } : {}),
     }))];
   } finally { db.close(); }
 }
@@ -1935,7 +1942,7 @@ async function reconcileForgeCreates(state, recoveryDir) {
   assertSafeDatabasePaths(path);
   const db = new DatabaseSync(path, { readOnly: true });
   try {
-    // The completed result preserves the create-time state and head even if the snapshot later changes.
+    // Replay identifies the PR but may return a snapshot refreshed after the backup.
     const completed = db.prepare(`
       SELECT idem.principal, idem.idempotency_key, idem.request_hash, prs.pr_id, prs.repo_key, prs.number,
         json_extract(idem.response_json, '$.pr.state') AS create_state,
@@ -1949,13 +1956,16 @@ async function reconcileForgeCreates(state, recoveryDir) {
       const itemId = forgeCreateItemId(row);
       const ref = pending.get(itemId);
       if (ref) {
+        const baseline = ref.archivedCreateBaseline || {
+          headSha: row.create_head_sha || null, state: row.create_state || 'open',
+        };
         Object.assign(ref, {
           itemId: row.pr_id,
           kind: 'pr',
           repo: row.repo_key,
           prNumber: row.number,
-          expectedHeadSha: row.create_head_sha || null,
-          expectedState: row.create_state || 'open',
+          expectedHeadSha: baseline.headSha,
+          expectedState: baseline.state,
           status: 'pending-reconciliation',
         });
         pending.delete(itemId);
@@ -3450,7 +3460,7 @@ export async function reconcileRestoredGateway({
     state.priorIncarnationGrantsRevoked = verdict?.grantsRevoked === true;
   }
 
-  // Replay establishes the identity and baseline, not the current forge state.
+  // Replay identifies the PR. Compare live state to the archived baseline when one was recorded.
   await reconcileForgeCreates(state, dirname(absPath));
   let forgeProbed = false;
   if (typeof probeForgeState === 'function') {

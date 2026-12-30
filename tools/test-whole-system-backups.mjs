@@ -671,7 +671,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
         return { ...normalizePrId(desc, headRef === 'feature' ? 1 : 2), state: 'open', headSha: archivedHead };
       },
       async getPr(desc, number) {
-        return { ...normalizePrId(desc, number), state: 'open', headSha: 'new-snapshot-head' };
+        return { ...normalizePrId(desc, number), state: 'closed', headSha: 'new-snapshot-head' };
       },
     }) };
     const forge = openForgeStore(forgePath, { adapterRegistry });
@@ -712,10 +712,11 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const restoredForge = openForgeStore(paths.forgeStorePath, { adapterRegistry });
     let replayedPr;
     try {
+      const { pr: refreshed } = await restoredForge.getPr(normalizePrId(repo, 2).prId, { refresh: true });
       ({ pr: replayedPr } = await restoredForge.openPr(checkpointArgs));
       assert.equal(replayedPr.number, 2);
+      assert.deepEqual(replayedPr, refreshed, 'Replay preserves the refreshed PR rather than replacing it with archived state');
       assert.equal(openCalls, 2, 'Replay uses the archived result without contacting the forge');
-      await restoredForge.getPr(replayedPr.prId, { refresh: true });
     } finally { restoredForge.close(); }
     assert.equal(accepted, 2, 'Replay must not resend the accepted create');
     const replayed = await reconcileRestoredGateway(options);
@@ -723,6 +724,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.deepEqual(replayed.recoveryState.externalRefs.find(ref => ref.kind === 'pr'), {
       itemId: replayedPr.prId, kind: 'pr', repo, prNumber: 2, expectedHeadSha: archivedHead,
       expectedState: 'open', status: 'pending-reconciliation',
+      archivedCreateBaseline: { headSha: archivedHead, state: 'open' },
     });
     assert.deepEqual(replayed.unresolvedDeltas.map(delta => delta.kind), ['forge-pr-create-unconfirmed']);
     const operatorOverrides = [replayed.unresolvedDeltas[0].deltaId];
@@ -736,7 +738,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     });
     const divergedHead = await probeLive({ state: 'open', headSha: 'new-snapshot-head' });
     assert.ok(divergedHead.unresolvedDeltas.some(delta => delta.kind === 'forge-head-diverged'));
-    const closed = await probeLive({ state: 'closed', headSha: archivedHead });
+    const closed = await probeLive({ state: replayedPr.state, headSha: replayedPr.headSha });
     assert.ok(closed.unresolvedDeltas.some(delta => delta.kind === 'forge-state-diverged'));
     await assert.rejects(resumeRestoredAutonomy({ ...options, operatorOverrides }), /unresolved post-backup delta/u);
     const verified = await probeLive({ state: 'open', headSha: archivedHead });

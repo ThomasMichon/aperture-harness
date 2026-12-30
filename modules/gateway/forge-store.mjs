@@ -1496,13 +1496,18 @@ export function openForgeStore(dbPath = ':memory:', {
       });
 
       function finalize(prDoc) {
-        const row = adapterRegistry && db.prepare('SELECT doc_json FROM prs WHERE pr_id = ?').get(prDoc.prId);
+        const row = adapterRegistry && db.prepare('SELECT doc_json, thread_id FROM prs WHERE pr_id = ?').get(prDoc.prId);
         if (row) {
           // A saved create response must not roll back a later refresh, close, merge or ownership change.
           const current = JSON.parse(String(row.doc_json));
           const claim = getPrClaim(current.prId);
-          if (!claim && current.state === 'open' && threadId && current.threadId === threadId) {
-            // The initial snapshot may have committed just before the initial claim failed to commit.
+          const owner = current.threadId ?? row.thread_id;
+          if (!claim && current.state === 'open' && threadId && (!owner || owner === threadId)) {
+            if (!owner) {
+              if (gatewayState) requireEligibleThread(threadId);
+              current.threadId = threadId;
+              runWrite('UPDATE prs SET thread_id = ?, doc_json = ? WHERE pr_id = ?', threadId, JSON.stringify(current), current.prId);
+            }
             ensureThreadPrClaim(current.prId, current.repoKey, threadId);
           }
           const cursor = Number(db.prepare('SELECT COALESCE(MAX(cursor), 0) AS c FROM pr_events WHERE pr_id = ?').get(current.prId).c);
