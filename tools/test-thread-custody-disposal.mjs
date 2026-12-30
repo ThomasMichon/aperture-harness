@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { readHostSessionForAdmission, trackHostSessionActivity } from '../modules/ahp/host-runtime.mjs';
-import { drainVenueLeaseTools } from '../modules/ahp/venue-runtime.mjs';
+import { drainVenueLeaseTools, startVenueRuntime } from '../modules/ahp/venue-runtime.mjs';
 import { createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
@@ -64,6 +64,79 @@ function connectControl(plane, actor) {
 describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggressive Session Retirement', () => {
   after(() => {
     for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
+  });
+
+  test('venue revocation eviction preserves live sequenced and legacy leases', async t => {
+    class FakeAhpClient {
+      confirmation = Promise.withResolvers();
+      closed = Promise.withResolvers();
+      connect() {}
+      async initialize() {}
+      async request() { return { items: [] }; }
+      async subscribe() {
+        const { confirmation, closed } = this;
+        return { subscription: {
+          async *[Symbol.asyncIterator]() {
+            yield await confirmation.promise;
+            await closed.promise;
+          },
+          close: closed.resolve,
+        } };
+      }
+      dispatch(_channel, action) {
+        this.confirmation.resolve({ type: 'action', params: { action } });
+      }
+    }
+
+    class FakeCopilotClient {
+      rpc = { tools: { list: async () => ({ tools: [{ name: 'view' }] }) } };
+      async start() {}
+      async stop() {}
+      async createSession() {
+        return { rpc: { tools: { initializeAndValidate: async () => {} } } };
+      }
+    }
+
+    for (const [kind, leaseId] of [
+      ['sequenced', sequence => `vlease-1-${sequence}-abcdef123456`],
+      ['legacy', sequence => `legacy-${sequence}`],
+    ]) {
+      await t.test(kind, async t => {
+        const root = makeTmp('p84-venue-live-lease-');
+        const venue = await startVenueRuntime({
+          venueId: 'venue', prefix: 'sample', workspace: join(root, 'worktree'), baseDir: join(root, 'runtime'),
+          maxRevokedLeases: 2,
+          sdkPackages: {
+            AhpClient: FakeAhpClient, CopilotClient: FakeCopilotClient,
+            RuntimeConnection: { forDefault: () => ({}) }, WebSocketTransport: { connect: async () => ({}) },
+          },
+        });
+        t.after(() => venue.dispose());
+
+        const request = sequence => ({ sessionId: `worker-${sequence}`, leaseId: leaseId(sequence) });
+        const live = request(1);
+        const first = await venue.attach(live);
+        for (const sequence of [2, 3, 4]) {
+          const other = request(sequence);
+          await venue.attach(other);
+          await venue.detach(other);
+        }
+
+        const duplicate = await venue.attach(live);
+        assert.equal(duplicate.deduplicated, true);
+        assert.equal(duplicate.clientId, first.clientId);
+        const reconnected = await venue.reconcileAttachment(live);
+        assert.equal(reconnected.connected, true);
+        assert.notEqual(reconnected.clientId, first.clientId);
+        assert.equal((await venue.status()).connectivity[live.sessionId].reconnectCount, 1);
+        for (const sequence of [2, 3, 4]) {
+          await assert.rejects(venue.attach(request(sequence)), { code: 'venue-attach-revoked' });
+        }
+        await assert.rejects(venue.attach({ ...live, sessionId: 'other-worker' }), { code: 'venue-attach-revoked' });
+        await venue.detach(live);
+        await assert.rejects(venue.attach(live), { code: 'venue-attach-revoked' });
+      });
+    }
   });
 
   test('true-clean worktree verification rejects writer stop failures, unknown ignored files, in-progress rebase, stashes, unfetched upstream, and squash-merge ahead commits', async () => {
