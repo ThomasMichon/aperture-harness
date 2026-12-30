@@ -5,6 +5,7 @@ import { createServer as createHttpsServer } from 'node:https';
 import { StringDecoder } from 'node:string_decoder';
 import { dirname, join } from 'node:path';
 import {
+  selectHostProvider,
   FRAME_CLOSE, FRAME_CONTROL, FRAME_DATA, MAX_DATA_CHUNK_BYTES, PROTOCOL_V1,
   allocateStreamId, assertValidName, assertValidRole, computeWebSocketAccept,
   createLengthPrefixedParser, createWsServerFrameParser, decodeFrame, encodeClose,
@@ -730,12 +731,12 @@ export function createGatewayHub({
   // Opens a Hub-initiated multiplexed stream to a live registered provider (used for
   // active connection probing, Host acknowledgement, and direct Hub AHP WebSocket proxying).
   function openHubStream({
-    service, role = null, machineId = null, registrationId = null, providerVenueId = null,
+    service, role = null, machineId = null, registrationId = null, providerVenueId = null, providerHostId = null,
     providerInstanceId = null, providerGeneration = null, providerPrincipal = null,
     actor = null, timeoutMs = 5000, requiredCapability = null, signal = null, maxBufferedBytes = Infinity,
   }) {
     const providerReg = findProvider({
-      service, role, machineId, providerVenueId,
+      service, role, machineId, providerVenueId, providerHostId,
       predicate: reg => providerInstanceId
         ? reg.providerInstanceId === providerInstanceId && reg.generation === providerGeneration
           && (reg.metadata?.venueId ?? null) === providerVenueId
@@ -1546,7 +1547,6 @@ export function createGatewayHub({
     for (const reg of registrations.values()) {
       if (!matchesFilter(reg, { service, role, machineId })) continue;
       if (providerVenueId && reg.metadata?.venueId !== providerVenueId) continue;
-      if (providerHostId && reg.metadata?.hostId !== providerHostId) continue;
       if (!connections.has(reg.connId) || !predicate(reg)) continue;
       matches.push(reg);
     }
@@ -1565,7 +1565,10 @@ export function createGatewayHub({
       if (a.generation !== b.generation) return b.generation - a.generation;
       return b.registeredAtMs - a.registeredAtMs;
     });
-    return matches[0];
+    if (!providerHostId) return matches[0];
+    return selectHostProvider(matches, providerHostId, () => !machineId ? [] :
+      (activeStateStore?.listHosts({ machineId }) ?? []).filter(host => host.role === matches[0].role
+        && (host.service === service || (typeof host.metadata?.controlService === 'string' && host.metadata.controlService.trim() === service))));
   }
 
   function listProviders(filter = {}) {
@@ -2856,19 +2859,11 @@ export function createGatewayHub({
           entry.close();
           return;
         }
-        const providers = listProviders({ service: host.service, role: host.role, machineId: host.machineId });
-        const registration = providers.filter(provider => provider.metadata?.hostId === host.hostId)
-          .sort((a, b) => b.generation - a.generation || String(b.registeredAt).localeCompare(String(a.registeredAt)))[0];
-        if (!registration && (host.guidanceFingerprint || providers.some(provider => provider.metadata?.hostId))) {
-          socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
-          entry.close();
-          return;
-        }
         const opened = await openHubStream({
           service: host.service,
           role: host.role,
           machineId: host.machineId,
-          registrationId: registration?.registrationId,
+          providerHostId: host.hostId,
           actor: authRes.actor,
           timeoutMs: 10_000,
         });

@@ -4,15 +4,20 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import {
-  computeGuidanceFingerprint, createGuidanceSourceWatcher, createStaleGuidanceTracker,
+  computeGuidanceFingerprint, consumeRecordedGuidanceNotice, createGuidanceSourceWatcher, createStaleGuidanceTracker,
   diffGuidanceFingerprints, readProjectedGuidanceFingerprint,
 } from '../modules/ahp/guidance-reload.mjs';
-import { buildControlToolsForSession, exportSessionStateFiles, importSessionStateFiles, startProductionAhpHost } from '../modules/ahp/host-runtime.mjs';
+import {
+  buildControlToolsForSession, createHostReloadQueue, createHostSessionLifecycle, exportSessionStateFiles,
+  importSessionStateFiles, readHostQuietBoundary, startProductionAhpHost,
+} from '../modules/ahp/host-runtime.mjs';
 import { buildMachineVenueContainerSpec, buildProjectedContext } from '../modules/ahp/projected-context.mjs';
 import { CORE_VENUE_TOOL_SCHEMAS, VENUE_MUX_CAPABILITY, createVenueToolMuxer, projectVenueTools } from '../modules/ahp/venue-tool-muxer.mjs';
 import { reconcileBlueprintToGateway } from '../modules/gateway/blueprint.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
+import { selectHostProvider } from '../modules/gateway/protocol.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
+import { hostProviderSelector, venueProjectionOptions } from '../modules/gateway/venue-projection.mjs';
 
 const actor = { principal: 'operator@example.org', machineId: 'machine-a', roles: ['admin'], allowedMachines: ['machine-a', 'machine-b'] };
 const sessionId = 'session-reload';
@@ -130,6 +135,166 @@ function fakeStream(provider, replyTo) {
   };
 }
 
+function scheduleReload({ reloadQueue, call, hasLocalSession, dispatchContinuation }) {
+  let scheduled;
+  const tool = buildControlToolsForSession({
+    hostId: 'host-old',
+    reloadQueue,
+    defineTool: (name, spec) => ({ name, ...spec }),
+    controlClient: { call },
+    getSessionId: () => sessionId,
+    getSession: () => ({}),
+    hasLocalSession,
+    dispatchContinuation,
+    scheduleContinuation: update => {
+      assert.equal(scheduled, undefined, 'A reload is already scheduled');
+      update.pendingMap.set(sessionId, { notes: [update.prompt] });
+      scheduled = update;
+    },
+  }).find(tool => tool.name === 'aperture_host_reload');
+  return {
+    queue: () => tool.handler({}),
+    start() {
+      const work = scheduled.dispatchTurn();
+      scheduled.pendingMap.delete(sessionId);
+      scheduled = undefined;
+      return work;
+    },
+  };
+}
+
+test('a queued terminal reload remains drain work until its redirected continuation settles', async () => {
+  const reloadQueue = createHostReloadQueue();
+  const admitted = Promise.withResolvers();
+  const sent = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const reload = scheduleReload({
+    reloadQueue,
+    async call(op) {
+      if (op === 'hosts.reload') return admitted.promise;
+      assert.equal(op, 'sessions.send');
+      sent.resolve();
+      return release.promise;
+    },
+  });
+  await reload.queue();
+  assert.equal(reloadQueue.size, 1, 'idle settle delay must count as drain work');
+  assert.equal(reloadQueue.isActive(sessionId), false);
+  const running = reload.start();
+  assert.equal(reloadQueue.size, 1, 'starting reload must not leave a quiet gap');
+  assert.equal(reloadQueue.isActive(sessionId), true);
+  admitted.resolve({ loadedDigest: 'new', targetHostId: 'host-new' });
+  await sent.promise;
+  assert.equal(reloadQueue.size, 1, 'confirmation is still in flight');
+  release.resolve();
+  await running;
+  assert.equal(reloadQueue.size, 0);
+});
+
+test('a failed terminal reload recovers the source or pending target before sending its failure turn', async () => {
+  for (const [status, target] of [['suspended', null], ['suspended', 'host-new'], ['active', 'host-new']]) {
+    const calls = [];
+    const reload = scheduleReload({
+      hasLocalSession: () => false,
+      dispatchContinuation() { assert.fail('The source runtime is no longer available'); },
+      async call(op, params) {
+        calls.push({ op, params });
+        if (op === 'hosts.reload') throw new Error('transfer interrupted');
+        if (op === 'sessions.get') return { status, metadata: {
+          hostId: status === 'active' ? target : 'host-old', pendingMigrationTargetHostId: status === 'suspended' ? target : null,
+        } };
+        return { ok: true };
+      },
+    });
+    await reload.queue();
+    await reload.start();
+    assert.deepEqual(calls.map(call => call.op), status === 'active'
+      ? ['hosts.reload', 'sessions.get', 'sessions.send'] : ['hosts.reload', 'sessions.get', 'sessions.resume', 'sessions.send']);
+    if (status === 'suspended') assert.equal(calls[2].params.targetHostId ?? null, target);
+    assert.match(calls.at(-1).params.text, /Guidance reload did not complete: transfer interrupted/u);
+  }
+});
+
+test('an idle turn does not let reload suspend active background work or block its own quiet retry', async () => {
+  let busy = true;
+  let disconnects = 0;
+  const idle = { quietBoundary: () => ({ ahpIdle: true, queuedTurns: 0 }) };
+  const cache = new Map([[sessionId, { session: { async disconnect() { disconnects++; } } }]]);
+  const lifecycle = createHostSessionLifecycle({ sessionCache: cache });
+  try {
+    const checkQuiet = () => readHostQuietBoundary(idle, { sessionBusy: busy });
+    assert.equal((await lifecycle.suspend(sessionId, { checkQuiet })).code, 'session-not-idle');
+    assert.equal(disconnects, 0);
+    busy = false;
+    assert.equal(readHostQuietBoundary(idle, { sessionBusy: busy, pendingReload: true }).ahpIdle, false);
+    assert.equal((await lifecycle.suspend(sessionId, { checkQuiet })).suspended, true);
+    assert.equal(disconnects, 1);
+  } finally { lifecycle.dispose(); }
+});
+
+test('state transfer refuses an unavailable or mismatched generation before sending its payload', async () => {
+  for (const gone of ['host-old', 'host-new', 'mismatched-stream']) {
+    const state = createGatewayStateStore();
+    try {
+      for (const hostId of ['host-old', 'host-new']) {
+        state.upsertHost({ hostId, machineId: 'machine-a', owner: actor.principal, guidanceFingerprint: fingerprints(hostId) });
+      }
+      state.upsertSession({ sessionId, machineId: 'machine-a', owner: actor.principal, status: 'suspended', metadata: { hostId: 'host-old' } });
+      const providers = ['host-old', 'host-new'].map(hostId => ({ registrationId: hostId, metadata: { hostId } }));
+      const sent = [];
+      let missingId = gone === 'host-old' ? gone : null;
+      const control = createControlPlane({
+        stateStore: state,
+        listLiveProviders: () => providers.filter(provider => provider.registrationId !== missingId),
+        async openHubStream({ registrationId }) {
+          assert.ok(registrationId, 'The Hub must never open an unpinned transfer stream');
+          const provider = providers.find(p => p.registrationId === (gone === 'mismatched-stream' ? 'host-new' : registrationId));
+          assert.ok(provider);
+          return fakeStream(provider, request => {
+            sent.push(request.op);
+            if (gone === 'host-new') missingId = gone;
+            return { ok: true, files: [{ path: 'events.jsonl', dataBase64: 'e30K' }] };
+          });
+        },
+      });
+      const reply = await control.dispatch({ op: 'sessions.resume', params: { sessionId, targetHostId: 'host-new' } }, actor);
+      assert.equal(reply.code, 'host-unreachable', JSON.stringify(reply));
+      assert.deepEqual(sent, gone === 'host-new' ? ['session.state.export'] : []);
+      assert.equal(state.getSession(sessionId).metadata.pendingMigrationTargetHostId, null);
+      assert.equal(state.getSession(sessionId).status, 'suspended');
+    } finally { state.close(); }
+  }
+});
+
+test('Host routing pins older named generations and only accepts a uniquely bound legacy provider', () => {
+  const legacy = { hostId: 'host-old' };
+  const updated = { hostId: 'host-new', guidanceFingerprint: fingerprints('new') };
+  const olderRegistration = { registrationId: 'old', metadata: { hostId: legacy.hostId } };
+  const newerRegistration = { registrationId: 'new', metadata: { hostId: updated.hostId } };
+  const unlabelled = { registrationId: 'legacy' };
+  assert.deepEqual(hostProviderSelector(legacy), { providerHostId: legacy.hostId });
+  assert.deepEqual(venueProjectionOptions(legacy), { providerHostId: legacy.hostId });
+  assert.equal(selectHostProvider([newerRegistration, olderRegistration], legacy.hostId, () => [legacy, updated]), olderRegistration);
+  assert.equal(selectHostProvider([newerRegistration], legacy.hostId, () => [legacy, updated]), null);
+  assert.equal(selectHostProvider([unlabelled], legacy.hostId, () => [legacy]), unlabelled);
+  assert.equal(selectHostProvider([unlabelled], legacy.hostId, () => [legacy, updated]), null);
+});
+
+test('turn notice consumption forgets current, stale, and failed tracker entries', () => {
+  const tracker = createStaleGuidanceTracker();
+  const loaded = fingerprints();
+  const updated = fingerprints('new');
+  for (const available of [loaded, updated]) {
+    const notice = consumeRecordedGuidanceNotice(tracker, sessionId, { availableGuidanceFingerprint: available }, loaded);
+    assert.equal(notice?.availableDigest, available === loaded ? undefined : updated.digest);
+    assert.equal(tracker.getStatus(sessionId), null);
+  }
+  assert.throws(() => consumeRecordedGuidanceNotice({
+    ...tracker, consumeTurnNotice() { throw new Error('notice unavailable'); },
+  }, sessionId, { availableGuidanceFingerprint: updated }, loaded), /notice unavailable/u);
+  assert.equal(tracker.getStatus(sessionId), null);
+});
+
 function prepareFleet(root) {
   const base = join(root, 'base');
   const worktree = join(root, 'writable-knowledge-worktree');
@@ -217,9 +382,10 @@ async function exerciseFleet(t, fleet) {
     stateStore: state,
     refreshProjectedVenue: venue => projections.get(venue.venueId),
     listLiveProviders: (filter = {}) => providers.filter(provider => Object.entries(filter).every(([key, value]) => provider[key] === value)),
-    openHubStream: async ({ service, machineId, registrationId, providerVenueId }) => {
+    openHubStream: async ({ service, machineId, registrationId, providerVenueId, providerHostId }) => {
       const provider = providers.find(p => p.service === service && p.machineId === machineId
         && (!registrationId || p.registrationId === registrationId)
+        && (!providerHostId || p.metadata.hostId === providerHostId)
         && (!providerVenueId || p.metadata.venueId === providerVenueId));
       assert.ok(provider, `${service} on ${machineId} (${registrationId})`);
       return fakeStream(provider, request => {

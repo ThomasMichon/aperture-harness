@@ -9,6 +9,15 @@ export const FRAME_CLOSE = 0x03;
 export const MAX_CONTROL_BYTES = 256 * 1024;
 export const MAX_DATA_CHUNK_BYTES = 1024 * 1024;
 export const VALID_ROLES = new Set(['authority', 'proxy', 'provider', 'user', 'admin']);
+export function selectHostProvider(providers, hostId, getRouteHosts) {
+  const exact = providers.find(provider => provider.metadata?.hostId === hostId);
+  if (exact) return exact;
+  if (providers.length !== 1 || providers[0].metadata?.hostId) return null;
+  // An unlabelled legacy registration is safe only on a route assigned to one legacy Host.
+  const hosts = getRouteHosts();
+  return hosts.length === 1 && hosts[0].hostId === hostId && !hosts[0].guidanceFingerprint ? providers[0] : null;
+}
+
 export const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/iu;
 
 export function assertValidName(value, label = 'name') {

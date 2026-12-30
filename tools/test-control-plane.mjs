@@ -3113,10 +3113,10 @@ test('[os-boundary] Location-agnostic session state export/import and cross-host
       stateStore: store,
       listLiveProviders: () => [
         { service: 'ahp-host', role: 'provider', machineId: 'node-a', generation: 1 },
-        { service: 'ahp-host-control', role: 'provider', machineId: 'node-a', generation: 1 },
+        { service: 'ahp-host-control', role: 'provider', machineId: 'node-a', generation: 1, registrationId: 'control-a', metadata: { hostId: 'host-a' } },
         ...(targetOnline ? [
           { service: 'ahp-host', role: 'provider', machineId: 'node-b', generation: 1 },
-          { service: 'ahp-host-control', role: 'provider', machineId: 'node-b', generation: 1 },
+          { service: 'ahp-host-control', role: 'provider', machineId: 'node-b', generation: 1, registrationId: 'control-b', metadata: { hostId: 'host-b' } },
         ] : []),
         { service: 'venue', role: 'provider', machineId: 'alloc-1', generation: 1 },
       ],

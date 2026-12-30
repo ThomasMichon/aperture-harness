@@ -3,7 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
 import { createConnection } from 'node:net';
 import { hostname } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { createGuidanceSourceWatcher, createStaleGuidanceTracker, readProjectedGuidanceFingerprint } from './guidance-reload.mjs';
+import { consumeRecordedGuidanceNotice, createGuidanceSourceWatcher, createStaleGuidanceTracker, readProjectedGuidanceFingerprint } from './guidance-reload.mjs';
 import { StringDecoder } from 'node:string_decoder';
 import { createGatewayControlClient, VENUE_ATTACH_SELECTION } from '../gateway/control-api.mjs';
 import { CORE_MUXED_VENUE_TOOLS, CORE_VENUE_TOOL_SCHEMAS, createVenueToolMuxer, VENUE_MUX_CAPABILITY } from './venue-tool-muxer.mjs';
@@ -1094,6 +1094,31 @@ export function schedulePostIdleContinuation({
   }
 }
 
+export function createHostReloadQueue() {
+  const pending = new Map();
+  const active = new Set();
+  return {
+    pending,
+    has: id => pending.has(id) || active.has(id),
+    isActive: id => active.has(id),
+    get size() { return pending.size + active.size; },
+    async run(id, work) {
+      active.add(id);
+      try { return await work(); }
+      finally { active.delete(id); }
+    },
+  };
+}
+
+export function readHostQuietBoundary(activity, { sessionBusy, pendingReload = false }) {
+  const quiet = activity?.quietBoundary();
+  if (!quiet) return undefined;
+  return {
+    ahpIdle: quiet.ahpIdle && !sessionBusy && !pendingReload,
+    queuedTurns: quiet.queuedTurns + Number(pendingReload),
+  };
+}
+
 export function buildControlToolsForSession({
   defineTool,
   controlClient,
@@ -1101,13 +1126,14 @@ export function buildControlToolsForSession({
   muxer,
   getSessionId,
   getSession,
+  hasLocalSession = () => Boolean(getSession?.()),
   dispatchContinuation,
   onLog,
   pendingContinuationsMap = pendingContinuations,
   onContinuationSettled = null,
   scheduleContinuation = schedulePostIdleContinuation,
+  reloadQueue = createHostReloadQueue(),
 }) {
-  const pendingReloads = new Map();
   const controlTools = AGENT_TOOL_OPS.map(spec => defineTool(spec.name, {
     description: spec.description,
     parameters: spec.parameters,
@@ -1124,18 +1150,31 @@ export function buildControlToolsForSession({
       if (spec.op === 'hosts.reload') {
         const session = getSession?.();
         if (!currentSid || !session) return JSON.stringify({ ok: false, error: 'Session is not active' });
-        if (!pendingReloads.has(currentSid)) {
+        if (!reloadQueue.has(currentSid)) {
           scheduleContinuation({
-            session, sessionId: currentSid, pendingMap: pendingReloads, onLog,
+            session, sessionId: currentSid, pendingMap: reloadQueue.pending, onLog, onSettled: onContinuationSettled,
             prompt: 'Reload Host guidance',
-            dispatchTurn: async () => {
+            dispatchTurn: () => reloadQueue.run(currentSid, async () => {
               let result;
               try {
                 result = await controlClient.call('hosts.reload', {
                   sessionId: currentSid, targetHostId: args.targetHostId, reason: args.reason,
                 });
               } catch (error) {
-                await dispatchContinuation(currentSid, `[Aperture Host] Guidance reload did not complete: ${error.message}`);
+                const text = `[Aperture Host] Guidance reload did not complete: ${error.message}`;
+                if (!hasLocalSession(currentSid)) {
+                  const state = await controlClient.call('sessions.get', { sessionId: currentSid });
+                  const pendingHost = state.metadata?.pendingMigrationTargetHostId;
+                  if (pendingHost || state.status === 'suspended' || state.metadata?.hostId === hostId) {
+                    await controlClient.call('sessions.resume', {
+                      sessionId: currentSid,
+                      ...(pendingHost ? { targetHostId: pendingHost } : {}),
+                      reattachVenues: true,
+                    });
+                  }
+                }
+                if (hasLocalSession(currentSid)) await dispatchContinuation(currentSid, text);
+                else await controlClient.call('sessions.send', { sessionId: currentSid, text });
                 return;
               }
               const digest = result.loadedDigest ?? 'unknown';
@@ -1144,7 +1183,7 @@ export function buildControlToolsForSession({
                 sessionId: currentSid, idempotencyKey: `guidance-reload:${result.targetHostId}:${digest}:${result.session?.lifecycleGeneration ?? ''}`,
                 text: `[Aperture Host] Active guidance fingerprint: ${digest}.${failed ? ` ${failed} Venue attachment(s) need attention.` : ''} Continue fulfilling the user's request.`,
               });
-            },
+            }),
           });
         }
         return JSON.stringify({ ok: true, scheduled: true });
@@ -1549,14 +1588,9 @@ export async function startProductionAhpHost({
           try {
             const state = await guidanceClient.call('sessions.get', { sessionId });
             if (state.metadata?.hostId !== hostId) return output;
-            guidanceTracker.trackSession(sessionId, state.loadedGuidanceFingerprint ?? loadedGuidance, {
-              lastNotifiedDigest: state.lastGuidanceNotifiedDigest, lastNotifiedSeverity: state.lastGuidanceNotifiedSeverity,
-            });
-            guidanceTracker.recordAvailableGuidance(state.availableGuidanceFingerprint, { severity: state.guidanceSeverity });
-            const notice = guidanceTracker.consumeTurnNotice(sessionId);
+            const notice = consumeRecordedGuidanceNotice(guidanceTracker, sessionId, state, loadedGuidance);
             if (!notice) return output;
             // Gateway admission also deduplicates a notice across Host restarts.
-            guidanceTracker.forgetSession(sessionId);
             const reply = await guidanceClient.call('hosts.ackGuidanceNotice', {
               hostId, sessionId, digest: notice.availableDigest, severity: notice.severity,
             });
@@ -1581,6 +1615,7 @@ export async function startProductionAhpHost({
   const sessionActivity = new Map(); // sessionId -> { busy, pendingTools, pendingToolCounter, pendingExternalTools, backgroundTasks, unsubs }
   const hostPendingContinuations = new Map(); // sessionId -> { notes, scheduled }
   const activeContinuations = new Set();
+  const reloadQueue = createHostReloadQueue();
   const idleWaiters = new Set();
 
   function notifyIdleWaiters() {
@@ -1666,6 +1701,13 @@ export async function startProductionAhpHost({
     return Boolean(st.busy || st.pendingTools.size > 0 || st.pendingToolCounter > 0 || st.pendingExternalTools > 0 || st.backgroundTasks > 0);
   }
 
+  function sessionQuietBoundary(sessionId, record, { excludeReload = false } = {}) {
+    return readHostQuietBoundary(activities.get(record.session), {
+      sessionBusy: isSessionBusy(sessionId),
+      pendingReload: reloadQueue.has(sessionId) && !(excludeReload && reloadQueue.isActive(sessionId)),
+    });
+  }
+
   const sessionClose = createHostSessionCloseGate(sessionCache, (record, sessionId) => {
     activities.get(record?.session)?.dispose();
     if (record?.idempotencyKey) idempotencyMap.delete(record.idempotencyKey);
@@ -1706,7 +1748,7 @@ export async function startProductionAhpHost({
     const busySessionIds = [...sessionCache.keys()].filter(isSessionBusy);
     const activeSends = activeSendPromises.size;
     const activeDecisionCount = activeDecisions.size;
-    const pendingContCount = hostPendingContinuations.size + activeContinuations.size;
+    const pendingContCount = hostPendingContinuations.size + activeContinuations.size + reloadQueue.size;
     const pendingLifecycleOps = includePendingLifecycle ? sessionClose.pendingSessionIds().length : 0;
     const busy = busySessionIds.length > 0
       || activeSends > 0
@@ -1816,6 +1858,8 @@ export async function startProductionAhpHost({
       hostId, muxer,
       getSessionId: () => boundSessionId,
       getSession: () => boundSession,
+      hasLocalSession: id => sessionCache.has(id),
+      reloadQueue,
       dispatchContinuation,
       onLog: log,
       pendingContinuationsMap: hostPendingContinuations,
@@ -1893,6 +1937,8 @@ export async function startProductionAhpHost({
         hostId, muxer,
         getSessionId: () => targetSessionId,
         getSession: () => resumedRef,
+        hasLocalSession: id => sessionCache.has(id),
+        reloadQueue,
         dispatchContinuation,
         onLog: log,
         pendingContinuationsMap: hostPendingContinuations,
@@ -2259,7 +2305,7 @@ export async function startProductionAhpHost({
               }
             }
             const postFenceBusy = toFence.filter(isSessionBusy);
-            if (postFenceBusy.length > 0 || activeSendPromises.size > 0 || hostPendingContinuations.size > 0 || activeContinuations.size > 0) {
+            if (postFenceBusy.length > 0 || activeSendPromises.size > 0 || getHostBusyState().pendingContinuations > 0) {
               await republishFenced();
               return {
                 ok: true,
@@ -2519,7 +2565,7 @@ export async function startProductionAhpHost({
           if (req.op === 'session.suspend') {
             if (req.requireQuiet === true) {
               if (!req.authorityToken) return { ok: false, code: 'forbidden', message: 'Guidance reload requires Gateway lifecycle authority' };
-              options.checkQuiet = record => activities.get(record.session)?.quietBoundary();
+              options.checkQuiet = record => sessionQuietBoundary(sid, record, { excludeReload: true });
             }
             const suspended = await sessionLifecycle.suspend(sid, options);
             if (suspended?.ok && !sessionCache.has(sid)) detachSessionActivity(sid);
@@ -2614,7 +2660,7 @@ export async function startProductionAhpHost({
       if (req.op === 'session.quietBoundary') {
         const rec = sessionCache.get(req.sessionId);
         if (!rec || closingSessions.has(req.sessionId) || sessionClose.isClosing(req.sessionId)) return { ok: false, code: 'session-not-active' };
-        return { ok: true, ...activities.get(rec.session)?.quietBoundary() };
+        return { ok: true, ...sessionQuietBoundary(req.sessionId, rec) };
       }
       async function retireIdleSession(sid, req, options) {
         const retirementId = req.retirementId;
@@ -2634,7 +2680,7 @@ export async function startProductionAhpHost({
           }
           const rec = sessionCache.get(sid);
           const activity = activities.get(rec?.session);
-          const quiet = activity?.quietBoundary() || (!rec && durable?.ahpIdle === true && durable.queuedTurns === 0
+          const quiet = (rec && sessionQuietBoundary(sid, rec)) || (!rec && durable?.ahpIdle === true && durable.queuedTurns === 0
             ? { ahpIdle: true, queuedTurns: 0 } : undefined);
           if (req.idleOnly === true && (!quiet?.ahpIdle || quiet.queuedTurns !== 0)) {
             return { ok: false, code: 'session-not-idle', explicitRejection: true, ...quiet };

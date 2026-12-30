@@ -8,6 +8,7 @@ import { runWithForgeRequestContext } from './forge-adapters.mjs';
 import { assertValidBranchName, normalizeForgeRepo } from './forge-normalize.mjs';
 import { isForgePrClaimResourceId, MAX_PR_WAIT_EVENTS, resolvePrOwningThread } from './forge-store.mjs';
 import { isHomeWorkspace } from './projection-policy.mjs';
+import { selectHostProvider } from './protocol.mjs';
 import { assertCustodyOperatorId, normalizeResourceKey } from './resource-fence.mjs';
 import { evaluateRoutineEvidence, MAX_ROUTINE_EXIT_CRITERIA, queryEmptyInbox } from './routines-and-inbox.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
@@ -2438,7 +2439,7 @@ export function createControlPlane({
         const host = store.listHosts({}).find(host => {
           if (host.status === 'offline' || host.status === 'draining') return false;
           try { assertHostScope(host, routine); } catch { return false; }
-          return listLiveProviders({ service: host.metadata?.controlService || host.service, role: host.role, machineId: host.machineId }).length > 0;
+          return Boolean(findHostProvider(host));
         });
         if (!host) throw new StateStoreError('host-unreachable', 'No eligible live AHP Host is available');
         return host.hostId;
@@ -2848,7 +2849,7 @@ export function createControlPlane({
   // Used for Vault (`{ op: "status" }`), Host session creation (`{ op: "session.create", ... }`),
   // Host readiness (`{ op: "ping" }`), and Venue readiness/attachment (`{ op: "status" | "venue.attach" }`).
   async function requestProviderJsonRpc({
-    service, role = null, machineId = null, registrationId = null, providerVenueId = null,
+    service, role = null, machineId = null, registrationId = null, providerVenueId = null, providerHostId = null,
     providerInstanceId = null, providerGeneration = null, providerPrincipal = null,
     actor, request, timeoutMs = 3000, maxReplyBytes = 128 * 1024, sendUnderLock = null, beforeSend = null,
   }) {
@@ -2857,7 +2858,7 @@ export function createControlPlane({
     }
     let opened;
     try {
-      opened = await openHubStream({ service, role, machineId, registrationId, providerVenueId,
+      opened = await openHubStream({ service, role, machineId, registrationId, providerVenueId, providerHostId,
         providerInstanceId, providerGeneration, providerPrincipal, actor, timeoutMs });
     } catch (err) {
       return { ok: false, code: err.code || 'stream-rejected', message: err.message, notSent: true };
@@ -2870,9 +2871,11 @@ export function createControlPlane({
         || opened.providerPrincipal !== providerPrincipal || opened.providerMachineId !== machineId
         || opened.providerRole !== role || (opened.providerVenueId ?? null) !== providerVenueId
       : registrationId && (opened.providerRegistrationId !== registrationId || (providerVenueId && opened.providerVenueId !== providerVenueId));
-    if (request.op === 'venue.detach' && wrongIdentity) {
+    if (wrongIdentity && ['venue.detach', 'session.state.export', 'session.state.import'].includes(request.op)) {
       opened.stream.end(0, 'provider-mismatch');
-      return { ok: false, code: 'provider-mismatch', message: 'The original Venue provider did not open the cleanup stream', notSent: true };
+      const message = request.op === 'venue.detach' ? 'The original Venue provider did not open the cleanup stream'
+        : 'The selected Host provider did not open the transfer stream';
+      return { ok: false, code: 'provider-mismatch', message, notSent: true };
     }
     const stableIdentity = opened.providerInstanceId && opened.providerPrincipal && Number.isSafeInteger(opened.providerGeneration);
     const attachmentProvider = request.op === 'venue.attach' && (stableIdentity || opened.providerRegistrationId) ? {
@@ -3040,10 +3043,13 @@ export function createControlPlane({
 
   function findHostProvider(host, service = host.metadata?.controlService || host.service) {
     const providers = listLiveProviders?.({ service, role: host.role, machineId: host.machineId }) ?? [];
-    const exact = providers.filter(provider => provider.metadata?.hostId === host.hostId);
-    return exact.sort((a, b) => b.generation - a.generation
-      || String(b.registeredAt).localeCompare(String(a.registeredAt)))[0]
-      ?? (providers.length === 1 && !providers[0].metadata?.hostId ? providers[0] : null);
+    const candidates = providers.filter(provider =>
+      (!provider.service || provider.service === service) && (!provider.role || provider.role === host.role)
+      && (!provider.machineId || provider.machineId === host.machineId))
+      .sort((a, b) => b.generation - a.generation || String(b.registeredAt).localeCompare(String(a.registeredAt)));
+    return selectHostProvider(candidates, host.hostId, () => requireStore().listHosts({ machineId: host.machineId })
+      .filter(record => record.role === host.role
+        && ((typeof record.metadata?.controlService === 'string' && record.metadata.controlService.trim()) || record.service) === service));
   }
 
   const activeDispatches = new Set();
@@ -4070,9 +4076,6 @@ export function createControlPlane({
             throw new StateStoreError('forbidden', 'Only the registered AHP Host can register native Sessions');
           }
           result = await withSessionLifecycleLock(params.sessionId, () => {
-            if (['draining', 'offline'].includes(store.getHost(host.hostId)?.status)) {
-              throw new StateStoreError('conflict', `AHP Host "${host.hostId}" is not accepting new sessions`);
-            }
             const existing = store.getSession(params.sessionId);
             if (existing) {
               assertForumWorkerAuthority(existing.sessionId);
@@ -4082,6 +4085,11 @@ export function createControlPlane({
                 throw new StateStoreError('conflict', 'Native registration cannot replace an existing Session');
               }
               return { sessionId: existing.sessionId };
+            }
+            const currentHost = store.getHost(host.hostId);
+            // Rollout drain checkpoints native creates that the runtime already admitted.
+            if (!currentHost || currentHost.guidanceDraining || currentHost.status === 'offline') {
+              throw new StateStoreError('conflict', `AHP Host "${host.hostId}" is not accepting new sessions`);
             }
             const session = store.upsertSession({
               sessionId: params.sessionId, machineId: host.machineId, owner: actor.principal, provider: 'ahp',
@@ -4617,13 +4625,11 @@ export function createControlPlane({
             if (!currentHost || ['offline', 'draining'].includes(currentHost.status)) {
               throw new StateStoreError('conflict', `AHP Host "${host.hostId}" is not accepting new sessions`);
             }
-            const provider = findHostProvider(currentHost, hostControlService);
-            if (currentHost.guidanceFingerprint && !provider) throw new StateStoreError('host-unreachable', 'Session Host provider is unavailable');
             const hostReply = await requestProviderJsonRpc({
               service: hostControlService,
               role: host.role,
               machineId: host.machineId,
-              registrationId: provider?.registrationId,
+              providerHostId: host.hostId,
               actor,
               request: {
                 op: 'session.create',
@@ -5223,7 +5229,7 @@ export function createControlPlane({
                     const srcCtrl = typeof sourceHostRec.metadata?.controlService === 'string' && sourceHostRec.metadata.controlService.trim()
                       ? sourceHostRec.metadata.controlService.trim()
                       : sourceHostRec.service;
-                    const liveSrc = listLiveProviders({ service: srcCtrl, role: sourceHostRec.role, machineId: sourceHostRec.machineId })[0];
+                    const liveSrc = findHostProvider(sourceHostRec, srcCtrl);
                     if (liveSrc) {
                       const srcSusp = await requestSessionLifecycle(store, sid, sourceHostRec, actor, 'session.suspend', 5000, liveSrc.registrationId, { lifecycleGeneration });
                       if (srcSusp.ok !== true) {
@@ -5243,11 +5249,15 @@ export function createControlPlane({
                   const sourceControlService = typeof sourceHostRec.metadata?.controlService === 'string' && sourceHostRec.metadata.controlService.trim()
                     ? sourceHostRec.metadata.controlService.trim()
                     : sourceHostRec.service;
+                  const sourceReg = findHostProvider(sourceHostRec, sourceControlService);
+                  if (!sourceReg?.registrationId) {
+                    throw new StateStoreError('host-unreachable', `Source AHP Host "${sourceHostRec.hostId}" has no matching registration for state export`);
+                  }
                   const exported = await requestProviderJsonRpc({
                     service: sourceControlService,
                     role: sourceHostRec.role,
                     machineId: sourceHostRec.machineId,
-                    registrationId: findHostProvider(sourceHostRec, sourceControlService)?.registrationId,
+                    registrationId: sourceReg.registrationId,
                     actor,
                     request: { op: 'session.state.export', sessionId: sid },
                     timeoutMs: 30_000,
@@ -5256,11 +5266,15 @@ export function createControlPlane({
                   if (!exported.ok || !Array.isArray(exported.files)) {
                     throw new StateStoreError('host-unreachable', `Failed exporting session state from "${sourceHostRec.hostId}": ${exported.message || 'unknown error'}`);
                   }
+                  const targetReg = findHostProvider(hostRec, hostControlService);
+                  if (!targetReg?.registrationId) {
+                    throw new StateStoreError('host-unreachable', `Target AHP Host "${hostRec.hostId}" has no matching registration for state import`);
+                  }
                   const imported = await requestProviderJsonRpc({
                     service: hostControlService,
                     role: hostRec.role,
                     machineId: hostRec.machineId,
-                    registrationId: findHostProvider(hostRec, hostControlService)?.registrationId,
+                    registrationId: targetReg.registrationId,
                     actor,
                     request: {
                       op: 'session.state.import',
@@ -5979,8 +5993,6 @@ export function createControlPlane({
             return target;
           }
           const { sess, hostRec, hostControlService } = currentChatTarget();
-          const provider = findHostProvider(hostRec, hostControlService);
-          if (hostRec.guidanceFingerprint && !provider) throw new StateStoreError('host-unreachable', 'Session Host provider is unavailable');
           // Keys are scoped to the caller so one principal cannot collide with or replay another's sends.
           const scopedIdempotencyKey = typeof params.idempotencyKey === 'string'
             ? createHash('sha256').update(`${actor.principal}\0${params.idempotencyKey.trim()}`).digest('hex')
@@ -5990,7 +6002,7 @@ export function createControlPlane({
             service: hostControlService,
             role: hostRec.role,
             machineId: hostRec.machineId,
-            registrationId: provider?.registrationId,
+            providerHostId: hostRec.hostId,
             actor,
             request: { op: 'session.send', sessionId: sid, text: params.text, wait, timeoutMs, idempotencyKey: scopedIdempotencyKey,
               ...(actor === routinesActor ? { requireAcknowledgement: true } : {}) },
@@ -6032,13 +6044,11 @@ export function createControlPlane({
             throw new StateStoreError('invalid-input', 'sessions.transcript limit must be an integer between 1 and 200');
           }
           const { hostRec, hostControlService } = resolveChatHost(store, sid, actor, admin);
-          const provider = findHostProvider(hostRec, hostControlService);
-          if (hostRec.guidanceFingerprint && !provider) throw new StateStoreError('host-unreachable', 'Session Host provider is unavailable');
           const reply = await requestProviderJsonRpc({
             service: hostControlService,
             role: hostRec.role,
             machineId: hostRec.machineId,
-          registrationId: provider?.registrationId,
+          providerHostId: hostRec.hostId,
             actor,
             request: { op: 'session.transcript', sessionId: sid, limit },
             timeoutMs: 5000,

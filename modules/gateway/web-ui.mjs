@@ -2,6 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
 import { createGatewayControlClient } from './control-api.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
+import { hostProviderSelector } from './venue-projection.mjs';
 
 const MAX_HTTP_BODY_BYTES = 256 * 1024;
 
@@ -2793,7 +2794,7 @@ export async function startLocalUiProxy({
       const upgradeLine = `GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: ${req.headers['sec-websocket-version'] || '13'}\r\nSec-WebSocket-Key: ${req.headers['sec-websocket-key'] || ''}\r\n\r\n`;
       if (connector) {
         const { stream } = await connector.openStream({ service: host.service, role: host.role, machineId: host.machineId,
-          ...(host.guidanceFingerprint ? { providerHostId: host.hostId } : {}) });
+          ...hostProviderSelector(host) });
         if (cleaned || socket.destroyed) { stream.end(0, 'client-closed-early'); return; }
         upstreamCleanup = () => stream.end(0, 'proxy-closed');
         stream.onData(forwardUpstreamToClient);
@@ -2806,7 +2807,7 @@ export async function startLocalUiProxy({
           service: host.service,
           role: host.role,
           machineId: host.machineId,
-          ...(host.guidanceFingerprint ? { providerHostId: host.hostId } : {}),
+          ...hostProviderSelector(host),
         });
         if (cleaned || socket.destroyed) { gwSock.destroy(); return; }
         upstreamCleanup = () => { if (!gwSock.destroyed) gwSock.destroy(); };

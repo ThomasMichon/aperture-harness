@@ -107,6 +107,18 @@ export function readProjectedGuidanceFingerprint(path) {
   });
 }
 
+export function consumeRecordedGuidanceNotice(tracker, sessionId, state, hostFingerprint) {
+  try {
+    tracker.trackSession(sessionId, state.loadedGuidanceFingerprint ?? hostFingerprint, {
+      lastNotifiedDigest: state.lastGuidanceNotifiedDigest, lastNotifiedSeverity: state.lastGuidanceNotifiedSeverity,
+    });
+    tracker.recordAvailableGuidance(state.availableGuidanceFingerprint, { severity: state.guidanceSeverity });
+    return tracker.consumeTurnNotice(sessionId);
+  } finally {
+    tracker.forgetSession(sessionId);
+  }
+}
+
 export function createGuidanceSourceWatcher({
   sources = [], readCurrentFingerprint, onAvailableGuidance, onError = () => {},
   watchFn = watch, pollIntervalMs = 30_000,

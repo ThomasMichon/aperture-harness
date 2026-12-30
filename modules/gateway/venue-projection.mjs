@@ -12,11 +12,15 @@ export function isReservedMuxedVenuePrefix(prefix) {
   return prefix === 'venue' || prefix === 'venue_read';
 }
 
+export function hostProviderSelector(host) {
+  return host?.hostId ? { providerHostId: host.hostId } : {};
+}
+
 export function venueProjectionOptions(host) {
   return {
     ...(supportsVenueMuxing(host) && isRecord(host.metadata?.venueCoreSchemas)
       ? { projectionMode: 'muxed', hostCoreSchemas: host.metadata.venueCoreSchemas } : {}),
-    ...(host?.guidanceFingerprint ? { providerHostId: host.hostId } : {}),
+    ...hostProviderSelector(host),
   };
 }
 
