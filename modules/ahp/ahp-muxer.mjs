@@ -283,8 +283,9 @@ export async function connectAhpVenueProjection({
       if (tryExecution(request)) pendingExecutions.delete(id);
     }
   }
-  const muxer = createAhpNonCoreToolMuxer({
-    clientId, onError: err => onPublishError(projection, err),
+  let muxer;
+  const createMuxer = initialPublished => createAhpNonCoreToolMuxer({
+    clientId, initialPublished, onError: err => onPublishError(projection, err),
     onPublished: boundary => {
       restoreRoutes();
       onPublished(projection, boundary);
@@ -377,7 +378,7 @@ export async function connectAhpVenueProjection({
       pendingExecutions.clear();
       completedExecutionIds.clear();
       confirmation?.reject(new Error('Venue projection connection closed'));
-      await muxer.close();
+      await muxer?.close();
       try { await subscription?.close?.(); } catch {}
       try { await (ahp.shutdown?.() ?? ahp.close?.()); } catch {}
       try { await transport.close?.(); } catch {}
@@ -401,7 +402,10 @@ export async function connectAhpVenueProjection({
     },
   };
   try {
-    const handlers = { resourceList: muxer.resourceList, resourceRead: muxer.resourceRead };
+    const handlers = {
+      resourceList: params => { if (!muxer) throw new Error('Venue roster is not ready'); return muxer.resourceList(params); },
+      resourceRead: params => { if (!muxer) throw new Error('Venue roster is not ready'); return muxer.resourceRead(params); },
+    };
     if (ahp.setResourceRequestHandlers) ahp.setResourceRequestHandlers(handlers);
     else ahp.setServerRequestHandler?.((method, params) => {
       if (!Object.hasOwn(handlers, method)) throw new Error('Unsupported Venue resource operation');
@@ -412,7 +416,9 @@ export async function connectAhpVenueProjection({
     const sub = await ahp.subscribe(sessionUri);
     subscription = sub.subscription;
     const state = sub.result?.snapshot?.state;
-    for (const active of state?.activeClients ?? []) liveClients.add(active.clientId);
+    const activeClients = state?.activeClients ?? [];
+    muxer = createMuxer(activeClients.find(active => active.clientId === clientId));
+    for (const active of activeClients) liveClients.add(active.clientId);
     for (const request of state?.inputNeeded ?? []) queueExecution(request);
     void (async () => {
       for await (const event of subscription) {
@@ -459,6 +465,7 @@ export async function connectAhpVenueProjection({
 
 export function createAhpNonCoreToolMuxer({
   debounceMs = 120, clientId = 'aperture-venue-muxer', onSnapshot = () => {}, onError = () => {}, onPublished = () => {},
+  initialPublished,
 } = {}) {
   let venues = new Map();
   let reserved = [];
@@ -466,7 +473,11 @@ export function createAhpNonCoreToolMuxer({
   let closed = false;
   // A timed-out dispatch may have applied, even if the next catalog matches the last acknowledged one.
   let publicationUncertain = false;
-  let published = { tools: [], customizations: [], routes: new Map() };
+  let published = {
+    tools: structuredClone(initialPublished?.tools ?? []),
+    customizations: structuredClone(initialPublished?.customizations ?? []),
+    routes: new Map(),
+  };
   let publishing = Promise.resolve();
   const router = createCustomizationUriRouter({ getVenue: id => venues.get(id) });
   function flush() {

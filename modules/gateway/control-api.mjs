@@ -2829,14 +2829,16 @@ export function createControlPlane({
     if (!opened?.ok) {
       return { ok: false, code: opened?.code || 'stream-rejected', message: opened?.message || 'Provider rejected stream', notSent: true };
     }
+    const pinnedRequest = ['venue.detach', 'venue.executeMuxed', 'venue.readCustomizationResource'].includes(request.op);
     const wrongIdentity = providerInstanceId
       ? opened.providerInstanceId !== providerInstanceId || opened.providerGeneration !== providerGeneration
         || opened.providerPrincipal !== providerPrincipal || opened.providerMachineId !== machineId
         || opened.providerRole !== role || (opened.providerVenueId ?? null) !== providerVenueId
       : registrationId && (opened.providerRegistrationId !== registrationId || (providerVenueId && opened.providerVenueId !== providerVenueId));
-    if (request.op === 'venue.detach' && wrongIdentity) {
+    if (pinnedRequest && wrongIdentity) {
       opened.stream.end(0, 'provider-mismatch');
-      return { ok: false, code: 'provider-mismatch', message: 'The original Venue provider did not open the cleanup stream', notSent: true };
+      return { ok: false, code: 'provider-mismatch',
+        message: `The original Venue provider did not open the ${request.op === 'venue.detach' ? 'cleanup' : 'requested'} stream`, notSent: true };
     }
     const stableIdentity = opened.providerInstanceId && opened.providerPrincipal && Number.isSafeInteger(opened.providerGeneration);
     const attachmentProvider = request.op === 'venue.attach' && (stableIdentity || opened.providerRegistrationId) ? {
@@ -7595,10 +7597,15 @@ export function createControlPlane({
               try { resolveVenueResourceUri(att.venueId, att.customizations ?? [], params.params.namespacedUri); }
               catch { throw new StateStoreError('forbidden', 'Resource URI was not published by this Venue'); }
             }
-            return venue;
+            return { venue, att, route: att.providerTarget ?? venueProviderRoute(venue) };
           }
-          const venue = currentRoute();
-          const route = venueProviderRoute(venue);
+          const { venue, att, route } = currentRoute();
+          function assertSameRoute() {
+            const current = currentRoute();
+            if (!isDeepStrictEqual(current.route, route) || !isDeepStrictEqual(current.att.providerTarget, att.providerTarget)) {
+              throw new StateStoreError('conflict', 'Venue provider changed during the request');
+            }
+          }
           const reply = await callVenueProvider(venue, {
             actor, timeoutMs: resource ? 8000 : MUXED_EXECUTION_TIMEOUT_MS, maxReplyBytes: MAX_CONTROL_REPLY_BYTES,
             request: {
@@ -7610,14 +7617,12 @@ export function createControlPlane({
               }),
             },
             sendUnderLock: send => withSessionLifecycleLock(params.sessionId, () => {
-              if (!isDeepStrictEqual(venueProviderRoute(currentRoute()), route)) {
-                throw new StateStoreError('conflict', 'Venue route changed before the tool call was sent');
-              }
+              assertSameRoute();
               send();
             }),
-          });
+          }, att);
           if (!reply.ok) throw new StateStoreError(reply.code || 'venue-execute-failed', reply.message || 'Venue rejected the tool call');
-          if (resource) currentRoute();
+          if (resource) assertSameRoute();
           result = reply.result;
           break;
         }

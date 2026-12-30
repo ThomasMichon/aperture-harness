@@ -279,6 +279,12 @@ export async function drainVenueLeaseTools(sessionId, leaseId, inFlightToolCalls
   if (pending.length) await Promise.allSettled(pending);
 }
 
+export function disconnectVenueAttachment(attachment) {
+  attachment.disconnected = true;
+  attachment.admitting = false;
+  attachment.projectionAbort.abort(new Error('Venue attachment disconnected'));
+}
+
 export function createVenueToolExecution({
   sessionId, leaseId, venueId, prefix, isAttached, isCustodyValid, isExpired,
   onRevoked, onExpired, inFlightToolCalls, completedToolCalls, recordCompletedToolCall,
@@ -1341,8 +1347,7 @@ export async function startVenueRuntime({
           log({ event: 'venue-subscription-ended', venueId, sessionId, error: loopErr.message });
         } finally {
           if (!attRecord.explicitlyDetached && isCurrent() && activeAttachments.get(sessionId) === attRecord) {
-            attRecord.disconnected = true;
-            attRecord.projectionAbort.abort(new Error('Venue attachment disconnected'));
+            disconnectVenueAttachment(attRecord);
             const desired = desiredAttachments.get(sessionId);
             const curExp = attRecord.expiresAtMs;
             if (desired && (curExp === null || Date.now() < curExp)) {

@@ -372,12 +372,15 @@ test('Gateway batch attachment authorizes each Venue and Host schedules one hand
   seed(store, [...providers.keys()].map(id => ({ id })).concat({ id: 'foreign', owner: 'other@example.org' }));
   const api = createControlPlane({
     stateStore: store, listLiveProviders: () => [{}],
-    openHubStream: async () => inProcessProvider(req => {
-      calls.push(req);
-      const result = req.op === 'venue.attach'
-        ? { ...providers.get(req.venueId) }
-        : { result: { success: true, content: [{ text: req.arguments.path }] } };
-      return { ok: true, ...result };
+    openHubStream: async ({ registrationId }) => ({
+      ...inProcessProvider(req => {
+        calls.push(req);
+        const result = req.op === 'venue.attach'
+          ? { ...providers.get(req.venueId) }
+          : { result: { success: true, content: [{ text: req.arguments.path }] } };
+        return { ok: true, ...result };
+      }),
+      providerRegistrationId: registrationId ?? 'venue-registration',
     }),
   });
   async function rpc(op, params) {

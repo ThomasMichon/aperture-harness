@@ -3,6 +3,7 @@ import { EventEmitter, on } from 'node:events';
 import test from 'node:test';
 import { connectAhpVenueProjection, createAhpNonCoreToolMuxer, selectRoutingProperty } from '../modules/ahp/ahp-muxer.mjs';
 import { createHostVenueProjectionLifecycle, runHostVenueContinuation } from '../modules/ahp/host-runtime.mjs';
+import { createVenueToolExecution, disconnectVenueAttachment } from '../modules/ahp/venue-runtime.mjs';
 import { CORE_VENUE_TOOL_SCHEMAS, VENUE_MUX_CAPABILITY } from '../modules/ahp/venue-tool-muxer.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
@@ -135,6 +136,8 @@ test('Gateway batches projection refresh and fences tool and resource calls by t
   const actor = { principal: 'operator@example.org', machineId: 'host-node' };
   const hostId = 'test-host', sessionId = 'test-session';
   const requests = [];
+  const openedRoutes = [];
+  let replacement = false, changePinBeforeSend = null;
   const api = createControlPlane({
     stateStore: store,
     listLiveProviders: ({ service }) => [{
@@ -142,7 +145,10 @@ test('Gateway batches projection refresh and fences tool and resource calls by t
     }],
     openHubStream: async ({ registrationId, service }) => {
       let receive;
-      return { ok: true, providerRegistrationId: registrationId ?? `${service}-route`, stream: {
+      const selected = registrationId ?? (replacement && service === 'venue' ? 'replacement-route' : `${service}-route`);
+      openedRoutes.push({ service, registrationId, selected });
+      changePinBeforeSend?.();
+      return { ok: true, providerRegistrationId: selected, stream: {
         onData: cb => { receive = cb; }, onClose() {}, end() {},
         write(bytes) {
           const req = JSON.parse(bytes.toString());
@@ -180,6 +186,8 @@ test('Gateway batches projection refresh and fences tool and resource calls by t
     const beta = roster.find(entry => entry.prefix === 'beta');
     const route = ({ attachmentId, leaseId, projectionClientId }) => ({ attachmentId, leaseId, projectionClientId });
     const call = { ...route(alpha), nonCore: true, name: 'query', arguments: { venue: 'native-value' }, toolCallId: 'id' };
+    replacement = true;
+    openedRoutes.length = 0;
     assert.deepEqual((await rpc('venues.executeMuxed', call)).result, call.arguments);
     assert.equal((await rpc('venues.executeMuxed', { ...call, projectionClientId: 'stale-client' })).code, 'conflict');
     const uri = `aperture-venue://v-${Buffer.from(alpha.venueId).toString('base64url')}/${Buffer.from(plugin.uri).toString('base64url')}`;
@@ -187,6 +195,25 @@ test('Gateway batches projection refresh and fences tool and resource calls by t
     assert.deepEqual((await rpc('venues.readCustomizationResource', { ...route(alpha), ...resource })).result, { data: 'alpha' });
     assert.equal((await rpc('venues.readCustomizationResource', { ...route(beta), ...resource })).code, 'forbidden');
     assert.equal(requests.filter(req => req.op === 'venue.readCustomizationResource').length, 1);
+    assert.deepEqual(openedRoutes, Array(2).fill({ service: 'venue', registrationId: 'venue-route', selected: 'venue-route' }));
+    const readAttachment = store.findAttachmentForDetach;
+    let pinChanged = false;
+    changePinBeforeSend = () => { pinChanged = true; };
+    store.findAttachmentForDetach = (...args) => {
+      const att = readAttachment(...args);
+      return pinChanged && att?.attachmentId === alpha.attachmentId
+        ? { ...att, providerTarget: { ...att.providerTarget, registrationId: 'replacement-route' } }
+        : att;
+    };
+    const count = requests.length;
+    try {
+      const changed = await rpc('venues.executeMuxed', { ...call, toolCallId: 'changed-route' });
+      assert.equal(changed.code, 'conflict');
+      assert.equal(requests.length, count);
+    } finally {
+      changePinBeforeSend = null;
+      store.findAttachmentForDetach = readAttachment;
+    }
     const renew = projection => rpc('venues.renew', { attachmentId: alpha.attachmentId, leaseId: alpha.leaseId,
       projection: { projectionMode: 'muxed', ...projection } });
     for (const [projection, message] of [
@@ -548,6 +575,46 @@ const executionRequest = (id, name = 'alpha_query', args = { query: id }) => ({
   id: `input-${id}`, kind: 'toolClientExecution', clientId: 'aggregate',
   chat: 'ahp-chat:/unit/default', turnId: 'turn',
   toolCall: { toolCallId: id, toolName: name, toolInput: JSON.stringify(args) },
+});
+
+test('a reconnect clears the aggregate catalog retained by the Host when no Venue admits calls', async () => {
+  const old = { clientId: 'aggregate', tools: [tool('alpha_query')], customizations: [plugin] };
+  const peer = projectionPeer(action => peer.echo(action), { activeClients: [old] });
+  const connection = await peer.connect({});
+  try {
+    assert.equal((await connection.update(projectionRoster(), { flush: true })).requiresTurnBoundary, true);
+    assert.equal(peer.sent.length, 1);
+    assert.deepEqual(peer.sent[0].activeClient.tools, []);
+    assert.deepEqual(peer.sent[0].activeClient.customizations, []);
+  } finally { await connection.close(); }
+});
+
+test('Venue subscription loss fences new and returning custom calls before signalling cancellation', async () => {
+  const attachment = { admitting: true, projectionAbort: new AbortController() };
+  const started = Promise.withResolvers(), finished = Promise.withResolvers();
+  const completed = new Map();
+  const execute = createVenueToolExecution({
+    sessionId: 'unit', leaseId: 'lease', venueId: 'alpha', prefix: 'alpha',
+    isAttached: () => attachment.admitting, isCustodyValid: () => true, isExpired: () => false,
+    completedToolCalls: completed, recordCompletedToolCall: (id, value) => completed.set(id, value),
+    inFlightToolCalls: new Map(), inFlightExecutions: new Set(), shellActivity: { beforeToolCall() {} },
+  });
+  const call = (id, executor) => execute({
+    toolName: 'alpha_query', toolCallId: id, args: {}, mapped: { nativeName: 'query', executor },
+  });
+  const running = call('running', () => { started.resolve(); return finished.promise; });
+  await started.promise;
+  let admittingOnAbort;
+  attachment.projectionAbort.signal.addEventListener('abort', () => { admittingOnAbort = attachment.admitting; });
+  let queuedExecutions = 0;
+  const queued = call('queued', () => { queuedExecutions++; return 'should not execute'; });
+  disconnectVenueAttachment(attachment);
+  finished.resolve({ success: true });
+  assert.equal(admittingOnAbort, false);
+  assert.match((await queued).error.message, /admissions are closed/u);
+  assert.match((await running).error.message, /admissions are closed/u);
+  assert.equal(queuedExecutions, 0);
+  assert.deepEqual([...completed.values()], [{ success: true }]);
 });
 
 test('snapshot calls wait for a missing Venue and its catalog acknowledgement, but removed tools fail', async () => {
