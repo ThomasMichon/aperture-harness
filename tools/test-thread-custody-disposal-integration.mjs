@@ -705,6 +705,7 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
 
   async function startFixtureVenue(root, { beforeSubscribe = async () => {}, beforeClose = async () => {}, execute = async () => {}, ...options } = {}) {
     const published = [];
+    const completions = [];
     const clients = [];
     class FakeAhpClient {
       constructor() {
@@ -741,6 +742,7 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
         } };
       }
       dispatch(_channel, action) {
+        if (action.type === 'chat/toolCallComplete') completions.push(action);
         if (action.type === 'session/activeClientSet' && action.activeClient.tools.length) {
           published.push(action);
           this.push(action);
@@ -774,8 +776,52 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
       },
       ...options,
     });
-    return { venue, clients, published };
+    return { venue, clients, completions, published };
   }
+
+  test('[os-boundary] custody revocation fails a live tool call but does not complete a detached call', { timeout: 4_000 }, async () => {
+    let held = true;
+    const detachedClosing = Promise.withResolvers();
+    const finishDetach = Promise.withResolvers();
+    const liveClosed = Promise.withResolvers();
+    const { venue, clients, completions } = await startFixtureVenue(makeTmp('p84-tool-custody-'), {
+      isCustodyValid: () => held,
+      execute: () => assert.fail('A revoked or detached call must not execute a tool'),
+      async beforeClose(client, all) {
+        if (client === all[0]) {
+          detachedClosing.resolve();
+          await finishDetach.promise;
+        } else liveClosed.resolve();
+      },
+    });
+    const request = callId => ({
+      type: 'session/inputNeededSet',
+      request: {
+        kind: 'toolClientExecution', chat: 'chat', turnId: 'turn',
+        toolCall: { toolCallId: callId, toolName: 'sample_view', toolInput: '{}' },
+      },
+    });
+    try {
+      await venue.attach({ sessionId: 'detached', leaseId: 'lease-detached' });
+      await venue.attach({ sessionId: 'live', leaseId: 'lease-live' });
+      const detaching = venue.detach({ sessionId: 'detached', leaseId: 'lease-detached' });
+      await detachedClosing.promise;
+      held = false;
+      clients[0].push(request('detached-call'));
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(completions, []);
+      clients[1].push(request('live-call'));
+      await liveClosed.promise;
+      assert.equal(venue.processBoundary.closed, true);
+      assert.deepEqual(completions.map(({ toolCallId, result }) => [toolCallId, result.success]), [['live-call', false]]);
+      assert.match(completions[0].result.error.message, /custody.*revoked/u);
+      finishDetach.resolve();
+      await detaching;
+    } finally {
+      finishDetach.resolve();
+      await venue.dispose();
+    }
+  });
 
   test('[os-boundary] duplicate detach waits for the old subscription without blocking a replacement lease', { timeout: 4_000 }, async () => {
     const entered = Promise.withResolvers();

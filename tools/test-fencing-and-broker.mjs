@@ -2642,6 +2642,37 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     }
   });
 
+  test('failed reservation publication removes only unpublished guards and their sidecars', () => {
+    const dir = makeTmp('fence-reserve-publish-');
+    const hostFenceDir = join(dir, 'locks');
+    const workspace = join(dir, 'workspace');
+    mkdirSync(workspace);
+    const resource = normalizeResourceKey({ kind: 'worktree', machineId: 'box', path: workspace });
+    for (const published of [false, true]) {
+      let lockPath;
+      const locks = createHostWorkspaceLockManager({
+        hostFenceDir, machineId: 'box',
+        renameLock(next, target) {
+          lockPath = target;
+          if (published) renameSync(next, target);
+          else {
+            writeFileSync(`${target}.supervisor.sqlite-wal`, '');
+            writeFileSync(`${target}.supervisor.sqlite-shm`, '');
+          }
+          throw new Error('forced reservation publication failure');
+        },
+      });
+      try {
+        assert.throws(() => locks.reserve(resource, 'venue', 'boundary'), /forced reservation publication failure/u);
+        assert.ok(lockPath);
+        assert.equal(existsSync(lockPath), published);
+        assert.equal(existsSync(`${lockPath}.supervisor.sqlite`), published);
+        assert.equal(existsSync(`${lockPath}.supervisor.sqlite-wal`), false);
+        assert.equal(existsSync(`${lockPath}.supervisor.sqlite-shm`), false);
+      } finally { locks.close(); }
+    }
+  });
+
   test('unsupported recovery schemas remain discoverable but cannot admit authority writes', () => {
     const dir = makeTmp('authority-recovery-version-');
     const statePath = join(dir, 'gateway-state.json');

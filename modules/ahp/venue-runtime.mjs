@@ -908,12 +908,13 @@ export async function startVenueRuntime({
     const controller = new AbortController();
     const { promise: finished, resolve: finish } = Promise.withResolvers();
     attachingLeases.set(sessionId, { leaseId, generation: myGen, controller, finished });
-    const isCurrent = () => !runtimeDisposing && !boundary.closed && isCustodyValid()
+    const isAttachmentCurrent = () => !runtimeDisposing && !boundary.closed
       && sessionAttachGen.get(sessionId) === myGen && !controller.signal.aborted;
+    const isCurrent = () => isAttachmentCurrent() && isCustodyValid();
     try {
       return await connectAttachment({
         sessionId, leaseId, expiresAtMs, hostService, hostRole, hostMachineId,
-        requestedSessionUri, effectivePrefix, existing, isCurrent, isReconnect, req, signal: controller.signal,
+        requestedSessionUri, effectivePrefix, existing, isAttachmentCurrent, isCurrent, isReconnect, req, signal: controller.signal,
       });
     } catch (err) {
       if (!isCurrent()) throw revokedAttachError();
@@ -927,7 +928,7 @@ export async function startVenueRuntime({
 
   async function connectAttachment({
     sessionId, leaseId, expiresAtMs, hostService, hostRole, hostMachineId,
-    requestedSessionUri, effectivePrefix, existing, isCurrent, isReconnect, req, signal,
+    requestedSessionUri, effectivePrefix, existing, isAttachmentCurrent, isCurrent, isReconnect, req, signal,
   }) {
     if (existing) {
       // Tear down previous socket/relay before re-attaching while keeping desired state intact on reconnect.
@@ -1104,6 +1105,26 @@ export async function startVenueRuntime({
         const mapped = activeNativeMap.get(toolName);
         if (!mapped) return;
 
+        if (!attRecord.admitting || !isAttachmentCurrent()) return;
+        if (!isCustodyValid()) {
+          boundary.terminateAll().catch(() => {});
+          try {
+            ahp.dispatch(execReq.chat, {
+              type: 'chat/toolCallComplete',
+              turnId: execReq.turnId,
+              toolCallId: callId,
+              result: {
+                success: false,
+                pastTenseMessage: `Venue ${effectivePrefix} custody revoked`,
+                error: { message: `Venue "${venueId}" write custody or authority incarnation has been revoked` },
+              },
+            });
+          } finally {
+            detach({ sessionId, leaseId }).catch(() => {});
+          }
+          return;
+        }
+
         const cacheKey = JSON.stringify([sessionId, leaseId, callId]);
         if (completedToolCalls.has(cacheKey)) {
           try {
@@ -1118,6 +1139,7 @@ export async function startVenueRuntime({
         }
         if (inFlightToolCalls.has(cacheKey)) {
           const replayResult = await inFlightToolCalls.get(cacheKey).promise;
+          if (!attRecord.admitting || !isAttachmentCurrent()) return;
           try {
             ahp.dispatch(execReq.chat, {
               type: 'chat/toolCallComplete',
@@ -1129,23 +1151,6 @@ export async function startVenueRuntime({
           return;
         }
 
-        // Refuse new tool admissions if detaching/superseded, custody/incarnation was revoked, or lease expired.
-        if (!attRecord.admitting || !isCurrent()) return;
-        if (typeof isCustodyValid === 'function' && !isCustodyValid()) {
-          boundary.terminateAll().catch(() => {});
-          ahp.dispatch(execReq.chat, {
-            type: 'chat/toolCallComplete',
-            turnId: execReq.turnId,
-            toolCallId: callId,
-            result: {
-              success: false,
-              pastTenseMessage: `Venue ${effectivePrefix} custody revoked`,
-              error: { message: `Venue "${venueId}" write custody or authority incarnation has been revoked` },
-            },
-          });
-          detach({ sessionId, leaseId }).catch(() => {});
-          return;
-        }
         const currentExpMs = attRecord.expiresAtMs;
         if (currentExpMs !== null && Date.now() >= currentExpMs) {
           ahp.dispatch(execReq.chat, {

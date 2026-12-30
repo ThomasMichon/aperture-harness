@@ -85,7 +85,7 @@ export function restoredAuthorityAdmission(path, { explicit = Boolean(path), pos
 function canonicalAuthorityPath(path) {
   const absolute = resolve(path);
   let canonical;
-  try { canonical = realpathSync(absolute); } catch {
+  try { canonical = realpathSync.native(absolute); } catch {
     const parent = dirname(absolute);
     canonical = parent === absolute ? absolute : join(canonicalAuthorityPath(parent), basename(absolute));
   }

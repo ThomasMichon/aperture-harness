@@ -465,13 +465,17 @@ export function createHostWorkspaceLockManager({
         heldPath = held.lockPath;
       }
       const footprint = assertNoOverlap(lockPath, resourceKey, { allowMissing: true, reservationPath: heldPath });
-      const guard = tryFileGuard(`${lockPath}.supervisor.sqlite`);
+      const guardPath = `${lockPath}.supervisor.sqlite`;
+      const guard = tryFileGuard(guardPath);
       if (!guard) throw new StateStoreError('custody-conflict', 'Workspace reservation supervisor lock is held');
       try {
         writeLock(lockPath, { resourceKey, ownerId, footprint, reservationToken: token, boundaryId });
         reservationGuards.set(token, guard);
       } catch (err) {
         guard.close();
+        if (!lstatSync(lockPath, { throwIfNoEntry: false })) {
+          for (const suffix of ['', '-wal', '-shm', '-journal']) rmSync(`${guardPath}${suffix}`, { force: true });
+        }
         throw err;
       }
       return { resourceKey, lockPath, token };

@@ -1761,6 +1761,41 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     }
   });
 
+  test('[os-boundary] authority paths expand an existing ancestor alias for missing state files', t => {
+    const dir = makeTmp('backup-authority-alias-');
+    const canonicalDir = join(dir, 'canonical-state-directory');
+    const aliasDir = join(dir, 'state-alias');
+    mkdirSync(canonicalDir);
+    symlinkSync(canonicalDir, aliasDir, process.platform === 'win32' ? 'junction' : 'dir');
+    const recoveryStatePath = join(canonicalDir, 'recovery-state.json');
+    writeFileSync(recoveryStatePath, JSON.stringify({
+      tier1Path: 'state.json', freshAuthorityIncarnation: 20,
+      priorGatewayStoppedOrFenced: true, priorIncarnationGrantsRevoked: true,
+    }));
+    const fs = createRequire(import.meta.url)('node:fs');
+    const original = fs.realpathSync;
+    // Simulate the non-native lookup leaving the existing directory alias unexpanded.
+    const lookup = t.mock.method(fs, 'realpathSync', (path, ...args) =>
+      path === aliasDir ? aliasDir : original(path, ...args));
+    fs.realpathSync.native = original.native;
+    syncBuiltinESMExports();
+    try {
+      const aliasState = join(aliasDir, 'state.json');
+      const canonicalState = join(canonicalDir, 'state.json');
+      const expected = gatewayAuthorityStorePaths({ statePath: canonicalState, recoveryStatePath });
+      assert.ok(expected);
+      assert.deepEqual(gatewayAuthorityStorePaths({ statePath: aliasState, recoveryStatePath }), expected);
+      assert.deepEqual(restoredAuthorityAdmission(recoveryStatePath, { stateIdentity: aliasState }), { ready: true, floor: 20 });
+      assert.deepEqual(
+        gatewayAuthorityStorePaths({ statePath: join(aliasDir, 'missing', 'nested', 'state.json') }),
+        gatewayAuthorityStorePaths({ statePath: join(canonicalDir, 'missing', 'nested', 'state.json') }),
+      );
+    } finally {
+      lookup.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+
   test('[os-boundary] backup rejects output at the discovered recovery file or a hard link to it', async () => {
     const dir = makeTmp('backup-recovery-output-');
     const statePath = join(dir, 'state.json');
