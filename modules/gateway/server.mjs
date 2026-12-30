@@ -27,6 +27,7 @@ import { ComputeCreateNotSentError, openComputePoolStore } from './compute-pools
 import { AUTONOMOUS_OCI_ENGINES, computeWorktreeBranch, createLocalOciDriver } from './autonomous-compute.mjs';
 import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
 import { AgendaSchedulerError, openAgendaScheduler } from './agenda-scheduler.mjs';
+import { openAgentQueueStore } from './agent-queues.mjs';
 import { openRoutinesAndInboxStore } from './routines-and-inbox.mjs';
 import { openForumStore } from './forum-store.mjs';
 import {
@@ -81,6 +82,8 @@ export function createGatewayHub({
   routinesStorePath = null,
   forumStore = null,
   forumStorePath = null,
+  agentQueueStore = null,
+  agentQueueStorePath = null,
   steeringDecisionHandlers,
   workingWiki = null,
   workingWikiDir = null,
@@ -148,7 +151,8 @@ export function createGatewayHub({
   const browserAuthHandler = createBrowserAuthHandler(browserAuth);
 
   // Refuse startup if an interrupted restore publication journal exists in the target state/recovery dir!
-  for (const checkPath of [statePath, stateStore?.statePath, recoveryStatePath, artifactStoreDir, workingWikiDir, forumStorePath, routinesStorePath, agendaStorePath]) {
+  for (const checkPath of [statePath, stateStore?.statePath, recoveryStatePath, artifactStoreDir, workingWikiDir, forumStorePath,
+    routinesStorePath, agendaStorePath, agentQueueStorePath]) {
     if (!checkPath) continue;
     const candidateDirs = [dirname(checkPath), checkPath];
     for (const d of candidateDirs) {
@@ -457,6 +461,37 @@ export function createGatewayHub({
     throw new StateStoreError('routines-store-unavailable', 'The routines database cannot be inspected');
   }
   const persistentStatePath = activeStateStore?.statePath || statePath;
+  const resolvedAgentQueuePath = agentQueueStorePath || (persistentStatePath ? `${persistentStatePath}.agent-queues.sqlite` : null);
+  const ownsAgentQueueStore = !agentQueueStore && Boolean(resolvedAgentQueuePath);
+  let activeAgentQueueStore = agentQueueStore;
+  let agentQueueStoreError = null;
+  function getAgentQueueStore({ create = true, excludeSessionId = null } = {}) {
+    if (!ownsAgentQueueStore || activeAgentQueueStore || agentQueueStoreError
+      || activeStateStore?.standby || activeStateStore?.readOnly) return activeAgentQueueStore;
+    try {
+      if (!create) {
+        try { statSync(resolvedAgentQueuePath); }
+        catch (err) { if (err.code === 'ENOENT') return null; throw err; }
+      }
+      activeAgentQueueStore = openAgentQueueStore(resolvedAgentQueuePath, { withWriterLease: activeStateStore?.withWriterLease });
+    } catch (err) {
+      agentQueueStoreError = err.code === 'unsupported-schema'
+        ? { code: err.code, message: err.message }
+        : { code: 'agent-queue-unavailable', message: 'Agent queue store could not be opened; check Gateway diagnostics' };
+      reportStateError(err, { op: 'agents.queue.open' });
+      return null;
+    }
+    // Retry returns interrupted between the durable session update and the queue transaction.
+    for (const sessionId of activeAgentQueueStore.listBoundSessionIds()) {
+      if (sessionId === excludeSessionId) continue;
+      const session = activeStateStore?.getSession(sessionId);
+      if (!session || ['closed', 'failed', 'error'].includes(session.status)) {
+        try { controlPlane?.reclaimSessionQueue(session ?? { sessionId }, hubMachineId); }
+        catch (err) { reportStateError(err, { op: 'agents.queue.recover', sessionId }); }
+      }
+    }
+    return activeAgentQueueStore;
+  }
   const resolvedForumPath = forumStorePath || (persistentStatePath ? `${persistentStatePath}.forum.sqlite` : null);
   const ownsForumStore = !forumStore && Boolean(resolvedForumPath);
   let activeForumStore = forumStore;
@@ -1357,6 +1392,8 @@ export function createGatewayHub({
     onRoutineTickError: (err, context) => reportStateError(err, { subsystem: 'routines-tick', ...context }),
     getForumStore,
     getForumStoreError: () => forumStoreError,
+    getAgentQueueStore,
+    getAgentQueueStoreError: () => agentQueueStoreError,
     getArtifactStore: () => activeArtifactStore,
     steeringDecisionHandlers,
     getStatelessRouter: () => activeStatelessRouter,
@@ -1366,6 +1403,7 @@ export function createGatewayHub({
     archiveSweepThreadFn: archiveSweepThreadFn ?? activeStateStore?.archiveDiscussThread?.bind(activeStateStore),
     emitPlanSweepCardFn: emitPlanSweepCardFn ?? activeStateStore?.publishPlanSweepCard?.bind(activeStateStore),
   }) : null;
+  getAgentQueueStore({ create: false });
   configureAgendaDeadlines = () => {
     if (controlPlane?.stopExpiredAgendaWorker) {
       try {
@@ -1946,6 +1984,7 @@ export function createGatewayHub({
                   policy: statePolicy,
                   isAuthenticatedProviderPrincipal,
                   isAutonomyPaused: () => Boolean(readLiveRecoveryState()?.unattendedAutonomyPaused),
+                  onSessionTerminal: (session, actor) => controlPlane.reclaimSessionQueue(session, actor.principal),
                   sendData: sendStreamData,
                   closeStream: closeBuiltInStream,
                 });
@@ -2378,6 +2417,7 @@ export function createGatewayHub({
             },
           } : {}),
           ...(forumStoreError ? { forum: { ok: false, ...forumStoreError } } : {}),
+          ...(agentQueueStoreError ? { agentQueues: { ok: false, ...agentQueueStoreError } } : {}),
           ...(forgeStoreError ? { forge: { ok: false, ...forgeStoreError } } : {}),
         }));
         return;
@@ -2844,7 +2884,7 @@ export function createGatewayHub({
         res.write(`event: connected\ndata: ${JSON.stringify({ protocol: GATEWAY_CONTROL_PROTOCOL, timestamp: new Date().toISOString() })}\n\n`);
         const unsub = controlPlane.subscribeEvents(ev => {
           if (!res.writableEnded) res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
-        });
+        }, authRes.actor);
         let cancelSseExpiry = () => {};
         const sseEntry = {
           res,
@@ -3216,6 +3256,8 @@ export function createGatewayHub({
     get forumStore() { return getForumStore(); },
     get forumStoreError() { return forumStoreError; },
     initializeForumStore,
+    get agentQueueStore() { return getAgentQueueStore(); },
+    get agentQueueStoreError() { return agentQueueStoreError; },
     statelessRouter: activeStatelessRouter,
     moderatorCoordinator: activeModeratorCoordinator,
     get knowledgeDistiller() { return getEffectiveKnowledgeDistiller(); },
@@ -3319,6 +3361,9 @@ export function createGatewayHub({
         }
         if (ownsForumStore && activeForumStore) {
           try { activeForumStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+        }
+        if (ownsAgentQueueStore && activeAgentQueueStore) {
+          try { activeAgentQueueStore.close(); } catch (err) { storeErr ??= err; }
         }
         if (ownsArtifactStore && activeArtifactStore) {
           try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }

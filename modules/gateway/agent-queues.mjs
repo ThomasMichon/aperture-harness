@@ -1,0 +1,526 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { isSafeMetadataIdentifier } from '../excerpt-scrubber.mjs';
+import { assertSafeDatabasePaths, makeSnapshotStagingPrivate, secureWindowsDatabasePaths, writeDatabaseSnapshot } from './forum-store.mjs';
+
+const require = createRequire(import.meta.url);
+export const AGENT_QUEUE_SCHEMA_VERSION = 1;
+export const QUEUE_ITEM_STATUSES = Object.freeze(new Set(['queued', 'active', 'waiting', 'done', 'reassigned', 'returned']));
+export const NONTERMINAL_QUEUE_STATUSES = Object.freeze(new Set(['queued', 'active', 'waiting']));
+export const ASSIGNMENT_MODES = Object.freeze(new Set(['dedicated', 'queued']));
+
+const LIVE_SQL = "removed = 0 AND status IN ('queued', 'active', 'waiting')";
+const QUEUE_ORDER = 'priority DESC, position, queue_item_id';
+const AUDIT_LIMIT = 100;
+const MAX_LIMIT = 1000;
+const TRANSITIONS = {
+  queued: ['active', 'waiting', 'done', 'returned'],
+  active: ['waiting', 'done', 'returned'],
+  waiting: ['queued', 'active', 'done', 'returned'],
+};
+
+export class AgentQueueError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'AgentQueueError';
+    this.code = code;
+  }
+}
+
+const error = (code, message) => new AgentQueueError(code, message);
+const invalid = message => error('invalid-input', message);
+const object = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const decode = value => value === null ? null : JSON.parse(value);
+
+function id(value, label) {
+  if (!isSafeMetadataIdentifier(value)) throw invalid(`${label} must be a safe identifier`);
+  return value;
+}
+
+function text(value, label, max) {
+  if (typeof value !== 'string' || !value.trim() || value.length > max) {
+    throw invalid(`${label} must contain between 1 and ${max} characters`);
+  }
+  return value.trim();
+}
+
+function integer(value, label, min, max = Number.MAX_SAFE_INTEGER) {
+  if (!Number.isSafeInteger(value) || value < min || value > max) throw invalid(`Invalid ${label}`);
+  return value;
+}
+
+function jsonObject(value, label) {
+  if (!object(value)) throw invalid(`${label} must be an object`);
+  const json = JSON.stringify(value);
+  if (Buffer.byteLength(json) > 16 * 1024) throw invalid(`${label} exceeds 16 KiB`);
+  return json;
+}
+
+function queueRequirements(requirements) {
+  const json = jsonObject(requirements, 'requirements');
+  if (requirements.dedicatedAgent !== undefined && typeof requirements.dedicatedAgent !== 'boolean') {
+    throw invalid('requirements.dedicatedAgent must be a boolean');
+  }
+  if (requirements.requiredSpecialty !== undefined && (!Array.isArray(requirements.requiredSpecialty)
+    || requirements.requiredSpecialty.some(value => !isSafeMetadataIdentifier(value)))) {
+    throw invalid('requirements.requiredSpecialty must be an array of safe identifiers');
+  }
+  if (requirements.exitCriteria !== undefined && !Array.isArray(requirements.exitCriteria)) {
+    throw invalid('requirements.exitCriteria must be an array');
+  }
+  if (requirements.priority !== undefined) integer(requirements.priority, 'requirements.priority', 0, 100);
+  return json;
+}
+
+function checkSchema(db, { required = false } = {}) {
+  const hasMeta = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'agent_queue_meta'").get();
+  const version = hasMeta && db.prepare("SELECT value FROM agent_queue_meta WHERE key = 'schemaVersion'").get();
+  if (version ? version.value !== String(AGENT_QUEUE_SCHEMA_VERSION) : required || hasMeta) {
+    const label = /^\d{1,16}$/u.test(version?.value || '') ? version.value : '(invalid)';
+    throw error('unsupported-schema', `Unsupported agent queue schemaVersion ${label}`);
+  }
+}
+
+function withProbe(DatabaseSync, path, inspect) {
+  const hasWal = Boolean(lstatSync(`${path}-wal`, { throwIfNoEntry: false })?.size);
+  const hasJournal = existsSync(`${path}-journal`);
+  // SQLite can otherwise create WAL sidecars even with readOnly enabled.
+  if (hasJournal || (hasWal && !existsSync(`${path}-shm`))) {
+    const staging = mkdtempSync(join(dirname(path), '.agent-queues-probe-'));
+    try {
+      makeSnapshotStagingPrivate(staging, error);
+      const copy = join(staging, 'queue.sqlite');
+      copyFileSync(path, copy);
+      if (hasWal) copyFileSync(`${path}-wal`, `${copy}-wal`);
+      if (hasJournal) copyFileSync(`${path}-journal`, `${copy}-journal`);
+      const db = new DatabaseSync(copy);
+      try { return inspect(db); } finally { db.close(); }
+    } finally { rmSync(staging, { recursive: true, force: true }); }
+  }
+  const uri = pathToFileURL(path);
+  if (!hasWal) uri.searchParams.set('immutable', '1');
+  const db = new DatabaseSync(uri, { readOnly: true });
+  try { return inspect(db); } finally { db.close(); }
+}
+
+function assertStorageFiles(path) {
+  assertSafeDatabasePaths(path, error);
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    const stat = lstatSync(path + suffix, { throwIfNoEntry: false });
+    if (stat && (!stat.isFile() || stat.nlink !== 1)) {
+      throw error('unsafe-path', 'SQLite requires regular, unlinked storage files');
+    }
+  }
+}
+
+function snapshot(db, destination) {
+  return writeDatabaseSnapshot(db, destination, { error, stagingPrefix: '.agent-queues-' });
+}
+
+export function snapshotAgentQueueDatabase(source, destination) {
+  const { DatabaseSync } = require('node:sqlite');
+  const path = resolve(source);
+  assertStorageFiles(path);
+  return withProbe(DatabaseSync, path, db => {
+    checkSchema(db, { required: true });
+    return snapshot(db, destination);
+  });
+}
+
+function fingerprint(payload) {
+  return createHash('sha256').update(JSON.stringify(payload, (_key, value) => object(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+    : value)).digest('hex');
+}
+
+function project(row) {
+  if (!row) return null;
+  return {
+    queueItemId: row.queue_item_id, owner: row.owner, agentKey: row.agent_key, sessionId: row.session_id,
+    machineId: row.machine_id, threadId: row.thread_id, intakeId: row.intake_id, title: row.title,
+    priority: row.priority, position: row.position, status: row.status, assignmentMode: row.assignment_mode,
+    requirements: decode(row.requirements_json), blockerInfo: decode(row.blocker_json), enqueuedBy: row.enqueued_by,
+    reason: row.reason, idempotencyKey: row.idempotency_key, revision: row.revision, extra: decode(row.extra_json),
+    createdAt: row.created_at, updatedAt: row.updated_at,
+  };
+}
+
+export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = fn => fn() } = {}) {
+  const { DatabaseSync } = require('node:sqlite');
+  const memory = dbPath === ':memory:';
+  if (!memory) dbPath = resolve(dbPath);
+  const db = withWriterLease(() => {
+    if (!memory) {
+      assertStorageFiles(dbPath);
+      if (existsSync(dbPath)) withProbe(DatabaseSync, dbPath, checkSchema);
+      mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
+      assertStorageFiles(dbPath);
+      if (process.platform === 'win32') {
+        secureWindowsDatabasePaths(dbPath, error);
+      } else {
+        if (!existsSync(dbPath)) closeSync(openSync(dbPath, 'wx', 0o600));
+        for (const suffix of ['', '-wal', '-shm', '-journal']) {
+          if (existsSync(dbPath + suffix)) chmodSync(dbPath + suffix, 0o600);
+        }
+      }
+    }
+    const opened = new DatabaseSync(dbPath);
+    try {
+      checkSchema(opened);
+      opened.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
+      opened.exec(`
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS agent_queue_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS agent_queue_items (
+          queue_item_id TEXT PRIMARY KEY,
+          owner TEXT NOT NULL, agent_key TEXT NOT NULL, session_id TEXT, machine_id TEXT,
+          thread_id TEXT NOT NULL, intake_id TEXT, title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 300),
+          priority INTEGER NOT NULL DEFAULT 50 CHECK(priority BETWEEN 0 AND 100),
+          position INTEGER NOT NULL CHECK(position >= 0),
+          status TEXT NOT NULL CHECK(status IN ('queued', 'active', 'waiting', 'done', 'reassigned', 'returned')),
+          assignment_mode TEXT NOT NULL CHECK(assignment_mode IN ('dedicated', 'queued')),
+          requirements_json TEXT NOT NULL, blocker_json TEXT,
+          enqueued_by TEXT NOT NULL, reason TEXT CHECK(length(reason) <= 500), idempotency_key TEXT,
+          revision INTEGER NOT NULL DEFAULT 1, extra_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+          removed INTEGER NOT NULL DEFAULT 0, enqueue_fingerprint TEXT,
+          CHECK(status != 'returned' OR session_id IS NULL),
+          UNIQUE(owner, idempotency_key)
+        );
+        CREATE INDEX IF NOT EXISTS agent_queue_session ON agent_queue_items(session_id, status, position);
+        CREATE INDEX IF NOT EXISTS agent_queue_owner ON agent_queue_items(owner, status);
+        CREATE TABLE IF NOT EXISTS agent_queue_events (
+          event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          queue_item_id TEXT NOT NULL REFERENCES agent_queue_items(queue_item_id),
+          event_type TEXT NOT NULL, from_session_id TEXT, to_session_id TEXT,
+          actor TEXT NOT NULL, detail_json TEXT, created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS agent_queue_event_item ON agent_queue_events(queue_item_id, event_id);
+        INSERT OR IGNORE INTO agent_queue_meta VALUES ('schemaVersion', '${AGENT_QUEUE_SCHEMA_VERSION}');
+        COMMIT;
+      `);
+      return opened;
+    } catch (err) {
+      opened.close();
+      throw err;
+    }
+  });
+  const getRow = db.prepare('SELECT * FROM agent_queue_items WHERE queue_item_id = ? AND removed = 0');
+  const byKey = db.prepare('SELECT * FROM agent_queue_items WHERE owner = ? AND idempotency_key = ?');
+  const liveRows = db.prepare(`SELECT * FROM agent_queue_items WHERE session_id = ? AND ${LIVE_SQL} ORDER BY position, queue_item_id`);
+  const eventInsert = db.prepare(`INSERT INTO agent_queue_events
+    (queue_item_id, event_type, from_session_id, to_session_id, actor, detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`);
+  const eventPrune = db.prepare(`DELETE FROM agent_queue_events WHERE queue_item_id = ? AND event_id <=
+    (SELECT event_id FROM agent_queue_events WHERE queue_item_id = ? ORDER BY event_id DESC LIMIT 1 OFFSET ?)`);
+  const at = () => new Date(now()).toISOString();
+  const audit = (row, type, actor, time, toSessionId = row.session_id, detail = null) => {
+    eventInsert.run(row.queue_item_id, type, row.session_id, toSessionId, actor, detail && JSON.stringify(detail), time);
+    eventPrune.run(row.queue_item_id, row.queue_item_id, AUDIT_LIMIT);
+  };
+  function transaction(fn) {
+    return withWriterLease(() => {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const result = fn();
+        db.exec('COMMIT');
+        return result;
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    });
+  }
+  const get = queueItemId => project(getRow.get(id(queueItemId, 'queueItemId')));
+  const rowsForSession = sessionId => liveRows.all(id(sessionId, 'sessionId'));
+  function checkedRow(queueItemId, expectedRevision, authorize) {
+    const row = getRow.get(id(queueItemId, 'queueItemId'));
+    if (!row) throw error('not-found', 'Queue item not found');
+    authorize?.(project(row));
+    checkRevision(row, expectedRevision);
+    return row;
+  }
+  function checkRevision(row, expectedRevision) {
+    integer(expectedRevision, 'expectedRevision', 1);
+    if (row.revision !== expectedRevision) throw error('stale-revision', 'Queue item revision changed');
+  }
+  function requireLive(row) {
+    if (!NONTERMINAL_QUEUE_STATUSES.has(row.status)) throw error('invalid-state', 'Queue item is terminal');
+  }
+  function checkAssignment({ sessionId, threadId, assignmentMode, requirements, operatorOverride, queueItemId }) {
+    if (!ASSIGNMENT_MODES.has(assignmentMode)) throw invalid('Invalid assignmentMode');
+    if (typeof operatorOverride !== 'boolean') throw invalid('operatorOverride must be a boolean');
+    if (operatorOverride) return;
+    const dedicated = requirements.dedicatedAgent === true;
+    if ((dedicated && assignmentMode === 'queued') || rowsForSession(sessionId).some(row =>
+      row.queue_item_id !== queueItemId && row.thread_id !== threadId
+      && (dedicated || assignmentMode === 'dedicated' || row.assignment_mode === 'dedicated'))) {
+      throw error('dedicated-agent-required', 'This assignment requires an exclusive agent session');
+    }
+  }
+  function nextPosition(sessionId) {
+    return db.prepare(`SELECT COALESCE(MAX(position) + 1, 0) AS position
+      FROM agent_queue_items WHERE session_id = ? AND ${LIVE_SQL}`).get(sessionId).position;
+  }
+  function enqueue({
+    owner, sessionId, agentKey = sessionId, machineId = null, threadId, intakeId = null, title,
+    requirements = {}, priority = requirements?.priority ?? 50, assignmentMode = 'queued',
+    enqueuedBy = owner, actor = enqueuedBy, reason = null, idempotencyKey = null, extra = null,
+    operatorOverride = false, authorize,
+  }) {
+    const payload = {
+      owner: text(owner, 'owner', 1024), sessionId: id(sessionId, 'sessionId'), agentKey: id(agentKey, 'agentKey'),
+      threadId: id(threadId, 'threadId'), machineId, intakeId: intakeId === null ? null : id(intakeId, 'intakeId'),
+      title: text(title, 'title', 300), priority: integer(priority, 'priority', 0, 100),
+      assignmentMode, requirements: JSON.parse(queueRequirements(requirements)),
+      enqueuedBy: text(actor, 'actor', 1024), reason: reason === null ? null : text(reason, 'reason', 500),
+      operatorOverride, extra: extra === null ? null : JSON.parse(jsonObject(extra, 'extra')),
+    };
+    if (machineId !== null) id(machineId, 'machineId');
+    if (idempotencyKey !== null) idempotencyKey = text(idempotencyKey, 'idempotencyKey', 256);
+    const enqueueFingerprint = idempotencyKey === null ? null : fingerprint(payload);
+    return transaction(() => {
+      const replay = idempotencyKey !== null && byKey.get(payload.owner, idempotencyKey);
+      if (replay) {
+        authorize?.(project(replay));
+        if (enqueueFingerprint !== replay.enqueue_fingerprint) {
+          throw error('idempotency-conflict', 'This key was already used with a different enqueue payload');
+        }
+        return project(replay);
+      }
+      checkAssignment(payload);
+      const queueItemId = randomUUID();
+      const time = at();
+      db.prepare(`INSERT INTO agent_queue_items
+        (queue_item_id, owner, agent_key, session_id, machine_id, thread_id, intake_id, title, priority, position,
+         status, assignment_mode, requirements_json, enqueued_by, reason, idempotency_key, extra_json, enqueue_fingerprint, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(queueItemId, payload.owner, agentKey, sessionId, machineId, threadId, intakeId, payload.title, priority,
+          nextPosition(sessionId), assignmentMode, JSON.stringify(payload.requirements), payload.enqueuedBy,
+          payload.reason, idempotencyKey, extra === null ? null : JSON.stringify(payload.extra),
+          enqueueFingerprint, time, time);
+      audit({ queue_item_id: queueItemId, session_id: null }, 'enqueued', payload.enqueuedBy, time, sessionId,
+        { assignmentMode, operatorOverride, reason: payload.reason });
+      return get(queueItemId);
+    });
+  }
+  function list({ owner, sessionId, agentKey, threadId, status, includeTerminal = false, limit = 100, cursor, allow } = {}) {
+    integer(limit, 'limit', 1, MAX_LIMIT);
+    if (typeof includeTerminal !== 'boolean') throw invalid('includeTerminal must be a boolean');
+    const clauses = ['removed = 0'];
+    const args = [];
+    for (const [column, value] of Object.entries({
+      owner: owner === undefined ? undefined : text(owner, 'owner', 1024),
+      session_id: sessionId == null ? sessionId : id(sessionId, 'sessionId'),
+      agent_key: agentKey === undefined ? undefined : id(agentKey, 'agentKey'),
+      thread_id: threadId === undefined ? undefined : id(threadId, 'threadId'),
+      status,
+    })) {
+      if (value === undefined) continue;
+      if (column === 'status' && !QUEUE_ITEM_STATUSES.has(value)) throw invalid('Invalid queue status');
+      clauses.push(`${column} IS ?`);
+      args.push(value);
+    }
+    if (status === undefined && !includeTerminal) clauses.push(LIVE_SQL);
+    if (cursor !== undefined) {
+      const row = getRow.get(id(cursor, 'cursor'));
+      if (!row || (allow && !allow(project(row)))) throw invalid('Invalid queue cursor');
+      clauses.push('(-priority, position, queue_item_id) > (?, ?, ?)');
+      args.push(-row.priority, row.position, row.queue_item_id);
+    }
+    const stmt = db.prepare(`SELECT * FROM agent_queue_items WHERE ${clauses.join(' AND ')} ORDER BY ${QUEUE_ORDER}${allow ? '' : ' LIMIT ?'}`);
+    if (!allow) return stmt.all(...args, limit).map(project);
+    const items = [];
+    for (const row of stmt.iterate(...args)) {
+      const item = project(row);
+      if (allow(item)) items.push(item);
+      if (items.length >= limit) break;
+    }
+    return items;
+  }
+  function reorder({ sessionId, orderedItemIds, expectedRevisions, actor, authorize }) {
+    actor = text(actor, 'actor', 1024);
+    if (!Array.isArray(orderedItemIds) || !object(expectedRevisions)) {
+      throw invalid('orderedItemIds and expectedRevisions are required');
+    }
+    return transaction(() => {
+      const rows = new Map(rowsForSession(sessionId).map(row => [row.queue_item_id, row]));
+      for (const row of rows.values()) authorize?.(project(row));
+      if (orderedItemIds.length !== rows.size || new Set(orderedItemIds).size !== rows.size
+        || orderedItemIds.some(id => !rows.has(id))) {
+        throw error('queue-order-mismatch', 'Provide each nonterminal item in the session exactly once');
+      }
+      for (const [id, row] of rows) {
+        checkRevision(row, Object.hasOwn(expectedRevisions, id) ? expectedRevisions[id] : undefined);
+      }
+      const time = at();
+      const update = db.prepare('UPDATE agent_queue_items SET position = ?, revision = revision + 1, updated_at = ? WHERE queue_item_id = ?');
+      return orderedItemIds.map((id, position) => {
+        const row = rows.get(id);
+        if (row.position === position) return project(row);
+        update.run(position, time, id);
+        audit(row, 'reordered', actor, time, sessionId, { fromPosition: row.position, position });
+        return get(id);
+      });
+    });
+  }
+  function reassign({ queueItemId, toSessionId, toAgentKey = toSessionId, machineId = null, assignmentMode,
+    operatorOverride = false, expectedRevision, actor, reason = null, authorize }) {
+    id(toSessionId, 'toSessionId');
+    id(toAgentKey, 'toAgentKey');
+    if (machineId !== null) id(machineId, 'machineId');
+    actor = text(actor, 'actor', 1024);
+    if (reason !== null) reason = text(reason, 'reason', 500);
+    return transaction(() => {
+      const row = checkedRow(queueItemId, expectedRevision, authorize);
+      if (row.status !== 'returned') requireLive(row);
+      const mode = assignmentMode === undefined ? row.assignment_mode : assignmentMode;
+      checkAssignment({ sessionId: toSessionId, threadId: row.thread_id, assignmentMode: mode,
+        requirements: decode(row.requirements_json), operatorOverride, queueItemId });
+      const time = at();
+      db.prepare(`UPDATE agent_queue_items SET session_id = ?, agent_key = ?, machine_id = ?, assignment_mode = ?,
+        position = ?, status = 'queued', reason = ?, revision = revision + 1, updated_at = ? WHERE queue_item_id = ?`)
+        .run(toSessionId, toAgentKey, machineId, mode, nextPosition(toSessionId), reason ?? row.reason, time, queueItemId);
+      audit(row, 'reassigned', actor, time, toSessionId, { assignmentMode: mode, operatorOverride, reason });
+      return get(queueItemId);
+    });
+  }
+  function updateStatus({ queueItemId, status, blockerInfo, expectedRevision, actor, reason = null, authorize }) {
+    if (!QUEUE_ITEM_STATUSES.has(status) || status === 'reassigned') throw invalid('Invalid queue status transition');
+    actor = text(actor, 'actor', 1024);
+    if (reason !== null) reason = text(reason, 'reason', 500);
+    if (blockerInfo != null && status !== 'waiting') throw invalid('blockerInfo is only accepted for waiting status');
+    return transaction(() => {
+      const row = checkedRow(queueItemId, expectedRevision, authorize);
+      requireLive(row);
+      if (row.status !== status && !TRANSITIONS[row.status].includes(status)) {
+        throw error('invalid-state', 'Invalid queue status transition');
+      }
+      const blocker = status === 'returned' ? row.blocker_json
+        : status === 'waiting' ? (blockerInfo === undefined ? row.blocker_json
+          : blockerInfo === null ? null : jsonObject(blockerInfo, 'blockerInfo')) : null;
+      const time = at();
+      const sessionId = status === 'returned' ? null : row.session_id;
+      db.prepare(`UPDATE agent_queue_items SET status = ?, session_id = ?, blocker_json = ?, reason = ?,
+        revision = revision + 1, updated_at = ? WHERE queue_item_id = ?`)
+        .run(status, sessionId, blocker, reason ?? row.reason, time, queueItemId);
+      audit(row, 'status-updated', actor, time, sessionId, { fromStatus: row.status, status, reason });
+      return get(queueItemId);
+    });
+  }
+  function transfer(rows, toSessionId, { machineId, actor, reason, activeId, fresh = false }) {
+    if (!rows.length) return [];
+    const destination = rowsForSession(toSessionId);
+    if (fresh && destination.length) throw error('task-switch-isolation-required', 'The successor session must have an empty queue');
+    const positions = new Set(destination.map(row => row.position));
+    if (rows.some(row => positions.has(row.position) || destination.some(target => target.thread_id !== row.thread_id
+      && (target.assignment_mode === 'dedicated' || row.assignment_mode === 'dedicated')))) {
+      throw error('queue-handoff-conflict', 'The successor queue conflicts with the incoming queue');
+    }
+    const time = at();
+    const write = db.prepare(`UPDATE agent_queue_items SET session_id = ?, machine_id = ?, status = ?, blocker_json = ?,
+      revision = revision + 1, updated_at = ? WHERE queue_item_id = ?`);
+    return rows.map(row => {
+      const activate = row.queue_item_id === activeId;
+      write.run(toSessionId, machineId ?? null, activate ? 'active' : row.status,
+        row.blocker_json, time, row.queue_item_id);
+      audit(row, 'successor-handoff', actor, time, toSessionId, { reason, activated: activate });
+      return get(row.queue_item_id);
+    });
+  }
+  function next({ sessionId, currentThreadId, taskSwitchVerified, successorSessionId, machineId, actor, authorize, authorizeSuccessor }) {
+    id(sessionId, 'sessionId');
+    id(currentThreadId, 'currentThreadId');
+    actor = text(actor, 'actor', 1024);
+    if (machineId != null) id(machineId, 'machineId');
+    return transaction(() => {
+      const row = db.prepare(`SELECT * FROM agent_queue_items WHERE session_id = ? AND status = 'queued' AND removed = 0
+        ORDER BY ${QUEUE_ORDER} LIMIT 1`).get(sessionId);
+      if (!row) return null;
+      authorize?.(project(row));
+      const rows = rowsForSession(sessionId);
+      if (rows.some(item => item.status === 'active' && item.thread_id !== currentThreadId)) {
+        throw error('task-switch-isolation-required', 'The reported current Task does not match active queue work');
+      }
+      if (row.thread_id === currentThreadId) {
+        const time = at();
+        db.prepare(`UPDATE agent_queue_items SET status = 'active', blocker_json = NULL, revision = revision + 1,
+          updated_at = ? WHERE queue_item_id = ?`).run(time, row.queue_item_id);
+        audit(row, 'status-updated', actor, time, sessionId, { fromStatus: 'queued', status: 'active' });
+        return get(row.queue_item_id);
+      }
+      if (!successorSessionId || successorSessionId === sessionId || !object(taskSwitchVerified)
+        || !['venuesDetached', 'grantsRevoked', 'freshAdmissionAuthorized'].every(key => taskSwitchVerified[key] === true)) {
+        throw error('task-switch-isolation-required', 'Switching Tasks requires verified isolation and a distinct successor session');
+      }
+      id(successorSessionId, 'successorSessionId');
+      const successorMachine = authorizeSuccessor ? authorizeSuccessor(successorSessionId) : machineId;
+      const remaining = rows.filter(row => row.status !== 'active');
+      for (const item of remaining) authorize?.(project(item));
+      return transfer(remaining, successorSessionId, {
+        machineId: successorMachine, actor, reason: 'task-switch', activeId: row.queue_item_id, fresh: true,
+      }).find(item => item.queueItemId === row.queue_item_id);
+    });
+  }
+  function handoffToSuccessor({ fromSessionId, toSessionId, machineId, actor, reason = null, authorize }) {
+    id(fromSessionId, 'fromSessionId');
+    id(toSessionId, 'toSessionId');
+    if (fromSessionId === toSessionId) throw invalid('A handoff requires a distinct successor session');
+    if (machineId != null) id(machineId, 'machineId');
+    actor = text(actor, 'actor', 1024);
+    if (reason !== null) reason = text(reason, 'reason', 500);
+    return transaction(() => {
+      const rows = rowsForSession(fromSessionId);
+      for (const row of rows) authorize?.(project(row));
+      const items = transfer(rows, toSessionId, { machineId, actor, reason });
+      return { transferredCount: items.length, items };
+    });
+  }
+  function reclaimOrphaned({ sessionId, actor, reason = null, machineId, authorize }) {
+    actor = text(actor, 'actor', 1024);
+    if (reason !== null) reason = text(reason, 'reason', 500);
+    if (machineId != null) id(machineId, 'machineId');
+    return transaction(() => {
+      const rows = rowsForSession(sessionId);
+      for (const row of rows) authorize?.(project(row));
+      const time = at();
+      const write = db.prepare(`UPDATE agent_queue_items SET status = 'returned', session_id = NULL,
+        machine_id = COALESCE(?, machine_id), reason = ?, revision = revision + 1, updated_at = ? WHERE queue_item_id = ?`);
+      const items = rows.map(row => {
+        write.run(machineId ?? null, reason ?? row.reason, time, row.queue_item_id);
+        audit(row, 'orphaned-returned', actor, time, null, { fromStatus: row.status, reason });
+        return get(row.queue_item_id);
+      });
+      return { reclaimedCount: items.length, items };
+    });
+  }
+  function remove({ queueItemId, expectedRevision, actor, reason = null, authorize }) {
+    actor = text(actor, 'actor', 1024);
+    if (reason !== null) reason = text(reason, 'reason', 500);
+    return transaction(() => {
+      const row = checkedRow(queueItemId, expectedRevision, authorize);
+      const time = at();
+      db.prepare(`UPDATE agent_queue_items SET removed = 1, revision = revision + 1, updated_at = ?
+        WHERE queue_item_id = ?`).run(time, queueItemId);
+      audit(row, 'removed', actor, time, null, { reason });
+      return { queueItemId, removed: true, revision: row.revision + 1 };
+    });
+  }
+  function listEvents(queueItemId, { limit = AUDIT_LIMIT } = {}) {
+    return db.prepare('SELECT * FROM agent_queue_events WHERE queue_item_id = ? ORDER BY event_id DESC LIMIT ?')
+      .all(id(queueItemId, 'queueItemId'), integer(limit, 'limit', 1, AUDIT_LIMIT)).map(row => ({
+        eventId: row.event_id, queueItemId: row.queue_item_id, eventType: row.event_type,
+        fromSessionId: row.from_session_id, toSessionId: row.to_session_id, actor: row.actor,
+        detail: decode(row.detail_json), createdAt: row.created_at,
+      }));
+  }
+  return {
+    dbPath, enqueue, get, list, listUnassigned: ({ owner, limit } = {}) => list({ owner, status: 'returned', limit }),
+    listBoundSessionIds: () => db.prepare(`SELECT DISTINCT session_id FROM agent_queue_items WHERE ${LIVE_SQL}
+      AND session_id IS NOT NULL ORDER BY session_id`).all().map(row => row.session_id),
+    reorder, reassign, updateStatus, remove, next, handoffToSuccessor, reclaimOrphaned, listEvents,
+    snapshot: destination => snapshot(db, destination),
+    close: () => db.close(),
+  };
+}

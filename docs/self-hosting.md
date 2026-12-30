@@ -224,6 +224,12 @@ Agenda and Forum snapshots are staged in owner-only directories before publicati
 
 During Gateway handover, the standby defers opening Forum SQLite until it owns the writer lease. If the Forum database is unavailable after startup, Forum-bound workers stay fenced, but ordinary sessions remain available for repair.
 
+Agent follow-ups live in `<statePath>.agent-queues.sqlite`. Use `agents.queue.list` with `status: "returned"` to find work that needs reassignment. When a session closes or fails, Gateway returns its queued, active, and waiting work, including any waiting blockers. A planned `agents.queue.handoffToSuccessor` moves the queue before the predecessor closes, so those items are not returned.
+
+`agents.queue.next` is the control operation for activating work. It can activate same-Task work in the current session. To start a different Task, first detach the predecessor's Venues, revoke its grants, and authorize admission to a fresh successor using only the sanitized handback. Pass that successor ID and attest to all three steps in `taskSwitchVerified`. The queue operation does not perform those steps for the caller. Automated posts may include specialty, exit criteria, priority, and `dedicatedAgent` requirements; assigning dedicated work to a shared queue requires an explicit `operatorOverride`.
+
+The queue store can be snapshotted separately with `snapshotAgentQueueDatabase`; the state backup commands above do not include it. On Windows, keep Gateway state in an owner-only directory so SQLite can protect its sidecar files. A Gateway that encounters a newer queue schema leaves the database untouched and reports the mismatch under `agentQueues` in its health response.
+
 An empty database does not restore a Forum worker's authority. If Gateway state marks a Session as Forum-bound but the binding is missing, restore the matching Forum snapshot or use a fresh Session. Admitting the old Session to a new Thread does not repair the binding.
 
 ---

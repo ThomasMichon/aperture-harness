@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { classifyAttachTurnBoundary, hostProviderSelector, isReservedMuxedVenuePrefix, normalizeVenueProjection, venueProjectionOptions } from './venue-projection.mjs';
 import { isNonCoreVenueTool, projectAhpNonCoreCatalog, resolveVenueResourceUri } from '../ahp/ahp-muxer.mjs';
 import { MAX_VENUE_FILE_REQUEST_BYTES } from './venue-file-contract.mjs';
+import { AgentQueueError } from './agent-queues.mjs';
 import { AgendaSchedulerError } from './agenda-scheduler.mjs';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
 import { runWithForgeRequestContext } from './forge-adapters.mjs';
@@ -56,7 +57,64 @@ export const VENUE_ATTACH_SELECTION = {
 //   - Gateway authenticated HTTP API (`/api/v1/*`)
 //   - Thin CLI (`gateway api <op>`, `gateway observatory`)
 //   - Schema-driven MCP toolset (`gateway mcp`)
+const queueId = { type: 'string', minLength: 1, maxLength: 128 };
+const queueRevision = { type: 'integer', minimum: 1 };
+const queueReason = { type: 'string', maxLength: 500 };
+const queuePriority = { type: 'integer', minimum: 0, maximum: 100 };
+const queueStatus = { type: 'string', enum: ['queued', 'active', 'waiting', 'done', 'reassigned', 'returned'] };
+const queueAssignment = { type: 'string', enum: ['dedicated', 'queued'] };
+const queueOverride = { type: 'boolean', description: 'Explicitly override dedicated-agent assignment for this item.' };
+const queueItemRevision = { queueItemId: queueId, expectedRevision: queueRevision };
+const queueProof = ['venuesDetached', 'grantsRevoked', 'freshAdmissionAuthorized'];
+const queueOperation = (name, description, required, properties, mutating = true) => ({
+  op: `agents.queue.${name}`,
+  mcpName: `aperture_agents_queue_${name.replace(/[A-Z]/gu, c => `_${c.toLowerCase()}`)}`,
+  description,
+  mutating,
+  inputSchema: { type: 'object', required, properties, additionalProperties: false },
+});
+
 export const CONTROL_OPERATIONS = Object.freeze([
+  queueOperation('list', 'List follow-up queue items visible to the caller. Filter by returned status to find unattended work.', [], {
+    sessionId: queueId, owner: { type: 'string' }, agentKey: queueId, threadId: queueId, status: queueStatus,
+    includeTerminal: { type: 'boolean' }, limit: { type: 'integer', minimum: 1, maximum: 200 }, cursor: queueId,
+  }, false),
+  queueOperation('enqueue', 'Assign a follow-up to an agent session.', ['sessionId', 'threadId', 'title'], {
+    sessionId: queueId, threadId: queueId, agentKey: queueId, machineId: queueId, owner: { type: 'string' },
+    intakeId: queueId, title: { type: 'string', minLength: 1, maxLength: 300 }, priority: queuePriority,
+    assignmentMode: queueAssignment, operatorOverride: queueOverride, reason: queueReason,
+    requirements: { type: 'object', properties: {
+      dedicatedAgent: { type: 'boolean' }, requiredSpecialty: { type: 'array', items: queueId },
+      exitCriteria: { type: 'array' }, priority: queuePriority,
+    } },
+    idempotencyKey: { type: 'string', maxLength: 256 }, extra: { type: 'object' },
+  }),
+  queueOperation('reorder', 'Reorder all nonterminal items in a session using their current revisions.',
+    ['sessionId', 'orderedItemIds', 'expectedRevisions'], {
+      sessionId: queueId, orderedItemIds: { type: 'array', items: queueId, uniqueItems: true },
+      expectedRevisions: { type: 'object', additionalProperties: queueRevision },
+    }),
+  queueOperation('reassign', 'Move a follow-up to the end of another session queue.',
+    ['queueItemId', 'expectedRevision', 'toSessionId'], {
+      ...queueItemRevision, toSessionId: queueId, toAgentKey: queueId, assignmentMode: queueAssignment,
+      operatorOverride: queueOverride, reason: queueReason,
+    }),
+  queueOperation('updateStatus', 'Record a queue item status and optional waiting blocker.',
+    ['queueItemId', 'expectedRevision', 'status'], {
+      ...queueItemRevision, status: queueStatus, blockerInfo: { type: ['object', 'null'] }, reason: queueReason,
+    }),
+  queueOperation('remove', 'Remove a follow-up from the queue while retaining its audit history.',
+    ['queueItemId', 'expectedRevision'], { ...queueItemRevision, reason: queueReason }),
+  queueOperation('next', 'Activate the next follow-up. A different Task requires verified isolation and a distinct successor session.',
+    ['sessionId', 'currentThreadId'], {
+      sessionId: queueId, currentThreadId: queueId, successorSessionId: queueId,
+      taskSwitchVerified: { type: 'object', required: queueProof,
+        properties: Object.fromEntries(queueProof.map(key => [key, { type: 'boolean' }])) },
+    }),
+  queueOperation('handoffToSuccessor', 'Transfer a session queue before retiring the predecessor.',
+    ['fromSessionId', 'toSessionId'], { fromSessionId: queueId, toSessionId: queueId, reason: queueReason }),
+  queueOperation('reclaimOrphaned', 'Return all remaining follow-ups from a terminated session.',
+    ['sessionId'], { sessionId: queueId, reason: queueReason }),
   {
     op: 'sessions.checkLifecycleAuthority',
     mcpName: 'aperture_sessions_check_lifecycle_authority',
@@ -444,6 +502,19 @@ export const CONTROL_OPERATIONS = Object.freeze([
         terminalBoundary: { type: 'object', description: 'Session Logging boundary when the Host cannot report one.' },
         force: { type: 'boolean', description: 'Force-release dirty/ahead claims on close (requires reason).' },
         reason: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'sessions.updateStatus',
+    mutating: true,
+    description: 'Report session termination through the coordinated close path.',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId', 'status'],
+      properties: {
+        sessionId: queueId, status: { type: 'string', enum: ['closed', 'failed', 'error'] },
+        expectedRevision: queueRevision, reason: queueReason,
       },
     },
   },
@@ -2229,6 +2300,9 @@ export function createControlPlane({
   getForumStore = null,
   forumStoreError = null,
   getForumStoreError = () => forumStoreError,
+  agentQueueStore = null,
+  getAgentQueueStore = () => agentQueueStore,
+  getAgentQueueStoreError = () => null,
   getArtifactStore = null,
   onQueueSteeringResume = null,
   onStopActiveWriters = null,
@@ -2355,23 +2429,33 @@ export function createControlPlane({
     }
   }
 
-  function emitChange(type, detail = {}) {
+  function emitChange(type, detail = {}, queueScopes = null) {
     if (type.startsWith('forum.')) {
       try { syncForumInbox(stateStore); }
       catch (err) { onRoutineTickError?.(err, { op: 'forum.inbox.projection' }); }
     }
     const ev = { type, timestamp: new Date().toISOString(), ...detail };
     for (const fn of sseListeners) {
-      try { fn(ev); } catch {}
+      try { fn(ev, queueScopes); } catch {}
     }
     if (typeof onEvent === 'function') {
       try { onEvent(ev); } catch {}
     }
   }
 
-  function subscribeEvents(fn) {
-    sseListeners.add(fn);
-    return () => sseListeners.delete(fn);
+  function subscribeEvents(fn, actor = null) {
+    const listener = (ev, queueScopes) => {
+      if (actor && queueScopes) {
+        const admin = isAdminActor(actor, statePolicy);
+        for (const { owner, machineId } of queueScopes) {
+          assertQueueMachine(machineId, actor, admin);
+          assertQueueOwner(owner, actor, admin);
+        }
+      }
+      fn(ev);
+    };
+    sseListeners.add(listener);
+    return () => sseListeners.delete(listener);
   }
 
   function authorizeControlRequest({ op, actor, refresh = false }) {
@@ -2685,6 +2769,169 @@ export function createControlPlane({
       if (machine.machineId?.trim().toLowerCase() === mLower && machine.principal && machine.principal !== actor.principal) {
         throw new StateStoreError('forbidden', `Machine "${machineId}" is bound to principal "${machine.principal}"`);
       }
+    }
+  }
+
+  function assertQueueMachine(machineId, actor, admin) {
+    if (!machineId && actor.allowedMachines?.length && !actor.allowedMachines.includes('*')) {
+      throw new StateStoreError('forbidden', 'A machine-scoped principal cannot access a queue without a machine binding');
+    }
+    assertMachineAuthorized(machineId, actor, admin);
+  }
+
+  function assertQueueOwner(owner, actor, admin) {
+    if (!admin && owner !== actor.principal) {
+      throw new StateStoreError('forbidden', 'The queue is owned by another principal');
+    }
+  }
+
+  function queueSession(store, sessionId, actor, admin, { assign = false } = {}) {
+    if (typeof sessionId !== 'string' || !sessionId) throw new StateStoreError('invalid-input', 'sessionId is required');
+    const session = store.getSession(sessionId);
+    if (!session) throw new StateStoreError('not-found', 'Queue session not found');
+    assertQueueMachine(session.machineId, actor, admin);
+    assertQueueOwner(session.owner, actor, admin);
+    if (assign && ['draining', 'closed', 'failed', 'error'].includes(session.status)) {
+      throw new StateStoreError('invalid-state', 'Cannot assign work to a terminating or terminated session');
+    }
+    return session;
+  }
+
+  function reclaimSessionQueue(session, principal, reason = 'session-closed') {
+    const queue = getAgentQueueStore({ create: false, excludeSessionId: session.sessionId });
+    if (!queue) return null;
+    const result = queue.reclaimOrphaned({ sessionId: session.sessionId, machineId: session.machineId, actor: principal, reason });
+    if (result.reclaimedCount) emitChange('agents.queue_reclaimed',
+      { sessionId: session.sessionId, reclaimedCount: result.reclaimedCount }, [session, ...result.items]);
+    return result;
+  }
+
+  function runQueueOperation(op, store, params, actor, admin) {
+    if (op !== 'agents.queue.list') store.assertWritable();
+    const queue = getAgentQueueStore();
+    if (!queue) {
+      const diagnostic = getAgentQueueStoreError();
+      throw new StateStoreError(diagnostic?.code || 'agent-queue-unavailable',
+        diagnostic?.message || 'Agent queues are not configured on this Gateway');
+    }
+    const scopes = [];
+    const authorize = (item, record = true) => {
+      const bound = item.sessionId && store.getSession(item.sessionId);
+      const machineId = bound?.machineId ?? item.machineId;
+      assertQueueMachine(machineId, actor, admin);
+      if (bound) assertQueueOwner(bound.owner, actor, admin);
+      assertQueueOwner(item.owner, actor, admin);
+      if (record) scopes.push({ owner: item.owner, machineId }, ...(bound ? [bound] : []));
+      return item;
+    };
+    const session = (sessionId, options) => {
+      const result = queueSession(store, sessionId, actor, admin, options);
+      scopes.push(result);
+      return result;
+    };
+    const args = { ...params, actor: actor.principal, authorize };
+    const updated = detail => emitChange('agents.queue_updated', detail, scopes);
+    switch (op) {
+      case 'agents.queue.list': {
+        if (params.sessionId !== undefined) session(params.sessionId);
+        if (params.owner !== undefined) assertQueueOwner(params.owner, actor, admin);
+        const limit = params.limit === undefined ? 100 : params.limit;
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
+          throw new StateStoreError('invalid-input', 'Queue list limit must be between 1 and 200');
+        }
+        const items = queue.list({ ...params, owner: admin ? params.owner : actor.principal, limit: limit + 1, allow: item => {
+          try { authorize(item, false); return true; }
+          catch (err) { if (err.code === 'forbidden') return false; throw err; }
+        } });
+        const hasMore = items.length > limit;
+        if (hasMore) items.pop();
+        return { items, nextCursor: hasMore ? items.at(-1).queueItemId : null };
+      }
+      case 'agents.queue.enqueue': {
+        const target = session(params.sessionId, { assign: true });
+        const owner = params.owner ?? target.owner ?? actor.principal;
+        assertQueueOwner(owner, actor, admin);
+        if (params.machineId != null) {
+          assertQueueMachine(params.machineId, actor, admin);
+          if (params.machineId !== target.machineId) {
+            throw new StateStoreError('invalid-input', 'The queue machine must match the session machine');
+          }
+        }
+        const item = queue.enqueue({ ...args, owner, machineId: target.machineId ?? null });
+        scopes.push(item);
+        updated({ sessionId: item.sessionId, queueItemId: item.queueItemId });
+        return item;
+      }
+      case 'agents.queue.reorder': {
+        session(params.sessionId);
+        const items = queue.reorder(args);
+        updated({ sessionId: params.sessionId });
+        return { items };
+      }
+      case 'agents.queue.reassign': {
+        const target = session(params.toSessionId, { assign: true });
+        const item = queue.reassign({ ...args, machineId: target.machineId ?? null });
+        updated({ sessionId: item.sessionId, queueItemId: item.queueItemId });
+        return item;
+      }
+      case 'agents.queue.updateStatus': {
+        const item = queue.updateStatus({ ...args, authorize: item => {
+          authorize(item);
+          if (params.status === 'active' && item.status !== 'active') {
+            throw new StateStoreError('task-switch-isolation-required', 'Use agents.queue.next to activate a follow-up');
+          }
+        } });
+        updated({ sessionId: item.sessionId, queueItemId: item.queueItemId });
+        return item;
+      }
+      case 'agents.queue.remove': {
+        const result = queue.remove(args);
+        updated({ queueItemId: result.queueItemId });
+        return result;
+      }
+      case 'agents.queue.next': {
+        const predecessor = session(params.sessionId, { assign: true });
+        const forumThread = predecessor.forumBound && getForumStore?.()?.getWorkerBinding?.(predecessor.sessionId)?.threadId;
+        if (forumThread && forumThread !== params.currentThreadId) {
+          throw new StateStoreError('task-switch-isolation-required', 'The reported current Task does not match the Forum worker binding');
+        }
+        const item = queue.next({ ...args, machineId: null, authorizeSuccessor: id => {
+          const target = session(id, { assign: true });
+          if (store.listAttachments({ sessionId: predecessor.sessionId })
+            .some(attachment => ['pending', 'attached'].includes(attachment.status))) {
+            throw new StateStoreError('task-switch-isolation-required', 'The predecessor still has live Venue attachments');
+          }
+          return target.machineId;
+        } });
+        if (item?.sessionId === params.sessionId) updated({ sessionId: item.sessionId, queueItemId: item.queueItemId });
+        else if (item) emitChange('agents.queue_handoff',
+          { fromSessionId: params.sessionId, toSessionId: item.sessionId, queueItemId: item.queueItemId }, scopes);
+        return item;
+      }
+      case 'agents.queue.handoffToSuccessor': {
+        session(params.fromSessionId);
+        const target = session(params.toSessionId, { assign: true });
+        const result = queue.handoffToSuccessor({ ...args, machineId: target.machineId ?? null });
+        if (result.transferredCount) emitChange('agents.queue_handoff', {
+          fromSessionId: params.fromSessionId, toSessionId: target.sessionId, transferredCount: result.transferredCount,
+        }, scopes);
+        return result;
+      }
+      case 'agents.queue.reclaimOrphaned': {
+        const bound = store.getSession(params.sessionId);
+        if (bound) {
+          session(params.sessionId);
+          if (!['closed', 'failed', 'error'].includes(bound.status)) {
+            throw new StateStoreError('invalid-state', 'Cannot reclaim a live session queue');
+          }
+        }
+        const result = queue.reclaimOrphaned({ ...args, machineId: bound?.machineId ?? null });
+        if (result.reclaimedCount) emitChange('agents.queue_reclaimed',
+          { sessionId: params.sessionId, reclaimedCount: result.reclaimedCount }, scopes);
+        return result;
+      }
+      default:
+        throw new StateStoreError('unknown-op', `Unhandled agent queue operation: ${op}`);
     }
   }
 
@@ -4142,6 +4389,19 @@ export function createControlPlane({
       const reloadScope = authority?.kind === guidanceReloadAuthority && authority.actor === actor
         && authority.sessionId === heldSessionId && authority.sessionId === params.sessionId ? authority : null;
       const store = requireStore();
+      if (op.startsWith('agents.queue.')) {
+        return { ok: true, id: request.id ?? null, op, result: runQueueOperation(op, store, params, actor, admin) };
+      }
+      if (op === 'sessions.updateStatus') {
+        if (!['closed', 'failed', 'error'].includes(params.status)) {
+          throw new StateStoreError('invalid-input', 'Use the state service for nonterminal status updates');
+        }
+        const reply = await dispatchRequest({ id: request.id, op: 'sessions.close', params: {
+          sessionId: params.sessionId, expectedRevision: params.expectedRevision,
+          reason: params.reason ?? `session-${params.status}`,
+        } }, actor);
+        return { ...reply, op, ...(reply.ok ? { result: reply.result.session } : {}) };
+      }
       const resolveOwningThread = (threadId, ownerType) =>
         resolvePrOwningThread(threadId, { state: store, forum: getForumStore?.(), ownerType });
       const validateOwningThread = (threadId, { allowClosed = false } = {}) => {
@@ -5914,7 +6174,11 @@ export function createControlPlane({
               && findAgendaAssignment(sess)) {
               throw new StateStoreError('agenda-completion-required', `Session "${sid}" belongs to a live Agenda assignment; use agenda.complete`);
             }
+            if (params.expectedRevision !== undefined && params.expectedRevision !== sess.revision) {
+              throw new StateStoreError('stale-revision', 'Session revision changed');
+            }
             if (sess.status === 'closed' && (!requireHostConfirmation || sess.hostCloseConfirmed === true)) {
+              reclaimSessionQueue(sess, actor.principal);
               const reconciled = requireHostConfirmation ? { session: sess, hostClosed: true }
                 : await reconcileClosedHosts(store, sess, actor, admin, params.terminalBoundary);
               return { ...reconciled, closed: true, deduplicated: true, releasedClaims: [], detachedVenueIds: [] };
@@ -6106,6 +6370,7 @@ export function createControlPlane({
                 ...(terminalBoundary ? { terminalBoundary } : {}),
               },
             }, { hostClosed, pendingHostCloseIds: remaining });
+            reclaimSessionQueue(closedSess, actor.principal);
             emitChange('session.closed', {
               sessionId: sid,
               detachedVenueIds,
@@ -6235,6 +6500,7 @@ export function createControlPlane({
                 ...(terminalBoundary ? { terminalBoundary } : {}),
               },
             }, { hostClosed: Boolean(hostClose) });
+            reclaimSessionQueue(closedSess, actor.principal);
             emitChange('session.retired_idle', { sessionId: sid, reason: evaluation.reason, preservedThreadClaimCount: preservedThreadClaims.length });
             return {
               retired: true,
@@ -9858,7 +10124,7 @@ export function createControlPlane({
 
       return { ok: true, id: request.id ?? null, op, result };
     } catch (err) {
-      const code = err instanceof StateStoreError || err instanceof AgendaSchedulerError || err instanceof ForumStoreError
+      const code = err instanceof StateStoreError || err instanceof AgendaSchedulerError || err instanceof ForumStoreError || err instanceof AgentQueueError
         || err?.name === 'RoutinesStoreError'
         ? err.code
         : (typeof err?.code === 'string' && err.code ? err.code : 'internal-error');
@@ -9989,6 +10255,7 @@ export function createControlPlane({
     authorizeHostTunnel,
     createStreamSession,
     subscribeEvents,
+    reclaimSessionQueue,
     runModeratorSweep,
     processIdleDistillation,
     buildObservatorySnapshot,
