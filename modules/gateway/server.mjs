@@ -2084,6 +2084,7 @@ export function createGatewayHub({
                   onSessionTerminal: (session, actor) => controlPlane.reclaimSessionQueue(session, actor.principal),
                   onSessionReuse: (session, actor) => controlPlane.assertSessionQueueReusable(session, actor.principal),
                   onSessionOwnerChange: session => controlPlane.assertSessionQueueOwnerChange(session),
+                  sessionHasQueuedWork: controlPlane.sessionHasQueuedWork,
                   sendData: sendStreamData,
                   closeStream: closeBuiltInStream,
                 });

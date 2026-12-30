@@ -187,6 +187,7 @@ export function createBridgeSatellite({
   const inflightOps = new Set(); // Promise<void> barrier for create/resume/dispatch lifecycle ops
   const activeTaskLeases = new Map(); // taskId -> { leaseId, sessionId, renewTimer, released }
   const pendingDrainLeases = new Map();
+  let drainAttempt = null;
   const openRpcStreams = new Set(); // active inbound Gateway stream handles
 
   function trackInflight(promise) {
@@ -371,7 +372,7 @@ export function createBridgeSatellite({
         };
         hostedSessions.set(sessionId, entry);
         if (draining || closed) {
-          await stopHostedSession(entry, { status: 'suspended', reason: 'satellite-drained' });
+          await stopHostedSession(entry, { reason: 'satellite-drained' });
           throw new BridgeError('satellite-draining', `Bridge satellite on "${machineId}" began draining during session registration`);
         }
         return { ...gwRecord, ...summarizeLocalSession(entry) };
@@ -410,12 +411,14 @@ export function createBridgeSatellite({
     } catch (err) {
       if (!['conflict', 'stale-revision'].includes(err.code)) throw err;
       const current = await gwState.getSession(entry.sessionId);
+      const terminal = ['closed', 'failed', 'error'].includes(patch.status);
       if (!current || hostedSessions.get(entry.sessionId) !== entry || current.createdAt !== entry.createdAt
         || current.metadata?.bridgeInstanceId !== bridgeInstanceId || current.machineId !== machineId
-        || current.owner !== entry.owner || current.generation !== generation
-        || (current.status !== entry.gatewayStatus && current.status !== patch.status
-          && !(patch.status === 'closed' && current.status === 'draining'))) throw err;
-      record = patch.bridgeExecutionEnded && current.status === 'closed' && current.bridgeExecutionEndConfirmed
+        || current.owner !== entry.owner || current.generation !== generation) throw err;
+      const canRetry = terminal || (patch.status === 'idle' ? ['starting', 'active', 'idle'].includes(current.status)
+        : current.status === entry.gatewayStatus || current.status === patch.status);
+      if (!canRetry) throw err;
+      record = terminal && patch.bridgeExecutionEnded && current.status === 'closed' && current.bridgeExecutionEndConfirmed
         ? current : await report(current.revision);
     }
     entry.gatewayRevision = record.revision;
@@ -824,7 +827,7 @@ export function createBridgeSatellite({
 
     const renewIntervalMs = Math.max(500, Math.floor((dispatchCfg.leaseTtlSec * 1000) / 3));
     renewTimer = setInterval(() => {
-      if (leaseTracker.released || draining || closed) return;
+      if (leaseTracker.released || closed) return;
       gwState.renewTaskLease(taskId, { leaseId, ttlSec: dispatchCfg.leaseTtlSec, status: 'running' })
         .catch(err => reportError(err, { op: 'dispatch.renewTaskLease', taskId }));
     }, renewIntervalMs);
@@ -901,7 +904,7 @@ export function createBridgeSatellite({
         return { taskId, status: 'released' };
       }
       if (draining || closed) {
-        pendingDrainLeases.set(taskId, leaseId);
+        pendingDrainLeases.set(taskId, leaseTracker);
         leaseTracker.released = true;
         return { taskId, status: 'released' };
       }
@@ -916,7 +919,7 @@ export function createBridgeSatellite({
       clearInterval(renewTimer);
       activeTaskLeases.delete(taskId);
       if (ephemeralSession && !task.payload?.keepSession && hostedSessions.has(ephemeralSession.sessionId)) {
-        await stopHostedSession(ephemeralSession, { status: draining ? 'suspended' : 'closed', reason: `task-finished:${taskId}` });
+        await stopHostedSession(ephemeralSession, { reason: `task-finished:${taskId}` });
       }
     }
   }
@@ -1475,96 +1478,108 @@ export function createBridgeSatellite({
       }
     },
 
-    async drain({ graceMs = drainGraceMs } = {}) {
-      if (closed) return { drained: true, remainingSessions: 0 };
-      draining = true;
-      if (dispatchTimer) {
-        clearInterval(dispatchTimer);
-        dispatchTimer = null;
-      }
-
-      // Immediately deregister from Gateway so new streams route to Gen N+1.
-      if (registration) {
-        const reg = registration;
-        registration = null;
-        try { await reg.deregister(); } catch (err) { reportError(err, { op: 'drain.deregister' }); }
-      }
-
-      // Wait up to graceMs for in-flight turns and lifecycle operations (create/resume/dispatch claim) to finish cleanly.
-      const pendingWork = [...activeTurns, ...inflightOps];
-      if (pendingWork.length > 0 && graceMs > 0) {
-        let graceTimer = null;
-        try {
-          await Promise.race([
-            Promise.allSettled(pendingWork),
-            new Promise(resolveGrace => {
-              graceTimer = setTimeout(resolveGrace, graceMs);
-              graceTimer.unref();
-            }),
-          ]);
-        } finally {
-          if (graceTimer) clearTimeout(graceTimer);
-        }
-      }
-
-      // Snapshot unfinished task leases and mark them draining BEFORE stopping backends so
-      // runClaimedTask does not race completeTask/failTask during cancellation, then stop
-      // all backend processes FIRST and only release leases AFTER backend work has stopped
-      // (preventing Gen N+1 from performing overlapping workspace mutations!).
-      const captureDrainLeases = () => {
-        for (const [taskId, tracker] of activeTaskLeases) {
-          if (tracker.renewTimer) clearInterval(tracker.renewTimer);
-          if (!tracker.released) {
-            tracker.released = true;
-            pendingDrainLeases.set(taskId, tracker.leaseId);
-          }
-        }
-        activeTaskLeases.clear();
-      };
-      const stopDrainSessions = async () => {
-        captureDrainLeases();
-        for (const entry of [...hostedSessions.values()]) {
-          await stopHostedSession(entry, { status: 'suspended', reason: 'satellite-drained' });
-        }
-      };
-
-      await stopDrainSessions();
-
-      // Final settle for any lifecycle op that was unwinding during session stop (bounded short wait).
-      if (inflightOps.size > 0) {
-        let settleTimer = null;
-        try {
-          await Promise.race([
-            Promise.allSettled([...inflightOps]),
-            new Promise(r => { settleTimer = setTimeout(r, 200); settleTimer.unref(); }),
-          ]);
-        } finally {
-          if (settleTimer) clearTimeout(settleTimer);
-        }
-      }
-      // Stop any straggler session first, then release any straggler lease.
-      await stopDrainSessions();
-      for (const [taskId, leaseId] of pendingDrainLeases) {
-        try { await gwState.releaseTask(taskId, { leaseId, reason: 'satellite-drained' }); }
-        catch (err) { reportError(err, { op: 'drain.releaseTask', taskId }); }
-        pendingDrainLeases.delete(taskId);
-      }
-
-      // Close remaining inbound RPC streams.
-      for (const st of [...openRpcStreams]) {
-        try { st.end(0, 'satellite-drained'); } catch {}
-      }
-      openRpcStreams.clear();
-
-      if (ownsStateClient) {
-        gwState.close();
-      }
-      closed = true;
-      return { drained: true, remainingSessions: hostedSessions.size };
+    drain({ graceMs = drainGraceMs } = {}) {
+      if (drainAttempt) return drainAttempt;
+      drainAttempt = drainSatellite(graceMs).finally(() => { drainAttempt = null; });
+      return drainAttempt;
     },
 
     async close() {
       return this.drain({ graceMs: 0 });
     },
   };
+
+  async function drainSatellite(graceMs) {
+    if (closed) return { drained: true, remainingSessions: 0 };
+    draining = true;
+    if (dispatchTimer) {
+      clearInterval(dispatchTimer);
+      dispatchTimer = null;
+    }
+
+    const pendingWork = [...activeTurns, ...inflightOps];
+    if (pendingWork.length > 0 && graceMs > 0) {
+      let graceTimer = null;
+      try {
+        await Promise.race([
+          Promise.allSettled(pendingWork),
+          new Promise(resolveGrace => {
+            graceTimer = setTimeout(resolveGrace, graceMs);
+            graceTimer.unref();
+          }),
+        ]);
+      } finally {
+        if (graceTimer) clearTimeout(graceTimer);
+      }
+    }
+
+    // Take ownership of unfinished leases before issuing stops so cancellation cannot settle them early.
+    const attempted = new Set();
+    const stopDrainSessions = async () => {
+      for (const [taskId, tracker] of activeTaskLeases) {
+        if (tracker.renewTimer) clearInterval(tracker.renewTimer);
+        if (!tracker.released) {
+          tracker.released = true;
+          pendingDrainLeases.set(taskId, tracker);
+        }
+      }
+      activeTaskLeases.clear();
+      const remaining = [...hostedSessions.values()].filter(entry => !attempted.has(entry));
+      await Promise.allSettled(remaining.map(entry => {
+        attempted.add(entry);
+        return stopHostedSession(entry, { reason: 'satellite-drained' });
+      }));
+    };
+
+    await stopDrainSessions();
+    if (inflightOps.size > 0) {
+      let settleTimer = null;
+      try {
+        await Promise.race([
+          Promise.allSettled([...inflightOps]),
+          new Promise(r => { settleTimer = setTimeout(r, 200); settleTimer.unref(); }),
+        ]);
+      } finally {
+        if (settleTimer) clearTimeout(settleTimer);
+      }
+    }
+    await stopDrainSessions();
+    for (const [taskId, tracker] of pendingDrainLeases) {
+      const entry = tracker.sessionId ? hostedSessions.get(tracker.sessionId)
+        : [...hostedSessions.values()].find(session => session.metadata.dispatchTaskId === taskId);
+      if ((entry && !entry.backendStopped) || (!entry && !tracker.sessionId && inflightOps.size)) {
+        try {
+          await gwState.renewTaskLease(taskId, { leaseId: tracker.leaseId, ttlSec: dispatchCfg.leaseTtlSec });
+        } catch (err) { reportError(err, { op: 'drain.renewTaskLease', taskId }); }
+        continue;
+      }
+      try {
+        await gwState.releaseTask(taskId, { leaseId: tracker.leaseId, reason: 'satellite-drained' });
+        pendingDrainLeases.delete(taskId);
+      } catch (err) {
+        if (['not-found', 'lease-conflict', 'conflict'].includes(err.code)) pendingDrainLeases.delete(taskId);
+        else reportError(err, { op: 'drain.releaseTask', taskId });
+      }
+    }
+
+    if (hostedSessions.size || inflightOps.size || pendingDrainLeases.size) {
+      return { drained: false, remainingSessions: hostedSessions.size, pendingTaskLeases: pendingDrainLeases.size,
+        remainingOperations: inflightOps.size };
+    }
+
+    // Retain provider authority until every terminal stop report has been accepted.
+    if (registration) {
+      try { await registration.deregister(); } catch (err) { reportError(err, { op: 'drain.deregister' }); }
+      registration = null;
+    }
+
+    for (const st of [...openRpcStreams]) {
+      try { st.end(0, 'satellite-drained'); } catch {}
+    }
+    openRpcStreams.clear();
+
+    if (ownsStateClient) gwState.close();
+    closed = true;
+    return { drained: true, remainingSessions: 0 };
+  }
 }

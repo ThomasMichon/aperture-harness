@@ -16,7 +16,7 @@ import { evaluateRoutineEvidence, MAX_ROUTINE_EXIT_CRITERIA, queryEmptyInbox } f
 import { openPipeStream } from './ssh-bridge.mjs';
 import { assertCurrentAhpSchema, assertValidVenuePrefix, hasSupportedAhpSchema, PROJECTED_VENUE_KINDS, VENUE_KINDS } from './state-ahp.mjs';
 import { assertPublicSessionMetadata, configuredMachineOwnerAllows, hasGuidanceFields, isAdminActor, redactMachineVenuePolicy, stripGuidanceFields } from './state-service.mjs';
-import { applyPagination, canReclaimSessionQueue, StateStoreError, createNdjsonLineParser, hasBridgeSatelliteBinding, isBridgeHostedSession, isGatewayStateId } from './state-store.mjs';
+import { applyPagination, canReclaimSessionQueue, StateStoreError, createNdjsonLineParser, hasBridgeSatelliteBinding, isGatewayStateId } from './state-store.mjs';
 import {
   evaluateHostStateReclamation,
   evaluateIdleSessionRetirement,
@@ -101,7 +101,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
     intakeId: queueId, title: { type: 'string', minLength: 1, maxLength: 300 }, priority: queuePriority,
     assignmentMode: queueAssignment, operatorOverride: queueOverride, reason: queueReason,
     requirements: { type: 'object', properties: {
-      dedicatedAgent: { type: 'boolean' }, requiredSpecialty: { type: 'array', items: queueId },
+      dedicatedAgent: { type: 'boolean' }, requiredSpecialty: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 128 } },
       exitCriteria: { type: 'array' }, priority: queuePriority,
     } },
     idempotencyKey: { type: 'string', maxLength: 256 }, extra: { type: 'object' },
@@ -3003,21 +3003,37 @@ export function createControlPlane({
     return item;
   }
 
-  function resolveQueueRequirements(store, target, actor, admin, { threadId, intakeId, requirements }) {
+  function resolveQueueRequirements(store, target, actor, admin, { threadId, intakeId, requirements }, inheritDetails = false) {
     const thread = getForumStore?.()?.getThread(threadId);
     const sources = [linkedQueueIntake(intakeId), linkedQueueIntake(thread?.externalOrigin?.intakeId, threadId)].filter(Boolean);
     let dedicated = thread?.metadata?.assignmentMode === 'dedicated';
     if (dedicated) assertForumThreadAccess(thread, store, actor, admin);
+    const defaults = {};
     for (const item of sources) {
       assertIntakeAccess(item, actor, admin, store);
       assertQueueTargetOwner(item.owner, target);
       if (intakeNeedsDedicatedAgent(item)) dedicated = true;
+      if (inheritDetails) {
+        for (const field of ['dedicatedAgent', 'requiredSpecialty', 'exitCriteria']) {
+          if (defaults[field] === undefined && item.requirements?.[field] !== undefined) defaults[field] = item.requirements[field];
+        }
+        const priority = item.finalRoute?.proposedPriority ?? item.requirements?.priority;
+        if (defaults.priority === undefined && Number.isFinite(priority)) {
+          defaults.priority = Math.min(100, Math.max(0, Math.round(priority)));
+        }
+      }
     }
-    if (!dedicated) return requirements;
     if (requirements !== undefined && !isPlainObject(requirements)) {
       throw new StateStoreError('invalid-input', 'requirements must be an object');
     }
-    return { ...requirements, dedicatedAgent: true };
+    return { ...defaults, ...requirements, ...(dedicated ? { dedicatedAgent: true } : {}) };
+  }
+
+  function sessionHasQueuedWork(sessionId) {
+    if (stateStore.standby || stateStore.readOnly) {
+      throw new StateStoreError('standby-writer', 'Agent queues can only be checked on the current Gateway writer');
+    }
+    return readAgentQueueStore(reader => Boolean(reader?.list({ sessionId, limit: 1 }).length));
   }
 
   function intakeNeedsDedicatedAgent(intake) {
@@ -3314,11 +3330,12 @@ export function createControlPlane({
         if (params.machineId != null) {
           assertQueueMachine(params.machineId, actor, admin);
         }
-        const requirements = resolveQueueRequirements(store, target, actor, admin, params);
         let replayed = false;
-        const item = queue.enqueue({ ...args, owner, requirements, machineId: target.machineId ?? null,
+        const item = queue.enqueue({ ...args, owner, machineId: target.machineId ?? null,
           sessionCreatedAt: target.createdAt, onReplay: () => { replayed = true; },
-          requestMachineId: params.machineId ?? null, verifyNew: () => {
+          requestMachineId: params.machineId ?? null,
+          resolveRequirements: requirements => resolveQueueRequirements(store, target, actor, admin, { ...params, requirements }, true),
+          verifyNew: requirements => {
             assertQueueSessionLive(target);
             assertQueueAssignmentTask(store, target, actor, admin, { ...params, requirements });
             if (params.machineId != null && params.machineId !== target.machineId) {
@@ -3536,7 +3553,16 @@ export function createControlPlane({
             || item.activeExecutionRevision == null || item.activeExecutionRevision !== toBinding.executionRevision))) {
             throw new StateStoreError('task-switch-isolation-required', 'Park or return active work from an unverified or stale Task execution revision');
           }
-          if (carriesActive) assertForumWorkerAuthority(target.sessionId);
+          if (carriesActive) {
+            const predecessorEnded = !predecessor.pendingHostCloseIds?.length
+              && (hasBridgeSatelliteBinding(predecessor) ? predecessor.bridgeExecutionEndConfirmed === true
+                : predecessor.executionEndConfirmed === true || predecessor.hostLossConfirmed === true);
+            if ((!predecessorEnded && !currentSuspensionBinding(store, predecessor))
+              || admittedSessionSends.has(predecessor.sessionId) || sessionLifecycleLocks.has(predecessor.sessionId)) {
+              throw new StateStoreError('task-switch-isolation-required', 'Confirm the predecessor stopped or suspended on its Host before transferring active work');
+            }
+            assertForumWorkerAuthority(target.sessionId);
+          }
           store.trackSessionQueue(target.sessionId);
         } });
         if (!replayed && result.transferredCount) emitChange('agents.queue_handoff', {
@@ -7230,7 +7256,7 @@ export function createControlPlane({
                   `AHP Host closure was not confirmed for Session "${sid}" (${remaining.join(', ')}); retry sessions.close`);
               }
               const hostClosed = acknowledged || (hostOutcome.confirmed.size > 0 && hostOutcome.remaining.length === 0);
-              const noWorker = !isBridgeHostedSession(latest) && !requireHostAck && !targetsToClose.length
+              const noWorker = !hasBridgeSatelliteBinding(latest) && !requireHostAck && !targetsToClose.length
                 && (latest.provider !== 'ahp' || (!latest.metadata?.hostAcknowledged && !latest.metadata?.instantiationComplete));
               if (hostClosed || noWorker) {
                 // closeSessionHosts already fenced the execution. Agenda allows a concurrent provenance-only
@@ -11335,6 +11361,7 @@ export function createControlPlane({
     reconcileQueueHostClaims,
     assertSessionQueueReusable,
     assertSessionQueueOwnerChange,
+    sessionHasQueuedWork,
     runModeratorSweep,
     processIdleDistillation,
     buildObservatorySnapshot,

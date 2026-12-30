@@ -1,4 +1,4 @@
-import { StateStoreError, createNdjsonLineParser, deriveAssetId, hasBridgeSatelliteBinding, isBridgeHostedSession, isGatewayStateId } from './state-store.mjs';
+import { StateStoreError, createNdjsonLineParser, deriveAssetId, hasBridgeSatelliteBinding, isGatewayStateId } from './state-store.mjs';
 import { isInteractiveRecoveryTask } from './state-work.mjs';
 
 export const GATEWAY_STATE_SERVICE = 'gateway-state';
@@ -254,7 +254,7 @@ function assertPublicSessionLifecycle(existing, params, machineId = existing?.ma
 export function dispatchStateRpc(stateStore, request, actor, policy = {}, options = {}) {
   try {
     const { isAutonomyPaused = null, isAuthenticatedProviderPrincipal = null, onSessionTerminal = null, onSessionReuse = null,
-      onSessionOwnerChange = null, ...backupOptions } =
+      onSessionOwnerChange = null, sessionHasQueuedWork = null, ...backupOptions } =
       typeof options === 'function' ? {} : options;
     if (!isPlainObject(request)) {
       throw new StateStoreError('invalid-input', 'Request must be a JSON object');
@@ -351,7 +351,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
             throw new StateStoreError('bridge-stop-unconfirmed', 'Stop the session on its Bridge satellite before closing it');
           }
         }
-        const existingBridge = isBridgeHostedSession(existing) && !reusesSessionId;
+        const existingBridge = hasBridgeSatelliteBinding(existing) && !reusesSessionId;
         const bridgeInstanceId = params.metadata?.bridgeInstanceId;
         if (existingBridge && (machineId !== existing.machineId
           || (params.provider !== undefined && params.provider !== existing.provider)
@@ -384,6 +384,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
         break;
       }
       case 'sessions.updateStatus': {
+        const reportsClosed = request.params?.status === 'closed';
         if (params.agendaProvenance !== undefined && !admin) {
           throw new StateStoreError('forbidden', 'Only an admin can record Agenda session provenance');
         }
@@ -407,7 +408,12 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
           );
         }
         assertPublicSessionLifecycle(existing, params);
-        if (terminal) requireTerminalRevision();
+        const legacyBridgeClose = reportsClosed && hasBridgeSatelliteBinding(existing)
+          && !existing.metadata?.bridgeInstanceId && !existing.metadata?.satelliteInstanceId
+          && !existing.freshQueueAdmission && !existing.queueAdmission && !existing.metadata?.queueAdmission
+          && params.bridgeExecutionEnded === undefined
+          && !sessionHasQueuedWork?.(existing.sessionId);
+        if (terminal && (!legacyBridgeClose || params.expectedRevision !== undefined)) requireTerminalRevision();
         if (params.metadata && Object.hasOwn(params.metadata, 'bridgeInstanceId')) {
           throw new StateStoreError('invalid-input', 'Bridge identity cannot be changed through a status report');
         }
@@ -418,12 +424,12 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
           }
         }
         const bridgeExecutionEndConfirmed = params.bridgeExecutionEnded === true;
-        if (bridgeExecutionEndConfirmed && (!terminal || !isBridgeHostedSession(existing)
+        if (bridgeExecutionEndConfirmed && (!terminal || !hasBridgeSatelliteBinding(existing)
           || params.bridgeSessionCreatedAt !== existing.createdAt || params.bridgeInstanceId !== existing.metadata?.bridgeInstanceId
           || !hasBridgeAuthority(existing.machineId, existing.generation, existing.metadata?.bridgeInstanceId))) {
           throw new StateStoreError('forbidden', 'Only the hosting Bridge satellite can confirm its worker stopped');
         }
-        if (terminal && hasBridgeSatelliteBinding(existing) && !bridgeExecutionEndConfirmed
+        if (terminal && hasBridgeSatelliteBinding(existing) && !legacyBridgeClose && !bridgeExecutionEndConfirmed
           && existing.bridgeExecutionEndConfirmed !== true) {
           throw new StateStoreError('bridge-stop-unconfirmed', 'Stop the session on its Bridge satellite before closing it');
         }
@@ -685,7 +691,8 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
  */
 export function createGatewayStateStreamSession({
   stateStore, actor, policy = {}, isAutonomyPaused = null, isAuthenticatedProviderPrincipal = null,
-  onSessionTerminal = null, onSessionReuse = null, onSessionOwnerChange = null, backupOptions = {}, sendData, closeStream,
+  onSessionTerminal = null, onSessionReuse = null, onSessionOwnerChange = null, sessionHasQueuedWork = null,
+  backupOptions = {}, sendData, closeStream,
 }) {
   let closed = false;
   const parser = createNdjsonLineParser({
@@ -709,7 +716,7 @@ export function createGatewayStateStreamSession({
       }
       const options = typeof backupOptions === 'function' ? backupOptions() : backupOptions;
       const reply = dispatchStateRpc(stateStore, req, actor, policy, {
-        ...options, isAutonomyPaused, isAuthenticatedProviderPrincipal, onSessionTerminal, onSessionReuse, onSessionOwnerChange,
+        ...options, isAutonomyPaused, isAuthenticatedProviderPrincipal, onSessionTerminal, onSessionReuse, onSessionOwnerChange, sessionHasQueuedWork,
       });
       const payload = { id: req?.id ?? null, ...reply };
       const encoded = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');

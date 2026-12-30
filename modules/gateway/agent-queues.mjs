@@ -72,8 +72,9 @@ function queueRequirements(requirements) {
     throw invalid('requirements.dedicatedAgent must be a boolean');
   }
   if (requirements.requiredSpecialty !== undefined && (!Array.isArray(requirements.requiredSpecialty)
-    || requirements.requiredSpecialty.some(value => !isSafeMetadataIdentifier(value)))) {
-    throw invalid('requirements.requiredSpecialty must be an array of safe identifiers');
+    || requirements.requiredSpecialty.some(value => typeof value !== 'string'
+      || !isSafeMetadataIdentifier(value.replaceAll(' ', '-'))))) {
+    throw invalid('requirements.requiredSpecialty must be an array of safe specialty names');
   }
   if (requirements.exitCriteria !== undefined && !Array.isArray(requirements.exitCriteria)) {
     throw invalid('requirements.exitCriteria must be an array');
@@ -431,21 +432,23 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
   }
   function enqueue({
     owner, sessionId, agentKey = sessionId, machineId = null, threadId, intakeId = null, title,
-    requirements = {}, priority = requirements?.priority ?? 50, assignmentMode = 'queued',
+    requirements = {}, priority, assignmentMode = 'queued',
     enqueuedBy = owner, actor = enqueuedBy, reason = null, idempotencyKey = null, extra = null,
-    operatorOverride = false, authorize, verifyNew, onReplay, requestMachineId = machineId, sessionCreatedAt = null,
+    operatorOverride = false, authorize, verifyNew, resolveRequirements, onReplay, requestMachineId = machineId, sessionCreatedAt = null,
   }) {
     const payload = {
       owner: text(owner, 'owner', 1024), sessionId: id(sessionId, 'sessionId'), agentKey: id(agentKey, 'agentKey'),
       threadId: id(threadId, 'threadId'), machineId: requestMachineId, intakeId: intakeId === null ? null : id(intakeId, 'intakeId'),
-      title: text(title, 'title', 300), priority: integer(priority, 'priority', 0, 100),
+      title: text(title, 'title', 300), priority: integer(priority === undefined ? requirements?.priority ?? 50 : priority, 'priority', 0, 100),
       assignmentMode, requirements: JSON.parse(queueRequirements(requirements)),
       enqueuedBy: text(actor, 'actor', 1024), reason: reason === null ? null : text(reason, 'reason', 500),
       operatorOverride, extra: extra === null ? null : JSON.parse(jsonObject(extra, 'extra')),
     };
     if (machineId !== null) id(machineId, 'machineId');
     if (idempotencyKey !== null) idempotencyKey = text(idempotencyKey, 'idempotencyKey', 256);
-    const enqueueFingerprint = idempotencyKey === null ? null : fingerprint(payload);
+    const enqueueFingerprint = idempotencyKey === null ? null : fingerprint(
+      priority === undefined ? payload : { ...payload, requestedPriority: priority },
+    );
     return transaction(() => {
       const replay = idempotencyKey !== null && byKey.get(payload.owner, idempotencyKey);
       if (replay) {
@@ -456,16 +459,21 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
         onReplay?.();
         return project(replay);
       }
-      verifyNew?.();
-      checkAssignment(payload);
+      const resolved = resolveRequirements?.(payload.requirements) ?? payload.requirements;
+      const effectiveRequirements = priority !== undefined && payload.requirements.priority === undefined && resolved.priority !== undefined
+        ? { ...resolved, priority } : resolved;
+      const requirementsJson = queueRequirements(effectiveRequirements);
+      const effectivePriority = priority ?? effectiveRequirements.priority ?? 50;
+      verifyNew?.(effectiveRequirements);
+      checkAssignment({ ...payload, requirements: effectiveRequirements });
       const queueItemId = randomUUID();
       const time = at();
       db.prepare(`INSERT INTO agent_queue_items
         (queue_item_id, owner, agent_key, session_id, machine_id, session_created_at, thread_id, intake_id, title, priority, position,
          status, assignment_mode, requirements_json, enqueued_by, reason, idempotency_key, extra_json, enqueue_fingerprint, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(queueItemId, payload.owner, agentKey, sessionId, machineId, sessionCreatedAt, threadId, intakeId, payload.title, priority,
-          nextPosition(sessionId), assignmentMode, JSON.stringify(payload.requirements), payload.enqueuedBy,
+        .run(queueItemId, payload.owner, agentKey, sessionId, machineId, sessionCreatedAt, threadId, intakeId, payload.title, effectivePriority,
+          nextPosition(sessionId), assignmentMode, requirementsJson, payload.enqueuedBy,
           payload.reason, idempotencyKey, extra === null ? null : JSON.stringify(payload.extra),
           enqueueFingerprint, time, time);
       audit({ queue_item_id: queueItemId, session_id: null }, 'enqueued', payload.enqueuedBy, time, sessionId,

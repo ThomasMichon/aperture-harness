@@ -30,15 +30,11 @@ export function hasBridgeSatelliteBinding(session) {
     || (session?.provider === 'bridge' && session.metadata?.backend && session.metadata?.callerPrincipal));
 }
 
-export function isBridgeHostedSession(session) {
-  return session?.provider === 'bridge' || hasBridgeSatelliteBinding(session);
-}
-
 export function canReclaimSessionQueue(session) {
   if (!session) return true;
   if (!hasSupportedAhpSchema(session)) return false;
   if (session.pendingHostCloseIds?.length) return false;
-  if (isBridgeHostedSession(session)) return session.bridgeExecutionEndConfirmed === true;
+  if (hasBridgeSatelliteBinding(session)) return session.bridgeExecutionEndConfirmed === true;
   if (session.executionEndConfirmed === true || session.hostLossConfirmed === true) return true;
   const terminal = ['closed', 'failed', 'error'].includes(session.status);
   if (terminal && (session.provider !== 'ahp' || session.hostCloseConfirmed === true

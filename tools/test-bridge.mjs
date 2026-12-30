@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createCommandBackend, createStdioNdjsonBackend } from '../modules/bridge/backends.mjs';
-import { main as bridgeCliMain, resolveBridgeGatewayAuth } from '../modules/bridge/cli.mjs';
+import { finishBridgeDrain, main as bridgeCliMain, resolveBridgeGatewayAuth } from '../modules/bridge/cli.mjs';
 import { BridgeClientError, createBridgeClient } from '../modules/bridge/client.mjs';
 import {
   BRIDGE_SCHEMA_VERSION, BridgeError, buildBridgeContainerSpec,
@@ -22,22 +22,29 @@ import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const FIXTURES_DIR = join(REPO_ROOT, 'fixtures', 'state-compat');
 
-function statusFixture(t, close, beforeReport = () => {}) {
+function statusFixture(t, close, beforeReport = () => {}, onDeregister = () => {}, worker = {}) {
   const state = createGatewayStateStore({ nowMs: () => 1_800_000_000_000 });
   t.after(() => state.close());
   const actor = { principal: 'operator@example.org', machineId: 'node-a' };
   const stateClient = {
     ...state,
     updateSessionStatus(id, params) {
-      beforeReport(params);
+      beforeReport(params, id, state);
       return state.updateSessionStatus(id, params, {
         bridgeExecutionEndConfirmed: params.bridgeExecutionEnded === true,
       });
     },
   };
   const satellite = createBridgeSatellite({
-    machineId: actor.machineId, connector: { async registerProvider() {} }, stateClient,
-    backendFactories: { test: () => ({ async send() { return { output: 'finished' }; }, async cancel() {}, close }) },
+    machineId: actor.machineId, connector: {
+      principal: actor.principal,
+      async registerProvider() { return { registrationId: 'bridge-provider', deregister: onDeregister }; },
+    }, stateClient,
+    backendFactories: { test: ({ sessionId }) => ({
+      async send() { return worker.send?.(sessionId) ?? { output: 'finished' }; },
+      async cancel() { worker.cancel?.(sessionId); },
+      close: () => close(sessionId),
+    }) },
     defaultBackend: 'test',
   });
   const call = (op, sessionId, extra) => satellite.dispatchRpc({ op, params: { sessionId, ...extra } }, actor);
@@ -99,6 +106,81 @@ test('Bridge retains a failed stop and reports closed only after the backend con
   assert.equal(closeAttempts, 2);
   assert.equal(satellite.hostedSessionCount, 0);
   assert.equal(state.getSession(sessionId).bridgeExecutionEndConfirmed, true);
+});
+
+test('Bridge retries idle and terminal reports after a lost reply advances the cached status', async t => {
+  const { state, call } = statusFixture(t, async () => {}, (patch, id, store) => {
+    if (patch.status === 'active') {
+      store.updateSessionStatus(id, patch);
+      throw new BridgeError('unreachable', 'Gateway applied the active report but the reply was lost');
+    }
+  });
+  const sessionId = 'retry-worker';
+  assert.equal((await call('sessions.create', sessionId)).ok, true);
+  assert.equal((await call('sessions.send', sessionId, { prompt: 'Review the task', wait: true })).ok, true);
+  assert.equal(state.getSession(sessionId).status, 'idle');
+  state.updateSessionStatus(sessionId, { status: 'active' });
+  const stopped = await call('sessions.stop', sessionId);
+  assert.equal(stopped.ok, true, stopped.message);
+  assert.equal(state.getSession(sessionId).status, 'closed');
+});
+
+test('permanent Bridge drain reports a terminal stop before deregistering', async t => {
+  const calls = [];
+  const { state, satellite, call } = statusFixture(t, async () => { calls.push('exited'); },
+    patch => calls.push(patch.bridgeExecutionEnded ? patch.status : 'unconfirmed'), () => calls.push('deregister'));
+  await satellite.start();
+  assert.equal((await call('sessions.create', 'drain-worker')).ok, true);
+  assert.equal((await satellite.drain({ graceMs: 0 })).drained, true);
+  assert.deepEqual(calls, ['exited', 'closed', 'deregister']);
+  assert.equal(state.getSession('drain-worker').bridgeExecutionEndConfirmed, true);
+});
+
+test('the Bridge CLI retries incomplete drain without blocking the other sessions', async t => {
+  let canExit = false;
+  let canReport = false;
+  const closes = [];
+  const results = [];
+  const turn = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const sessionId = 'retry-stop';
+  const { state, actor, satellite, call } = statusFixture(t, async id => {
+    closes.push(id);
+    if (id === sessionId && !canExit) throw new Error('Backend is still running');
+  }, (patch, id) => {
+    if (patch.bridgeExecutionEnded && id === sessionId && !canReport) throw new BridgeError('unreachable', 'Gateway is unavailable');
+  }, () => closes.push('deregister'), {
+    send() { started.resolve(); return turn.promise; },
+    cancel() { turn.reject(new BridgeError('turn-cancelled', 'Drain requested cancellation')); },
+  });
+  await satellite.start();
+  assert.equal((await call('sessions.create', sessionId)).ok, true);
+  assert.equal((await call('sessions.create', 'healthy')).ok, true);
+  const { taskId } = state.createTask({ title: 'Run the task', targetMachineId: actor.machineId,
+    createdBy: actor.principal, payload: { sessionId } });
+  const polling = satellite.pollDispatchOnce({ actor });
+  await Promise.race([started.promise, polling.then(() => assert.fail('The task turn did not start'))]);
+  await finishBridgeDrain(satellite, {
+    graceMs: 0, onIncomplete: result => results.push(result),
+    async waitForRetry() {
+      assert.equal(state.getSession('healthy').status, 'closed');
+      assert.notEqual(state.getSession(sessionId).status, 'closed');
+      assert.equal(closes.includes('deregister'), false);
+      if (!canExit) {
+        assert.ok(state.getTask(taskId).claim);
+        canExit = true;
+      } else {
+        assert.equal(state.getTask(taskId).claim, null);
+        canReport = true;
+      }
+    },
+  });
+  assert.deepEqual(results.map(result => [result.remainingSessions, result.pendingTaskLeases]), [[1, 1], [1, 0]]);
+  assert.equal(closes.filter(id => id === sessionId).length, 2);
+  assert.equal(closes.at(-1), 'deregister');
+  assert.equal(satellite.hostedSessionCount, 0);
+  assert.equal(state.getTask(taskId).claim, null);
+  await polling;
 });
 
 function createMockBackendFactory({ delayMs = 0, failOn = null, onPrompt = null } = {}) {

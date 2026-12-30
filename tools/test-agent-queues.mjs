@@ -611,6 +611,42 @@ test('approved dedicated placement survives enqueue and reassign through either 
   }
 });
 
+test('enqueue inherits linked specialties, exit criteria, and bounded priority unless supplied by the caller', async t => {
+  const inherited = { requiredSpecialty: ['Database review'], exitCriteria: [{ check: 'Verified migration' }], priority: 124.3 };
+  const linked = { owner, machineId: 'node-a', requirements: inherited };
+  const intake = { getTaskIntake: threadId => threadId === 'intake-task' ? linked : null, getIntake: () => linked };
+  const { dispatch } = controlFixture(t, { routingIntakeStore: intake });
+  const input = { sessionId: 'session-d', threadId: 'intake-task', title: 'Review results' };
+  const defaulted = await dispatch('agents.queue.enqueue', input);
+  assert.equal(defaulted.ok, true, defaulted.message);
+  assert.equal(defaulted.result.priority, 100);
+  assert.deepEqual(defaulted.result.requirements, { ...inherited, priority: 100 });
+  const supplied = { requiredSpecialty: ['Release review'], exitCriteria: [], priority: 12 };
+  const overridden = await dispatch('agents.queue.enqueue', { ...input, intakeId: 'source', priority: supplied.priority,
+    requirements: { requiredSpecialty: supplied.requiredSpecialty, exitCriteria: supplied.exitCriteria } });
+  assert.equal(overridden.ok, true, overridden.message);
+  assert.equal(overridden.result.priority, 12);
+  assert.deepEqual(overridden.result.requirements, supplied);
+});
+
+test('a keyed enqueue replay does not re-read mutable intake requirements', async t => {
+  let finalRoute = null;
+  let reads = 0;
+  const intake = {
+    getTaskIntake: () => null,
+    getIntake: () => { reads++; return { owner, machineId: 'node-a', requirements: {}, finalRoute }; },
+  };
+  const { dispatch } = controlFixture(t, { routingIntakeStore: intake });
+  const params = { sessionId: 'session-d', threadId: 'task-a', intakeId: 'source', title: 'Review results', idempotencyKey: 'offer' };
+  const original = await dispatch('agents.queue.enqueue', params);
+  assert.equal(original.ok, true, original.message);
+  finalRoute = { routeKind: 'new_task', proposedAssignmentMode: 'dedicated' };
+  assert.deepEqual((await dispatch('agents.queue.enqueue', params)).result, original.result);
+  assert.equal((await dispatch('agents.queue.enqueue', { ...params, priority: 50 })).code, 'idempotency-conflict');
+  assert.equal(reads, 1);
+  assert.equal((await dispatch('agents.queue.enqueue', { ...params, idempotencyKey: 'new' })).code, 'dedicated-agent-required');
+});
+
 test('finishing active work requires its Task lease and original execution revision', async t => {
   const { state, queue, dispatch } = controlFixture(t);
   const { sessionId, threadId } = add(queue);
@@ -724,12 +760,40 @@ test('Bridge queues wait for a stop report from the hosting satellite', async t 
   assert.equal(find(queue, item).status, 'queued');
   assert.equal(report('current-connection').ok, true);
   assert.equal(find(queue, item).status, 'returned');
-  const legacy = add(queue, { sessionId: 'legacy-bridge' });
-  state.upsertSession({ sessionId: legacy.sessionId, machineId: 'node-a', owner, provider: 'bridge', status: 'idle' });
-  const legacyClose = await dispatch('sessions.close', { sessionId: legacy.sessionId });
-  assert.equal(legacyClose.ok, true, legacyClose.message);
-  assert.equal(legacyClose.result.hostClosed, false);
-  assert.equal(find(queue, legacy).status, 'queued');
+});
+
+test('a pre-queue Bridge can report closed during rollout only when its queue is empty', t => {
+  const { state, queue, control } = controlFixture(t);
+  const makeLegacy = sessionId => state.upsertSession({
+    sessionId, machineId: 'node-a', owner, provider: 'bridge', status: 'idle',
+    metadata: { backend: 'command', callerPrincipal: owner },
+  });
+  const empty = makeLegacy('legacy-empty');
+  const bound = makeLegacy('legacy-queued');
+  const item = add(queue, { sessionId: bound.sessionId });
+  const close = (sessionId, expectedRevision, options = {}) => dispatchStateRpc(state, {
+    op: 'sessions.updateStatus', params: { sessionId, status: 'closed', expectedRevision },
+  }, operator, {}, options);
+  const withQueue = { sessionHasQueuedWork: control.sessionHasQueuedWork };
+  assert.equal(close(empty.sessionId, undefined, withQueue).ok, true);
+  assert.equal(close(makeLegacy('legacy-no-store').sessionId).ok, true);
+  assert.equal(close(bound.sessionId, undefined, withQueue).code, 'invalid-input');
+  assert.equal(close(bound.sessionId, bound.revision, withQueue).code, 'bridge-stop-unconfirmed');
+  assert.equal(find(queue, item).status, 'queued');
+  const standby = makeLegacy('legacy-standby');
+  t.mock.getter(state, 'standby', () => true);
+  assert.equal(close(standby.sessionId, undefined, withQueue).code, 'standby-writer');
+  assert.equal(state.getSession(standby.sessionId).status, 'idle');
+});
+
+test('a state-only session with the default Bridge label can close and return its queue', async t => {
+  const { state, queue, dispatch } = controlFixture(t);
+  const stateOnly = add(queue, { sessionId: 'state-only' });
+  state.upsertSession({ sessionId: stateOnly.sessionId, machineId: 'node-a', owner, status: 'idle' });
+  assert.equal(state.getSession(stateOnly.sessionId).provider, 'bridge');
+  const closed = await dispatch('sessions.close', { sessionId: stateOnly.sessionId });
+  assert.equal(closed.ok, true, closed.message);
+  assert.equal(find(queue, stateOnly).status, 'returned');
 });
 
 test('close retry uses persisted execution confirmation to release the Forum lease', async t => {
@@ -1585,9 +1649,11 @@ test('Host inventory and durable directory must both confirm missing Session sta
   assert.equal(await confirmMissingHostSession(base, 'session-a', async () => []), false);
 });
 
-test('explicit handoff preserves active work only after the same Task lease moves', async t => {
-  const { state, dispatch, queue } = controlFixture(t);
+test('active handoff waits for both the same Task lease transfer and confirmed predecessor suspension', async t => {
+  const { state, dispatch, queue } = controlFixture(t, {}, request => request.op === 'session.suspend'
+    ? { ok: true, suspended: true } : false);
   const item = add(queue);
+  bindFreshSuccessor(state, item.sessionId);
   const claim = state.upsertThread({ threadId: item.threadId, activeSessionId: item.sessionId });
   const activated = await dispatch('agents.queue.next', {
     sessionId: item.sessionId, currentThreadId: item.threadId, idempotencyKey: 'activate-a',
@@ -1601,6 +1667,13 @@ test('explicit handoff preserves active work only after the same Task lease move
   assert.equal((await handoff('session-e')).code, 'task-switch-isolation-required');
   assert.equal((await handoff('session-d')).code, 'task-switch-isolation-required');
   state.upsertThread({ threadId: claim.threadId, activeSessionId: 'session-d', expectedRevision: claim.revision });
+  const stillRunning = await handoff('session-d');
+  assert.equal(stillRunning.code, 'task-switch-isolation-required');
+  assert.match(stillRunning.message, /predecessor stopped or suspended/u);
+  state.updateSessionStatus(item.sessionId, { status: 'suspended', metadata: { hostSuspended: true } });
+  assert.equal((await handoff('session-d')).code, 'task-switch-isolation-required');
+  const suspended = await dispatch('sessions.stop', { sessionId: item.sessionId, confirmHostSuspension: true });
+  assert.equal(suspended.result?.hostSuspended, true, suspended.message);
   const reply = await handoff('session-d');
   assert.equal(reply.ok, true, reply.message);
   assert.deepEqual(reply.result, {

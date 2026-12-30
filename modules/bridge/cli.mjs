@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { openStdioCommandCarrier } from '../gateway/carriers.mjs';
 import { waitForValidConfig, watchConfigFiles } from '../gateway/cli.mjs';
@@ -129,6 +130,18 @@ export async function resolveBridgeGatewayAuth(cfgPath, authCfg, vaultCfg = null
     return { scheme, token: authCfg.token.trim() };
   }
   throw new Error(`Unsupported Bridge gateway.auth configuration: ${JSON.stringify(Object.keys(authCfg))}`);
+}
+
+export async function finishBridgeDrain(satellite, { graceMs, onIncomplete, waitForRetry = () => delay(1000) } = {}) {
+  for (;;) {
+    let result;
+    try { result = await satellite.drain({ graceMs }); }
+    catch (err) { result = { drained: false, code: err.code ?? 'drain-failed', message: err.message }; }
+    if (result.drained) return result;
+    onIncomplete?.(result);
+    graceMs = 0;
+    await waitForRetry();
+  }
 }
 
 export async function main(argv = process.argv.slice(2)) {
@@ -284,14 +297,24 @@ export async function main(argv = process.argv.slice(2)) {
           const drainAll = async (reason = 'config-changed') => {
             if (done) return;
             done = true;
-            clearInterval(keepalive);
             clearInterval(regPoll);
             try { rmSync(readyReceiptPath, { force: true }); } catch {}
             stopWatch();
             console.log(JSON.stringify({ event: 'bridge-satellite-draining', machineId: cfg.machineId, generation: satellite.generation, reason }));
-            await satellite.drain({ graceMs: cfg.drainGraceMs });
-            await connector.close();
-            resolveReload();
+            await finishBridgeDrain(satellite, {
+              graceMs: cfg.drainGraceMs,
+              onIncomplete: result => console.warn(JSON.stringify({
+                event: 'bridge-satellite-drain-incomplete', machineId: cfg.machineId, generation: satellite.generation, ...result,
+              })),
+            });
+            try { await connector.close(); }
+            catch (err) {
+              console.warn(JSON.stringify({ event: 'bridge-satellite-disconnect-failed', machineId: cfg.machineId, message: err.message }));
+            }
+            finally {
+              clearInterval(keepalive);
+              resolveReload();
+            }
           };
           activeDrain = drainAll;
           const watchTargets = [cfgPath, ...(Array.isArray(cfg.watchFiles) ? cfg.watchFiles : [])];
