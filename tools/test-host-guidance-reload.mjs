@@ -135,11 +135,12 @@ function fakeStream(provider, replyTo) {
   };
 }
 
-function scheduleReload({ reloadQueue, call, rosterClient }) {
+function scheduleReload({ reloadQueue, call, rosterClient, reloadRetryDelay }) {
   let scheduled;
   const tool = buildControlToolsForSession({
     hostId: 'host-old',
     reloadQueue,
+    reloadRetryDelay,
     defineTool: (name, spec) => ({ name, ...spec }),
     controlClient: rosterClient ?? { call() { assert.fail('Reload RPC must not use the Venue control client'); } },
     reloadControlClient: { call },
@@ -161,6 +162,26 @@ function scheduleReload({ reloadQueue, call, rosterClient }) {
     },
   };
 }
+
+test('terminal reload retries the same key and reports an exhausted continuation to the session', async () => {
+  const calls = [];
+  const delays = [];
+  const reload = scheduleReload({
+    async reloadRetryDelay(ms) { delays.push(ms); },
+    async call(op, request) {
+      assert.equal(op, 'hosts.reload');
+      calls.push(request);
+      return request.reportContinuationFailure ? { failureNoticeSent: true } : { continuationError: 'Fixture turn unavailable' };
+    },
+  });
+  await reload.queue();
+  await reload.start();
+  assert.deepEqual(delays, [100, 400]);
+  assert.equal(calls.length, 4);
+  assert.equal(new Set(calls.map(call => call.reloadKey)).size, 1);
+  assert.deepEqual(calls.slice(0, 3), [calls[0], calls[0], calls[0]]);
+  assert.deepEqual(calls[3], { ...calls[0], reportContinuationFailure: true });
+});
 
 test('terminal reload can wait for source Venue cleanup without occupying the roster stream', async () => {
   const calls = [];
@@ -365,6 +386,9 @@ test('turn notice consumption forgets current, stale, and failed tracker entries
     ...tracker, consumeTurnNotice() { throw new Error('notice unavailable'); },
   }, sessionId, { availableGuidanceFingerprint: updated }, loaded), /notice unavailable/u);
   assert.equal(tracker.getStatus(sessionId), null);
+  tracker.trackSession('disposed-session', loaded);
+  tracker.clearSessions();
+  assert.equal(tracker.getStatus('disposed-session'), null);
 });
 
 function reloadFixture(t, { status = 'active', legacySource = false, hostOwner = actor.principal,
@@ -386,7 +410,7 @@ function reloadFixture(t, { status = 'active', legacySource = false, hostOwner =
   ];
   const calls = [];
   const opens = [];
-  const control = createControlPlane({
+  const makeControl = () => createControlPlane({
     stateStore: state, refreshProjectedVenue,
     isAuthenticatedProviderPrincipal: identity => identity.principal === hostOwner && identity.connectionId === identity.hostId
       && providers.some(provider => provider.metadata.hostId === identity.hostId
@@ -408,7 +432,9 @@ function reloadFixture(t, { status = 'active', legacySource = false, hostOwner =
       });
     },
   });
+  let control = makeControl();
   return { state, host, providers, calls, opens,
+    restart() { control = makeControl(); },
     dispatch: (op, params = {}, who = actor) => control.dispatch({ op, params: { sessionId, ...params } }, who) };
 }
 
@@ -460,23 +486,35 @@ test('delegated reload preserves the operator attachment and lease on an unowned
   assert.deepEqual(roster.result?.map(item => item.venueId), [venueId], JSON.stringify(roster));
 });
 
-test('only the authenticated original reload request can retry its migrated continuation', async t => {
+test('a saved migration receipt authorizes only the original reload retry after Gateway restart', async t => {
   const service = { principal: 'svc-host', machineId: 'machine-a', connectionId: 'host-old', roles: [] };
+  let persisted;
   let first = true;
-  const { state, calls, dispatch } = reloadFixture(t, { hostOwner: service.principal, onRequest(request) {
+  const fixture = reloadFixture(t, { hostOwner: service.principal, onRequest(request) {
     if (request.op === 'session.send' && first) {
       first = false;
+      assert.equal(persisted.guidanceReloadReceipt.targetHostId, 'host-new');
       return { ok: false, code: 'host-send-failed', message: 'Fixture continuation interrupted' };
     }
     return null;
   } });
+  const { calls, dispatch, state } = fixture;
+  const flush = state.flush;
+  state.flush = () => {
+    persisted = JSON.parse(JSON.stringify(state.getSession(sessionId)));
+    return flush();
+  };
   const args = { sourceHostId: 'host-old', targetHostId: 'host-new', reloadKey: 'fixture-reload-key' };
   const initial = await dispatch('hosts.reload', args, service);
   assert.equal(initial.result?.targetHostId, 'host-new', JSON.stringify(initial));
-  const { continuationError, ...outcome } = initial.result;
+  const { continuationError } = initial.result;
   assert.match(continuationError, /Fixture continuation interrupted/u);
   assert.equal(state.getSession(sessionId).metadata.hostId, 'host-new');
   state.upsertSession({ sessionId: 'other-session', machineId: service.machineId, owner: actor.principal, metadata: { hostId: 'host-new' } });
+  state.updateSessionStatus(sessionId, { status: 'active', metadata: { futureField: 'preserve' } }, {
+    guidanceReloadReceipt: persisted.guidanceReloadReceipt,
+  });
+  fixture.restart();
 
   assert.equal((await dispatch('hosts.reload', args, { ...service, principal: 'unrelated' })).code, 'forbidden');
   assert.equal((await dispatch('hosts.reload', args, { ...service, connectionId: 'host-new' })).code, 'forbidden');
@@ -485,8 +523,15 @@ test('only the authenticated original reload request can retry its migrated cont
   assert.equal((await dispatch('hosts.reload', { ...args, targetHostId: 'host-old' }, service)).code, 'idempotency-conflict');
 
   const retried = await dispatch('hosts.reload', args, service);
-  assert.deepEqual(retried.result, { ...outcome, deduplicated: true });
-  assert.deepEqual((await dispatch('hosts.reload', args, service)).result, retried.result);
+  assert.equal(retried.result?.targetHostId, 'host-new', JSON.stringify(retried));
+  assert.equal(retried.result.deduplicated, true);
+  assert.equal(retried.result.continuationError, undefined);
+  assert.equal(retried.result.session.metadata.futureField, 'preserve');
+  assert.equal(persisted.guidanceReloadReceipt.continuationSent, true);
+  const replayed = await dispatch('hosts.reload', args, service);
+  assert.equal(replayed.result?.targetHostId, 'host-new');
+  assert.equal(replayed.result?.deduplicated, true);
+  assert.equal(replayed.result?.continuationError, undefined);
   assert.deepEqual(calls.map(request => request.op), [
     'session.suspend', 'session.state.export', 'session.state.import', 'session.resume', 'session.send', 'session.send',
   ]);
@@ -596,29 +641,72 @@ test('a Host drained while offline stays ineligible for new sessions after recon
   assert.equal((await dispatch('sessions.instantiate', { hostId: 'host-old' })).code, 'conflict');
 });
 
-test('delegated reload recovers the source or fenced replacement and sends the failure turn there', async t => {
+test('a replacement recovered after a failed resume can retry its failure turn after restart', async t => {
   const service = { principal: 'svc-host', machineId: 'machine-a', connectionId: 'host-old', roles: [] };
-  for (const [failure, recoveredHost] of [['session.state.export', 'host-old'], ['session.resume', 'host-new']]) {
-    let failed = false;
-    const { state, calls, dispatch } = reloadFixture(t, { hostOwner: service.principal, onRequest(request) {
-      if (!failed && request.op === failure) {
-        failed = true;
-        return { ok: false, code: 'host-unreachable', message: 'Fixture handover interrupted' };
-      }
-      return null;
-    } });
-    const reply = await dispatch('hosts.reload', { sourceHostId: 'host-old', targetHostId: 'host-new' }, service);
-    assert.equal(reply.ok, false, JSON.stringify(reply));
-    assert.match(reply.message, /Fixture handover interrupted/u);
-    assert.equal(state.getSession(sessionId).status, 'active');
-    assert.equal(state.getSession(sessionId).metadata.hostId, recoveredHost);
-    assert.equal(state.getSession(sessionId).owner, actor.principal);
-    const sends = calls.filter(request => request.op === 'session.send');
-    assert.equal(sends.length, 1);
-    assert.equal(sends[0].registrationId, recoveredHost);
-    assert.equal(sends[0].flushProjection, true);
-    assert.match(sends[0].text, /Guidance reload did not complete:.*Fixture handover interrupted/u);
-  }
+  const failures = new Set(['session.resume', 'session.send']);
+  const { state, calls, dispatch, restart } = reloadFixture(t, { hostOwner: service.principal, onRequest(request) {
+    return failures.delete(request.op) ? { ok: false, code: 'host-unreachable', message: 'Fixture recovery interrupted' } : null;
+  } });
+  const args = { sourceHostId: 'host-old', targetHostId: 'host-new', reloadKey: 'fixture-recovery' };
+  const initial = await dispatch('hosts.reload', args, service);
+  assert.equal(initial.result?.recovered, true, JSON.stringify(initial));
+  assert.match(initial.result.continuationError, /Fixture recovery interrupted/u);
+  assert.equal(state.getSession(sessionId).guidanceReloadReceipt.recovered, true);
+  assert.equal(state.getSession(sessionId).metadata.hostId, 'host-new');
+  restart();
+  const retried = await dispatch('hosts.reload', args, service);
+  assert.equal(retried.result?.deduplicated, true, JSON.stringify(retried));
+  assert.equal(retried.result.recovered, true);
+  assert.equal(retried.result.continuationError, undefined);
+  assert.deepEqual(calls.map(request => request.op), [
+    'session.suspend', 'session.state.export', 'session.state.import', 'session.resume', 'session.resume', 'session.send', 'session.send',
+  ]);
+  const sends = calls.filter(request => request.op === 'session.send');
+  assert.deepEqual(sends.map(request => request.registrationId), ['host-new', 'host-new']);
+  assert.equal(sends[0].idempotencyKey, sends[1].idempotencyKey);
+  assert.match(sends[1].text, /recovered on the replacement Host/u);
+});
+
+test('a source recovery turn does not consume the success continuation key on a later migration', async t => {
+  const service = { principal: 'svc-host', machineId: 'machine-a', connectionId: 'host-old', roles: [] };
+  let first = true;
+  const { calls, dispatch } = reloadFixture(t, { hostOwner: service.principal, onRequest(request) {
+    if (first && request.op === 'session.state.export') {
+      first = false;
+      return { ok: false, code: 'host-unreachable', message: 'Fixture handover interrupted' };
+    }
+    return null;
+  } });
+  const args = { sourceHostId: 'host-old', targetHostId: 'host-new', reloadKey: 'fixture-retry' };
+  assert.match((await dispatch('hosts.reload', args, service)).message, /Fixture handover interrupted/u);
+  assert.equal((await dispatch('hosts.reload', args, service)).result?.targetHostId, 'host-new');
+  const sends = calls.filter(request => request.op === 'session.send');
+  assert.deepEqual(sends.map(request => request.registrationId), ['host-old', 'host-new']);
+  assert.match(sends[0].text, /Fixture handover interrupted/u);
+  assert.match(sends[1].text, /Active guidance fingerprint/u);
+  assert.notEqual(sends[0].idempotencyKey, sends[1].idempotencyKey);
+});
+
+test('only an authenticated retry can report a failed migrated continuation without flushing again', async t => {
+  const service = { principal: 'svc-host', machineId: 'machine-a', connectionId: 'host-old', roles: [] };
+  const { calls, dispatch, restart } = reloadFixture(t, { hostOwner: service.principal, onRequest(request) {
+    if (request.op === 'session.send' && request.flushProjection) {
+      return { ok: false, code: 'host-send-failed', message: 'Fixture projection publication failed' };
+    }
+    return null;
+  } });
+  const args = { sourceHostId: 'host-old', targetHostId: 'host-new', reloadKey: 'fixture-notice' };
+  assert.match((await dispatch('hosts.reload', args, service)).result?.continuationError, /publication failed/u);
+  restart();
+  const report = { ...args, reportContinuationFailure: true };
+  assert.equal((await dispatch('hosts.reload', { ...report, reloadKey: 'not-the-original' }, service)).code, 'forbidden');
+  assert.equal((await dispatch('hosts.reload', report, service)).result?.failureNoticeSent, true);
+  assert.equal((await dispatch('hosts.reload', report, service)).result?.failureNoticeSent, true);
+  const sends = calls.filter(request => request.op === 'session.send');
+  assert.equal(sends.length, 2);
+  assert.equal(sends[1].registrationId, 'host-new');
+  assert.notEqual(sends[1].flushProjection, true);
+  assert.match(sends[1].text, /Resend the last request/u);
 });
 
 test('the authenticated current Host can acknowledge guidance on an operator-owned session', async t => {

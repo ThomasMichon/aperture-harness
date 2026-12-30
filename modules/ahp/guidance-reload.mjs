@@ -67,6 +67,7 @@ export function createStaleGuidanceTracker() {
       });
     },
     forgetSession(sessionId) { sessions.delete(sessionId); },
+    clearSessions() { sessions.clear(); },
     recordAvailableGuidance(fingerprint, options = {}) {
       const next = options.severity === 'required' ? 'required' : 'routine';
       if (fingerprint?.digest !== availableFingerprint?.digest || next === 'required') severity = next;

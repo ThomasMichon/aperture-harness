@@ -183,6 +183,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
       hostId: { type: 'string' }, sessionId: { type: 'string' }, targetHostId: { type: 'string' }, reason: { type: 'string' },
       sourceHostId: { type: 'string', description: 'For the authenticated current Host: reload and dispatch the continuation in one operation.' },
       reloadKey: { type: 'string', maxLength: 128, description: 'Retry key for one Host reload continuation.' },
+      reportContinuationFailure: { type: 'boolean', description: 'For a recorded reload only, report exhausted continuation retries to the session.' },
     } },
   },
   {
@@ -4343,6 +4344,9 @@ export function createControlPlane({
             || !params.reloadKey.trim() || params.reloadKey.length > 128)) {
             throw new StateStoreError('invalid-input', 'reloadKey requires a sourceHostId and must be a non-empty string of at most 128 characters');
           }
+          if (params.reportContinuationFailure !== undefined && (typeof params.reportContinuationFailure !== 'boolean' || !params.reloadKey)) {
+            throw new StateStoreError('invalid-input', 'reportContinuationFailure requires a reloadKey');
+          }
           if (params.hostId !== undefined) {
             if (params.targetHostId !== undefined || params.sourceHostId !== undefined) {
               throw new StateStoreError('invalid-input', 'targetHostId and sourceHostId require a sessionId');
@@ -4360,17 +4364,20 @@ export function createControlPlane({
             assertMachineAuthorized(session.machineId, actor, admin);
             const delegated = params.sourceHostId !== undefined;
             const reloadKey = params.reloadKey?.trim();
-            const continuationKey = `guidance-reload:${reloadKey ?? randomUUID()}`;
+            const turnKey = `guidance-reload:${reloadKey ?? randomUUID()}`;
             if (!delegated) assertOwnedOrAdmin(session, actor, admin, `session "${sid}"`);
             assertCurrentAhpSchema(session, `Session "${sid}"`, StateStoreError);
             const source = authorizeHost(delegated ? params.sourceHostId : session.metadata?.hostId);
             if (delegated && !isAuthenticatedHostProvider(source, actor)) {
               throw new StateStoreError('forbidden', 'Only the authenticated source Host can request a reload continuation');
             }
-            const outcomeKey = reloadKey && JSON.stringify([actor.principal, source.hostId, sid, reloadKey]);
-            const recorded = outcomeKey ? guidanceReloadOutcomes.get(outcomeKey) : null;
+            const outcomeKey = reloadKey && createHash('sha256').update(JSON.stringify([actor.principal, source.hostId, sid, reloadKey])).digest('hex');
+            const recorded = outcomeKey && session.guidanceReloadReceipt?.key === outcomeKey ? session.guidanceReloadReceipt : null;
             if (delegated && !recorded && (session.metadata?.hostId !== source.hostId || session.machineId !== source.machineId)) {
               throw new StateStoreError('forbidden', 'Only the authenticated current Host can request a reload continuation');
+            }
+            if (params.reportContinuationFailure && !recorded) {
+              throw new StateStoreError('not-found', 'No recorded reload continuation to report');
             }
             if (!['active', 'idle', 'suspended'].includes(session.status) || session.metadata?.hostClosePending === true
               || pendingIdleRetirement(session) || findAgendaAssignment(session)) {
@@ -4380,50 +4387,94 @@ export function createControlPlane({
             if (!recorded?.continuationSent && admittedSessionSends.has(sid)) {
               throw new StateStoreError('session-not-idle', 'Finish the current turn before reloading guidance');
             }
-            const invoke = async (op, args, sessionHostId = source.hostId) => {
-              const scope = { kind: guidanceReloadAuthority, actor, delegated, sessionId: sid, sessionOwner: session.owner, sessionHostId };
+            const previousDigest = session.loadedGuidanceFingerprint?.digest ?? source.guidanceFingerprint?.digest ?? null;
+            const receiptBinding = outcomeKey ? {
+              key: outcomeKey, reason, requestedTargetHostId: params.targetHostId ?? null, previousDigest,
+            } : null;
+            const invoke = async (op, args, sessionHostId = source.hostId, receipt = null) => {
+              const scope = { kind: guidanceReloadAuthority, actor, delegated, sessionId: sid, sessionOwner: session.owner, sessionHostId, receipt };
               const reply = await dispatchRequest({ op, params: { ...args, sessionId: sid } }, actor, null, sid, scope);
               if (!reply.ok) throw new StateStoreError(reply.code, reply.message, reply.detail);
               return reply.result;
             };
-            const continueReload = async entry => {
-              const outcome = structuredClone(entry.outcome);
-              if (!entry.continuationSent) {
+            const persistReceipt = receipt => {
+              if (!receipt.key) return;
+              const current = store.getSession(sid);
+              if (!current || current.owner !== session.owner || current.metadata?.hostId !== receipt.targetHostId
+                || current.machineId !== receipt.machineId || current.generation !== receipt.generation
+                || (current.lifecycleGeneration ?? null) !== receipt.lifecycleGeneration) {
+                throw new StateStoreError('conflict', 'Session lifecycle changed before saving the reload receipt');
+              }
+              store.updateSessionStatus(sid, { status: current.status, expectedRevision: current.revision }, { guidanceReloadReceipt: receipt });
+              store.flush();
+            };
+            const publicSession = ({ guidanceReloadReceipt, ...view }) => view;
+            const continueReload = async (receipt, outcome) => {
+              const reportFailure = params.reportContinuationFailure === true;
+              if (!receipt.continuationSent && (!reportFailure || !receipt.failureNoticeSent)) {
                 const digest = outcome.loadedDigest ?? 'unknown';
                 const failed = outcome.reattachErrors?.length ?? 0;
+                const text = reportFailure
+                  ? '[Aperture Host] The session recovered, but the guidance continuation could not start automatically. Resend the last request to continue.'
+                  : receipt.recovered
+                    ? '[Aperture Host] Guidance reload did not complete as requested. The session recovered on the replacement Host.'
+                    : `[Aperture Host] Active guidance fingerprint: ${digest}.${failed ? ` ${failed} Venue attachment(s) need attention.` : ''} Continue fulfilling the user's request.`;
                 try {
                   await invoke('sessions.send', {
-                    text: `[Aperture Host] Active guidance fingerprint: ${digest}.${failed ? ` ${failed} Venue attachment(s) need attention.` : ''} Continue fulfilling the user's request.`,
-                    flushProjection: true, idempotencyKey: continuationKey,
+                    text, flushProjection: !reportFailure,
+                    idempotencyKey: `${turnKey}:${reportFailure ? 'notice' : receipt.recovered ? 'recovery' : 'continuation'}`,
                   }, outcome.targetHostId);
-                  entry.continuationSent = true;
+                  persistReceipt({ ...receipt, ...(reportFailure ? { failureNoticeSent: true } : { continuationSent: true }) });
                 } catch (error) {
                   return { ...outcome, continuationError: error.message };
                 }
               }
-              return outcome;
+              return reportFailure && !receipt.continuationSent ? { ...outcome, failureNoticeSent: true } : outcome;
             };
             if (recorded) {
-              if (recorded.requestedTargetHostId !== params.targetHostId || recorded.reason !== reason) {
+              if (recorded.requestedTargetHostId !== (params.targetHostId ?? null) || recorded.reason !== reason) {
                 throw new StateStoreError('idempotency-conflict', 'Reload key was used with different parameters');
               }
-              const saved = recorded.outcome.session;
-              const destination = authorizeHost(recorded.outcome.targetHostId);
-              if (session.owner !== saved.owner || session.metadata?.hostId !== destination.hostId
-                || session.machineId !== saved.machineId || destination.machineId !== saved.machineId
-                || session.generation !== saved.generation || session.lifecycleGeneration !== saved.lifecycleGeneration) {
+              const destination = authorizeHost(recorded.targetHostId);
+              if (session.owner !== recorded.sessionOwner || session.metadata?.hostId !== destination.hostId
+                || session.machineId !== recorded.machineId || destination.machineId !== recorded.machineId
+                || session.generation !== recorded.generation || (session.lifecycleGeneration ?? null) !== recorded.lifecycleGeneration) {
                 throw new StateStoreError('conflict', 'Session lifecycle changed since the recorded reload');
               }
-              return { ...await continueReload(recorded), deduplicated: true };
+              const reattachedVenues = store.listAttachments({ sessionId: sid, hostId: destination.hostId, status: 'attached' });
+              const attachedIds = new Set(reattachedVenues.map(attachment => attachment.venueId));
+              const outcome = guidanceReloadOutcomes.get(outcomeKey) ?? {
+                ok: true, session: publicSession(session), previousHostId: source.hostId, targetHostId: destination.hostId,
+                previousDigest: recorded.previousDigest, loadedDigest: session.loadedGuidanceFingerprint?.digest ?? null,
+                reattachedVenues,
+                reattachErrors: savedSuspendedVenues(session).filter(spec => !attachedIds.has(spec.venueId))
+                  .map(({ venueId }) => ({ venueId, code: 'attach-unconfirmed' })),
+                ...(recorded.recovered ? { recovered: true } : {}),
+              };
+              return { ...await continueReload(recorded, outcome), deduplicated: true };
             }
-            const resumeOn = host => invoke('sessions.resume', {
+            const resumeOn = (host, recovered = false) => invoke('sessions.resume', {
               targetHostId: host.hostId, reattachVenues: true, expectedGuidanceDigest: host.guidanceFingerprint?.digest,
-            });
+            }, source.hostId, receiptBinding ? { ...receiptBinding, recovered } : null);
+            const finishReload = async outcome => {
+              const { session: resumed } = outcome;
+              const publicOutcome = { ...outcome, session: publicSession(resumed) };
+              const receipt = {
+                ...receiptBinding, sessionOwner: resumed.owner, targetHostId: outcome.targetHostId, machineId: resumed.machineId,
+                generation: resumed.generation, lifecycleGeneration: resumed.lifecycleGeneration ?? null,
+                recovered: outcome.recovered === true, continuationSent: false,
+              };
+              persistReceipt(receipt);
+              if (outcomeKey) {
+                if (guidanceReloadOutcomes.size >= maxGuidanceReloadOutcomes) guidanceReloadOutcomes.delete(guidanceReloadOutcomes.keys().next().value);
+                guidanceReloadOutcomes.set(outcomeKey, publicOutcome);
+              }
+              return continueReload(receipt, publicOutcome);
+            };
             let target = null;
             let handoverStarted = false;
             const handover = async () => {
               const explicit = params.targetHostId === undefined ? null : authorizeHost(params.targetHostId);
-              const previousDigest = session.loadedGuidanceFingerprint?.digest ?? source.guidanceFingerprint?.digest ?? null;
               const availableDigest = source.availableGuidanceFingerprint?.digest;
               const pendingTarget = session.metadata?.pendingMigrationTargetHostId;
               if (!pendingTarget && previousDigest && availableDigest === previousDigest && (!explicit || explicit.hostId === source.hostId)) {
@@ -4470,18 +4521,29 @@ export function createControlPlane({
               if (delegated) {
                 try {
                   let current = store.getSession(sid);
+                  let recovered;
                   if (handoverStarted && current?.metadata?.hostId === source.hostId) {
                     const pendingHostId = current.metadata.pendingMigrationTargetHostId;
                     if (pendingHostId && pendingHostId !== target?.hostId) throw new StateStoreError('conflict', 'Reload recovery target changed');
-                    current = (await resumeOn(pendingHostId ? target : source)).session;
+                    recovered = await resumeOn(pendingHostId ? target : source, true);
+                    current = recovered.session;
                   }
                   const currentHostId = current?.metadata?.hostId;
                   if (currentHostId !== source.hostId && (!handoverStarted || currentHostId !== target?.hostId)) {
                     throw new StateStoreError('conflict', 'Reload session changed Host');
                   }
+                  if (currentHostId !== source.hostId) {
+                    return await finishReload({
+                      ok: true, recovered: true, session: current, previousHostId: source.hostId, targetHostId: currentHostId,
+                      previousDigest, loadedDigest: current.loadedGuidanceFingerprint?.digest ?? null,
+                      reattachedVenues: recovered?.attachments.filter(att => att.status === 'attached')
+                        ?? store.listAttachments({ sessionId: sid, hostId: currentHostId, status: 'attached' }),
+                      reattachErrors: recovered?.reattachErrors ?? [],
+                    });
+                  }
                   await invoke('sessions.send', {
                     text: `[Aperture Host] Guidance reload did not complete: ${error.message}`.slice(0, 4000),
-                    flushProjection: true, idempotencyKey: continuationKey,
+                    flushProjection: true, idempotencyKey: `${turnKey}:recovery`,
                   }, currentHostId);
                 } catch (recoveryError) {
                   throw new StateStoreError(error.code || 'host-reload-failed', error.message, { recoveryError: recoveryError.message });
@@ -4489,17 +4551,7 @@ export function createControlPlane({
               }
               throw error;
             }
-            if (delegated) {
-              const entry = { outcome, requestedTargetHostId: params.targetHostId, reason, continuationSent: false };
-              if (outcomeKey) {
-                if (guidanceReloadOutcomes.size >= maxGuidanceReloadOutcomes) {
-                  guidanceReloadOutcomes.delete(guidanceReloadOutcomes.keys().next().value);
-                }
-                guidanceReloadOutcomes.set(outcomeKey, entry);
-              }
-              return continueReload(entry);
-            }
-            return outcome;
+            return delegated ? finishReload(outcome) : outcome;
           });
           break;
         }
@@ -5587,11 +5639,16 @@ export function createControlPlane({
               suspensionExpiresAt: null,
               sessionUri: typeof resumeAck.sessionUri === 'string' ? resumeAck.sessionUri : (latestBeforeWrite.metadata?.sessionUri || `ahp-session:/${sid}`),
             };
+            const guidanceReloadReceipt = migrating && reloadScope?.receipt ? {
+              ...reloadScope.receipt, sessionOwner: latestBeforeWrite.owner, targetHostId: hostRec.hostId, machineId: hostRec.machineId,
+              generation: latestBeforeWrite.generation, lifecycleGeneration, continuationSent: false,
+            } : undefined;
             const updatedSess = migrating
-              ? store.migrateSessionHost(sid, { status: 'active', machineId: hostRec.machineId, metadata: resumedMeta })
+              ? store.migrateSessionHost(sid, { status: 'active', machineId: hostRec.machineId, metadata: resumedMeta }, { guidanceReloadReceipt })
               : store.updateSessionStatus(sid, {
                   status: 'active', retirementNeedsSettlement: false, settlementRecoveryActive: settlementRecovery, metadata: resumedMeta,
                 });
+            if (guidanceReloadReceipt) store.flush();
 
             const shouldReattach = params.reattachVenues !== false;
             const restoreOwner = hasReloadSessionAuthority(reloadScope, sess) ? reloadScope.sessionOwner : null;

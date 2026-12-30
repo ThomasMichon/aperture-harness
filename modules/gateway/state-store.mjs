@@ -1528,7 +1528,7 @@ export function createGatewayStateStore({
     lifecycleGeneration = undefined,
     agendaAssignmentId = undefined,
     expectedRevision = undefined,
-  }, { forumBound, hostClosed = false, pendingHostCloseIds, compensatedInstantiation = false } = {}) {
+  }, { forumBound, hostClosed = false, pendingHostCloseIds, compensatedInstantiation = false, guidanceReloadReceipt } = {}) {
     assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidEnum(status, SESSION_STATUSES, 'session status');
@@ -1552,6 +1552,7 @@ export function createGatewayStateStore({
       revision: existing.revision + 1,
     };
     const nextSession = deepMergePreservingUnknown(existing, patch);
+    if (guidanceReloadReceipt !== undefined) nextSession.guidanceReloadReceipt = assertBoundedJson(guidanceReloadReceipt, 'guidanceReloadReceipt');
     if (retirementNeedsSettlement !== undefined) nextSession.retirementNeedsSettlement = retirementNeedsSettlement === true;
     if (settlementRecoveryActive !== undefined) nextSession.settlementRecoveryActive = settlementRecoveryActive === true;
     if (lifecycleGeneration !== undefined) nextSession.lifecycleGeneration = lifecycleGeneration;
@@ -1591,7 +1592,7 @@ export function createGatewayStateStore({
     status,
     metadata = undefined,
     expectedRevision = undefined,
-  }) {
+  }, { guidanceReloadReceipt } = {}) {
     assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidName(machineId, 'machineId');
@@ -1611,7 +1612,9 @@ export function createGatewayStateStore({
       updatedAt: nowIso,
       revision: existing.revision + 1,
     };
-    return saveSessionRecord(sessionId, existing, deepMergePreservingUnknown(existing, patch));
+    const nextSession = deepMergePreservingUnknown(existing, patch);
+    if (guidanceReloadReceipt !== undefined) nextSession.guidanceReloadReceipt = assertBoundedJson(guidanceReloadReceipt, 'guidanceReloadReceipt');
+    return saveSessionRecord(sessionId, existing, nextSession);
   }
 
   function getSession(sessionId) {

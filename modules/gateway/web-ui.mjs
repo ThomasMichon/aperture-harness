@@ -1028,6 +1028,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
 
     // --- State & Live AHP 1.0 WebSocket Chat ---
     let activeSnap = null;
+    let snapshotSequence = 0;
     let chatWs = null;
     let chatSessionId = null;
     let chatSessionStatus = null;
@@ -1035,6 +1036,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     let wasSuspended = false;
     let chatConnectingSessionId = null;
     let chatHostId = null;
+    let chatLifecycleGeneration = null;
     let chatUri = null;
     let rpcSeq = 1;
     let clientSeq = 1;
@@ -1130,7 +1132,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           isUpgradePaused ? 'accent' : (isSuspended ? 'warn' : ''),
         );
       } else if (chatConnectingSessionId !== sess.sessionId
-        && (chatHostId !== hostId || ((wasSuspended || wasUpgradePaused) && !chatWs))) {
+        && (chatHostId !== hostId || (!chatWs
+          && (wasSuspended || wasUpgradePaused || chatLifecycleGeneration !== (sess.lifecycleGeneration ?? null))))) {
         wasSuspended = false;
         wasUpgradePaused = false;
         connectChatSession(sess);
@@ -1309,6 +1312,14 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       }
     });
 
+    async function reconnectChatAfterReload(sessionId, fallback) {
+      await refresh();
+      if (chatSessionId !== sessionId) return;
+      const updated = activeSnap?.sessions?.find(s => s.sessionId === sessionId) || fallback;
+      if (updated && (chatHostId !== (updated.metadata?.hostId || updated.machineId)
+        || (!chatWs && ['active', 'idle', 'starting'].includes(updated.status)))) await connectChatSession(updated);
+    }
+
     reloadGuidanceBtn.addEventListener('click', async () => {
       const sessionId = chatSessionId;
       if (!sessionId) return;
@@ -1316,12 +1327,13 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       showAlert('chat-error', '');
       try {
         const result = await rpc('hosts.reload', { sessionId, reason: 'workbench-request' });
-        await refresh();
+        await reconnectChatAfterReload(sessionId, result.session);
         if (chatSessionId !== sessionId) return;
-        const updated = activeSnap?.sessions?.find(s => s.sessionId === sessionId) || result.session;
-        if (updated && chatHostId !== (updated.metadata?.hostId || updated.machineId)) await connectChatSession(updated);
         if (result.reattachErrors?.length) showAlert('chat-error', 'Guidance reloaded. Some Venues need to be attached again.');
       } catch (error) {
+        if (chatSessionId === sessionId) {
+          try { await reconnectChatAfterReload(sessionId); } catch {}
+        }
         if (chatSessionId === sessionId) showAlert('chat-error', 'Guidance reload failed: ' + error.message);
       } finally {
         reloadGuidanceBtn.disabled = false;
@@ -1353,6 +1365,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       const hostId = session.metadata?.hostId || session.machineId;
       const authoritativeSessionUri = session.metadata?.sessionUri || null;
 
+      if (chatSessionId === sessionId && chatHostId !== hostId) snapshotSequence++;
       if (activeWsCleanup) { activeWsCleanup('Session switched'); activeWsCleanup = null; }
       partNodes.clear();
       seenTurnIds.clear();
@@ -1361,6 +1374,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       wasUpgradePaused = session.status === 'suspended' && session.metadata?.pauseKind === 'upgrade';
       wasSuspended = session.status === 'suspended' && !wasUpgradePaused;
       chatHostId = hostId;
+      chatLifecycleGeneration = session.lifecycleGeneration ?? null;
       chatUri = null;
       uiSet('selectedSessionId', sessionId);
       showAlert('chat-error', '');
@@ -1772,10 +1786,20 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       };
     }
 
-    async function refresh() {
+    async function refreshSnapshot(apply) {
+      const sequence = ++snapshotSequence;
       try {
         const snap = await rpc('observatory.snapshot', {});
+        if (sequence !== snapshotSequence) return;
         activeSnap = snap;
+        apply(snap);
+      } catch (err) {
+        if (sequence === snapshotSequence) log('Refresh error: ' + err.message);
+      }
+    }
+
+    function refresh() {
+      return refreshSnapshot(snap => {
         renderRecoveryBanner(snap.recovery || null);
         const c = snap.summary?.counts || {};
         const liveMachineIds = new Set((snap.machines || []).filter(m => m.status === 'online').map(m => m.machineId));
@@ -1847,9 +1871,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           a.kind, a.machineId, a.repo || '-', (a.branch ? a.branch + ' · ' : '') + a.path,
         ]));
         log('Refreshed observatory (rev ' + (snap.summary?.revision ?? 0) + ')');
-      } catch (err) {
-        log('Refresh error: ' + err.message);
-      }
+      });
     }
 
     // --- PRs-as-Conversations Drawer (Phase 8.2: GitHub / ADO / Gitea) ---

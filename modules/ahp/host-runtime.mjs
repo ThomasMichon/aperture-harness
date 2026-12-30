@@ -1157,6 +1157,7 @@ export function buildControlToolsForSession({
   onContinuationSettled = null,
   scheduleContinuation = schedulePostIdleContinuation,
   reloadQueue = createHostReloadQueue(),
+  reloadRetryDelay = ms => new Promise(resolve => setTimeout(resolve, ms)),
 }) {
   const controlTools = AGENT_TOOL_OPS.map(spec => defineTool(spec.name, {
     description: spec.description,
@@ -1181,10 +1182,29 @@ export function buildControlToolsForSession({
             session, sessionId: currentSid, pendingMap: reloadQueue.pending, onLog, onSettled: onContinuationSettled,
             prompt: 'Reload Host guidance',
             dispatchTurn: () => reloadQueue.run(currentSid, async () => {
-              const result = await reloadControlClient.call('hosts.reload', {
+              const request = {
                 sessionId: currentSid, sourceHostId: hostId, targetHostId: args.targetHostId, reason: args.reason, reloadKey,
-              });
-              if (result.continuationError) throw new Error(result.continuationError);
+              };
+              let continuationPending = false;
+              let failure;
+              for (const delay of [0, 100, 400]) {
+                if (delay) await reloadRetryDelay(delay);
+                try {
+                  const result = await reloadControlClient.call('hosts.reload', request);
+                  if (!result.continuationError) return;
+                  continuationPending = true;
+                  failure = new Error(result.continuationError);
+                } catch (error) {
+                  if (!continuationPending && error.code) throw error;
+                  failure = error;
+                }
+              }
+              try {
+                const report = await reloadControlClient.call('hosts.reload', { ...request, reportContinuationFailure: true });
+                if (report.continuationError) throw new Error(report.continuationError);
+              } catch (error) {
+                throw new Error(`Could not deliver the reload continuation or failure notice: ${error.message}`, { cause: failure });
+              }
             }),
           });
         }
@@ -1764,6 +1784,7 @@ export async function startProductionAhpHost({
   }
 
   function detachSessionActivity(sessionId) {
+    guidanceTracker.forgetSession(sessionId);
     const st = sessionActivity.get(sessionId);
     if (!st) return;
     for (const unsub of st.unsubs) {
@@ -2248,6 +2269,7 @@ export async function startProductionAhpHost({
         ahpHost = null;
         ahpPort = null;
         for (const sid of [...sessionActivity.keys()]) detachSessionActivity(sid);
+        guidanceTracker.clearSessions();
         await closeVenueProjections();
         try { await previousHost?.dispose?.(); } catch {}
         try { await previousClient?.stop?.(); } catch {}
@@ -3012,6 +3034,7 @@ export async function startProductionAhpHost({
       guidanceClient?.close();
       reloadControlClient.close();
       for (const sid of [...sessionActivity.keys()]) detachSessionActivity(sid);
+      guidanceTracker.clearSessions();
       await closeVenueProjections();
       sessionLifecycle.dispose();
       try { await upsertHostRecord('offline'); } catch {}
