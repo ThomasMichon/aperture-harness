@@ -1444,6 +1444,7 @@ export function createWorktreeAllocator({
         prefix,
         workspace,
         repo: repoLabel,
+        repoKey: declared.repoKey || null,
         branch: record.branch,
         kind: record.kind,
         platform,

@@ -2,6 +2,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { AgendaSchedulerError } from './agenda-scheduler.mjs';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
+import { runWithForgeRequestContext } from './forge-adapters.mjs';
+import { assertValidBranchName, normalizeForgeRepo } from './forge-normalize.mjs';
+import { isForgePrClaimResourceId, MAX_PR_WAIT_EVENTS, resolvePrOwningThread } from './forge-store.mjs';
 import { assertCustodyOperatorId, normalizeResourceKey } from './resource-fence.mjs';
 import { evaluateRoutineEvidence, MAX_ROUTINE_EXIT_CRITERIA, queryEmptyInbox } from './routines-and-inbox.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
@@ -535,6 +538,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
       type: 'object',
       properties: {
         sessionId: { type: 'string' },
+        forumThreadId: { type: 'string' },
         threadId: { type: 'string' },
         ownerKind: { type: 'string', enum: ['thread', 'session'] },
         machineId: { type: 'string' },
@@ -1494,6 +1498,271 @@ export const CONTROL_OPERATIONS = Object.freeze([
       properties: { custodyId: { type: 'string' }, reason: { type: 'string' } },
     },
   },
+  // --- Phase 8.2: Multi-Forge Repository Normalization, Working Sets, Projects & PRs-as-Conversations ---
+  {
+    op: 'repos.resolve',
+    mcpName: 'aperture_repos_resolve',
+    mutating: false,
+    description: 'Normalize a GitHub, Azure DevOps, or Gitea/Forgejo repository specifier into canonical repoKey and scoped Vault accountBinding.',
+    inputSchema: {
+      type: 'object',
+      required: ['repo'],
+      properties: {
+        repo: { type: 'string' },
+        defaultForgeKind: { type: 'string', enum: ['github', 'ado', 'gitea'] },
+        defaultHost: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'repos.upsert',
+    mcpName: 'aperture_repos_upsert',
+    mutating: true,
+    description: 'Register or update a canonical multi-forge repository descriptor (accountBinding, visibility, defaultBranch, prProfile).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoKey: { type: 'string' },
+        repo: { type: 'string' },
+        forgeKind: { type: 'string', enum: ['github', 'ado', 'gitea'] },
+        visibility: { type: 'string', enum: ['public', 'internal', 'private'] },
+        defaultBranch: { type: 'string' },
+        accountBinding: { type: 'string' },
+        prProfile: { type: 'object' },
+      },
+    },
+  },
+  {
+    op: 'workingSet.list',
+    mcpName: 'aperture_working_set_list',
+    mutating: false,
+    description: 'List the compact Working Set short-list of favorite (pinned) and high-recency repositories across all forges.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer' },
+        forgeKind: { type: 'string', enum: ['github', 'ado', 'gitea'] },
+        projectId: { type: 'string' },
+        pinnedOnly: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    op: 'workingSet.pin',
+    mcpName: 'aperture_working_set_pin',
+    mutating: true,
+    description: 'Pin a repository into the operator Working Set favorites list.',
+    inputSchema: { type: 'object', required: ['repo'], properties: { repo: { type: 'string' } } },
+  },
+  {
+    op: 'workingSet.unpin',
+    mcpName: 'aperture_working_set_unpin',
+    mutating: true,
+    description: 'Unpin a repository from the operator Working Set favorites list.',
+    inputSchema: { type: 'object', required: ['repo'], properties: { repo: { type: 'string' } } },
+  },
+  {
+    op: 'projects.upsert',
+    mcpName: 'aperture_projects_upsert',
+    mutating: true,
+    description: 'Create or update a named multi-forge Project grouping related repositories with directional roles and sequencing.',
+    inputSchema: {
+      type: 'object',
+      required: ['projectId'],
+      properties: {
+        projectId: { type: 'string' },
+        name: { type: 'string' },
+        repos: { type: 'array' },
+        links: { type: 'array' },
+        docs: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'projects.list',
+    mcpName: 'aperture_projects_list',
+    mutating: false,
+    description: 'List named multi-forge Projects and their directional related-repo graphs.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    op: 'prs.open',
+    mcpName: 'aperture_prs_open',
+    mutating: true,
+    description: 'Open a normalized pull request across GitHub, ADO, or Gitea and bind durable PR custody to the owning Thread.',
+    inputSchema: {
+      type: 'object',
+      required: ['repo', 'title', 'headRef'],
+      properties: {
+        repo: { type: 'string' },
+        title: { type: 'string' },
+        body: { type: 'string' },
+        headRef: { type: 'string' },
+        baseRef: { type: 'string' },
+        draft: { type: 'boolean' },
+        threadId: { type: 'string' },
+        operatorManagedBranch: { type: 'boolean', description: 'Fleet administrators only: permit a manually managed branch without a worktree claim.' },
+        prProfile: { type: 'object' },
+        linkedRepoKeys: { type: 'array', items: { type: 'string' } },
+        idempotencyKey: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'prs.update',
+    mcpName: 'aperture_prs_update',
+    mutating: true,
+    description: 'Update a pull request. Supply a new Thread ID when an open or reopening pull request needs an owner.',
+    inputSchema: {
+      type: 'object',
+      required: ['prId'],
+      properties: {
+        prId: { type: 'string' },
+        title: { type: 'string' },
+        body: { type: 'string' },
+        state: { type: 'string' },
+        baseRef: { type: 'string' },
+        threadId: { type: 'string' },
+        headSha: { type: 'string' },
+        checks: { type: 'array' },
+        idempotencyKey: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'prs.list',
+    mcpName: 'aperture_prs_list',
+    mutating: false,
+    description: 'List normalized pull requests across GitHub, ADO, and Gitea with Thread custody and check summaries.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoKey: { type: 'string' },
+        forgeKind: { type: 'string', enum: ['github', 'ado', 'gitea'] },
+        state: { type: 'string', enum: ['open', 'merged', 'closed'] },
+        threadId: { type: 'string' },
+        sessionId: { type: 'string', description: 'List PRs for the selected session or its durable Forum Thread.' },
+        limit: { type: 'integer' },
+      },
+    },
+  },
+  {
+    op: 'prs.get',
+    mcpName: 'aperture_prs_get',
+    mutating: false,
+    description: 'Read a stored pull request snapshot. Refreshing from the forge requires Gateway write access and does not settle claims.',
+    inputSchema: {
+      type: 'object',
+      required: ['prId'],
+      properties: { prId: { type: 'string' }, refresh: { type: 'boolean' } },
+    },
+  },
+  {
+    op: 'prs.threads',
+    mcpName: 'aperture_prs_threads',
+    mutating: false,
+    description: 'List normalized inline and discussion review threads on a pull request.',
+    inputSchema: { type: 'object', required: ['prId'], properties: { prId: { type: 'string' } } },
+  },
+  {
+    op: 'prs.reply',
+    mcpName: 'aperture_prs_reply',
+    mutating: true,
+    description: 'Post a reply comment to a pull request conversation thread.',
+    inputSchema: {
+      type: 'object',
+      required: ['prId', 'body'],
+      properties: {
+        prId: { type: 'string' },
+        threadId: { type: 'string' },
+        body: { type: 'string' },
+        path: { type: 'string' },
+        line: { type: 'integer' },
+        blocking: { type: 'boolean' },
+        idempotencyKey: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'prs.resolve',
+    mcpName: 'aperture_prs_resolve',
+    mutating: true,
+    description: 'Resolve or unresolve a pull request review thread.',
+    inputSchema: {
+      type: 'object',
+      required: ['prId', 'threadId'],
+      properties: { prId: { type: 'string' }, threadId: { type: 'string' }, resolved: { type: 'boolean' }, idempotencyKey: { type: 'string' } },
+    },
+  },
+  {
+    op: 'prs.review',
+    mcpName: 'aperture_prs_review',
+    mutating: true,
+    description: 'Submit a structured review verdict (approve, comment, request-changes); forbids self-approval.',
+    inputSchema: {
+      type: 'object',
+      required: ['prId', 'verdict'],
+      properties: {
+        prId: { type: 'string' },
+        verdict: { type: 'string', enum: ['approve', 'comment', 'request-changes'] },
+        body: { type: 'string' },
+        comments: { type: 'array' },
+        idempotencyKey: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'prs.wait',
+    mcpName: 'aperture_prs_wait',
+    mutating: false,
+    description: 'Wait for recorded pull request events without contacting the forge or modifying Gateway state.',
+    inputSchema: {
+      type: 'object',
+      required: ['prId'],
+      properties: {
+        prId: { type: 'string' },
+        sinceCursor: { type: 'integer' },
+        limit: { type: 'integer', minimum: 1, maximum: MAX_PR_WAIT_EVENTS },
+        until: { type: 'string' },
+        timeoutMs: { type: 'integer' },
+      },
+    },
+  },
+  {
+    op: 'prs.waitReconcile',
+    mcpName: 'aperture_prs_wait_reconcile',
+    mutating: true,
+    description: 'Wait for pull request events and allow the forge poller to refresh snapshots and reconcile claims. Requires Gateway write access.',
+    inputSchema: {
+      type: 'object',
+      required: ['prId'],
+      properties: {
+        prId: { type: 'string' },
+        sinceCursor: { type: 'integer' },
+        limit: { type: 'integer', minimum: 1, maximum: MAX_PR_WAIT_EVENTS },
+        until: { type: 'string' },
+        timeoutMs: { type: 'integer' },
+      },
+    },
+  },
+  {
+    op: 'prs.merge',
+    mcpName: 'aperture_prs_merge',
+    mutating: true,
+    description: 'Merge a pull request strictly honoring required checks, blocking threads, and self-merge/consent/human-only gates, settling Thread PR custody on merge.',
+    inputSchema: {
+      type: 'object',
+      required: ['prId'],
+      properties: {
+        prId: { type: 'string' },
+        method: { type: 'string', enum: ['squash', 'merge', 'rebase'] },
+        operatorConsent: { type: 'boolean' },
+        commitTitle: { type: 'string' },
+        expectedHeadSha: { type: 'string' },
+        idempotencyKey: { type: 'string' },
+      },
+    },
+  },
   {
     op: 'fence.status',
     mcpName: 'aperture_fence_status',
@@ -1803,6 +2072,20 @@ export function registerProvisionedVenue(store, {
   return { venue, worktreeAsset, finalPrefix: prefix, worktreeCodename: codename };
 }
 
+function verifiedForgeBranch(source, reply, worktreeAsset) {
+  const blueprintKey = source.metadata?.blueprintManaged === true ? source.metadata.repoKey : null;
+  const key = blueprintKey || reply.repoKey;
+  if (!worktreeAsset || reply.kind !== 'worktree' || !reply.worktreeAssetId
+      || typeof key !== 'string' || !/^(?:github|ado|gitea):/u.test(key)) return null;
+  try {
+    const { repoKey } = normalizeForgeRepo(key);
+    if (blueprintKey && reply.repoKey && normalizeForgeRepo(reply.repoKey).repoKey !== repoKey) return null;
+    return { repoKey, branch: assertValidBranchName(worktreeAsset.branch, 'worktree branch') };
+  } catch {
+    return null;
+  }
+}
+
 export function createControlPlane({
   stateStore,
   listLiveProviders,
@@ -1812,6 +2095,7 @@ export function createControlPlane({
   onRecoveryResume = null,
   statePolicy = {},
   onEvent = null,
+  getForgeStore = null,
   getResourceFence = null,
   getWriteBroker = null,
   isAuthorityRestricted = null,
@@ -1972,7 +2256,7 @@ export function createControlPlane({
     return () => sseListeners.delete(fn);
   }
 
-  function authorizeControlRequest({ op, actor }) {
+  function authorizeControlRequest({ op, actor, refresh = false }) {
     const spec = OP_MAP.get(op);
     if (!spec) {
       throw new StateStoreError('unknown-op', `Unknown gateway-control operation: ${String(op)}`);
@@ -1988,7 +2272,7 @@ export function createControlPlane({
       }
     }
     const admin = isAdminActor(actor, statePolicy);
-    if (!spec.mutating) return { admin, spec };
+    if (!spec.mutating && !(op === 'prs.get' && refresh)) return { admin, spec };
 
     const roles = Array.isArray(actor.roles) ? actor.roles : [];
     const readOnlyRoles = Array.isArray(statePolicy.readOnlyRoles) && statePolicy.readOnlyRoles.length
@@ -2501,12 +2785,18 @@ export function createControlPlane({
       };
     }
     const op = request?.op;
-    const heldSessionId = heldSessionOverride ?? (typeof authority === 'string' ? authority : null);
+    const heldSessionId = heldSessionOverride ?? (typeof authority === 'string' ? authority : authority?.heldSessionId ?? null);
     const routineRequest = typeof op === 'string' && (op.startsWith('routines.') || op.startsWith('inbox.'));
     if (routineRequest && routinesDraining) {
       return { ok: false, id: request.id ?? null, op, code: 'hub-shutdown', message: 'Gateway is shutting down' };
     }
-    const runDispatch = () => dispatchRequest(request, actor, null, heldSessionId, authority, assertAgendaWriter);
+    const signal = authority?.signal ? AbortSignal.any([authority.signal, shutdownController.signal]) : shutdownController.signal;
+    const runDispatch = () => {
+      const invoke = () => dispatchRequest(request, actor, null, heldSessionId, authority, assertAgendaWriter, signal);
+      return typeof op === 'string' && op.startsWith('prs.')
+        ? runWithForgeRequestContext({ actor, signal }, invoke)
+        : invoke();
+    };
     const run = routineRequest ? trackRoutineOperation(runDispatch) : runDispatch();
     activeDispatches.add(run);
     try {
@@ -2661,7 +2951,18 @@ export function createControlPlane({
   }
 
   function isStandaloneClaim(claim) {
-    return claim.ownerKind === 'session' || !claim.threadId;
+    return !claim.forumThreadId && (claim.ownerKind === 'session' || !claim.threadId);
+  }
+
+  function isReservedForgeClaim(claim) {
+    return isForgePrClaimResourceId(claim?.resourceId) || claim?.forgeManagedPr === true
+      || Object.hasOwn(claim?.metadata ?? {}, 'forgeManagedPr');
+  }
+
+  function assertUnreservedClaim(claim) {
+    if (isReservedForgeClaim(claim)) {
+      throw new StateStoreError('forbidden', 'Manage Forge PR claims through prs.open or prs.update');
+    }
   }
 
   function isOpenClaim(claim) {
@@ -2801,7 +3102,7 @@ export function createControlPlane({
       && store.listClaims({ sessionId: session.sessionId }).some(needsClaimSettlement);
   }
 
-  async function routeOperatorAgendaAction(op, store, sid, actor, admin, params) {
+  function routeOperatorAgendaAction(op, store, sid, actor, admin, params) {
     if (params.agendaAction !== true) return null;
     const session = store.getSession(sid);
     if (!session) return null;
@@ -2811,6 +3112,10 @@ export function createControlPlane({
     if (!assignment) return null;
     if (!admin) throw new StateStoreError('forbidden', 'Agenda lifecycle controls require operator/admin authority');
     const sched = requireAgendaScheduler(store, true);
+    return runOperatorAgendaAction(op, store, sched, assignment, session, sid, actor, admin, params);
+  }
+
+  async function runOperatorAgendaAction(op, store, sched, assignment, session, sid, actor, admin, params) {
     if (op === 'sessions.stop') {
       if (assignment.status === 'suspended' && assignment.operatorPaused && !assignment.transitioning && session.status === 'suspended') {
         return { session, resumable: true, deduplicated: true };
@@ -3353,7 +3658,7 @@ export function createControlPlane({
     });
   }
 
-  async function dispatchRequest(request, actor, routineCaller = null, heldSessionId = null, authority = null, assertAgendaWriter = null) {
+  async function dispatchRequest(request, actor, routineCaller = null, heldSessionId = null, authority = null, assertAgendaWriter = null, signal = null) {
     try {
       if (!isPlainObject(request)) {
         throw new StateStoreError('invalid-input', 'Control request must be a JSON object');
@@ -3365,8 +3670,39 @@ export function createControlPlane({
       }
 
       const admin = (op === 'sessions.stop' || op === 'sessions.close') && authority === agendaLifecycleAuthority
-        ? true : authorizeControlRequest({ op, actor }).admin;
+        ? true : authorizeControlRequest({ op, actor, refresh: Boolean(params.refresh) }).admin;
       const store = requireStore();
+      const resolveOwningThread = (threadId, ownerType) =>
+        resolvePrOwningThread(threadId, { state: store, forum: getForumStore?.(), ownerType });
+      const validateOwningThread = (threadId, { allowClosed = false } = {}) => {
+        if (threadId == null) return;
+        const thread = resolveOwningThread(threadId);
+        if (!thread) throw new StateStoreError('not-found', 'Owning Thread does not exist');
+        assertMachineAuthorized(thread.machineId, actor, admin);
+        assertOwnedOrAdmin(thread, actor, admin, `Thread "${threadId}"`);
+        if (thread.worker) throw new StateStoreError('invalid-input', 'Use the durable Forum Thread ID instead of its worker session ID');
+        if (!allowClosed && thread.closed) throw new StateStoreError('invalid-state', 'Cannot assign a PR to a closed Thread');
+        return thread;
+      };
+      const authorizePrClaim = claim => {
+        if (!claim) return;
+        const record = claim.claimId ? store.getClaim(claim.claimId) : null;
+        if (record) {
+          assertOwnedOrAdmin(record, actor, admin, `claim "${record.claimId}"`);
+          if (record.machineId) assertMachineAuthorized(record.machineId, actor, admin);
+        }
+        const forumThreadId = record?.forumThreadId || claim.forumThreadId;
+        const thread = resolveOwningThread(
+          forumThreadId || claim.ownerId, forumThreadId ? 'forum' : record?.sessionId ? 'session' : undefined,
+        );
+        if (forumThreadId && !thread) {
+          throw new StateStoreError('forum-unavailable', 'Owning Forum Thread cannot be verified');
+        }
+        if (thread) {
+          assertOwnedOrAdmin(thread, actor, admin, `Thread "${claim.ownerId}"`);
+          assertMachineAuthorized(thread.machineId, actor, admin);
+        }
+      };
       let result;
 
       switch (op) {
@@ -4739,8 +5075,11 @@ export function createControlPlane({
             throw new StateStoreError('invalid-input', 'sessions.close force parameter must be a boolean');
           }
           const sid = params.sessionId.trim();
-          result = await routeOperatorAgendaAction(op, store, sid, actor, admin, params);
-          if (result) break;
+          const agendaAction = routeOperatorAgendaAction(op, store, sid, actor, admin, params);
+          if (agendaAction) {
+            result = await agendaAction;
+            break;
+          }
           const requireHostConfirmation = params.requireHostConfirmation === true;
           const force = params.force === true;
           const reason = typeof params.reason === 'string' && params.reason.trim()
@@ -4792,6 +5131,9 @@ export function createControlPlane({
             }
 
             const checkBlockingClaims = () => {
+              if (getForgeStore?.()?.hasPendingThreadCreate?.(sid)) {
+                throw new StateStoreError('requires-settlement', 'Cannot close this Thread while a pull request create is unconfirmed. Retry prs.open with the original parameters and idempotency key to reconcile it.');
+              }
               const currentOpen = listSessionCustody(store, sid);
               // Thread-owned custody survives session retirement and NEVER blocks retiring the worker session!
               // Standalone session-only claims (without a Thread owner) still gate closure unless force=true.
@@ -4925,7 +5267,9 @@ export function createControlPlane({
             const releaseClean = params.releaseCleanClaims !== false;
             const releasedClaims = [];
             for (const c of sessionOnlyOpen) {
-              if (force || releaseClean) {
+              if (isReservedForgeClaim(c)) {
+                threadOwnedOpen.push(c);
+              } else if (force || releaseClean) {
                 const rel = store.releaseClaim(c.claimId, { force, reason });
                 releasedClaims.push(rel);
               }
@@ -5067,9 +5411,10 @@ export function createControlPlane({
               return { ...blockedByClaims(lateBlocking), session: store.getSession(sid) };
             }
             const latestClaims = store.listClaims({ sessionId: sid });
-            const preservedThreadClaims = listSessionCustody(store, sid, forumLease?.threadId).filter(c => !isStandaloneClaim(c));
+            const preservedThreadClaims = listSessionCustody(store, sid, forumLease?.threadId)
+              .filter(c => !isStandaloneClaim(c) || isReservedForgeClaim(c));
             releaseForumRetirementLease(store, sid, forumLease);
-            for (const c of latestClaims.filter(c => isStandaloneClaim(c) && c.resourceKind !== 'worktree'
+            for (const c of latestClaims.filter(c => isStandaloneClaim(c) && !isReservedForgeClaim(c) && c.resourceKind !== 'worktree'
               && c.status === 'active' && c.dirtyState === 'clean')) {
               store.releaseClaim(c.claimId, { force: false, reason: 'idle-retirement-clean' });
             }
@@ -6557,7 +6902,7 @@ export function createControlPlane({
                 repo: worktreeAsset.repo || source.repo || null, branch: worktreeAsset.branch || null,
                 path: worktreeAsset.path || null, venueId: venue.venueId, dirtyState: 'clean', owner: effectiveOwner,
                 metadata: { sourceId: source.sourceId, prefix: venue.prefix, ...(worktreeCodename ? { codename: worktreeCodename } : {}) },
-              });
+              }, { forgeBranch: verifiedForgeBranch(source, allocReply, worktreeAsset) });
             }
 
             let attachment = null;
@@ -6993,7 +7338,12 @@ export function createControlPlane({
           result = store.listClaims(params);
           break;
         case 'claims.upsert': {
+          assertUnreservedClaim(params);
+          if (params.forumThreadId != null) {
+            throw new StateStoreError('forbidden', 'Create Forum PR claims through prs.open or prs.update');
+          }
           const upsert = (existing, owner, sessionId = params.sessionId) => {
+            assertUnreservedClaim(existing);
             assertClaimAuthorized(store, existing, actor, admin);
             if (params.threadId) {
               const thr = typeof params.threadId === 'string' ? store.getThread(params.threadId) : null;
@@ -7033,7 +7383,9 @@ export function createControlPlane({
         case 'claims.release': {
           const existing = typeof params.claimId === 'string' ? store.getClaim(params.claimId) : null;
           if (!existing) throw new StateStoreError('not-found', `Claim not found: ${params.claimId}`);
+          assertUnreservedClaim(existing);
           assertClaimAuthorized(store, existing, actor, admin);
+          if (existing.forumThreadId) authorizePrClaim(existing);
           result = store.releaseClaim(params.claimId, {
             force: Boolean(params.force),
             reason: typeof params.reason === 'string' ? params.reason : null,
@@ -7722,6 +8074,260 @@ export function createControlPlane({
           emitChange('connection.validated', { ok: allOk, hops: checks.length });
           break;
         }
+        // --- Phase 8.2: Multi-Forge Repository Normalization, Working Sets, Projects & PRs-as-Conversations ---
+        case 'repos.resolve': {
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = forge.resolveRepo(params.repo, {
+            defaultForgeKind: params.defaultForgeKind || 'github',
+            defaultHost: params.defaultHost || 'github.com',
+          });
+          break;
+        }
+        case 'repos.upsert': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
+          }
+          assertFleetAdmin(actor, admin, op);
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = forge.upsertRepo(params);
+          emitChange('repo.upserted', { repoKey: result.repoKey, forgeKind: result.forgeKind });
+          break;
+        }
+        case 'workingSet.list': {
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = { repos: forge.listWorkingSet(params) };
+          break;
+        }
+        case 'workingSet.pin': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
+          }
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = forge.pinRepo(params.repo);
+          emitChange('workingSet.pinned', { repoKey: result.repoKey });
+          break;
+        }
+        case 'workingSet.unpin': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
+          }
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = forge.unpinRepo(params.repo);
+          emitChange('workingSet.unpinned', { repoKey: result.repoKey });
+          break;
+        }
+        case 'projects.upsert': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
+          }
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = forge.upsertProject(params);
+          emitChange('project.upserted', { projectId: result.projectId });
+          break;
+        }
+        case 'projects.list': {
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = { projects: forge.listProjects() };
+          break;
+        }
+        case 'prs.open': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
+          }
+          if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          const { explicitBinding: _eb, ...safeParams } = params;
+          if (params.operatorManagedBranch !== undefined && typeof params.operatorManagedBranch !== 'boolean') {
+            throw new StateStoreError('invalid-input', 'operatorManagedBranch must be a boolean');
+          }
+          const operatorManagedBranch = params.operatorManagedBranch === true;
+          if (operatorManagedBranch) assertFleetAdmin(actor, admin, op);
+          validateOwningThread(params.threadId, { allowClosed: true });
+          result = await forge.openPr({
+            ...safeParams,
+            actor: actor.principal,
+            idempotencyKey: params.idempotencyKey,
+            operatorManagedBranch,
+            authorizeBranch: (repoKey, branch) => {
+              const owner = validateOwningThread(params.threadId);
+              const claims = store.listClaims({ resourceKind: 'worktree' }).filter(claim =>
+                isOpenClaim(claim) && claim.forgeBranch?.repoKey === repoKey && claim.forgeBranch.branch === branch);
+              for (const claim of claims) {
+                const owned = owner?.forumThreadId
+                  ? claim.threadId === owner.forumThreadId
+                  : owner?.sessionId && claim.sessionId === owner.sessionId
+                    && (!claim.threadId || threadHoldsCustodyLease(store, claim.threadId, owner.sessionId));
+                if (!owned) throw new StateStoreError('forbidden', 'A different Thread or session owns this PR branch');
+                assertClaimAuthorized(store, claim, actor, admin);
+              }
+              if (!claims.length && !operatorManagedBranch) {
+                throw new StateStoreError('forbidden', 'Opening a PR requires an active worktree claim for the repository and head branch');
+              }
+            },
+            withOwningThreadLock: (threadId, run) => withSessionLifecycleLock(threadId, () => {
+              validateOwningThread(threadId, { allowClosed: true });
+              return run();
+            }),
+          });
+          const eventType = result.pr.state === 'merged' || result.pr.state === 'closed' ? `pr.${result.pr.state}` : 'pr.opened';
+          emitChange(eventType, { prId: result.pr.prId, repoKey: result.pr.repoKey, threadId: result.pr.threadId });
+          break;
+        }
+        case 'prs.update': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
+          }
+          if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          const { explicitBinding: _eb, ...safeParams } = params;
+          result = await forge.updatePr({
+            ...safeParams,
+            actor: actor.principal,
+            idempotencyKey: params.idempotencyKey,
+            authorizeClaim: authorizePrClaim,
+            withOwningThreadLock: (threadId, update) => withSessionLifecycleLock(threadId, () => {
+              if (params.threadId != null) validateOwningThread(threadId);
+              return update();
+            }),
+          });
+          emitChange('pr.updated', { prId: result.pr.prId, state: result.pr.state });
+          break;
+        }
+        case 'prs.list': {
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          const { sessionId, ...filters } = params;
+          if (sessionId !== undefined) {
+            if (filters.threadId !== undefined) {
+              throw new StateStoreError('invalid-input', 'Filter pull requests by either sessionId or threadId, not both');
+            }
+            const session = typeof sessionId === 'string' ? store.getSession(sessionId) : null;
+            if (!session) throw new StateStoreError('not-found', 'Selected session does not exist');
+            const binding = getForumStore?.()?.getWorkerBinding(sessionId);
+            if (!binding?.threadId && session.forumBound === true) {
+              throw new StateStoreError('forum-unavailable', 'Forum worker binding cannot be verified');
+            }
+            filters.threadId = binding?.threadId ?? sessionId;
+          }
+          result = { prs: forge.listPrs(filters) };
+          break;
+        }
+        case 'prs.get': {
+          if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
+          if (params.refresh && (store.readOnly || store.standby)) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge refresh');
+          }
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          const got = await forge.getPr(params.prId, { refresh: Boolean(params.refresh) });
+          if (!got) throw new StateStoreError('not-found', `Pull request not found: ${params.prId}`);
+          result = got;
+          break;
+        }
+        case 'prs.threads': {
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = { prId: params.prId, threads: forge.listPrThreads(params.prId) };
+          break;
+        }
+        case 'prs.reply': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
+          }
+          if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          const { explicitBinding: _eb, ...safeParams } = params;
+          result = await forge.replyToPrThread({ ...safeParams, author: actor.principal, idempotencyKey: params.idempotencyKey });
+          emitChange('pr.replied', { prId: result.pr.prId, threadId: result.thread.threadId });
+          break;
+        }
+        case 'prs.resolve': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
+          }
+          if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = await forge.resolvePrThread({
+            prId: params.prId,
+            threadId: params.threadId,
+            resolved: params.resolved !== false,
+            actor: actor.principal,
+            idempotencyKey: params.idempotencyKey,
+            authorizeClaim: authorizePrClaim,
+          });
+          emitChange('pr.thread.resolved', { prId: result.pr.prId, threadId: result.thread.threadId, resolved: result.thread.resolved });
+          break;
+        }
+        case 'prs.review': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
+          }
+          if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          const { explicitBinding: _eb, ...safeParams } = params;
+          result = await forge.submitPrReview({ ...safeParams, reviewer: actor.principal, idempotencyKey: params.idempotencyKey });
+          emitChange('pr.reviewed', { prId: result.pr.prId, verdict: result.review.verdict });
+          break;
+        }
+        case 'prs.wait':
+        case 'prs.waitReconcile': {
+          const reconcile = op === 'prs.waitReconcile';
+          if (reconcile && (store.readOnly || store.standby)) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge background polling');
+          }
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          result = await forge.waitForPrEvents({
+            prId: params.prId,
+            sinceCursor: params.sinceCursor ?? 0,
+            limit: params.limit,
+            until: params.until || 'any',
+            timeoutMs: Math.min(60_000, Math.max(50, Number(params.timeoutMs || 5000))),
+            signal,
+            reconcile,
+            ...(reconcile ? { authorizeClaim: authorizePrClaim, withOwningThreadLock: withSessionLifecycleLock } : {}),
+          });
+          break;
+        }
+        case 'prs.merge': {
+          const actorKind = Array.isArray(actor.roles) && actor.roles.includes('human') ? 'human' : 'agent';
+          const assertMergeAllowed = () => {
+            if (store.readOnly || store.standby) {
+              throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
+            }
+            if (actorKind === 'agent' && isRecoveryPaused(store)) {
+              throw new StateStoreError('recovery-paused', 'Resume Gateway recovery before merging pull requests as an agent');
+            }
+          };
+          assertMergeAllowed();
+          if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
+          const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
+          if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
+          const { explicitBinding: _eb, ...safeParams } = params;
+          result = await forge.mergePr({
+            ...safeParams,
+            actor: actor.principal,
+            actorKind,
+            operatorConsent: Boolean(params.operatorConsent && admin),
+            idempotencyKey: params.idempotencyKey,
+            authorizeClaim: authorizePrClaim,
+            assertMergeAllowed,
+          });
+          emitChange('pr.merged', { prId: result.pr.prId, mergeSha: result.pr.mergeSha, claimSettled: Boolean(result.claim) });
+          break;
+        }
         case 'fence.status': {
           const fence = typeof getResourceFence === 'function' ? getResourceFence() : null;
           if (!fence) throw new StateStoreError('not-found', 'Gateway resource fence is not configured on this Hub');
@@ -8290,7 +8896,6 @@ export function createControlPlane({
             emitChange('venue.commissioned', { status: result.status, operationId: result.operationId, sourceId: result.sourceId });
             break;
           }
-
           const { commissionDeclaredVenue } = await import('./blueprint.mjs');
           // Restrict commissioning candidates strictly to operator-approved Blueprint-managed sources so
           // ordinary agent-registered or legacy venueSources.upsert records can NEVER bypass Blueprint approval!
@@ -8341,7 +8946,9 @@ export function createControlPlane({
       return { ok: true, id: request.id ?? null, op, result };
     } catch (err) {
       const code = err instanceof StateStoreError || err instanceof AgendaSchedulerError || err instanceof ForumStoreError
-        || err?.name === 'RoutinesStoreError' ? err.code : 'internal-error';
+        || err?.name === 'RoutinesStoreError'
+        ? err.code
+        : (typeof err?.code === 'string' && err.code ? err.code : 'internal-error');
       return {
         ok: false,
         id: request?.id ?? null,
@@ -8354,16 +8961,32 @@ export function createControlPlane({
   }
 
   const MAX_QUEUED_STREAM_REQUESTS = 32;
+  const MAX_CONCURRENT_STREAM_WAITS = 16;
 
   function createStreamSession({ actor, sendData, closeStream }) {
     let closed = false;
+    const controller = new AbortController();
     let queued = 0;
+    let waiting = 0;
     let chain = Promise.resolve();
+    const dispatchAndReply = async req => {
+      if (closed) return;
+      try {
+        const reply = await dispatch(req, actor, { signal: controller.signal });
+        if (!closed) sendData(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8'));
+      } catch {
+        if (closed) return;
+        closed = true;
+        controller.abort();
+        closeStream(1011, 'write-failed');
+      }
+    };
     const parser = createNdjsonLineParser({
       maxLineBytes: MAX_CONTROL_RPC_BYTES,
       onOversized() {
         if (closed) return;
         closed = true;
+        controller.abort();
         try {
           sendData(Buffer.from(`${JSON.stringify({ ok: false, id: null, code: 'frame-too-large', message: 'Control request exceeds size limit' })}\n`, 'utf8'));
         } catch {}
@@ -8381,30 +9004,29 @@ export function createControlPlane({
           } catch {}
           return;
         }
-        if (queued >= MAX_QUEUED_STREAM_REQUESTS) {
+        const isWait = req?.op === 'prs.wait' || req?.op === 'prs.waitReconcile';
+        const limit = isWait ? MAX_CONCURRENT_STREAM_WAITS : MAX_QUEUED_STREAM_REQUESTS;
+        if ((isWait ? waiting : queued) >= limit) {
           try {
-            sendData(Buffer.from(`${JSON.stringify({ ok: false, id: req?.id ?? null, op: req?.op ?? null, code: 'too-many-requests', message: `Control stream exceeded ${MAX_QUEUED_STREAM_REQUESTS} queued requests` })}\n`, 'utf8'));
+            sendData(Buffer.from(`${JSON.stringify({ ok: false, id: req?.id ?? null, op: req?.op ?? null, code: 'too-many-requests', message: `Control stream exceeded ${limit} ${isWait ? 'pending waits' : 'queued requests'}` })}\n`, 'utf8'));
           } catch {}
           return;
         }
+        if (isWait) {
+          waiting++;
+          void dispatchAndReply(req).finally(() => { waiting--; });
+          return;
+        }
         queued += 1;
-        chain = chain.then(async () => {
-          queued = Math.max(0, queued - 1);
-          if (closed) return;
-          const reply = await dispatch(req, actor);
-          if (closed) return;
-          try {
-            sendData(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8'));
-          } catch {
-            closed = true;
-            closeStream(1011, 'write-failed');
-          }
+        chain = chain.then(() => {
+          queued--;
+          return dispatchAndReply(req);
         });
       },
     });
     return {
       onData(chunk) { if (!closed) parser.push(chunk); },
-      onClose() { closed = true; parser.halt(); },
+      onClose() { closed = true; controller.abort(); parser.halt(); },
     };
   }
 
@@ -8576,9 +9198,11 @@ export function createGatewayControlClient({
       ? Math.max(timeoutMs, 125_000)
       : ['venues.provision', 'venue.commission', 'compute.lease.exclusive', 'compute.lease.subvenue', 'rollout.pause', 'rollout.pauseCheckpoint', 'rollout.resume', 'sessions.resume'].includes(op)
       ? Math.max(timeoutMs, 65_000)
-      : (op === 'sessions.send' && params.wait === true)
-        ? Math.max(timeoutMs, (Number.isInteger(params.timeoutMs) ? params.timeoutMs : 60_000) + 10_000)
-        : (['venues.attach', 'sessions.instantiate', 'sessions.stop', 'sessions.close', 'sessions.retireIdle'].includes(op)
+      : (op === 'prs.wait' || op === 'prs.waitReconcile')
+        ? Math.max(timeoutMs, Math.min(60_000, Math.max(50, Number(params.timeoutMs || 5000))) + 10_000)
+        : (op === 'sessions.send' && params.wait === true)
+          ? Math.max(timeoutMs, (Number.isInteger(params.timeoutMs) ? params.timeoutMs : 60_000) + 10_000)
+          : (['venues.attach', 'sessions.instantiate', 'sessions.stop', 'sessions.close', 'sessions.retireIdle'].includes(op)
             || (op === 'venues.detach' && params.disposeIfClean === true) ? Math.max(timeoutMs, 25_000) : timeoutMs);
     const effectiveTimeoutMs = Number.isFinite(callOpts.timeoutMs) ? callOpts.timeoutMs : defaultOpTimeout;
     const payload = Buffer.from(`${JSON.stringify({ id, op, params })}\n`, 'utf8');

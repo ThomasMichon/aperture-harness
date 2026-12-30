@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
+import { StringDecoder } from 'node:string_decoder';
 import { dirname, join } from 'node:path';
 import {
   FRAME_CLOSE, FRAME_CONTROL, FRAME_DATA, MAX_DATA_CHUNK_BYTES, PROTOCOL_V1,
@@ -16,6 +17,8 @@ import {
   GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, configuredMachineOwnerAllows, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
 import { createGatewayStateStore, StateStoreError } from './state-store.mjs';
+import { createForgeAdapterRegistry } from './forge-adapters.mjs';
+import { openForgeStore } from './forge-store.mjs';
 import { readRecoveryState, UNREADABLE_RECOVERY_STATE } from './authority-store-paths.mjs';
 import { openResourceFence } from './resource-fence.mjs';
 import { openWriteBroker } from './write-broker.mjs';
@@ -42,6 +45,7 @@ import { createWs101SubprotocolInjector, renderObservatoryHtml } from './web-ui.
 // immediately while active streams on older generations drain cleanly.
 
 const VALID_HEALTHZ_MODES = new Set(['full', 'minimal']);
+const MAX_VAULT_RESPONSE_BYTES = 128 * 1024;
 
 export function createGatewayHub({
   verifyAuth,
@@ -55,6 +59,14 @@ export function createGatewayHub({
   stateBackupDir = null,
   artifactStore = null,
   artifactStoreDir = null,
+  forgeStore = null,
+  forgeStorePath = null,
+  forgeAdapterRegistry = null,
+  forgeAccountBindings = {},
+  forgeVaultService = 'vault',
+  forgeVaultRole = null,
+  forgeVaultMachineId = null,
+  forgeAllowOfflineSimulation = false,
   computePoolStore = null,
   computePoolStorePath = null,
   getComputeDriver = null,
@@ -209,6 +221,142 @@ export function createGatewayHub({
 
   const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
   const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
+  const ownsForgeStore = !forgeStore && Boolean(forgeStorePath);
+  const resolveHubVaultCredential = async ({ bindingId, repoKey, forgeKind, instance, targetUrl, actor, signal }) => {
+    signal?.throwIfAborted();
+    if (!actor?.principal) {
+      throw Object.assign(new Error('An authenticated Gateway principal is required for forge credential resolution'), { code: 'forbidden' });
+    }
+    const candidates = listProviders({
+      service: forgeVaultService || 'vault',
+      ...(forgeVaultRole ? { role: forgeVaultRole } : {}),
+      ...(forgeVaultMachineId ? { machineId: forgeVaultMachineId } : {}),
+    });
+    const target = candidates.find(({ machineId }) => isMachineAuthorizedForPrincipal({ ...actor, machineId }).ok);
+    if (!target) {
+      const err = new Error(`No registered Vault provider "${forgeVaultService || 'vault'}" available on Gateway Hub for "${bindingId}" (${repoKey})`);
+      err.code = candidates.length ? 'forbidden' : 'vault-credential-unavailable';
+      throw err;
+    }
+    const opened = await openHubStream({
+      service: target.service,
+      role: target.role,
+      machineId: target.machineId,
+      actor,
+      signal,
+      timeoutMs: 5000,
+      maxBufferedBytes: MAX_VAULT_RESPONSE_BYTES,
+    });
+    if (!opened?.ok || !opened.stream) {
+      const err = new Error(opened?.message || `Vault provider "${target.machineId}" rejected stream open for "${bindingId}"`);
+      err.code = opened?.code || 'vault-credential-unavailable';
+      throw err;
+    }
+    const { stream } = opened;
+    return await new Promise((resolveCred, rejectCred) => {
+      const decoder = new StringDecoder('utf8');
+      let buf = '';
+      let replyBytes = 0;
+      let settled = false;
+      const done = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+        try { stream.end?.(0, 'vault-done'); } catch {}
+        fn(val);
+      };
+      const timer = setTimeout(() => {
+        const err = new Error(`Timed out resolving Vault binding "${bindingId}" via Hub provider "${target.machineId}"`);
+        err.code = 'vault-credential-unavailable';
+        done(rejectCred, err);
+      }, 5000);
+      timer.unref();
+      const abort = () => done(rejectCred, signal.reason);
+      if (signal?.aborted) return abort();
+      signal?.addEventListener('abort', abort, { once: true });
+      stream.onData((chunk) => {
+        if (settled) return;
+        replyBytes += chunk.byteLength;
+        if (replyBytes > MAX_VAULT_RESPONSE_BYTES) {
+          done(rejectCred, Object.assign(new Error('Vault credential response exceeds 128 KiB'), { code: 'vault-response-too-large' }));
+          return;
+        }
+        buf += decoder.write(Buffer.from(chunk));
+        const nl = buf.indexOf('\n');
+        if (nl === -1) return;
+        const line = buf.slice(0, nl).trim();
+        try {
+          const reply = JSON.parse(line);
+          if (!reply?.ok || typeof reply?.token !== 'string' || !reply.token.trim()) {
+            const err = new Error(reply?.error || reply?.message || `Vault provider rejected credential lookup for "${bindingId}"`);
+            err.code = reply?.code || 'vault-credential-unavailable';
+            if (typeof reply?.hint === 'string') err.detail = { hint: reply.hint };
+            done(rejectCred, err);
+            return;
+          }
+          done(resolveCred, {
+            token: reply.token.trim(),
+            scheme: reply.scheme || null,
+            authorization: reply.authorization || null,
+            username: reply.account || reply.username || null,
+            identityId: reply.identityId || null,
+          });
+        } catch (parseErr) {
+          done(rejectCred, parseErr);
+        }
+      });
+      stream.onClose(info => {
+        if (info?.reason === 'vault-response-too-large') {
+          done(rejectCred, Object.assign(new Error('Vault credential response exceeds 128 KiB'), { code: 'vault-response-too-large' }));
+          return;
+        }
+        const err = new Error(`Vault provider stream closed before returning credential for "${bindingId}"`);
+        err.code = 'vault-credential-unavailable';
+        done(rejectCred, err);
+      });
+      stream.write(Buffer.from(`${JSON.stringify({
+        op: 'token',
+        bindingId,
+        targetUrl: targetUrl || null,
+        repoKey,
+        forgeKind,
+        instance,
+      })}\n`, 'utf8'));
+    });
+  };
+  const effectiveForgeAdapterRegistry = forgeAdapterRegistry || (forgeStorePath && !forgeAllowOfflineSimulation
+    ? createForgeAdapterRegistry({
+        accountBindings: forgeAccountBindings,
+        resolveVaultCredential: resolveHubVaultCredential,
+      })
+    : null);
+  let activeForgeStore = forgeStore;
+  let forgeStoreError = null;
+  let forgeRetiring = false;
+  function getForgeStore() {
+    if (activeForgeStore || forgeRetiring || forgeStoreError || !forgeStorePath || !activeStateStore
+        || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) return activeForgeStore;
+    try {
+      activeForgeStore = activeStateStore.withWriterLease(checkWriterLease => openForgeStore(forgeStorePath, {
+        adapterRegistry: effectiveForgeAdapterRegistry,
+        accountBindings: forgeAccountBindings,
+        allowOfflineSimulation: Boolean(forgeAllowOfflineSimulation),
+        checkWriterLease,
+      }));
+      activeForgeStore.bindGatewayState(activeStateStore, { getForumStore });
+    } catch (err) {
+      forgeStoreError = {
+        code: err.code === 'unsupported-schema' ? 'unsupported-schema' : 'forge-unavailable',
+        message: 'Forge store could not be opened; check Gateway diagnostics',
+      };
+      reportStateError(err, { op: 'forge.open' });
+    }
+    return activeForgeStore;
+  }
+  if (forgeStore) forgeStore.bindGatewayState?.(activeStateStore, { getForumStore });
+  else getForgeStore();
+
   const ownsComputePoolStore = !computePoolStore && Boolean(computePoolStorePath);
   let activeComputePoolStore = computePoolStore;
   let computeOpenError = null;
@@ -310,6 +458,9 @@ export function createGatewayHub({
   const ownsForumStore = !forumStore && Boolean(resolvedForumPath);
   let activeForumStore = forumStore;
   let forumStoreError = null;
+  function getForumStore() {
+    return activeForumStore || (!forumStoreError ? initializeForumStore() : null);
+  }
   function initializeForumStore() {
     if (!ownsForumStore || activeForumStore || activeStateStore?.standby || activeStateStore?.readOnly) return activeForumStore;
     try {
@@ -503,7 +654,6 @@ export function createGatewayHub({
       },
     })
     : null;
-
   const builtinStateProvider = activeStateStore ? {
     registrationId: 'builtin-gateway-state',
     connId: null,
@@ -579,7 +729,7 @@ export function createGatewayHub({
   // active connection probing, Host acknowledgement, and direct Hub AHP WebSocket proxying).
   function openHubStream({
     service, role = null, machineId = null, registrationId = null, providerVenueId = null,
-    actor = null, timeoutMs = 5000, requiredCapability = null,
+    actor = null, timeoutMs = 5000, requiredCapability = null, signal = null, maxBufferedBytes = Infinity,
   }) {
     const providerReg = findProvider({ service, role, machineId, providerVenueId });
     if (!providerReg || providerReg.builtin || (registrationId && providerReg.registrationId !== registrationId)) {
@@ -614,17 +764,27 @@ export function createGatewayHub({
     return new Promise(resolveOpen => {
       let settled = false;
       let streamClosed = false;
+      let bufferedBytes = 0;
+      let closeInfo = null;
       const dataListeners = [];
       const closeListeners = [];
       const buffered = [];
-      const timer = setTimeout(() => {
+      const stopOpen = (code, message) => {
         if (settled) return;
         settled = true;
+        streamClosed = true;
+        buffered.length = 0;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
         providerConn.streams.delete(providerStreamId);
-        try { providerConn.sendFrame(encodeClose(providerStreamId, 1008, 'open-timeout')); } catch {}
-        resolveOpen({ ok: false, code: 'open-timeout', message: `Provider "${service}" timed out (${timeoutMs}ms)` });
-      }, timeoutMs);
+        try { providerConn.sendFrame(encodeClose(providerStreamId, 1008, code)); } catch {}
+        resolveOpen({ ok: false, code, message });
+      };
+      const abort = () => stopOpen('cancelled', 'Provider stream open cancelled');
+      const timer = setTimeout(() => stopOpen('open-timeout', `Provider "${service}" timed out (${timeoutMs}ms)`), timeoutMs);
       timer.unref();
+      if (signal?.aborted) return abort();
+      signal?.addEventListener('abort', abort, { once: true });
 
       const streamHandle = {
         write(chunk) {
@@ -637,6 +797,8 @@ export function createGatewayHub({
         end(code = 0, reason = '') {
           if (streamClosed) return;
           streamClosed = true;
+          closeInfo = { code, reason };
+          buffered.length = 0;
           providerConn.streams.delete(providerStreamId);
           try { providerConn.sendFrame(encodeClose(providerStreamId, code, reason)); } catch {}
           for (const fn of closeListeners) { try { fn({ code, reason }); } catch {} }
@@ -649,7 +811,7 @@ export function createGatewayHub({
         },
         onClose(fn) {
           closeListeners.push(fn);
-          if (streamClosed) { try { fn({ code: 0, reason: 'closed' }); } catch {} }
+          if (streamClosed) { try { fn(closeInfo || { code: 0, reason: 'closed' }); } catch {} }
         },
       };
 
@@ -662,6 +824,7 @@ export function createGatewayHub({
             if (settled) return;
             settled = true;
             clearTimeout(timer);
+            signal?.removeEventListener('abort', abort);
             resolveOpen({
               ok: true,
               stream: streamHandle,
@@ -674,20 +837,28 @@ export function createGatewayHub({
             if (settled) return;
             settled = true;
             clearTimeout(timer);
+            signal?.removeEventListener('abort', abort);
             resolveOpen({ ok: false, code: code || 'provider-rejected', message: message || 'Provider rejected stream' });
           },
           onData(buf) {
-            if (dataListeners.length === 0) buffered.push(buf);
-            else for (const fn of dataListeners) { try { fn(buf); } catch {} }
+            if (dataListeners.length === 0) {
+              bufferedBytes += buf.byteLength;
+              if (bufferedBytes > maxBufferedBytes) {
+                if (settled) streamHandle.end(1009, 'vault-response-too-large');
+                else stopOpen('vault-response-too-large', 'Vault credential response exceeds 128 KiB');
+              } else buffered.push(buf);
+            } else for (const fn of dataListeners) { try { fn(buf); } catch {} }
           },
           onClose(info) {
             if (!settled) {
               settled = true;
               clearTimeout(timer);
+              signal?.removeEventListener('abort', abort);
               resolveOpen({ ok: false, code: 'provider-closed', message: info?.reason || 'Provider closed before open-ok' });
             }
             if (!streamClosed) {
               streamClosed = true;
+              closeInfo = info || null;
               for (const fn of closeListeners) { try { fn(info || { code: 0, reason: 'closed' }); } catch {} }
             }
           },
@@ -1127,6 +1298,11 @@ export function createGatewayHub({
       });
     },
     statePolicy,
+    getForgeStore: () => {
+      const forge = getForgeStore();
+      if (!forge && forgeStoreError) throw new StateStoreError(forgeStoreError.code, forgeStoreError.message);
+      return forge;
+    },
     getResourceFence: () => activeResourceFence,
     getWriteBroker: () => activeWriteBroker,
     isAuthorityRestricted,
@@ -1150,7 +1326,7 @@ export function createGatewayHub({
     getRoutinesStore,
     getRoutinesStoreForInspection,
     onRoutineTickError: (err, context) => reportStateError(err, { subsystem: 'routines-tick', ...context }),
-    getForumStore: () => activeForumStore || (!forumStoreError ? initializeForumStore() : null),
+    getForumStore,
     getForumStoreError: () => forumStoreError,
     getArtifactStore: () => activeArtifactStore,
     steeringDecisionHandlers,
@@ -1675,6 +1851,7 @@ export function createGatewayHub({
                     computePoolStorePath,
                     forumStore: activeForumStore, forumStorePath: resolvedForumPath,
                     routinesStore: activeRoutinesStore, routinesStorePath: resolvedRoutinesPath,
+                    forgeStorePath: activeForgeStore?.dbPath ?? forgeStorePath,
                   }),
                   actor,
                   policy: statePolicy,
@@ -2076,6 +2253,7 @@ export function createGatewayHub({
             },
           } : {}),
           ...(forumStoreError ? { forum: { ok: false, ...forumStoreError } } : {}),
+          ...(forgeStoreError ? { forge: { ok: false, ...forgeStoreError } } : {}),
         }));
         return;
       }
@@ -2508,7 +2686,13 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err.message }));
           return;
         }
-        const reply = await controlPlane.dispatch(body, authRes.actor);
+        const controller = (body?.op === 'prs.wait' || body?.op === 'prs.waitReconcile') ? new AbortController() : null;
+        if (controller) {
+          if (res.destroyed) controller.abort();
+          else res.once('close', () => controller.abort());
+        }
+        const reply = await controlPlane.dispatch(body, authRes.actor, { signal: controller?.signal });
+        if (res.destroyed) return;
         const status = reply.ok ? 200 : (reply.code === 'forbidden' ? 403 : (reply.code === 'not-found' ? 404 : (reply.code === 'conflict' ? 409 : 400)));
         res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify(reply));
@@ -2890,6 +3074,8 @@ export function createGatewayHub({
     get writeBroker() { return activeWriteBroker; },
     get authoritySchemaWarnings() { return [...authoritySchemaWarnings]; },
     artifactStore: activeArtifactStore,
+    get forgeStore() { return getForgeStore(); },
+    get forgeStoreError() { return forgeStoreError; },
     advanceAuthorityIncarnation,
     activateAuthority,
     suspendAuthority() {
@@ -2901,7 +3087,7 @@ export function createGatewayHub({
     get agendaScheduler() { return activeAgendaScheduler; },
     reconcileAgendaContinuations,
     get routinesStore() { return getRoutinesStore(false); },
-    get forumStore() { return activeForumStore || (!forumStoreError ? initializeForumStore() : null); },
+    get forumStore() { return getForumStore(); },
     get forumStoreError() { return forumStoreError; },
     initializeForumStore,
     statelessRouter: activeStatelessRouter,
@@ -2952,6 +3138,8 @@ export function createGatewayHub({
       });
       maintenanceClosed = true;
       clearInterval(sweepTimer);
+      forgeRetiring = true;
+      activeForgeStore?.cancelWaits?.();
       stopAgendaDeadlines?.();
       routinesClosing = true;
       controlPlane?.stopRoutineAdmission();
@@ -2982,12 +3170,13 @@ export function createGatewayHub({
         registrations.clear();
         await Promise.allSettled([controlDrain, brokerDrain, httpDrain, controlPlane?.drainRoutines(), ...activeHttpRequests]);
         let storeErr = null;
+        try { await activeForgeStore?.drain?.(); } catch (err) { storeErr = err; }
         if (activeStateStore && !activeStateStore.closed) {
           for (const machineId of departedMachines) syncMachinePresence(machineId);
           try {
             if (shouldCloseStore) activeStateStore.close();
             else activeStateStore.flush();
-          } catch (err) { storeErr = err; }
+          } catch (err) { storeErr ??= err; }
         }
         if (ownsResourceFence && activeResourceFence) {
           try { activeResourceFence.close(); } catch (err) { if (!storeErr) storeErr = err; }
@@ -3007,6 +3196,9 @@ export function createGatewayHub({
         }
         if (ownsArtifactStore && activeArtifactStore) {
           try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+        }
+        if (ownsForgeStore && activeForgeStore) {
+          try { activeForgeStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
         }
         if (ownsComputePoolStore && activeComputePoolStore) {
           try { activeComputePoolStore.close(); } catch (err) { if (!storeErr) storeErr = err; }

@@ -195,6 +195,9 @@ if adopting:
         "artifactStoreDir": recovery_config.get("artifactStoreDir"),
         "workingWikiDir": recovery_config.get("workingWikiDir"),
     }
+    forge_file = f"{adoption['tier1File']}.forges.sqlite"
+    if os.path.isfile(os.path.join(adoption["stateDir"], forge_file)):
+        adoption["forgeFile"] = forge_file
 elif os.path.exists(adoption_path):
     with open(adoption_path, encoding="utf-8") as fh:
         adoption = json.load(fh)
@@ -217,6 +220,11 @@ if adoption is not None:
     saved_layout = {key: value for key, value in (adoption.get("state") or {}).items() if key in ("backupDir", "machineId", "autoMigrate")}
     cfg["state"] = {**saved_layout, **(cfg.get("state") or {}), "path": f"/var/lib/aperture-gateway/{tier1_file}"}
     cfg["recoveryStatePath"] = "/var/lib/aperture-gateway/recovery-state.json"
+    forge_file = adoption.get("forgeFile")
+    if forge_file is not None:
+        if forge_file != f"{tier1_file}.forges.sqlite" or not os.path.isfile(os.path.join(state_dir, forge_file)):
+            raise RuntimeError("Restored Gateway Forge SQLite database is missing from its state mount")
+        cfg["forges"] = {**(cfg.get("forges") or {}), "storePath": f"/var/lib/aperture-gateway/{forge_file}"}
     wiki_dir = adoption.get("workingWikiDir")
     if "workingWikiDir" not in adoption and os.path.isdir(os.path.join(state_dir, "working-wiki.git")):
         wiki_dir = "/var/lib/aperture-gateway/working-wiki.git"
@@ -923,6 +931,7 @@ export function buildDefaultGatewayHubConfig({
   state = null,
   artifactStoreDir = null,
   providerPolicy = null,
+  forges = null,
 } = {}) {
   const resolvedAuth = auth || {
     scheme: 'static-tokens',
@@ -972,6 +981,12 @@ export function buildDefaultGatewayHubConfig({
   } else if (typeof artifactStoreDir === 'string' && artifactStoreDir.trim()) {
     cfg.artifactStoreDir = assertGatewayStateContainerPath(artifactStoreDir, 'artifactStoreDir');
   }
+  if (forges != null) {
+    if (typeof forges !== 'object' || Array.isArray(forges)) throw new Error('Gateway role forges must be an object');
+    if (forges.enabled !== false && !cfg.state) throw new Error('Gateway role forges require persistent Gateway state');
+    cfg.forges = { ...forges };
+    if (forges.storePath != null) cfg.forges.storePath = assertGatewayStateContainerPath(forges.storePath, 'forges.storePath');
+  }
   return cfg;
 }
 
@@ -1019,6 +1034,7 @@ export function deployGatewayRole({
     state: stateOpt || null,
     artifactStoreDir: roleSpec.artifactStoreDir ?? null,
     providerPolicy: roleSpec.providerPolicy || null,
+    forges: roleSpec.forges ?? null,
   });
   if (restoredStateDir) {
     if (driver.id !== 'local' || !recoveryEpochId) throw new Error('Restored Gateway deployment requires a local state mount and recovery epoch');

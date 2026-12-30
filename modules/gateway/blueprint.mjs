@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { normalizeForgeRepo } from './forge-normalize.mjs';
 import { assertValidName } from './protocol.mjs';
 import { assertValidVenuePrefix } from './state-ahp.mjs';
 import {
@@ -21,18 +22,17 @@ import {
 
 export const BLUEPRINT_SCHEMA_VERSION = 1;
 
-const ALLOWED_FORGE_KINDS = new Set(['github', 'ado', 'gitea']);
 const ALLOWED_LOCI = new Set(['worktree-root', 'singleton-repo', 'static-dir', 'container-template', 'codespace']);
 const ALLOWED_ROLES = new Set(['writable', 'read-only', 'reference', 'delegated']);
 const ALLOWED_TIERS = new Set(['A', 'B', 'C']);
 
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:-]{0,127}$/iu;
-const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
-const SAFE_ADO_SEGMENT_RE = /^[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,126}[A-Za-z0-9._-])?$/u;
-const SAFE_HOST_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/iu;
 const SAFE_PREFIX_RE = /^[a-z][a-z0-9_]{1,31}$/u;
 const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/u;
-const SAFE_VAULT_BINDING_RE = /^[a-z0-9][a-z0-9._:/@-]{1,127}$/iu;
+const SAFE_VAULT_BINDING_RE = /^(?:vault:)?[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
+const LEGACY_VAULT_BINDING_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{1,127}$/u;
+const isVaultBindingReference = value => SAFE_VAULT_BINDING_RE.test(value)
+  || (LEGACY_VAULT_BINDING_RE.test(value) && !value.includes('..') && !value.includes('://'));
 const RAW_SECRET_RE = /(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|bearer\s+\S+|basic\s+\S+)/iu;
 const SECRET_PROP_NAME_RE = /(?:^|[_-])(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?header|authorization|cookie|credentials?|pat|webhook[_-]?secret|signing[_-]?key|session[_-]?secret|refresh[_-]?token|access[_-]?token|connection[_-]?string)$/iu;
 const SECRET_QUERY_PARAM_RE = /^(?:key|sig|signature|auth)$/iu;
@@ -126,7 +126,7 @@ export function assertTreeContainsNoSecrets(val, path = 'blueprint', depth = 0) 
           throw new Error(`${childPath} must not contain a non-string credential value; reference a Vault accountBinding (vault:...) instead`);
         }
         const trimmed = v.trim();
-        if (trimmed && !/^vault:[a-z0-9][a-z0-9._:/@-]{1,127}$/iu.test(trimmed)) {
+        if (trimmed && (!trimmed.startsWith('vault:') || !isVaultBindingReference(trimmed))) {
           throw new Error(`${childPath} must not contain a literal credential value; reference a Vault accountBinding (vault:...) instead`);
         }
       }
@@ -143,204 +143,32 @@ export function deriveDefaultSourceId(normalizedRepo, machineId = null) {
   return `${rawBase}-${digest}`;
 }
 
-function assertSafeSegment(val, label) {
-  if (typeof val !== 'string' || !SAFE_SEGMENT_RE.test(val) || val === '.' || val === '..') {
-    throw new Error(`Invalid ${label} path segment: "${String(val)}"`);
-  }
-  return val;
-}
-
-function assertSafeAdoSegment(val, label) {
-  if (typeof val !== 'string') throw new Error(`Invalid ${label} path segment: "${String(val)}"`);
-  let decoded = val;
-  try { decoded = decodeURIComponent(val); } catch {
-    throw new Error(`Invalid percent-encoding in ${label} path segment: "${val}"`);
-  }
-  const trimmed = decoded.trim();
-  if (!SAFE_ADO_SEGMENT_RE.test(trimmed) || trimmed === '.' || trimmed === '..' || trimmed.includes('..') || /[/\\]/u.test(trimmed)) {
-    throw new Error(`Invalid ${label} path segment: "${String(val)}"`);
-  }
-  // Canonicalize spaces as `%20` inside repoKey while rejecting traversal and path separators!
-  return encodeURIComponent(trimmed.toLowerCase());
-}
-
 function assertSafeVaultBinding(val, label = 'accountBinding') {
   if (typeof val !== 'string' || !val.trim()) {
     throw new Error(`${label} must be a non-empty Aperture Vault credential binding reference`);
   }
   const trimmed = val.trim();
   assertNoRawSecret(trimmed, label);
-  if (!SAFE_VAULT_BINDING_RE.test(trimmed) || trimmed.includes('..') || trimmed.includes('://')) {
-    throw new Error(`Invalid ${label} reference "${trimmed}": expected Vault binding identifier (e.g. vault:github/personal)`);
+  if (!isVaultBindingReference(trimmed)) {
+    throw new Error(`Invalid ${label}: expected a Vault binding identifier (e.g. vault:github-personal)`);
   }
   return trimmed;
 }
 
 /**
- * Normalizes a repository specifier (canonical key, HTTPS/SSH URL, `owner/repo` shorthand, or
- * structured object) into a deterministic, collision-free `repoKey` across GitHub, Azure DevOps,
- * and self-hosted Gitea/Forgejo instances (preserving explicit non-default ports and sub-paths):
- *   - GitHub: `github:<host>[:port]/<owner>/<repo>`
- *   - Azure DevOps: `ado:<host>[:port]/<org>/<project>/<repo>`
- *   - Gitea/Forgejo: `gitea:<host>[:port][/<basePath>]/<owner>/<repo>`
+ * Uses the same repository identity as the Forge registry while preserving Blueprint's descriptor shape.
  */
-export function normalizeRepoKey(input, { defaultForgeKind = 'github', defaultHost = 'github.com' } = {}) {
-  if (!input) {
-    throw new Error('normalizeRepoKey requires a repository URL, canonical repoKey, owner/repo slug, or structured object');
-  }
-
-  // 1. Structured object form
-  if (typeof input === 'object' && !Array.isArray(input)) {
-    const forgeKind = String(input.forgeKind || defaultForgeKind).trim().toLowerCase();
-    if (!ALLOWED_FORGE_KINDS.has(forgeKind)) {
-      throw new Error(`Unsupported forgeKind "${forgeKind}" (expected github|ado|gitea)`);
-    }
-    const rawHost = String(input.host || (forgeKind === 'ado' ? 'dev.azure.com' : defaultHost)).trim().toLowerCase();
-    if (!SAFE_HOST_RE.test(rawHost)) throw new Error(`Invalid forge host: "${rawHost}"`);
-    const portNum = input.port !== undefined && input.port !== null && input.port !== '' ? Number(input.port) : null;
-    if (portNum !== null && (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535)) {
-      throw new Error(`Invalid forge port: "${String(input.port)}"`);
-    }
-    // Preserve explicitly supplied ports verbatim so `https://host:80/...` never collides with `https://host/...`
-    // (URL parsing already strips only the default port for the actual URL scheme).
-    const instance = portNum !== null ? `${rawHost}:${portNum}` : rawHost;
-
-    if (forgeKind === 'ado') {
-      const org = assertSafeSegment(String(input.org || input.owner || '').trim(), 'ado org').toLowerCase();
-      const project = assertSafeAdoSegment(String(input.project || '').trim(), 'ado project');
-      const repo = assertSafeAdoSegment(String(input.repo || '').trim().replace(/\.git$/iu, ''), 'ado repo');
-      return {
-        repoKey: `ado:${instance}/${org}/${project}/${repo}`,
-        forgeKind: 'ado',
-        host: rawHost,
-        port: portNum,
-        basePath: null,
-        org,
-        project,
-        owner: org,
-        repo,
-        slug: `${org}/${project}/${repo}`,
-      };
-    }
-
-    // Preserve exact case of self-hosted mount `basePath` segments while folding case-insensitive
-    // identity components (`forgeKind`, `host`, `owner`, `repo`) to lowercase.
-    const baseSegs = typeof input.basePath === 'string' && input.basePath.trim()
-      ? input.basePath.trim().replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean).map(s => assertSafeSegment(s, 'basePath'))
-      : [];
-    const owner = assertSafeSegment(String(input.owner || input.org || '').trim(), 'owner').toLowerCase();
-    const repo = assertSafeSegment(String(input.repo || '').trim().replace(/\.git$/iu, ''), 'repo').toLowerCase();
-    const basePart = baseSegs.length > 0 ? `/${baseSegs.join('/')}` : '';
-    return {
-      repoKey: `${forgeKind}:${instance}${basePart}/${owner}/${repo}`,
-      forgeKind,
-      host: rawHost,
-      port: portNum,
-      basePath: baseSegs.length > 0 ? `/${baseSegs.join('/')}` : null,
-      org: null,
-      project: null,
-      owner,
-      repo,
-      slug: `${owner}/${repo}`,
-    };
-  }
-
-  if (typeof input !== 'string' || !input.trim()) {
-    throw new Error('normalizeRepoKey input must be a non-empty string or object');
-  }
-  const raw = input.trim();
-  if (RAW_SECRET_RE.test(raw)) {
+export function normalizeRepoKey(input, options) {
+  if (typeof input === 'string' && RAW_SECRET_RE.test(input)) {
     throw new Error('repoKey must reference a Vault accountBinding ID, never an inline secret or token');
   }
-
-  // 2. Already prefixed canonical form: `<forge>:<instance>/<path...>`
-  const prefixedMatch = /^(github|ado|gitea):([^/\s]+)\/(.+)$/iu.exec(raw);
-  if (prefixedMatch) {
-    const forgeKind = prefixedMatch[1].toLowerCase();
-    const inst = prefixedMatch[2].toLowerCase();
-    const [hostPart, portPart] = inst.split(':');
-    const port = portPart ? Number(portPart) : null;
-    const parts = prefixedMatch[3].replace(/\.git$/iu, '').replace(/\/+$/u, '').split('/').filter(Boolean);
-    if (forgeKind === 'ado') {
-      if (parts.length !== 3) {
-        throw new Error(`Invalid ADO repoKey "${raw}": expected ado:<host>/<org>/<project>/<repo>`);
-      }
-      return normalizeRepoKey({ forgeKind: 'ado', host: hostPart, port, org: parts[0], project: parts[1], repo: parts[2] });
-    }
-    if (parts.length < 2) {
-      throw new Error(`Invalid ${forgeKind} repoKey "${raw}": expected ${forgeKind}:<host>[/<basePath>]/<owner>/<repo>`);
-    }
-    const repo = parts[parts.length - 1];
-    const owner = parts[parts.length - 2];
-    const basePath = parts.length > 2 ? parts.slice(0, -2).join('/') : null;
-    return normalizeRepoKey({ forgeKind, host: hostPart, port, basePath, owner, repo });
-  }
-
-  // 3. SCP-style SSH remote: `<user>@<host>:owner/repo.git` or `<user>@<ado-ssh-host>:v3/org/project/repo`
-  const scpMatch = /^(?:[^@\s]+@)?([a-z0-9.-]+):([^/\s].*)$/iu.exec(raw);
-  if (scpMatch && !raw.includes('://')) {
-    const host = scpMatch[1].toLowerCase();
-    const pathParts = scpMatch[2].replace(/\.git$/iu, '').replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean);
-    if (host === 'ssh.dev.azure.com' && pathParts[0] === 'v3' && pathParts.length === 4) {
-      return normalizeRepoKey({ forgeKind: 'ado', host: 'dev.azure.com', org: pathParts[1], project: pathParts[2], repo: pathParts[3] });
-    }
-    const inferredForge = (host === 'github.com' || host.endsWith('.github.com'))
-      ? 'github'
-      : ((host === 'dev.azure.com' || host.endsWith('.visualstudio.com')) ? 'ado' : defaultForgeKind);
-    if (inferredForge === 'ado' && pathParts.length >= 3) {
-      return normalizeRepoKey({ forgeKind: 'ado', host, org: pathParts[0], project: pathParts[1], repo: pathParts[2] });
-    }
-    if (pathParts.length < 2) throw new Error(`Cannot parse SSH repository remote "${raw}"`);
-    const repo = pathParts[pathParts.length - 1];
-    const owner = pathParts[pathParts.length - 2];
-    const basePath = pathParts.length > 2 ? pathParts.slice(0, -2).join('/') : null;
-    return normalizeRepoKey({ forgeKind: inferredForge, host, basePath, owner, repo });
-  }
-
-  // 4. Full URL (`https://`, `http://`, `ssh://`) — normalize default SSH port 22 as well!
-  if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(raw)) {
-    let parsed;
-    try { parsed = new URL(raw); } catch {
-      throw new Error('Invalid repository URL');
-    }
-    // Strip embedded userinfo, query parameters, and fragments before including URL in any diagnostic!
-    const safeUrlDesc = `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
-    const host = parsed.hostname.toLowerCase();
-    const rawPort = parsed.port ? Number(parsed.port) : null;
-    const port = (parsed.protocol === 'ssh:' && rawPort === 22) ? null : rawPort;
-    const segs = parsed.pathname.replace(/\.git$/iu, '').replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean);
-    if (host === 'ssh.dev.azure.com' && segs[0] === 'v3' && segs.length === 4) {
-      return normalizeRepoKey({ forgeKind: 'ado', host: 'dev.azure.com', port, org: segs[1], project: segs[2], repo: segs[3] });
-    }
-    if (host === 'dev.azure.com' || host.endsWith('.visualstudio.com')) {
-      // Handle `https://dev.azure.com/<org>/<project>/_git/<repo>` and `https://<org>.visualstudio.com/<project>/_git/<repo>`
-      const gitIdx = segs.indexOf('_git');
-      if (host === 'dev.azure.com' && gitIdx >= 2 && segs[gitIdx + 1]) {
-        return normalizeRepoKey({ forgeKind: 'ado', host: 'dev.azure.com', port, org: segs[0], project: segs[gitIdx - 1], repo: segs[gitIdx + 1] });
-      }
-      if (host.endsWith('.visualstudio.com') && gitIdx >= 1 && segs[gitIdx + 1]) {
-        const org = host.slice(0, -'.visualstudio.com'.length);
-        return normalizeRepoKey({ forgeKind: 'ado', host: 'dev.azure.com', port, org, project: segs[gitIdx - 1], repo: segs[gitIdx + 1] });
-      }
-      throw new Error(`Unsupported Azure DevOps repository URL shape: "${safeUrlDesc}"`);
-    }
-    const inferredForge = host === 'github.com' || host.endsWith('.github.com') ? 'github' : (defaultForgeKind === 'ado' ? 'gitea' : defaultForgeKind);
-    if (segs.length < 2) throw new Error(`Repository URL missing owner/repo path: "${safeUrlDesc}"`);
-    const repo = segs[segs.length - 1];
-    const owner = segs[segs.length - 2];
-    const basePath = segs.length > 2 ? segs.slice(0, -2).join('/') : null;
-    return normalizeRepoKey({ forgeKind: inferredForge, host, port, basePath, owner, repo });
-  }
-
-  // 5. Shorthand `owner/repo` (or ADO `org/project/repo`)
-  const plainParts = raw.replace(/\.git$/iu, '').replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean);
-  if (defaultForgeKind === 'ado' && plainParts.length === 3) {
-    return normalizeRepoKey({ forgeKind: 'ado', host: defaultHost === 'github.com' ? 'dev.azure.com' : defaultHost, org: plainParts[0], project: plainParts[1], repo: plainParts[2] });
-  }
-  if (plainParts.length === 2) {
-    return normalizeRepoKey({ forgeKind: defaultForgeKind, host: defaultHost, owner: plainParts[0], repo: plainParts[1] });
-  }
-  throw new Error(`Cannot normalize repository identifier "${raw}": expected canonical repoKey, URL, or owner/repo`);
+  const { repoKey, forgeKind, host, port, basePath, org, project, owner, repo, slug } = normalizeForgeRepo(input, options);
+  return {
+    repoKey, forgeKind, host, port, basePath, org, owner, slug,
+    // Keep Blueprint's encoded ADO segments, including the repository component of derived source IDs.
+    project: forgeKind === 'ado' ? encodeURIComponent(project) : project,
+    repo: forgeKind === 'ado' ? encodeURIComponent(repo) : repo,
+  };
 }
 
 function validateMachineEntry(m, idx) {
@@ -920,7 +748,7 @@ export async function commissionDeclaredVenue({
     const safeLocus = ALLOWED_LOCI.has(proposedLocus) ? proposedLocus : 'worktree-root';
     const safeBinding = proposedAccountBinding
       ? assertSafeVaultBinding(proposedAccountBinding, 'proposedAccountBinding')
-      : `vault:${norm.forgeKind}/${norm.owner}`;
+      : `vault:${`${norm.forgeKind}-${norm.owner}`.replace(/[^a-z0-9._-]/gu, '-').slice(0, 64)}`;
     const suggestedSourceId = sourceId
       ? assertSafeId(sourceId, 'sourceId')
       : deriveDefaultSourceId(norm, machineId);
