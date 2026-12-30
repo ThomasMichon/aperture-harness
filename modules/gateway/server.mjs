@@ -1406,7 +1406,8 @@ export function createGatewayHub({
     })).catch(() => {}).finally(() => { computeReconcileInFlight = false; });
   }
 
-  function isAuthenticatedProviderPrincipal({ hostId, service, role, machineId, principal, connectionId, generation, queueAdmissionInstanceId }) {
+  function isAuthenticatedProviderPrincipal({ hostId, service, role, machineId, principal, connectionId, generation,
+    queueAdmissionInstanceId, bridgeInstanceId }) {
     for (const reg of registrations.values()) {
       const conn = connections.get(reg.connId);
       if (!conn?.authenticated || conn.principal !== principal) continue;
@@ -1415,6 +1416,7 @@ export function createGatewayHub({
       if (machineId && reg.machineId !== machineId) continue;
       if (generation !== undefined && reg.generation !== generation) continue;
       if (queueAdmissionInstanceId !== undefined && reg.metadata?.queueAdmissionInstanceId !== queueAdmissionInstanceId) continue;
+      if (bridgeInstanceId !== undefined && (conn.id !== connectionId || reg.metadata?.bridgeInstanceId !== bridgeInstanceId)) continue;
       if (hostId && (reg.metadata?.hostId !== hostId || conn.id !== connectionId
         || !authorizeRegisteredHostProvider(activeStateStore.getHost(hostId), reg))) continue;
       return true;

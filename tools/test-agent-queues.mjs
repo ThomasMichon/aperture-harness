@@ -588,6 +588,49 @@ test('active work cannot be reassigned until the worker parks it', t => {
   assert.equal(reassign(setStatus(queue, active, 'waiting', { blockerInfo }).revision).status, 'queued');
 });
 
+test('approved dedicated placement survives enqueue and reassign through either Task record', async t => {
+  const forum = openForumStore(':memory:');
+  const intake = openRoutingIntakeStore(':memory:');
+  t.after(() => { forum.close(); intake.close(); });
+  const { queue, dispatch } = controlFixture(t, { routingIntakeStore: intake, getForumStore: () => forum });
+  forum.createThread({ threadId: 'forum-task', owner, title: 'Dedicated venue',
+    metadata: { assignmentMode: 'dedicated', machineId: 'node-a' } });
+  forum.createThread({ threadId: 'intake-task', owner, title: 'Dedicated request', metadata: { machineId: 'node-a' } });
+  const item = await intake.submitIntake({ owner, message: 'Implement a calendar importer' });
+  const approved = intake.decideIntake({ intakeId: item.intakeId, actorPrincipal: owner, expectedRevision: item.revision,
+    verdict: 'overridden', overrideRoute: { routeKind: 'new_task', assignmentMode: 'dedicated' } });
+  intake.markDispatched({ intakeId: item.intakeId, expectedRevision: approved.revision, status: 'dispatched', resultRef: { threadId: 'intake-task' } });
+  for (const threadId of ['forum-task', 'intake-task']) {
+    const enqueue = await dispatch('agents.queue.enqueue', { sessionId: 'session-d', threadId, title: 'Review results' });
+    assert.equal(enqueue.code, 'dedicated-agent-required', enqueue.message);
+    const followup = add(queue, { threadId });
+    const params = { queueItemId: followup.queueItemId, expectedRevision: followup.revision, toSessionId: 'session-d' };
+    assert.equal((await dispatch('agents.queue.reassign', params)).code, 'dedicated-agent-required');
+    const override = await dispatch('agents.queue.reassign', { ...params, operatorOverride: true }, admin);
+    assert.equal(override.result.requirements.dedicatedAgent, true, override.message);
+  }
+});
+
+test('finishing active work requires its Task lease and original execution revision', async t => {
+  const { state, queue, dispatch } = controlFixture(t);
+  const { sessionId, threadId } = add(queue);
+  add(queue);
+  const lease = state.upsertThread({ threadId, activeSessionId: sessionId });
+  const activate = async key => (await dispatch('agents.queue.next', {
+    sessionId, currentThreadId: threadId, idempotencyKey: key,
+  })).result;
+  const write = (item, status, extra) => dispatch('agents.queue.updateStatus', {
+    queueItemId: item.queueItemId, expectedRevision: item.revision, status, ...extra,
+  });
+  assert.equal((await write(await activate('finish-current'), 'done')).result.status, 'done');
+  const stale = await activate('finish-stale');
+  const advanced = state.upsertThread({ threadId, expectedRevision: lease.revision, incrementExecutionRevision: true });
+  assert.equal((await write(stale, 'done')).code, 'task-switch-isolation-required');
+  releaseThread(state, advanced);
+  assert.equal((await write(stale, 'done')).code, 'task-switch-isolation-required');
+  assert.equal((await write(stale, 'waiting', { blockerInfo })).result.status, 'waiting');
+});
+
 for (const status of ['suspended', 'idle']) {
   test(`a ${status === 'idle' ? 'pending-close' : status} session can receive waiting work but not active work`, async t => {
     const { queue, state, dispatch } = controlFixture(t);
@@ -636,6 +679,92 @@ test('terminal status requires a current revision and retries cannot close a rep
   assert.equal(report(revision).code, 'conflict');
   assert.equal(state.getSession(sessionId).status, 'idle');
   assert.equal(find(queue, item).status, 'queued');
+});
+
+test('terminal upsert checks the observed revision before queue callbacks', t => {
+  const { state, queue, control } = controlFixture(t);
+  const sessionId = 'legacy-worker';
+  const record = state.upsertSession({ sessionId, machineId: 'node-a', owner, provider: 'legacy', status: 'idle' });
+  const item = add(queue, { sessionId });
+  let terminalCalls = 0;
+  const write = expectedRevision => dispatchStateRpc(state, {
+    op: 'sessions.upsert', params: { sessionId, machineId: 'node-a', status: 'failed', expectedRevision },
+  }, operator, {}, { onSessionTerminal(session, actor) {
+    terminalCalls += 1;
+    control.reclaimSessionQueue(session, actor.principal);
+  } });
+  assert.equal(write().code, 'invalid-input');
+  assert.equal(write(0).code, 'invalid-input');
+  assert.equal(write(record.revision + 1).code, 'conflict');
+  assert.equal(terminalCalls, 0);
+  assert.equal(find(queue, item).status, 'queued');
+  assert.equal(write(record.revision).ok, true);
+  assert.equal(terminalCalls, 1);
+  assert.equal(find(queue, item).status, 'returned');
+});
+
+test('Bridge queues wait for a stop report from the hosting satellite', async t => {
+  const { state, queue, dispatch, control } = controlFixture(t);
+  const sessionId = 'bridge-worker';
+  const bridgeInstanceId = 'bridge-instance';
+  state.upsertSession({ sessionId, machineId: 'node-a', owner, provider: 'bridge', status: 'idle', metadata: { bridgeInstanceId } });
+  const session = state.updateSessionStatus(sessionId, { status: 'idle' }, { executionEndConfirmed: true });
+  const item = add(queue, { sessionId });
+  const close = await dispatch('sessions.close', { sessionId, force: true, reason: 'Finish cleanup' }, admin);
+  assert.equal(close.code, 'bridge-stop-unconfirmed');
+  const report = connectionId => dispatchStateRpc(state, {
+    op: 'sessions.updateStatus', params: { sessionId, status: 'closed', expectedRevision: session.revision,
+      bridgeInstanceId, bridgeSessionCreatedAt: session.createdAt, bridgeExecutionEnded: true },
+  }, { ...operator, connectionId }, {}, {
+    isAuthenticatedProviderPrincipal: identity => identity.service === 'bridge' && identity.connectionId === 'current-connection'
+      && identity.bridgeInstanceId === bridgeInstanceId,
+    onSessionTerminal: (closed, actor) => control.reclaimSessionQueue(closed, actor.principal),
+  });
+  assert.equal(report('unrelated-connection').code, 'forbidden');
+  assert.equal(find(queue, item).status, 'queued');
+  assert.equal(report('current-connection').ok, true);
+  assert.equal(find(queue, item).status, 'returned');
+  const legacy = add(queue, { sessionId: 'legacy-bridge' });
+  state.upsertSession({ sessionId: legacy.sessionId, machineId: 'node-a', owner, provider: 'bridge', status: 'idle' });
+  const legacyClose = await dispatch('sessions.close', { sessionId: legacy.sessionId });
+  assert.equal(legacyClose.ok, true, legacyClose.message);
+  assert.equal(legacyClose.result.hostClosed, false);
+  assert.equal(find(queue, legacy).status, 'queued');
+});
+
+test('close retry uses persisted execution confirmation to release the Forum lease', async t => {
+  const retired = [];
+  const forum = { getWorkerBinding: () => null, retireWorkerLease: lease => retired.push(lease) };
+  const { state, dispatch } = controlFixture(t, { getForumStore: () => forum }, () => assert.fail('Host was already stopped'));
+  const sessionId = 'session-a';
+  const lease = { threadId: 'forum-task', executionRevision: 7 };
+  bindFreshSuccessor(state, sessionId);
+  const original = state.getSession(sessionId);
+  state.updateSessionStatus(sessionId, { status: 'draining', metadata: { hostCloseForumLease: lease } }, {
+    closeAcceptedRevision: original.revision, executionEndConfirmed: true,
+  });
+  const closed = await dispatch('sessions.close', { sessionId, expectedRevision: original.revision });
+  assert.equal(closed.ok, true, closed.message);
+  assert.equal(closed.result.hostClosed, true);
+  assert.deepEqual(retired, [{ ...lease, sessionId, hasOpenCustody: false }]);
+});
+
+test('a reopened Bridge ID records a new Task admission instead of reusing the old one', t => {
+  const { state } = controlFixture(t);
+  const sessionId = 'bridge-worker';
+  const initial = state.upsertSession({ sessionId, machineId: 'node-a', owner, provider: 'bridge', status: 'idle',
+    metadata: { bridgeInstanceId: 'prior-bridge', backend: 'test', callerPrincipal: owner } });
+  state.upsertThread({ threadId: 'original-task', activeSessionId: sessionId });
+  assert.equal(state.getSession(sessionId).admittedThreadId, 'original-task');
+  state.updateSessionStatus(sessionId, { status: 'closed' }, { bridgeExecutionEndConfirmed: true });
+  const reopened = state.upsertSession({ sessionId, machineId: 'node-a', owner, status: 'idle' });
+  assert.notEqual(reopened.createdAt, initial.createdAt);
+  assert.equal(reopened.admittedThreadId, null);
+  assert.equal(reopened.taskAdmissionAmbiguous, false);
+  assert.equal(reopened.bridgeExecutionEndConfirmed, false);
+  assert.equal(reopened.metadata.bridgeInstanceId, undefined);
+  state.upsertThread({ threadId: 'new-task', activeSessionId: sessionId });
+  assert.equal(state.getSession(sessionId).admittedThreadId, 'new-task');
 });
 
 for (const force of [false, true]) {

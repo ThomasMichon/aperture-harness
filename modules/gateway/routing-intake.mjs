@@ -454,7 +454,8 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
     return itemFromRow(db.prepare(`SELECT * FROM intake_items
       WHERE json_extract(result_ref_json, '$.threadId') = ?
         AND json_extract(final_route_json, '$.routeKind') = 'new_task'
-      ORDER BY json_extract(requirements_json, '$.dedicatedAgent') DESC, created_at, intake_id LIMIT 1`)
+      ORDER BY (COALESCE(json_extract(requirements_json, '$.dedicatedAgent'), 0) = 1
+        OR json_extract(final_route_json, '$.proposedAssignmentMode') = 'dedicated') DESC, created_at, intake_id LIMIT 1`)
       .get(id(threadId, 'threadId')));
   }
 

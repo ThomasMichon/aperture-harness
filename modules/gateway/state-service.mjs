@@ -1,4 +1,4 @@
-import { StateStoreError, createNdjsonLineParser, deriveAssetId, isGatewayStateId } from './state-store.mjs';
+import { StateStoreError, createNdjsonLineParser, deriveAssetId, hasBridgeSatelliteBinding, isBridgeHostedSession, isGatewayStateId } from './state-store.mjs';
 import { isInteractiveRecoveryTask } from './state-work.mjs';
 
 export const GATEWAY_STATE_SERVICE = 'gateway-state';
@@ -279,6 +279,17 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
         throw new StateStoreError('forbidden', 'Principal is not authorized for the session machine');
       }
     };
+    const requireTerminalRevision = () => {
+      if (!Number.isSafeInteger(params.expectedRevision) || params.expectedRevision < 1) {
+        throw new StateStoreError('invalid-input', 'Terminal session status requires a positive expectedRevision');
+      }
+    };
+    const hasBridgeAuthority = (machineId, generation, bridgeInstanceId) =>
+      Number.isSafeInteger(generation) && typeof bridgeInstanceId === 'string' && bridgeInstanceId.length > 0
+      && Boolean(actor.connectionId && isAuthenticatedProviderPrincipal?.({
+        service: 'bridge', role: 'provider', machineId, generation, bridgeInstanceId,
+        principal: actor.principal, connectionId: actor.connectionId,
+      }));
     let result;
 
     switch (op) {
@@ -331,6 +342,27 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
         assertPublicSessionLifecycle(existing, params, machineId);
         assertPublicSessionMetadata(params.metadata);
         assertAhpSessionWritable(existing, params);
+        if (terminal && existing) {
+          requireTerminalRevision();
+          if (params.expectedRevision !== existing.revision) {
+            throw new StateStoreError('conflict', 'Session revision changed before termination');
+          }
+          if (hasBridgeSatelliteBinding(existing) && existing.bridgeExecutionEndConfirmed !== true) {
+            throw new StateStoreError('bridge-stop-unconfirmed', 'Stop the session on its Bridge satellite before closing it');
+          }
+        }
+        const existingBridge = isBridgeHostedSession(existing) && !reusesSessionId;
+        const bridgeInstanceId = params.metadata?.bridgeInstanceId;
+        if (existingBridge && (machineId !== existing.machineId
+          || (params.provider !== undefined && params.provider !== existing.provider)
+          || (params.generation !== undefined && params.generation !== existing.generation)
+          || (bridgeInstanceId !== undefined && bridgeInstanceId !== existing.metadata?.bridgeInstanceId))) {
+          throw new StateStoreError('conflict', 'Cannot change the hosting Bridge identity of an existing session');
+        }
+        if (bridgeInstanceId !== undefined && !existingBridge
+          && (params.provider !== 'bridge' || !hasBridgeAuthority(machineId, params.generation, bridgeInstanceId))) {
+          throw new StateStoreError('forbidden', 'Only the registered Bridge satellite can bind a Bridge session');
+        }
         if (!admin && params.metadata?.hostId !== undefined && params.metadata.hostId !== existing?.metadata?.hostId) {
           throw new StateStoreError('forbidden', 'Session Host binding is controlled by Gateway');
         }
@@ -375,14 +407,31 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
           );
         }
         assertPublicSessionLifecycle(existing, params);
-        if (terminal && (!Number.isSafeInteger(params.expectedRevision) || params.expectedRevision < 1)) {
-          throw new StateStoreError('invalid-input', 'Terminal session status requires a positive expectedRevision');
+        if (terminal) requireTerminalRevision();
+        if (params.metadata && Object.hasOwn(params.metadata, 'bridgeInstanceId')) {
+          throw new StateStoreError('invalid-input', 'Bridge identity cannot be changed through a status report');
+        }
+        if (params.bridgeInstanceId !== undefined || params.bridgeSessionCreatedAt !== undefined) {
+          if (!existing?.metadata?.bridgeInstanceId || params.bridgeInstanceId !== existing.metadata.bridgeInstanceId
+            || params.bridgeSessionCreatedAt !== existing.createdAt) {
+            throw new StateStoreError('conflict', 'The Bridge session incarnation changed');
+          }
+        }
+        const bridgeExecutionEndConfirmed = params.bridgeExecutionEnded === true;
+        if (bridgeExecutionEndConfirmed && (!terminal || !isBridgeHostedSession(existing)
+          || params.bridgeSessionCreatedAt !== existing.createdAt || params.bridgeInstanceId !== existing.metadata?.bridgeInstanceId
+          || !hasBridgeAuthority(existing.machineId, existing.generation, existing.metadata?.bridgeInstanceId))) {
+          throw new StateStoreError('forbidden', 'Only the hosting Bridge satellite can confirm its worker stopped');
+        }
+        if (terminal && hasBridgeSatelliteBinding(existing) && !bridgeExecutionEndConfirmed
+          && existing.bridgeExecutionEndConfirmed !== true) {
+          throw new StateStoreError('bridge-stop-unconfirmed', 'Stop the session on its Bridge satellite before closing it');
         }
         if (existing?.status === 'closed' && !terminal) onSessionReuse?.(existing, actor);
         const updated = stateStore.updateSessionStatus(params.sessionId, {
           ...params, hostCloseConfirmed: false, retirementNeedsSettlement: undefined,
           lifecycleGeneration: undefined, agendaAssignmentId: undefined, settlementRecoveryActive: undefined,
-        });
+        }, bridgeExecutionEndConfirmed ? { bridgeExecutionEndConfirmed: true, executionEndConfirmed: true } : undefined);
         if (terminal) onSessionTerminal?.(updated, actor);
         result = projectSession(updated);
         break;

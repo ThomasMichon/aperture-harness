@@ -22,6 +22,85 @@ import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const FIXTURES_DIR = join(REPO_ROOT, 'fixtures', 'state-compat');
 
+function statusFixture(t, close, beforeReport = () => {}) {
+  const state = createGatewayStateStore({ nowMs: () => 1_800_000_000_000 });
+  t.after(() => state.close());
+  const actor = { principal: 'operator@example.org', machineId: 'node-a' };
+  const stateClient = {
+    ...state,
+    updateSessionStatus(id, params) {
+      beforeReport(params);
+      return state.updateSessionStatus(id, params, {
+        bridgeExecutionEndConfirmed: params.bridgeExecutionEnded === true,
+      });
+    },
+  };
+  const satellite = createBridgeSatellite({
+    machineId: actor.machineId, connector: { async registerProvider() {} }, stateClient,
+    backendFactories: { test: () => ({ async send() { return { output: 'finished' }; }, async cancel() {}, close }) },
+    defaultBackend: 'test',
+  });
+  const call = (op, sessionId, extra) => satellite.dispatchRpc({ op, params: { sessionId, ...extra } }, actor);
+  return { state, actor, satellite, call };
+}
+
+test('Bridge refreshes a status conflict after Task admission, but never adopts a replacement', async t => {
+  const revisions = [];
+  const { state, actor, satellite, call } = statusFixture(t, async () => {}, patch => revisions.push(patch.expectedRevision));
+  const first = await call('sessions.create', 'first-worker');
+  assert.equal(first.ok, true, first.message);
+  state.upsertThread({ threadId: 'first-task', activeSessionId: 'first-worker' });
+  const currentRevision = state.getSession('first-worker').revision;
+  assert.equal((await call('sessions.stop', 'first-worker')).ok, true);
+  assert.deepEqual(revisions, [first.result.revision, currentRevision]);
+  assert.equal(satellite.hostedSessionCount, 0);
+
+  const other = await call('sessions.create', 'replacement');
+  assert.equal(other.ok, true, other.message);
+  state.updateSessionStatus('replacement', { status: 'closed' });
+  const createReplacement = () => state.upsertSession({ sessionId: 'replacement', machineId: actor.machineId, owner: actor.principal,
+    status: 'idle', metadata: { bridgeInstanceId: other.result.metadata.bridgeInstanceId } });
+  createReplacement();
+  const replacement = createReplacement();
+  assert.notEqual(replacement.createdAt, other.result.createdAt);
+  const stale = await call('sessions.stop', 'replacement');
+  assert.equal(stale.code, 'conflict');
+  assert.deepEqual(state.getSession('replacement'), replacement);
+  assert.equal(satellite.hostedSessionCount, 1);
+  assert.equal(revisions.length, 3);
+});
+
+test('Bridge retains a failed stop and reports closed only after the backend confirms exit', async t => {
+  const exit = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  let closeAttempts = 0;
+  let reportAttempts = 0;
+  const { state, satellite, call } = statusFixture(t, async () => {
+    if (++closeAttempts === 1) throw new Error('Backend close failed');
+    started.resolve();
+    await exit.promise;
+  }, () => {
+    if (++reportAttempts === 1) throw new BridgeError('unreachable', 'Status report failed');
+  });
+  const sessionId = 'retry-worker';
+  assert.equal((await call('sessions.create', sessionId)).ok, true);
+  assert.equal((await call('sessions.stop', sessionId)).code, 'backend-stop-unconfirmed');
+  assert.equal(satellite.hostedSessionCount, 1);
+  assert.equal(state.getSession(sessionId).status, 'idle');
+  assert.equal(reportAttempts, 0);
+  const stopping = call('sessions.stop', sessionId);
+  await started.promise;
+  assert.equal(reportAttempts, 0);
+  exit.resolve();
+  assert.equal((await stopping).code, 'unreachable');
+  assert.equal(satellite.hostedSessionCount, 1);
+  assert.equal(state.getSession(sessionId).status, 'idle');
+  assert.equal((await call('sessions.stop', sessionId)).ok, true);
+  assert.equal(closeAttempts, 2);
+  assert.equal(satellite.hostedSessionCount, 0);
+  assert.equal(state.getSession(sessionId).bridgeExecutionEndConfirmed, true);
+});
+
 function createMockBackendFactory({ delayMs = 0, failOn = null, onPrompt = null } = {}) {
   const closedSessions = [];
   const cancelledTurns = [];

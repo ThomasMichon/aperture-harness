@@ -24,10 +24,21 @@ import { resolveAgentQueueStorePath } from './authority-store-paths.mjs';
 import { isGatewayStateId } from './gateway-state-id.mjs';
 
 export const GATEWAY_STATE_SCHEMA_VERSION = SUPPORTED_STATE_SCHEMA_VERSION;
+// Older state records can use the default Bridge provider label without a satellite binding.
+export function hasBridgeSatelliteBinding(session) {
+  return Boolean(session?.metadata?.bridgeInstanceId
+    || (session?.provider === 'bridge' && session.metadata?.backend && session.metadata?.callerPrincipal));
+}
+
+export function isBridgeHostedSession(session) {
+  return session?.provider === 'bridge' || hasBridgeSatelliteBinding(session);
+}
+
 export function canReclaimSessionQueue(session) {
   if (!session) return true;
   if (!hasSupportedAhpSchema(session)) return false;
   if (session.pendingHostCloseIds?.length) return false;
+  if (isBridgeHostedSession(session)) return session.bridgeExecutionEndConfirmed === true;
   if (session.executionEndConfirmed === true || session.hostLossConfirmed === true) return true;
   const terminal = ['closed', 'failed', 'error'].includes(session.status);
   if (terminal && (session.provider !== 'ahp' || session.hostCloseConfirmed === true
@@ -1604,11 +1615,22 @@ export function createGatewayStateStore({
   }
 
   function saveSessionRecord(sessionId, previous, record) {
-    if (!previous || (previous.status === 'closed' && record.status !== 'closed')) {
+    const reopened = previous && ['closed', 'failed', 'error'].includes(previous.status)
+      && !['closed', 'failed', 'error'].includes(record.status);
+    if (!previous || reopened) {
       const priorBirth = Date.parse(previous?.createdAt);
       record.createdAt = Number.isFinite(priorBirth)
         ? new Date(Math.max(priorBirth + 1, Date.parse(record.updatedAt))).toISOString() : record.updatedAt;
       record.queueAwareRevision = record.revision;
+      if (reopened) {
+        record.admittedThreadId = null;
+        record.taskAdmissionAmbiguous = false;
+        record.bridgeExecutionEndConfirmed = false;
+        if (hasBridgeSatelliteBinding(previous) && record.metadata?.bridgeInstanceId === previous.metadata?.bridgeInstanceId) {
+          const { bridgeInstanceId, backend, callerPrincipal, ...metadata } = record.metadata ?? {};
+          record.metadata = metadata;
+        }
+      }
     } else {
       Object.assign(record, advanceQueueAwareRevision(previous, record.revision));
     }
@@ -1656,7 +1678,7 @@ export function createGatewayStateStore({
     agendaAssignmentId = undefined,
     expectedRevision = undefined,
   }, { forumBound, hostClosed = false, pendingHostCloseIds, compensatedInstantiation = false, guidanceReloadReceipt,
-    freshQueueAdmission, closeAcceptedRevision, hostLossConfirmed, executionEndConfirmed } = {}) {
+    freshQueueAdmission, closeAcceptedRevision, hostLossConfirmed, executionEndConfirmed, bridgeExecutionEndConfirmed } = {}) {
     assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidEnum(status, SESSION_STATUSES, 'session status');
@@ -1673,6 +1695,7 @@ export function createGatewayStateStore({
         : existing.status === 'closed' && status !== 'closed' ? { closeAcceptedRevision: null } : {}),
       ...(hostLossConfirmed !== undefined ? { hostLossConfirmed: hostLossConfirmed === true }
         : existing.status === 'closed' && status !== 'closed' ? { hostLossConfirmed: false } : {}),
+      ...(bridgeExecutionEndConfirmed === true ? { bridgeExecutionEndConfirmed: true } : {}),
       ...(executionEndConfirmed !== undefined || hostClosed || compensatedInstantiation
         ? { executionEndConfirmed: executionEndConfirmed === true || hostClosed || compensatedInstantiation }
         : status !== existing.status && ['starting', 'active', 'idle'].includes(status) ? { executionEndConfirmed: false } : {}),

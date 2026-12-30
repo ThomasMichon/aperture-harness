@@ -41,14 +41,24 @@ function appendBoundedText(current, chunkStr, maxChars) {
 }
 
 function killProcessBestEffort(child) {
-  if (!child || child.killed || child.exitCode !== null) return;
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
   try { child.kill('SIGTERM'); } catch {}
   const forceTimer = setTimeout(() => {
-    if (child.exitCode === null) {
+    if (child.exitCode === null && child.signalCode === null) {
       try { child.kill('SIGKILL'); } catch {}
     }
   }, 1500);
   forceTimer.unref();
+  child.once('close', () => clearTimeout(forceTimer));
+}
+
+async function waitForProcessExit(exited) {
+  let timer;
+  try {
+    await Promise.race([exited, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new BridgeError('backend-stop-unconfirmed', 'Backend process exit was not confirmed')), 3000);
+    })]);
+  } finally { clearTimeout(timer); }
 }
 
 /**
@@ -134,6 +144,7 @@ export function createStdioNdjsonBackend(spec, { sessionId, metadata = {}, maxOu
     parser.halt();
     failAll(new BridgeError('backend-spawn-error', `Backend worker error: ${err.message}`));
   });
+  const exited = new Promise(resolve => child.once('close', resolve));
   child.on('close', (code, signal) => {
     closed = true;
     parser.halt();
@@ -183,23 +194,15 @@ export function createStdioNdjsonBackend(spec, { sessionId, metadata = {}, maxOu
     },
 
     async close() {
-      if (closed) return;
-      closed = true;
-      failAll(new BridgeError('backend-closed', 'Session backend closed'));
-      try { child.stdin.write(`${JSON.stringify({ op: 'close' })}\n`); } catch {}
-      try { child.stdin.end(); } catch {}
-      await new Promise(resolveClose => {
-        if (child.exitCode !== null) { resolveClose(); return; }
-        const t = setTimeout(() => {
-          killProcessBestEffort(child);
-          resolveClose();
-        }, 500);
-        t.unref();
-        child.once('close', () => {
-          clearTimeout(t);
-          resolveClose();
-        });
-      });
+      if (!closed) {
+        closed = true;
+        failAll(new BridgeError('backend-closed', 'Session backend closed'));
+        try { child.stdin.write(`${JSON.stringify({ op: 'close' })}\n`); } catch {}
+        try { child.stdin.end(); } catch {}
+      }
+      const terminate = setTimeout(() => killProcessBestEffort(child), 500);
+      try { await waitForProcessExit(exited); }
+      finally { clearTimeout(terminate); }
     },
   };
 }
@@ -218,6 +221,7 @@ export function createCommandBackend(spec, { sessionId, maxOutputChars = DEFAULT
 
     async send({ turnId = randomUUID(), prompt, timeoutMs = spec.timeoutMs ?? DEFAULT_TURN_TIMEOUT_MS }) {
       if (closed) throw new BridgeError('backend-closed', 'Session backend is closed');
+      if (activeChildren.has(turnId)) throw new BridgeError('turn-in-progress', 'The previous command process has not exited');
       const env = buildBackendEnv(spec.envAllowlist, {
         APERTURE_BRIDGE_SESSION_ID: sessionId,
         APERTURE_BRIDGE_TURN_ID: turnId,
@@ -239,7 +243,6 @@ export function createCommandBackend(spec, { sessionId, maxOutputChars = DEFAULT
           if (settled) return;
           settled = true;
           clearTimeout(timer);
-          activeChildren.delete(turnId);
           if (ok) resolve(val); else reject(val);
         };
 
@@ -255,7 +258,8 @@ export function createCommandBackend(spec, { sessionId, maxOutputChars = DEFAULT
         }, timeoutMs);
         timer.unref();
 
-        activeChildren.set(turnId, { child, finish });
+        const exited = new Promise(resolve => child.once('close', resolve));
+        activeChildren.set(turnId, { child, finish, exited });
 
         child.stdout.on('data', chunk => {
           const next = appendBoundedText(outText, chunk.toString('utf8'), maxOutputChars);
@@ -268,6 +272,7 @@ export function createCommandBackend(spec, { sessionId, maxOutputChars = DEFAULT
         });
         child.on('error', err => finish(false, new BridgeError('backend-spawn-error', err.message)));
         child.on('close', (code, signal) => {
+          activeChildren.delete(turnId);
           if (code === 0) {
             finish(true, {
               output: outText,
@@ -294,10 +299,12 @@ export function createCommandBackend(spec, { sessionId, maxOutputChars = DEFAULT
 
     async close() {
       closed = true;
-      for (const [turnId, entry] of [...activeChildren.entries()]) {
+      const processes = [...activeChildren.entries()];
+      for (const [turnId, entry] of processes) {
         killProcessBestEffort(entry.child);
         entry.finish(false, new BridgeError('backend-closed', `Backend closed during turn ${turnId}`));
       }
+      if (processes.length) await waitForProcessExit(Promise.all(processes.map(([, entry]) => entry.exited)));
     },
   };
 }

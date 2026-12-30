@@ -16,7 +16,7 @@ import { evaluateRoutineEvidence, MAX_ROUTINE_EXIT_CRITERIA, queryEmptyInbox } f
 import { openPipeStream } from './ssh-bridge.mjs';
 import { assertCurrentAhpSchema, assertValidVenuePrefix, hasSupportedAhpSchema, PROJECTED_VENUE_KINDS, VENUE_KINDS } from './state-ahp.mjs';
 import { assertPublicSessionMetadata, configuredMachineOwnerAllows, hasGuidanceFields, isAdminActor, redactMachineVenuePolicy, stripGuidanceFields } from './state-service.mjs';
-import { applyPagination, canReclaimSessionQueue, StateStoreError, createNdjsonLineParser, isGatewayStateId } from './state-store.mjs';
+import { applyPagination, canReclaimSessionQueue, StateStoreError, createNdjsonLineParser, hasBridgeSatelliteBinding, isBridgeHostedSession, isGatewayStateId } from './state-store.mjs';
 import {
   evaluateHostStateReclamation,
   evaluateIdleSessionRetirement,
@@ -3006,17 +3006,23 @@ export function createControlPlane({
   function resolveQueueRequirements(store, target, actor, admin, { threadId, intakeId, requirements }) {
     const thread = getForumStore?.()?.getThread(threadId);
     const sources = [linkedQueueIntake(intakeId), linkedQueueIntake(thread?.externalOrigin?.intakeId, threadId)].filter(Boolean);
-    let dedicated = false;
+    let dedicated = thread?.metadata?.assignmentMode === 'dedicated';
+    if (dedicated) assertForumThreadAccess(thread, store, actor, admin);
     for (const item of sources) {
       assertIntakeAccess(item, actor, admin, store);
       assertQueueTargetOwner(item.owner, target);
-      if (item.requirements?.dedicatedAgent === true) dedicated = true;
+      if (intakeNeedsDedicatedAgent(item)) dedicated = true;
     }
     if (!dedicated) return requirements;
     if (requirements !== undefined && !isPlainObject(requirements)) {
       throw new StateStoreError('invalid-input', 'requirements must be an object');
     }
     return { ...requirements, dedicatedAgent: true };
+  }
+
+  function intakeNeedsDedicatedAgent(intake) {
+    return intake?.requirements?.dedicatedAgent === true
+      || (intake?.finalRoute?.routeKind === 'new_task' && intake.finalRoute.proposedAssignmentMode === 'dedicated');
   }
 
   function queueTaskNeedsDedicatedAgent(store, threadId, actor, admin) {
@@ -3027,7 +3033,7 @@ export function createControlPlane({
     if (thread?.metadata?.assignmentMode === 'dedicated') return true;
     const intake = linkedQueueIntake(thread?.externalOrigin?.intakeId, threadId);
     if (intake) assertIntakeAccess(intake, actor, admin, store);
-    return intake?.requirements?.dedicatedAgent === true;
+    return intakeNeedsDedicatedAgent(intake);
   }
 
   function assertQueueAssignmentTask(store, target, actor, admin, { threadId, assignmentMode, requirements, operatorOverride }) {
@@ -3355,6 +3361,15 @@ export function createControlPlane({
           authorize(item);
           if (params.status === 'active' && item.status !== 'active') {
             throw new StateStoreError('task-switch-isolation-required', 'Use agents.queue.next to activate a follow-up');
+          }
+          if (item.status === 'active' && params.status === 'done') {
+            const bound = item.sessionId && store.getSession(item.sessionId);
+            const binding = bound && queueTaskBinding(store, bound);
+            if (!binding || binding.current !== item.threadId || binding.admitted !== item.threadId
+              || item.activeExecutionRevision == null || item.activeExecutionRevision !== binding.executionRevision) {
+              throw new StateStoreError('task-switch-isolation-required', 'Park or return active work from an unverified or stale Task execution revision');
+            }
+            assertForumWorkerAuthority(bound.sessionId);
           }
         } });
         updated({ sessionId: item.sessionId, queueItemId: item.queueItemId });
@@ -4760,6 +4775,7 @@ export function createControlPlane({
   }
 
   async function reconcileClosedHosts(store, session, actor, admin, requestedBoundary = null) {
+    if (hasBridgeSatelliteBinding(session) && session.bridgeExecutionEndConfirmed !== true) return { session, hostClosed: false };
     const existingBoundary = session.metadata?.terminalBoundary;
     const settleConfirmedClose = confirmed => {
       reclaimSessionQueue(confirmed, actor.principal);
@@ -7067,9 +7083,13 @@ export function createControlPlane({
             const continuingClose = params.expectedRevision === sess.closeAcceptedRevision
               && Number.isSafeInteger(sess.closeAcceptedRevision)
               && (['draining', 'closed'].includes(sess.status) || sess.metadata?.hostClosePending === true);
+            if ((!staleCloseRevision || continuingClose) && hasBridgeSatelliteBinding(sess) && sess.bridgeExecutionEndConfirmed !== true) {
+              throw new StateStoreError('bridge-stop-unconfirmed', 'Stop the session on its Bridge satellite before closing it');
+            }
             if (sess.status === 'closed' && (!requireHostConfirmation || sess.hostCloseConfirmed === true)) {
               if (staleCloseRevision && !continuingClose) {
-                return { session: sess, hostClosed: sess.hostCloseConfirmed === true || sess.hostClosedRevision === sess.revision,
+                return { session: sess, hostClosed: hasBridgeSatelliteBinding(sess) ? canReclaimSessionQueue(sess)
+                  : (sess.hostCloseConfirmed === true || sess.hostClosedRevision === sess.revision),
                   closed: true, deduplicated: true, releasedClaims: [], detachedVenueIds: [] };
               }
               if (requireHostConfirmation) reclaimSessionQueue(sess, actor.principal);
@@ -7210,7 +7230,7 @@ export function createControlPlane({
                   `AHP Host closure was not confirmed for Session "${sid}" (${remaining.join(', ')}); retry sessions.close`);
               }
               const hostClosed = acknowledged || (hostOutcome.confirmed.size > 0 && hostOutcome.remaining.length === 0);
-              const noWorker = !requireHostAck && !targetsToClose.length
+              const noWorker = !isBridgeHostedSession(latest) && !requireHostAck && !targetsToClose.length
                 && (latest.provider !== 'ahp' || (!latest.metadata?.hostAcknowledged && !latest.metadata?.instantiationComplete));
               if (hostClosed || noWorker) {
                 // closeSessionHosts already fenced the execution. Agenda allows a concurrent provenance-only
@@ -7256,7 +7276,7 @@ export function createControlPlane({
 
             const latestSess = store.getSession(sid) || sess;
             const { remaining, confirmed } = hostOutcome;
-            const hostClosed = remaining.length === 0 && (latestSess.hostLossConfirmed === true
+            const hostClosed = remaining.length === 0 && (sess.executionEndConfirmed === true || latestSess.hostLossConfirmed === true
               || latestSess.metadata?.hostCloseAcknowledged === true || confirmed.size > 0);
             const terminalBoundary = terminalBoundaryForClose(latestSess, terminalBoundaryFromCloseOutcome(latestSess, hostOutcome),
               hostClosed || !closeTargetIds(latestSess).length ? params.terminalBoundary : null);
