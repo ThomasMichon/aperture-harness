@@ -33,6 +33,13 @@ function registry(repo, fetchFn, resolveVaultCredential = async () => ({ token: 
   });
 }
 
+function seedPrBranch(state, repoKey, sessionId) {
+  const { machineId, owner } = state.getSession(sessionId);
+  return state.upsertClaim({
+    sessionId, machineId, owner, resourceKind: 'worktree', resourceId: `worktree-${sessionId}`, repo: repoKey, branch: 'feature',
+  }, { forgeBranch: { repoKey, branch: 'feature' } });
+}
+
 test('partial PR policy retains self-merge and a disabled blocking-thread gate', () => {
   const profile = strengthenPrProfile({
     mergePolicy: 'self-merge', requiredApprovals: 0, requireZeroBlockingThreads: false,
@@ -137,6 +144,7 @@ test('project descriptors preserve forge defaults and qualified public URLs do n
     const args = { repo: github.repoKey, title: 'Feature', headRef: 'feature' };
     await store.openPr({ ...args, body: 'Public URL: https://github.com/example/app' });
     await assert.rejects(store.openPr({ ...args, body: 'Private URL: https://code.example.org/example/app' }), { code: 'visibility-violation' });
+    await assert.rejects(store.openPr({ ...args, body: 'Private URL: https://code.example.org./example/app' }), { code: 'visibility-violation' });
     await assert.rejects(store.openPr({ ...args, body: 'Ambiguous slug: example/app' }), { code: 'visibility-violation' });
   } finally { store.close(); }
 });
@@ -1339,6 +1347,7 @@ test('forge polling needs write access and settles the central Thread-owned clai
     assert.equal((await dispatch('prs.open', { repo: github.repoKey, title: 'Feature', headRef: 'feature', threadId: 'missing-thread' })).code, 'not-found');
     assert.equal(store.listPrs().length, 0);
     state.upsertSession({ sessionId: 'thread-1', machineId: 'example-machine', owner: 'writer' });
+    seedPrBranch(state, github.repoKey, 'thread-1');
     const opened = await dispatch('prs.open', { repo: github.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1' });
     const { pr: { prId }, claim } = opened.result;
     assert.equal((await dispatch('prs.update', { prId, state: 'closed' }, { principal: 'other', roles: [] })).code, 'forbidden');
@@ -1552,6 +1561,7 @@ test('an unfinished PR create retry preserves a newer snapshot and settled claim
   try {
     state.upsertSession({ sessionId: 'thread-1', machineId: 'example-machine', owner: 'writer' });
     store.upsertRepo(github);
+    seedPrBranch(state, github.repoKey, 'thread-1');
     const args = { repo: github.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1', idempotencyKey: 'same-open' };
     assert.equal((await dispatch('prs.open', args)).code, 'concurrent-writer');
     assert.equal(store.hasPendingThreadCreate('thread-1'), true);
@@ -1628,6 +1638,7 @@ test('a Thread-bound create retry preserves the refreshed PR and restores its re
     try {
       for (const sessionId of ['thread-1', 'thread-2']) state.upsertSession({ sessionId, machineId: 'example-machine', owner: 'writer' });
       store.upsertRepo({ ...github, prProfile: { mergePolicy: 'self-merge', requiredChecks: ['repo-ci'] } });
+      seedPrBranch(state, github.repoKey, 'thread-1');
       const prProfile = { requiredChecks: ['create-ci'] };
       const args = { repo: github.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1', idempotencyKey: 'same-open', prProfile };
       const failed = await control.dispatch({ op: 'prs.open', params: args }, { principal: 'writer' });
@@ -2126,7 +2137,9 @@ test('Hub Vault streams honor requester scope, preserve split UTF-8 and reject o
     })).json();
     const registered = await rpc('repos.upsert', repo, 'writer');
     assert.equal(registered.ok, true, registered.message);
-    const args = { repo: repo.repoKey, title: 'Feature', headRef: 'feature' };
+    hub.stateStore.upsertSession({ sessionId: 'vault-worker', machineId: 'vault-node', owner: 'worker' });
+    seedPrBranch(hub.stateStore, repo.repoKey, 'vault-worker');
+    const args = { repo: repo.repoKey, title: 'Feature', headRef: 'feature', threadId: 'vault-worker' };
     assert.equal((await rpc('prs.open', args, 'limited')).code, 'forbidden');
     assert.equal((await rpc('prs.open', args, 'unowned')).code, 'forbidden');
     assert.equal(lookup, undefined);
@@ -2137,12 +2150,12 @@ test('Hub Vault streams honor requester scope, preserve split UTF-8 and reject o
     assert.equal(lookup.targetUrl, `http://127.0.0.1:${forgePort}/api/v1/repos/example/app/pulls`);
     assert.deepEqual(seen, [{ url: '/api/v1/repos/example/app/pulls', authorization: `token ${token}` }]);
     refusal = true;
-    const denied = await rpc('prs.open', args, 'worker');
+    const denied = await rpc('prs.open', { ...args, idempotencyKey: 'policy-denied' }, 'worker');
     assert.equal(denied.code, 'policy_denied');
     assert.match(denied.message, /Allow this repository path/u);
     assert.equal(denied.detail.hint, 'Update allowedPathPrefixes');
     oversized = true;
-    const tooLarge = await rpc('prs.open', args, 'worker');
+    const tooLarge = await rpc('prs.open', { ...args, idempotencyKey: 'vault-oversized' }, 'worker');
     assert.equal(tooLarge.code, 'vault-response-too-large');
     await oversizedClosed;
     assert.equal(seen.length, 1);

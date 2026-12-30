@@ -1456,8 +1456,13 @@ export function openForgeStore(dbPath = ':memory:', {
     headSha = null,
     idempotencyKey = null,
     withOwningThreadLock = null,
+    operatorManagedBranch = false,
+    authorizeBranch = null,
   } = {}) {
-    const requestPayload = { repo, title, body, headRef, baseRef, draft, threadId, prProfile, linkedRepoKeys };
+    const requestPayload = {
+      repo, title, body, headRef, baseRef, draft, threadId, prProfile, linkedRepoKeys,
+      ...(operatorManagedBranch ? { operatorManagedBranch: true } : {}),
+    };
     const key = adapterRegistry && threadId && (idempotencyKey == null || idempotencyKey === '')
       ? `thread-open:${createHash('sha256').update(canonicalJson(requestPayload), 'utf8').digest('hex')}`
       : idempotencyKey;
@@ -1480,9 +1485,12 @@ export function openForgeStore(dbPath = ':memory:', {
         throw makeError('invalid-input', 'Invalid owning Thread ID');
       }
       const publicationFields = [title, body, safeHead, safeBase];
+      const assertBranch = () => authorizeBranch?.(desc.repoKey, safeHead);
       const assertCreateAllowed = () => {
         assertOutgoingVisibility(desc, publicationFields, linkedRepoKeys);
         if (gatewayState && threadId) requireEligibleThread(threadId);
+        // A pending create can only be recovered by reading the forge, even if custody changed.
+        if (!getForgeRequestContext().writeTracker?.uncertain) assertBranch();
       };
       const withThread = run => threadId && withOwningThreadLock ? withOwningThreadLock(threadId, run) : run();
 
@@ -1492,7 +1500,12 @@ export function openForgeStore(dbPath = ':memory:', {
         const adapter = adapterRegistry.getAdapter(desc);
         const prDoc = await withThread(() => checkpoint('open', () => {
           assertCreateAllowed();
-          return withPublicationGuard(desc.repoKey, publicationFields, linkedRepoKeys, () => adapter.openPr(desc, {
+          const context = getForgeRequestContext();
+          const beforeWrite = () => {
+            context.beforeWrite?.();
+            assertBranch();
+          };
+          return runWithForgeRequestContext({ ...context, beforeWrite }, () => withPublicationGuard(desc.repoKey, publicationFields, linkedRepoKeys, () => adapter.openPr(desc, {
             title: title.trim(),
             body: String(body || ''),
             headRef: safeHead,
@@ -1500,7 +1513,7 @@ export function openForgeStore(dbPath = ':memory:', {
             draft: Boolean(draft),
             explicitBinding: explicitBinding || desc.accountBinding || null,
             prProfile: effectiveProfile,
-          }));
+          })));
         }));
         const expected = Number.isSafeInteger(prDoc?.number) && prDoc.number > 0 ? normalizePrId(desc, prDoc.number) : null;
         assertPrSnapshotIdentity(prDoc, expected);

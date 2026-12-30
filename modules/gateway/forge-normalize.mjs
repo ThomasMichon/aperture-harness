@@ -362,6 +362,8 @@ export function normalizeForgeLinkUrl(value, baseUrl = null, { allowRelative = t
   if ((!baseUrl || !allowRelative) && !networkPath && !/^[a-z][a-z0-9+.-]*:/iu.test(destination)) return null;
   try {
     const url = new URL(!baseUrl && networkPath ? `https:${destination}` : destination, baseUrl ?? undefined);
+    const host = url.hostname.replace(/\.+$/u, '');
+    if (host && host !== url.hostname) url.hostname = host;
     if (url.protocol === 'ssh:' && url.port === '22') url.port = '';
     return url.href;
   } catch {

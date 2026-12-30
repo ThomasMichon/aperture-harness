@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { AgendaSchedulerError } from './agenda-scheduler.mjs';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
 import { runWithForgeRequestContext } from './forge-adapters.mjs';
+import { assertValidBranchName, normalizeForgeRepo } from './forge-normalize.mjs';
 import { isForgePrClaimResourceId, MAX_PR_WAIT_EVENTS, resolvePrOwningThread } from './forge-store.mjs';
 import { assertCustodyOperatorId, normalizeResourceKey } from './resource-fence.mjs';
 import { evaluateRoutineEvidence, MAX_ROUTINE_EXIT_CRITERIA, queryEmptyInbox } from './routines-and-inbox.mjs';
@@ -1584,6 +1585,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         baseRef: { type: 'string' },
         draft: { type: 'boolean' },
         threadId: { type: 'string' },
+        operatorManagedBranch: { type: 'boolean', description: 'Fleet administrators only: permit a manually managed branch without a worktree claim.' },
         prProfile: { type: 'object' },
         linkedRepoKeys: { type: 'array', items: { type: 'string' } },
         idempotencyKey: { type: 'string' },
@@ -2052,6 +2054,20 @@ export function registerProvisionedVenue(store, {
     },
   });
   return { venue, worktreeAsset, finalPrefix: prefix, worktreeCodename: codename };
+}
+
+function verifiedForgeBranch(source, reply, worktreeAsset) {
+  const blueprintKey = source.metadata?.blueprintManaged === true ? source.metadata.repoKey : null;
+  const key = blueprintKey || reply.repoKey;
+  if (!worktreeAsset || reply.kind !== 'worktree' || !reply.worktreeAssetId
+      || typeof key !== 'string' || !/^(?:github|ado|gitea):/u.test(key)) return null;
+  try {
+    const { repoKey } = normalizeForgeRepo(key);
+    if (blueprintKey && reply.repoKey && normalizeForgeRepo(reply.repoKey).repoKey !== repoKey) return null;
+    return { repoKey, branch: assertValidBranchName(worktreeAsset.branch, 'worktree branch') };
+  } catch {
+    return null;
+  }
 }
 
 export function createControlPlane({
@@ -3645,6 +3661,7 @@ export function createControlPlane({
         assertOwnedOrAdmin(thread, actor, admin, `Thread "${threadId}"`);
         if (thread.worker) throw new StateStoreError('invalid-input', 'Use the durable Forum Thread ID instead of its worker session ID');
         if (!allowClosed && thread.closed) throw new StateStoreError('invalid-state', 'Cannot assign a PR to a closed Thread');
+        return thread;
       };
       const authorizePrClaim = claim => {
         if (!claim) return;
@@ -6203,7 +6220,7 @@ export function createControlPlane({
                 repo: worktreeAsset.repo || source.repo || null, branch: worktreeAsset.branch || null,
                 path: worktreeAsset.path || null, venueId: venue.venueId, dirtyState: 'clean', owner: effectiveOwner,
                 metadata: { sourceId: source.sourceId, prefix: venue.prefix, ...(worktreeCodename ? { codename: worktreeCodename } : {}) },
-              });
+              }, { forgeBranch: verifiedForgeBranch(source, allocReply, worktreeAsset) });
             }
 
             let attachment = null;
@@ -7446,11 +7463,33 @@ export function createControlPlane({
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
           const { explicitBinding: _eb, ...safeParams } = params;
+          if (params.operatorManagedBranch !== undefined && typeof params.operatorManagedBranch !== 'boolean') {
+            throw new StateStoreError('invalid-input', 'operatorManagedBranch must be a boolean');
+          }
+          const operatorManagedBranch = params.operatorManagedBranch === true;
+          if (operatorManagedBranch) assertFleetAdmin(actor, admin, op);
           validateOwningThread(params.threadId, { allowClosed: true });
           result = await forge.openPr({
             ...safeParams,
             actor: actor.principal,
             idempotencyKey: params.idempotencyKey,
+            operatorManagedBranch,
+            authorizeBranch: (repoKey, branch) => {
+              const owner = validateOwningThread(params.threadId);
+              const claims = store.listClaims({ resourceKind: 'worktree' }).filter(claim =>
+                isOpenClaim(claim) && claim.forgeBranch?.repoKey === repoKey && claim.forgeBranch.branch === branch);
+              for (const claim of claims) {
+                const owned = owner?.forumThreadId
+                  ? claim.threadId === owner.forumThreadId
+                  : owner?.sessionId && claim.sessionId === owner.sessionId
+                    && (!claim.threadId || threadHoldsCustodyLease(store, claim.threadId, owner.sessionId));
+                if (!owned) throw new StateStoreError('forbidden', 'A different Thread or session owns this PR branch');
+                assertClaimAuthorized(store, claim, actor, admin);
+              }
+              if (!claims.length && !operatorManagedBranch) {
+                throw new StateStoreError('forbidden', 'Opening a PR requires an active worktree claim for the repository and head branch');
+              }
+            },
             withOwningThreadLock: (threadId, run) => withSessionLifecycleLock(threadId, () => {
               validateOwningThread(threadId, { allowClosed: true });
               return run();

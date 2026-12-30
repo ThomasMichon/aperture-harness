@@ -500,6 +500,9 @@ test('[os-boundary] a PR claim belongs to its Forum Thread, not its worker sessi
   hub.stateStore.upsertSession({ sessionId: 'worker', machineId: 'work-node', owner: 'writer' });
   const { threadId } = await call('forum.threads.create', { title: 'Own a PR', mode: 'Autopilot' });
   await call('forum.threads.admitContract', { threadId, activeSessionId: 'worker' });
+  hub.stateStore.upsertClaim({
+    threadId, sessionId: 'worker', owner: 'writer', resourceKind: 'worktree', resourceId: 'forum-worktree', repo, branch: 'feature',
+  }, { forgeBranch: { repoKey: repo, branch: 'feature' } });
   const args = { repo, title: 'Feature', headRef: 'feature', threadId };
   assert.equal((await dispatch('prs.open', args, 'other')).code, 'forbidden');
   assert.equal((await dispatch('prs.open', { ...args, threadId: 'worker' })).code, 'invalid-input');
@@ -509,6 +512,9 @@ test('[os-boundary] a PR claim belongs to its Forum Thread, not its worker sessi
   const legacyRepo = 'github:github.com/example/other';
   hub.forgeStore.upsertRepo({ repoKey: legacyRepo });
   hub.stateStore.upsertSession({ sessionId: 'standalone', machineId: 'work-node', owner: 'writer' });
+  hub.stateStore.upsertClaim({
+    sessionId: 'standalone', owner: 'writer', resourceKind: 'worktree', resourceId: 'standalone-worktree', repo: legacyRepo, branch: 'feature',
+  }, { forgeBranch: { repoKey: legacyRepo, branch: 'feature' } });
   const { pr: legacyPr } = await call('prs.open', { ...args, repo: legacyRepo, threadId: 'standalone' });
   for (const [filter, expected] of [
     [{ sessionId: 'worker' }, prId],
@@ -521,8 +527,8 @@ test('[os-boundary] a PR claim belongs to its Forum Thread, not its worker sessi
   const [record] = await call('claims.list', { forumThreadId: threadId });
   assert.equal(record.claimId, claim.claimId);
   assert.equal(record.sessionId, null);
-  assert.deepEqual((await call('claims.list', { threadId, ownerKind: 'thread' })).map(c => c.claimId), [claim.claimId]);
-  assert.deepEqual(await call('claims.list', { sessionId: 'worker' }), []);
+  assert.deepEqual((await call('claims.list', { threadId, ownerKind: 'thread', resourceKind: 'pr' })).map(c => c.claimId), [claim.claimId]);
+  assert.deepEqual(await call('claims.list', { sessionId: 'worker', resourceKind: 'pr' }), []);
   assert.equal((await dispatch('claims.transfer', { claimId: claim.claimId, toSessionId: 'worker' })).code, 'invalid-state');
   assert.equal((await dispatch('prs.update', { prId, state: 'closed' }, 'other')).code, 'forbidden');
   await call('sessions.close', { sessionId: 'worker' });

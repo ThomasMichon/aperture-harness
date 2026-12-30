@@ -1269,7 +1269,7 @@ export function createAhpControlOps({
     status = undefined,
     owner = null,
     metadata = undefined,
-  }, { forgeManagedPr = false } = {}) {
+  }, { forgeManagedPr = false, forgeBranch = null } = {}) {
     assertWritable();
     if (forumThreadId !== null) {
       assertValidId(forumThreadId, 'forumThreadId');
@@ -1300,6 +1300,17 @@ export function createAhpControlOps({
     const effectiveOwnerKind = ownerKind !== undefined
       ? (assertValidEnum(ownerKind, CLAIM_OWNER_KINDS, 'claim ownerKind'), ownerKind)
       : (effectiveThreadId ? 'thread' : (existing?.ownerKind || 'session'));
+    if (existing?.forgeBranch && !forgeBranch && (
+      !['active', 'requires-settlement'].includes(existing.status)
+      || existing.resourceKind !== resourceKind || existing.resourceId !== resourceId
+      || existing.ownerKind !== effectiveOwnerKind || existing.threadId !== effectiveThreadId || existing.sessionId !== effectiveSessionId
+      || (owner !== null && owner !== existing.owner)
+      || (repo !== null && repo !== existing.repo) || (branch !== null && branch !== existing.branch)
+      || (machineId !== null && machineId !== existing.machineId)
+      || (venueId !== null && venueId !== existing.venueId) || (path !== null && path !== existing.path)
+    )) {
+      throw new StateStoreError('forbidden', 'Verified worktree claim custody must be changed through the worktree lifecycle');
+    }
     if (effectiveOwnerKind === 'thread' && !effectiveThreadId) {
       throw new StateStoreError('invalid-input', 'ownerKind="thread" requires a non-empty threadId');
     }
@@ -1353,6 +1364,7 @@ export function createAhpControlOps({
       resourceKind,
       resourceId,
       ...(forgeManagedPr ? { forgeManagedPr: true } : {}),
+      ...(forgeBranch ? { forgeBranch } : {}),
       ...(machineId !== null ? { machineId } : {}),
       ...(repo !== null ? { repo: String(repo) } : {}),
       ...(branch !== null ? { branch: String(branch) } : {}),
@@ -1523,6 +1535,7 @@ export function createAhpControlOps({
       resourceKind: existing.resourceKind,
       resourceId: existing.resourceId,
       ...(existing.forgeManagedPr === true ? { forgeManagedPr: true } : {}),
+      ...(existing.forgeBranch ? { forgeBranch: existing.forgeBranch } : {}),
       machineId: existing.machineId || null,
       repo: existing.repo || null,
       branch: existing.branch || null,
