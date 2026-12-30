@@ -23,6 +23,11 @@ const CLI_ENTRY = join(REPO_ROOT, 'modules', 'gateway', 'cli.mjs');
 const WINDOWS_SERIAL_UNIT_FILES = new Set([
   join(REPO_ROOT, 'tools', 'test-whole-system-backups.mjs'),
   join(REPO_ROOT, 'tools', 'test-fencing-and-broker.mjs'),
+  join(REPO_ROOT, 'tools', 'test-gateway-state.mjs'),
+  join(REPO_ROOT, 'tools', 'test-forge-prs.mjs'),
+  join(REPO_ROOT, 'tools', 'test-compute-pools.mjs'),
+  join(REPO_ROOT, 'tools', 'test-agenda-scheduler.mjs'),
+  join(REPO_ROOT, 'tools', 'test-forum-and-steering-cards.mjs'),
 ]);
 const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-gateway.mjs'),
