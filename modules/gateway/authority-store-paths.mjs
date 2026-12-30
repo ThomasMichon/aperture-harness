@@ -43,9 +43,17 @@ function hasTier1Filename(recovery) {
     && !name.includes('\0') && basename(name) === name;
 }
 
-function hasTier1Identity(recovery, postgresRecovery) {
-  return hasTier1Filename(recovery) || (postgresRecovery && recovery?.tier1BackendKind === 'postgres'
-    && recovery.tier1Path === 'postgres://restored');
+function matchesTier1File(recoveryStatePath, name, stateIdentity) {
+  const tier1Path = join(dirname(resolve(recoveryStatePath)), name);
+  return canonicalAuthorityPath(tier1Path) === canonicalAuthorityPath(stateIdentity);
+}
+
+function hasTier1Identity(recovery, recoveryStatePath, { stateIdentity, postgresRecovery }) {
+  if (hasTier1Filename(recovery)) {
+    return !stateIdentity || matchesTier1File(recoveryStatePath, recovery.tier1Path, stateIdentity);
+  }
+  return !stateIdentity && postgresRecovery && recovery?.tier1BackendKind === 'postgres'
+    && recovery.tier1Path === 'postgres://restored';
 }
 
 export function findAuthorityRecoveryState(statePath) {
@@ -56,16 +64,16 @@ export function findAuthorityRecoveryState(statePath) {
   const recovery = readRecoveryState(candidate);
   if (recovery === undefined) return null;
   if (!hasTier1Filename(recovery)) return candidate;
-  return canonicalAuthorityPath(join(dirname(candidate), recovery.tier1Path)) === canonicalAuthorityPath(state) ? candidate : null;
+  return matchesTier1File(candidate, recovery.tier1Path, state) ? candidate : null;
 }
 
-export function restoredAuthorityAdmission(path, { explicit = Boolean(path), postgresRecovery = false } = {}) {
+export function restoredAuthorityAdmission(path, { explicit = Boolean(path), postgresRecovery = false, stateIdentity } = {}) {
   const recovery = readRecoveryState(path);
   if (recovery === undefined) return { ready: !explicit, floor: 1 };
   if (!hasSupportedRecoverySchema(recovery)) return { ready: false, floor: 1 };
   const floor = recovery.freshAuthorityIncarnation;
   const validFloor = Number.isSafeInteger(floor) && floor >= 1;
-  if (!hasTier1Identity(recovery, postgresRecovery)) return { ready: false, floor: validFloor ? floor : 1 };
+  if (!hasTier1Identity(recovery, path, { stateIdentity, postgresRecovery })) return { ready: false, floor: validFloor ? floor : 1 };
   if (!validFloor) throw new Error('Restored authority incarnation is invalid');
   return {
     ready: recovery.priorGatewayStoppedOrFenced === true && recovery.priorIncarnationGrantsRevoked === true
@@ -87,10 +95,9 @@ function canonicalAuthorityPath(path) {
 export function gatewayAuthorityStorePaths({
   statePath, relationalPath, runtimeDir, configPath, recoveryStatePath, postgresRecovery = false, cfg = {}, flags = {},
 } = {}) {
-  const recovery = readRecoveryState(recoveryStatePath);
-  // Do not infer database paths without a readable recovery document and a valid state identity.
-  if (recoveryStatePath && !hasTier1Identity(recovery, postgresRecovery && !statePath && !relationalPath)) return null;
   const stateIdentity = statePath || relationalPath;
+  const recovery = readRecoveryState(recoveryStatePath);
+  if (recoveryStatePath && !hasTier1Identity(recovery, recoveryStatePath, { stateIdentity, postgresRecovery })) return null;
   const identityPath = stateIdentity || configPath;
   const stateDir = stateIdentity ? dirname(canonicalAuthorityPath(stateIdentity)) : runtimeDir;
   const namespace = identityPath

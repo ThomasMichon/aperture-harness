@@ -5,7 +5,7 @@ import { PassThrough } from 'node:stream';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import {
@@ -2725,6 +2725,51 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       await closed;
     }
   }
+
+  test('[os-boundary] Gateway serve rejects an explicit recovery document for a different Tier 1 state', async () => {
+    const dir = makeTmp('authority-recovery-mismatch-');
+    const statePath = join(dir, 'gateway-a.json');
+    const relationalPath = join(dir, 'gateway-a.sqlite');
+    const otherStatePath = join(dir, 'gateway-b.json');
+    const recoveryStatePath = join(dir, 'other-recovery.json');
+    const configPath = join(dir, 'gateway-config.json');
+    const { resourceFencePath, writeBrokerPath } = gatewayAuthorityStorePaths({ statePath: otherStatePath });
+    openResourceFence(resourceFencePath, { initialIncarnation: 15 }).close();
+    openWriteBroker(writeBrokerPath, { initialIncarnation: 15 }).close();
+    writeFileSync(statePath, '{"schemaVersion":1}');
+    writeFileSync(otherStatePath, '{"schemaVersion":1}');
+    writeFileSync(recoveryStatePath, JSON.stringify({
+      tier1Path: basename(otherStatePath),
+      authorityStores: { resourceFence: basename(resourceFencePath), writeBroker: basename(writeBrokerPath) },
+      priorGatewayStoppedOrFenced: true, priorIncarnationGrantsRevoked: true, freshAuthorityIncarnation: 20,
+    }));
+    writeFileSync(configPath, JSON.stringify({
+      port: 0, relationalState: { sqlitePath: relationalPath },
+      auth: { scheme: 'static-tokens', tokens: { 'test-admin': { principal: 'operator', roles: ['admin'] } } },
+    }));
+    await withServingGateway(configPath, ['--recovery-state', recoveryStatePath], async url => {
+      const health = await fetch(`${url}/healthz`, { signal: AbortSignal.timeout(1000) });
+      assert.equal(health.status, 200);
+      assert.equal((await health.json()).ok, true);
+      const grant = await fetch(`${url}/api/v1/broker/grants`, {
+        method: 'POST', headers: { Authorization: 'Bearer test-admin', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ actor: 'worker', repo: 'example/repo', allowedOperations: ['pr.comment'], idempotencyKey: 'grant-1' }),
+        signal: AbortSignal.timeout(1000),
+      });
+      assert.equal(grant.status, 503);
+      assert.equal((await grant.json()).code, 'authority-unavailable');
+    });
+    assert.equal(gatewayAuthorityStorePaths({ statePath, recoveryStatePath }), null);
+    assert.equal(gatewayAuthorityStorePaths({ relationalPath, recoveryStatePath }), null);
+    assert.deepEqual(restoredAuthorityAdmission(recoveryStatePath, { stateIdentity: statePath }), { ready: false, floor: 20 });
+    assert.deepEqual(restoredAuthorityAdmission(recoveryStatePath, { stateIdentity: otherStatePath }), { ready: true, floor: 20 });
+    const otherPaths = gatewayAuthorityStorePaths({ statePath: otherStatePath, recoveryStatePath });
+    assert.equal(realpathSync.native(otherPaths.writeBrokerPath), realpathSync.native(writeBrokerPath));
+    for (const [path, open] of [[resourceFencePath, openResourceFence], [writeBrokerPath, openWriteBroker]]) {
+      const store = open(path);
+      try { assert.equal(store.authorityIncarnation, 15); } finally { store.close(); }
+    }
+  });
 
   test('Gateway serve diagnoses damaged recovery without selecting authority history', async (t) => {
     const cases = [

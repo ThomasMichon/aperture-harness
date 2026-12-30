@@ -889,8 +889,9 @@ export async function main(argv) {
       const relCfg = cfg.relationalState && typeof cfg.relationalState === 'object' ? cfg.relationalState : null;
       const relSqlitePath = flags['relational-state-sqlite'] || relCfg?.sqlitePath || null;
       const relPg = flags['relational-state-pg-url'] || relCfg?.pg || null;
-      const recoveryStatePath = configuredRecoveryPath ?? findAuthorityRecoveryState(statePath || relSqlitePath);
-      const postgresRecovery = Boolean(configuredRecoveryPath && relPg && !statePath && !relSqlitePath);
+      const stateIdentity = statePath || relSqlitePath;
+      const recoveryStatePath = configuredRecoveryPath ?? findAuthorityRecoveryState(stateIdentity);
+      const postgresRecovery = Boolean(configuredRecoveryPath && relPg && !stateIdentity);
       const { assertNoInterruptedRestore } = await import('./state-store.mjs');
       assertNoInterruptedRestore(statePath, relSqlitePath, recoveryStatePath, artifactStoreDir, workingWikiDir,
         forumStorePath, routinesStorePath, agendaStorePath, computePoolStorePath);
@@ -1019,7 +1020,7 @@ export async function main(argv) {
       const tryActivateAuthority = () => {
         if (!authorityActivationPending || !writersReady()) return;
         try {
-          const admission = restoredAuthorityAdmission(recoveryStatePath, { postgresRecovery });
+          const admission = restoredAuthorityAdmission(recoveryStatePath, { stateIdentity, postgresRecovery });
           if (!admission.ready) return;
           hub.activateAuthority({ incarnationFloor: admission.floor });
           authorityActivationPending = false;
