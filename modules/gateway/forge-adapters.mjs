@@ -278,6 +278,11 @@ const hasNativeNumericId = id => (Number.isSafeInteger(id) && id > 0) || (typeof
 const hasNativeId = data => hasNativeNumericId(data?.id);
 const hasAdoThreadIds = data => hasNativeId(data) && hasNativeId(data?.comments?.[0]);
 
+function reviewCommitSha(data) {
+  const sha = data?.commit_id || data?.commitId;
+  return typeof sha === 'string' ? sha.trim() || null : null;
+}
+
 function assertWriteAcknowledged(data, acknowledges) {
   if (!acknowledges(data)) {
     throw Object.assign(new Error('The forge response lacks a valid native write ID; retry with the same key to reconcile'), { code: 'forge-write-unconfirmed' });
@@ -972,7 +977,7 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
         author: r.user?.login || 'unknown',
         isBot: r.user?.type === 'Bot',
         verdict: r.state,
-        commitSha: r.commit_id || null,
+        commitSha: reviewCommitSha(r),
         body: r.body || '',
         submittedAt: r.submitted_at || prData.updated_at,
       }));
@@ -1136,6 +1141,7 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
         author: data?.user?.login || cred.username || null,
         authorIsBot: data?.user?.type === 'Bot',
         verdict,
+        commitSha: reviewCommitSha(data),
         body,
         submittedAt,
         reviewAnchors,
@@ -1510,6 +1516,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
         author: reviewAuthor,
         authorIsBot,
         verdict,
+        commitSha: reviewCommitSha(revData),
         body,
         createdThreads,
         submittedAt: new Date().toISOString(),
@@ -1557,7 +1564,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       author: r.user?.login || 'unknown',
       isBot: Boolean(r.user?.is_bot),
       verdict: r.dismissed === true ? 'dismissed' : r.state,
-      commitSha: r.commit_id || null,
+      commitSha: reviewCommitSha(r),
       body: r.body || '',
       submittedAt: r.submitted_at || raw.updated_at,
     }));
@@ -1859,6 +1866,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
         author,
         authorIsBot,
         verdict,
+        commitSha: reviewCommitSha(data),
         body,
         createdThreads: applySubmittedBlockingFlags(createdThreads, reviewId, reviewAnchors),
         reviewAnchors,

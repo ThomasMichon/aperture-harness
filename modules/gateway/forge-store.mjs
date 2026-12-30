@@ -405,6 +405,7 @@ export function openForgeStore(dbPath = ':memory:', {
       saveProgress();
       return result;
     };
+    checkpoint.isResuming = Object.keys(progress).length > 0 || Object.keys(pending).length > 0;
     const promise = runWithWriter(async () => {
       let completed = false;
       const complete = result => {
@@ -1207,47 +1208,51 @@ export function openForgeStore(dbPath = ':memory:', {
     for (const { doc_json: json } of db.prepare("SELECT doc_json FROM repos WHERE visibility <> 'public'").iterate()) {
       const { forgeKind, host, port, basePath, org, project, repo, slug, scheme: repoScheme } = JSON.parse(json);
       const hostPort = port ? `${host}:${port}` : host;
-      const instance = foldPattern(hostPort) + escapePattern(basePath || '');
+      const mount = escapePattern(basePath || '');
       const slugPattern = foldPattern(slug);
-      const apiRoots = [];
-      if (forgeKind === 'github') {
-        const cloudHost = gitHubCloudApiHost({ host, port });
-        if (cloudHost) apiRoots.push(foldPattern(cloudHost));
-        if (!gitHubCloudApiHost({ host, port, scheme: repoScheme })) {
-          apiRoots.push(`${instance}${foldPattern('/api/v3')}`);
-          if (basePath) apiRoots.push(foldPattern(`${hostPort}/api/v3`));
+      const aliases = [`${foldPattern(forgeKind)}:${foldPattern(hostPort)}${mount}[/:]${slugPattern}`];
+      const webScheme = repoScheme === 'http' ? 'http' : 'https';
+      const webDefaultPort = Number(port) === (webScheme === 'http' ? 80 : 443);
+      const urlAuthorities = [[hostPort, scheme]];
+      // URL parsing drops a scheme's default port, but canonical keys keep their explicit port.
+      if (webDefaultPort) urlAuthorities.push([host, `(?:${foldPattern(webScheme)}://)?`]);
+      if (Number(port) === 22) urlAuthorities.push([host, `${foldPattern('ssh')}://`]);
+      const githubServerApi = forgeKind === 'github' && !gitHubCloudApiHost({ host, port, scheme: repoScheme });
+      const restPath = forgeKind === 'gitea' ? '/api/v1' : githubServerApi ? '/api/v3' : null;
+      for (const [authority, urlScheme] of urlAuthorities) {
+        const instance = foldPattern(authority) + mount;
+        aliases.push(`${urlScheme}${instance}/${slugPattern}`);
+        if (restPath) {
+          const suffix = foldPattern(`${restPath}/repos/`) + slugPattern;
+          aliases.push(`${urlScheme}${instance}${suffix}`);
+          if (forgeKind === 'github' && basePath) aliases.push(`${urlScheme}${foldPattern(authority)}${suffix}`);
         }
-      } else if (forgeKind === 'gitea') {
-        apiRoots.push(`${instance}${foldPattern('/api/v1')}`);
+        if (forgeKind === 'ado') {
+          for (const path of ['_git', '_apis/git/repositories']) {
+            aliases.push(`${urlScheme}${foldPattern(`${authority}/${org}/${project}/${path}/${repo}`)}`);
+          }
+        }
       }
-      const aliases = [
-        `${foldPattern(forgeKind)}:${instance}[/:]${slugPattern}`,
-        ...apiRoots.map(root => `${scheme}${root}${foldPattern('/repos/')}${slugPattern}`),
-        ...(forgeKind === 'ado'
-          ? [
-              `${scheme}${instance}/${slugPattern}`,
-              ...[
-                `${hostPort}/${org}/${project}/_git/${repo}`,
-                `${hostPort}/${org}/${project}/_apis/git/repositories/${repo}`,
-                ...(host === 'dev.azure.com' ? [`ssh.dev.azure.com/v3/${org}/${project}/${repo}`] : []),
-              ].map(alias => scheme + foldPattern(alias)),
-              ...(host === 'dev.azure.com'
-                ? [
-                    ...['_git', '_apis/git/repositories'].map(path =>
-                      `${scheme}${foldPattern(`${org}.visualstudio.com/`)}(?:[A-Za-z0-9_.~ -]+/)*${foldPattern(`${project}/${path}/${repo}`)}`),
-                    `(?:[A-Za-z0-9._-]+@)?${foldPattern('ssh.dev.azure.com:v3/')}${slugPattern}`,
-                  ]
-                : []),
-            ]
-          : [
-              `${scheme}${instance}/${slugPattern}`,
-              `${foldPattern(hostPort)}:${escapePattern(basePath?.slice(1) || '')}${basePath ? '/' : ''}${slugPattern}`,
-              ...(forgeKind === 'github' && host === 'github.com' && !port && !basePath ? [
-                `(?:[sS][sS][hH]://)?(?:[gG][iI][tT]@)?${foldPattern('ssh.github.com:443/')}${slugPattern}`,
-                `${foldPattern('git')}@${foldPattern('ssh.github.com:')}${slugPattern}`,
-              ] : []),
-            ]),
-      ];
+      if (forgeKind === 'ado' && host === 'dev.azure.com') {
+        aliases.push(
+          `${scheme}${foldPattern(`ssh.dev.azure.com/v3/${org}/${project}/${repo}`)}`,
+          ...['_git', '_apis/git/repositories'].map(path =>
+            `${scheme}${foldPattern(`${org}.visualstudio.com/`)}(?:[A-Za-z0-9_.~ -]+/)*${foldPattern(`${project}/${path}/${repo}`)}`),
+          `(?:[A-Za-z0-9._-]+@)?${foldPattern('ssh.dev.azure.com:v3/')}${slugPattern}`,
+        );
+      } else if (forgeKind !== 'ado') {
+        aliases.push(`${foldPattern(hostPort)}:${escapePattern(basePath?.slice(1) || '')}${basePath ? '/' : ''}${slugPattern}`);
+        if (forgeKind === 'github') {
+          const cloudHost = gitHubCloudApiHost({ host, port: webDefaultPort ? null : port });
+          if (cloudHost) aliases.push(`${scheme}${foldPattern(`${cloudHost}/repos/`)}${slugPattern}`);
+          if (host === 'github.com' && (!port || webDefaultPort) && !basePath) {
+            aliases.push(
+              `(?:[sS][sS][hH]://)?(?:[gG][iI][tT]@)?${foldPattern('ssh.github.com:443/')}${slugPattern}`,
+              `${foldPattern('git')}@${foldPattern('ssh.github.com:')}${slugPattern}`,
+            );
+          }
+        }
+      }
       for (const alias of aliases) {
         const reference = new RegExp(`(?:^|[^A-Za-z0-9_./:-])${alias}${end}`, 'u');
         if (content.some(text => reference.test(text))) fail();
@@ -1904,17 +1909,20 @@ export function openForgeStore(dbPath = ':memory:', {
         const fields = [body, ...(Array.isArray(comments) ? comments.flatMap(c => [c?.body, c?.path]) : [])];
         assertOutgoingVisibility(desc, fields, [], pr);
         let remoteRev = null;
+        let checkpointCommitSha = pr.headSha || null;
         if (adapterRegistry) {
           const adapter = adapterRegistry.getAdapter(desc);
           const adoWrites = (normVerdict === 'comment' ? 0 : 1) + (body ? 1 : 0) + (Array.isArray(comments) ? comments.length : 0);
           if (desc.forgeKind === 'ado' && adoWrites > 1 && !idempotencyKey) {
             throw makeError('invalid-input', 'An idempotencyKey is required for an Azure DevOps review with multiple writes');
           }
+          // A legacy retry without a recorded head must not infer the old review's revision from the current PR.
+          checkpointCommitSha = await checkpoint('review-head', () => checkpoint.isResuming ? null : (pr.headSha || null));
           remoteRev = await withPublicationGuard(desc.repoKey, fields, [], () => adapter.submitReview(desc, parsed.number, {
             verdict: normVerdict,
             body: String(body || ''),
             comments: Array.isArray(comments) ? comments : [],
-            commitId: pr.headSha || null,
+            commitId: checkpointCommitSha,
             explicitBinding: explicitBinding || desc.accountBinding || null,
             prAuthor: pr.author,
             prAuthorId: pr.authorId,
@@ -1930,7 +1938,7 @@ export function openForgeStore(dbPath = ':memory:', {
           authorKind: classifyParticipantKind(effectiveAuthor, effectiveIsBot),
           submittedByPrincipal: cleanReviewer,
           verdict: normVerdict,
-          commitSha: pr.headSha || null,
+          commitSha: remoteRev?.commitSha ?? checkpointCommitSha,
           body: String(body || ''),
           submittedAt: remoteRev?.submittedAt || currentIso(),
         };

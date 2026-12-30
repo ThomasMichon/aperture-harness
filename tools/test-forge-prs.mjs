@@ -316,6 +316,35 @@ test('public PR writes treat explicit HTTP and HTTPS default ports as the same p
   } finally { store.close(); }
 });
 
+test('public PR publication recognizes URL aliases for private keys with explicit default ports', async () => {
+  const store = openForgeStore(':memory:', { allowOfflineSimulation: true });
+  try {
+    store.upsertRepo({ ...github, visibility: 'public' });
+    const httpsKey = 'gitea:code.example.org:443/team/private';
+    store.upsertRepo({ repoKey: httpsKey, visibility: 'private' });
+    store.upsertRepo({ repoKey: 'gitea:plain.example.org:80/Forge/team/private', scheme: 'http', visibility: 'private' });
+    store.upsertRepo({ repoKey: 'gitea:ssh.example.org:22/team/private', visibility: 'private' });
+    const open = body => store.openPr({ repo: github.repoKey, title: 'Feature', headRef: 'feature', body });
+    const { pr: { prId } } = await open([
+      'http://code.example.org/team/private/pulls/1',
+      'https://code.example.org:8443/team/private/pulls/1',
+      'http://plain.example.org/forge/api/v1/repos/team/private/pulls/1',
+      'https://ssh.example.org/team/private/pulls/1',
+    ].join('\n'));
+    for (const body of [
+      httpsKey,
+      'https://code.example.org/team/private/pulls/1',
+      'https://code.example.org:443/api/v1/repos/team/private/pulls/1',
+      'http://plain.example.org/Forge/api/v1/repos/team/private/pulls/1',
+      'ssh://ssh.example.org/team/private.git',
+      'ssh://ssh.example.org/api/v1/repos/team/private/pulls/1',
+    ]) {
+      await assert.rejects(open(body), { code: 'visibility-violation' });
+      await assert.rejects(store.replyToPrThread({ prId, body }), { code: 'visibility-violation' });
+    }
+  } finally { store.close(); }
+});
+
 test('public PR writes match private repository URLs after normalizing dot segments', async () => {
   const store = openForgeStore(':memory:', { allowOfflineSimulation: true });
   try {
@@ -855,6 +884,55 @@ test('[os-boundary] lost create acknowledgments recover PRs, comments and review
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a recovered review keeps its original commit after the PR advances', async () => {
+  for (const [repo, reportedCommit] of [[github, null], [gitea, 'head-one']]) {
+    let headSha = reportedCommit ? '' : 'head-one';
+    let visible = false;
+    let postedReview;
+    let reviewPosts = 0;
+    const adapterRegistry = registry(repo, async (url, { method, body }) => {
+      const path = new URL(url).pathname;
+      if (path === '/graphql') {
+        return response({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: {}, nodes: [] } } } } });
+      }
+      if (path.endsWith('/user')) return response({ login: 'reviewer' });
+      if (path.endsWith('/pulls') || path.endsWith('/pulls/1')) {
+        return response({ ...prPayload, head: { ...prPayload.head, sha: headSha } });
+      }
+      if (path.endsWith('/reviews')) {
+        if (method === 'POST') {
+          reviewPosts++;
+          const payload = JSON.parse(body);
+          assert.equal(payload.commit_id, headSha || undefined);
+          postedReview = { id: 21, body: payload.body, user: { login: 'reviewer' }, ...(reportedCommit ? { commitId: reportedCommit } : {}) };
+          throw new Error('Review response lost');
+        }
+        return response(visible ? [postedReview] : []);
+      }
+      if (path.endsWith('/check-runs')) return response({ check_runs: [] });
+      if (path.endsWith('/status')) return response({ statuses: [] });
+      if (path.includes('/branches/') || path.includes('/rules/')) return response({}, 404);
+      return response([]);
+    });
+    const store = openForgeStore(':memory:', { adapterRegistry });
+    try {
+      store.upsertRepo(repo);
+      const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: 'Feature', headRef: 'feature' });
+      const args = { prId, reviewer: 'reviewer', verdict: 'approve', body: 'Reviewed', idempotencyKey: 'same-review' };
+      await assert.rejects(store.submitPrReview(args), /Review response lost/u);
+      headSha = 'head-two';
+      assert.equal((await store.getPr(prId, { refresh: true })).pr.headSha, headSha);
+      visible = true;
+      const recovered = await store.submitPrReview(args);
+      assert.equal(recovered.pr.headSha, 'head-two');
+      assert.equal(recovered.review.commitSha, 'head-one');
+      assert.equal(recovered.pr.reviews.find(review => review.reviewId === '21').commitSha, 'head-one');
+      assert.deepEqual(await store.submitPrReview(args), recovered);
+      assert.equal(reviewPosts, 1);
+    } finally { store.close(); }
   }
 });
 
