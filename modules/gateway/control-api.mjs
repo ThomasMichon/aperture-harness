@@ -14,8 +14,8 @@ import { assertCustodyOperatorId, normalizeResourceKey } from './resource-fence.
 import { evaluateRoutineEvidence, MAX_ROUTINE_EXIT_CRITERIA, queryEmptyInbox } from './routines-and-inbox.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
 import { assertCurrentAhpSchema, assertValidVenuePrefix, PROJECTED_VENUE_KINDS, VENUE_KINDS } from './state-ahp.mjs';
-import { assertPublicSessionMetadata, configuredMachineOwnerAllows, isAdminActor, redactMachineVenuePolicy } from './state-service.mjs';
-import { applyPagination, StateStoreError, createNdjsonLineParser } from './state-store.mjs';
+import { assertPublicSessionMetadata, configuredMachineOwnerAllows, hasGuidanceFields, isAdminActor, redactMachineVenuePolicy, stripGuidanceFields } from './state-service.mjs';
+import { applyPagination, StateStoreError, createNdjsonLineParser, isGatewayStateId } from './state-store.mjs';
 import {
   evaluateHostStateReclamation,
   evaluateIdleSessionRetirement,
@@ -2630,18 +2630,15 @@ export function createControlPlane({
     }
   }
 
-  function projectGuidanceForActor(record, actor, admin) {
-    if (!record.guidanceStatus && !record.guidanceFingerprint && !record.guidanceDraining) return record;
+  function projectGuidanceForActor(record, actor, admin, authenticatedHostingProvider = false) {
+    if (!hasGuidanceFields(record)) return record;
     try {
       assertMachineAuthorized(record.machineId, actor, admin);
-      assertOwnedOrAdmin(record, actor, admin, 'guidance record');
+      if (!authenticatedHostingProvider) assertOwnedOrAdmin(record, actor, admin, 'guidance record');
       return record;
     } catch (error) {
       if (error.code !== 'forbidden') throw error;
-      const { guidanceFingerprint, availableGuidanceFingerprint, loadedGuidanceFingerprint, guidanceStatus,
-        guidanceChangedSources, guidanceSeverity, lastGuidanceNotifiedDigest, lastGuidanceNotifiedSeverity,
-        guidanceDraining, ...visible } = record;
-      return visible;
+      return stripGuidanceFields(record);
     }
   }
 
@@ -4420,7 +4417,7 @@ export function createControlPlane({
                 try {
                   await invoke('sessions.send', {
                     text, flushProjection: !reportFailure,
-                    idempotencyKey: `${turnKey}:${reportFailure ? 'notice' : receipt.recovered ? 'recovery' : 'continuation'}`,
+                    idempotencyKey: `${turnKey}:${reportFailure ? 'notice' : receipt.recovered ? 'recovery-replacement' : 'continuation'}`,
                   }, outcome.targetHostId);
                   persistReceipt({ ...receipt, ...(reportFailure ? { failureNoticeSent: true } : { continuationSent: true }) });
                 } catch (error) {
@@ -4541,7 +4538,7 @@ export function createControlPlane({
                   }
                   await invoke('sessions.send', {
                     text: `[Aperture Host] Guidance reload did not complete: ${error.message}`.slice(0, 4000),
-                    flushProjection: true, idempotencyKey: `${turnKey}:recovery`,
+                    flushProjection: true, idempotencyKey: `${turnKey}:recovery-source`,
                   }, currentHostId);
                 } catch (recoveryError) {
                   throw new StateStoreError(error.code || 'host-reload-failed', error.message, { recoveryError: recoveryError.message });
@@ -4713,7 +4710,8 @@ export function createControlPlane({
             assertMachineAuthorized(s.machineId, actor, admin);
             assertOwnedOrAdmin(s, actor, admin, `session "${s.sessionId}"`);
           }
-          result = s;
+          const currentHost = isGatewayStateId(s.metadata?.hostId) ? store.getHost(s.metadata.hostId) : null;
+          result = projectGuidanceForActor(s, actor, admin, currentHost && isAuthenticatedCurrentHost(currentHost, s, actor));
           break;
         }
         case 'sessions.list': {

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { after, before, describe, test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import {
   computeGuidanceFingerprint, consumeRecordedGuidanceNotice, createGuidanceSourceWatcher, createStaleGuidanceTracker,
   diffGuidanceFingerprints, readProjectedGuidanceFingerprint,
@@ -20,8 +21,10 @@ import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { createLengthPrefixedParser, packLengthPrefixed, selectHostProvider } from '../modules/gateway/protocol.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
+import { createGatewayStateStreamSession } from '../modules/gateway/state-service.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 import { hostProviderSelector, venueProjectionOptions } from '../modules/gateway/venue-projection.mjs';
+import { renderObservatoryHtml } from '../modules/gateway/web-ui.mjs';
 
 const actor = { principal: 'operator@example.org', machineId: 'machine-a', roles: ['admin'], allowedMachines: ['machine-a', 'machine-b'] };
 const sessionId = 'session-reload';
@@ -556,7 +559,7 @@ function reloadFixture(t, { status = 'active', legacySource = false, hostOwner =
       if (!provider) return { ok: false, code: 'provider-not-found' };
       return fakeStream(provider, request => {
         calls.push({ registrationId: provider.registrationId, ...request });
-        const reply = onRequest(request, state);
+        const reply = onRequest(request, state, provider.registrationId);
         if (reply) return reply;
         if (request.op === 'session.suspend') return { ok: true, sessionId, suspended: true, ahpIdle: true, queuedTurns: 0 };
         if (request.op === 'session.state.export') return { ok: true, files: [{ path: 'events.jsonl', dataBase64: 'e30K' }] };
@@ -873,6 +876,126 @@ test('a source recovery turn does not consume the success continuation key on a 
   assert.match(sends[0].text, /Fixture handover interrupted/u);
   assert.match(sends[1].text, /Active guidance fingerprint/u);
   assert.notEqual(sends[0].idempotencyKey, sends[1].idempotencyKey);
+});
+
+test('a source recovery turn does not consume the replacement recovery key on retry', async t => {
+  const service = { principal: 'svc-host', machineId: 'machine-a', connectionId: 'host-old', roles: [] };
+  const failures = new Set(['session.state.export', 'session.resume']);
+  const dispatched = new Set();
+  const { calls, dispatch, state } = reloadFixture(t, { hostOwner: service.principal, onRequest(request, _, hostId) {
+    if ((request.op !== 'session.resume' || hostId === 'host-new') && failures.delete(request.op)) {
+      return { ok: false, code: 'host-unreachable', message: `Fixture failed ${request.op}` };
+    }
+    if (request.op === 'session.send') dispatched.add(request.idempotencyKey);
+    return null;
+  } });
+  const args = { sourceHostId: 'host-old', targetHostId: 'host-new', reloadKey: 'fixture-two-recoveries' };
+  assert.match((await dispatch('hosts.reload', args, service)).message, /Fixture failed session.state.export/u);
+  const retried = await dispatch('hosts.reload', args, service);
+  assert.equal(retried.result?.recovered, true, JSON.stringify(retried));
+  assert.equal(state.getSession(sessionId).guidanceReloadReceipt.continuationSent, true);
+  const sends = calls.filter(request => request.op === 'session.send');
+  assert.deepEqual(sends.map(request => request.registrationId), ['host-old', 'host-new']);
+  assert.equal(dispatched.size, 2);
+  assert.match(sends[1].text, /recovered on the replacement Host/u);
+});
+
+test('gateway-state keeps guidance private to the in-scope owner, authenticated Host, and admin', t => {
+  const hostActor = { principal: 'svc-host', machineId: 'machine-a', connectionId: 'host-old', roles: [] };
+  const { state } = reloadFixture(t, { hostOwner: hostActor.principal });
+  const available = fingerprints('next');
+  state.reportAvailableGuidance('host-old', { availableGuidanceFingerprint: available });
+  state.acknowledgeGuidanceNotice('host-old', sessionId, available.digest, 'routine');
+  const receipt = { previousDigest: fingerprints().digest, reason: 'fixture private reason' };
+  state.migrateSessionHost(sessionId, { machineId: 'machine-a', status: 'active' }, { guidanceReloadReceipt: receipt });
+  const read = (who, op, params) => {
+    let reply;
+    const stream = createGatewayStateStreamSession({
+      stateStore: state, actor: who,
+      isAuthenticatedProviderPrincipal: identity => identity.hostId === 'host-old' && identity.service === 'ahp-host'
+        && identity.role === 'provider' && identity.machineId === hostActor.machineId && identity.principal === hostActor.principal
+        && identity.connectionId === hostActor.connectionId,
+      sendData: data => { reply = JSON.parse(data); },
+      closeStream: () => assert.fail('Unexpected stream close'),
+    });
+    stream.onData(Buffer.from(`${JSON.stringify({ op, params })}\n`));
+    stream.onClose();
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    return op === 'sessions.list' ? reply.result.find(session => session.sessionId === sessionId) : reply.result;
+  };
+  for (const [op, params] of [['sessions.get', { sessionId }], ['sessions.list', {}]]) {
+    for (const who of [
+      { principal: 'other', machineId: 'machine-a', roles: ['state-reader'], allowedMachines: ['machine-a'] },
+      { ...actor, roles: ['state-reader'], allowedMachines: ['machine-b'] },
+      { ...hostActor, connectionId: 'host-new' },
+      { ...hostActor, allowedMachines: ['machine-b'] },
+    ]) {
+      const session = read(who, op, params);
+      assert.equal(session.metadata.hostId, 'host-old');
+      assert.deepEqual(Object.keys(session).filter(key => /guidance/iu.test(key)), []);
+    }
+    for (const who of [{ ...actor, roles: ['state-reader'] }, hostActor, actor]) {
+      const session = read(who, op, params);
+      assert.equal(session.guidanceStatus, 'stale');
+      assert.equal(session.loadedGuidanceFingerprint.digest, fingerprints().digest);
+      assert.equal(session.availableGuidanceFingerprint.digest, available.digest);
+      assert.equal(session.lastGuidanceNotifiedDigest, available.digest);
+      assert.deepEqual(session.guidanceReloadReceipt, receipt);
+    }
+  }
+});
+
+test('control projections omit a standalone reload receipt outside owner and machine scope', async t => {
+  const state = createGatewayStateStore();
+  t.after(() => state.close());
+  const machineId = 'machine-a';
+  state.upsertSession({ sessionId, machineId, owner: actor.principal, status: 'active' });
+  const receipt = { previousDigest: fingerprints().digest, reason: 'fixture private reason' };
+  state.migrateSessionHost(sessionId, { machineId, status: 'active' }, { guidanceReloadReceipt: receipt });
+  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [] });
+  const call = (op, who) => control.dispatch({ op, params: { sessionId } }, who);
+  const owner = { ...actor, roles: [] };
+  for (const [op, getSession] of [
+    ['sessions.get', reply => reply.result],
+    ['sessions.list', reply => reply.result.find(record => record.sessionId === sessionId)],
+    ['observatory.snapshot', reply => reply.result.sessions.find(record => record.sessionId === sessionId)],
+  ]) {
+    for (const who of [{ ...owner, principal: 'other' }, { ...owner, allowedMachines: ['machine-b'] }]) {
+      const visible = getSession(await call(op, who));
+      assert.equal(visible.sessionId, sessionId);
+      assert.equal(Object.hasOwn(visible, 'guidanceReloadReceipt'), false);
+    }
+    assert.deepEqual(getSession(await call(op, owner)).guidanceReloadReceipt, receipt);
+  }
+});
+
+test('Workbench reconnect uses the reload result while a superseding snapshot is pending', async () => {
+  const html = renderObservatoryHtml();
+  const reconnect = html.slice(html.indexOf('    async function reconnectChatAfterReload('), html.indexOf("    reloadGuidanceBtn.addEventListener('click'"));
+  const refresh = html.slice(html.indexOf('    async function refreshSnapshot('), html.indexOf('    function refresh()'));
+  const original = { sessionId, lifecycleGeneration: 1, revision: 1, status: 'active', metadata: { hostId: 'host-old' } };
+  const result = { ...original, lifecycleGeneration: 2, revision: 2, metadata: { hostId: 'host-new' } };
+  const latest = { ...result, lifecycleGeneration: 3, revision: 3, metadata: { hostId: 'host-latest' } };
+  const requested = Promise.withResolvers();
+  const overlapping = Promise.withResolvers();
+  const replies = [requested.promise, overlapping.promise];
+  const connected = [];
+  const context = {
+    activeSnap: { sessions: [original] }, snapshotSequence: 0, chatHostId: 'host-old', chatSessionId: sessionId, chatWs: null,
+    rpc: () => replies.shift(), log: message => assert.fail(message),
+    connectChatSession(session) { connected.push(session.metadata.hostId); },
+  };
+  runInNewContext(`${refresh}\n${reconnect}\nfunction refresh() { return refreshSnapshot(() => {}); }`, context);
+  const reconnection = context.reconnectChatAfterReload(sessionId, result);
+  const newerRefresh = context.refresh();
+  requested.resolve({ sessions: [original] });
+  await reconnection;
+  assert.deepEqual(connected, ['host-new']);
+  overlapping.resolve({ sessions: [latest] });
+  await newerRefresh;
+  replies.push(Promise.resolve({ sessions: [latest] }));
+  await context.reconnectChatAfterReload(sessionId, result);
+  assert.deepEqual(connected, ['host-new', 'host-latest']);
 });
 
 test('only an authenticated retry can report a failed migrated continuation without flushing again', async t => {

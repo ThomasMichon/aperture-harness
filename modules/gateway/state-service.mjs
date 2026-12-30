@@ -1,4 +1,4 @@
-import { StateStoreError, createNdjsonLineParser, deriveAssetId } from './state-store.mjs';
+import { StateStoreError, createNdjsonLineParser, deriveAssetId, isGatewayStateId } from './state-store.mjs';
 import { isInteractiveRecoveryTask } from './state-work.mjs';
 
 export const GATEWAY_STATE_SERVICE = 'gateway-state';
@@ -44,6 +44,22 @@ const WRITE_OPS = new Set([
 ]);
 
 const ADMIN_ONLY_OPS = new Set(['backup.create']);
+
+const GUIDANCE_FIELDS = [
+  'guidanceFingerprint', 'loadedGuidanceFingerprint', 'availableGuidanceFingerprint', 'guidanceStatus',
+  'guidanceChangedSources', 'guidanceSeverity', 'lastGuidanceNotifiedDigest', 'lastGuidanceNotifiedSeverity',
+  'guidanceDraining', 'guidanceReloadReceipt',
+];
+
+export function hasGuidanceFields(record) {
+  return Boolean(record && GUIDANCE_FIELDS.some(field => Object.hasOwn(record, field)));
+}
+
+export function stripGuidanceFields(record) {
+  const visible = { ...record };
+  for (const field of GUIDANCE_FIELDS) delete visible[field];
+  return visible;
+}
 
 function isPlainObject(v) {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
@@ -135,6 +151,27 @@ export function configuredMachineOwnerAllows(machineOwners, canonicalMachineId, 
     if (!(Array.isArray(owner) ? owner : [owner]).includes(principal)) return false;
   }
   return matched ? true : null;
+}
+
+function redactSessionGuidance(store, session, actor, policy, admin, isAuthenticatedProviderPrincipal) {
+  if (!hasGuidanceFields(session) || admin) return session;
+  const machineId = session.machineId?.trim().toLowerCase();
+  const scope = actor.allowedMachines;
+  if (Array.isArray(scope) && scope.length && !scope.includes('*')
+    && !scope.some(id => String(id).trim().toLowerCase() === machineId)) return stripGuidanceFields(session);
+
+  const granted = configuredMachineOwnerAllows(policy.machineOwners, machineId, actor.principal);
+  if (granted !== false) {
+    const hostId = session.metadata?.hostId;
+    const host = isGatewayStateId(hostId) ? store.getHost(hostId) : null;
+    if (host && session.machineId === host.machineId && actor.machineId === host.machineId && isAuthenticatedProviderPrincipal?.({
+      hostId, service: host.service, role: host.role, machineId: host.machineId,
+      principal: actor.principal, connectionId: actor.connectionId,
+    })) return session;
+    const machine = machineId ? store.getMachine(session.machineId) : null;
+    if (session.owner === actor.principal && (granted ?? (!machine?.principal || machine.principal === actor.principal))) return session;
+  }
+  return stripGuidanceFields(session);
 }
 
 export function redactMachineVenuePolicy(store, machine, actor, policy, admin) {
@@ -261,10 +298,12 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
       }
 
       case 'sessions.list':
-        result = stateStore.listSessions(params.filter || params);
+        result = stateStore.listSessions(params.filter || params)
+          .map(session => redactSessionGuidance(stateStore, session, actor, policy, admin, options.isAuthenticatedProviderPrincipal));
         break;
       case 'sessions.get':
-        result = stateStore.getSession(params.sessionId);
+        result = redactSessionGuidance(stateStore, stateStore.getSession(params.sessionId),
+          actor, policy, admin, options.isAuthenticatedProviderPrincipal);
         break;
       case 'sessions.upsert': {
         const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
@@ -562,7 +601,10 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
 /**
  * Attaches an NDJSON RPC stream session to an in-Hub virtual `gateway-state` stream.
  */
-export function createGatewayStateStreamSession({ stateStore, actor, policy = {}, isAutonomyPaused = null, backupOptions = {}, sendData, closeStream }) {
+export function createGatewayStateStreamSession({
+  stateStore, actor, policy = {}, isAutonomyPaused = null, isAuthenticatedProviderPrincipal = null,
+  backupOptions = {}, sendData, closeStream,
+}) {
   let closed = false;
   const parser = createNdjsonLineParser({
     maxLineBytes: MAX_STATE_MESSAGE_BYTES,
@@ -584,7 +626,7 @@ export function createGatewayStateStreamSession({ stateStore, actor, policy = {}
         return;
       }
       const options = typeof backupOptions === 'function' ? backupOptions() : backupOptions;
-      const reply = dispatchStateRpc(stateStore, req, actor, policy, { ...options, isAutonomyPaused });
+      const reply = dispatchStateRpc(stateStore, req, actor, policy, { ...options, isAutonomyPaused, isAuthenticatedProviderPrincipal });
       const payload = { id: req?.id ?? null, ...reply };
       const encoded = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');
       if (encoded.length > MAX_STATE_REPLY_BYTES) {

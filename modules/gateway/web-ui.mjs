@@ -1315,7 +1315,12 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     async function reconnectChatAfterReload(sessionId, fallback) {
       await refresh();
       if (chatSessionId !== sessionId) return;
-      const updated = activeSnap?.sessions?.find(s => s.sessionId === sessionId) || fallback;
+      const observed = activeSnap?.sessions?.find(s => s.sessionId === sessionId);
+      const observedGeneration = observed?.lifecycleGeneration ?? 0;
+      const fallbackGeneration = fallback?.lifecycleGeneration ?? 0;
+      const observedIsNewer = observed && (observedGeneration > fallbackGeneration
+        || (observedGeneration === fallbackGeneration && (observed.revision ?? 0) > (fallback?.revision ?? 0)));
+      const updated = observedIsNewer ? observed : (fallback ?? observed);
       if (updated && (chatHostId !== (updated.metadata?.hostId || updated.machineId)
         || (!chatWs && ['active', 'idle', 'starting'].includes(updated.status)))) await connectChatSession(updated);
     }

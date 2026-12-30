@@ -1290,24 +1290,26 @@ export function createGatewayHub({
     })).catch(() => {}).finally(() => { computeReconcileInFlight = false; });
   }
 
+  function isAuthenticatedProviderPrincipal({ hostId, service, role, machineId, principal, connectionId }) {
+    for (const reg of registrations.values()) {
+      const conn = connections.get(reg.connId);
+      if (!conn?.authenticated || conn.principal !== principal) continue;
+      if (service && reg.service !== service) continue;
+      if (role && reg.role !== role) continue;
+      if (machineId && reg.machineId !== machineId) continue;
+      if (hostId && (reg.metadata?.hostId !== hostId || conn.id !== connectionId
+        || !authorizeRegisteredHostProvider(activeStateStore.getHost(hostId), reg))) continue;
+      return true;
+    }
+    return false;
+  }
+
   const controlPlane = activeStateStore ? createControlPlane({
     stateStore: activeStateStore,
     refreshProjectedVenue,
     reloadHostProvider,
     listLiveProviders: filter => listProviders(filter),
-    isAuthenticatedProviderPrincipal: ({ hostId, service, role, machineId, principal, connectionId }) => {
-      for (const reg of registrations.values()) {
-        const conn = connections.get(reg.connId);
-        if (!conn || !conn.authenticated) continue;
-        if (service && reg.service !== service) continue;
-        if (role && reg.role !== role) continue;
-        if (machineId && reg.machineId !== machineId) continue;
-        if (hostId && (reg.metadata?.hostId !== hostId || conn.id !== connectionId
-          || !authorizeRegisteredHostProvider(activeStateStore.getHost(hostId), reg))) continue;
-        if (conn.principal === principal) return true;
-      }
-      return false;
-    },
+    isAuthenticatedProviderPrincipal,
     openHubStream,
     getRecoveryState: () => readLiveRecoveryState(),
     onRecoveryResume: async ({ operatorOverrides = [] } = {}) => {
@@ -1924,9 +1926,10 @@ export function createGatewayHub({
               roles: conn.roles,
               machineId: conn.machineId,
               allowedMachines: conn.allowedMachines,
+              connectionId: conn.id,
             };
             const builtinSession = providerReg.builtin === GATEWAY_CONTROL_SERVICE
-              ? controlPlane.createStreamSession({ actor: { ...actor, connectionId: conn.id }, sendData: sendStreamData, closeStream: closeBuiltInStream })
+              ? controlPlane.createStreamSession({ actor, sendData: sendStreamData, closeStream: closeBuiltInStream })
               : createGatewayStateStreamSession({
                   stateStore: activeStateStore,
                   backupOptions: () => ({
@@ -1940,6 +1943,7 @@ export function createGatewayHub({
                   }),
                   actor,
                   policy: statePolicy,
+                  isAuthenticatedProviderPrincipal,
                   isAutonomyPaused: () => Boolean(readLiveRecoveryState()?.unattendedAutonomyPaused),
                   sendData: sendStreamData,
                   closeStream: closeBuiltInStream,
