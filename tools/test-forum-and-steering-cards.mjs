@@ -152,7 +152,7 @@ test('[os-boundary] Host resumes current Sessions and rejects an expired resume 
   };
   let nativeCreateGate;
   let callbacks;
-  const makeSession = sessionId => ({ sessionId, async disconnect() { disconnected.push(sessionId); }, async destroy() {} });
+  const makeSession = sessionId => ({ sessionId, on() { return () => {}; }, async disconnect() { disconnected.push(sessionId); }, async destroy() {} });
   await connector.start();
   const dir = makeTmp('forum-ahp-');
   runtime = await startProductionAhpHost({
@@ -539,6 +539,176 @@ test('Venue attachment and provisioning hold the Session lifecycle lock through 
     assert.equal((await downgrade).result.thread.mode, 'Plan');
     assert.equal((await cp.dispatch({ op, params }, actor)).code, 'forbidden');
   }
+});
+
+test('provisioning and handback use the current Forum Thread and execution revision', async t => {
+  const stateStore = createGatewayStateStore();
+  const forum = openForumStore(':memory:');
+  t.after(() => { forum.close(); stateStore.close(); });
+  const actor = { principal: 'operator', roles: ['admin'] };
+  const sessionId = 'forum-worker';
+  stateStore.upsertSession({ sessionId, machineId: 'machine', owner: actor.principal });
+  stateStore.upsertVenueSource({ sourceId: 'source', machineId: 'machine', kind: 'worktree-root' });
+  stateStore.upsertThread({ threadId: 'legacy-thread', activeSessionId: sessionId, owner: actor.principal });
+  const cp = createControlPlane({ stateStore, getForumStore: () => forum, listLiveProviders: () => [{}],
+    openHubStream: localRpcProvider(req => req.op === 'venue.provision'
+      ? { ok: true, venueId: 'forum-venue', prefix: 'sample', kind: 'worktree', workspace: join(process.cwd(), 'example-worktree') }
+      : { ok: true }) });
+  const { threadId } = await callOp(cp, 'forum.threads.create', { title: 'Forum worktree', mode: 'Autopilot' }, actor);
+  await callOp(cp, 'forum.threads.admitContract', { threadId }, actor);
+  const { executionRevision } = await callOp(cp, 'forum.threads.admitContract', { threadId, activeSessionId: sessionId }, actor);
+  const { claim } = await callOp(cp, 'venues.provision', { sourceId: 'source', sessionId, prefix: 'sample' }, actor);
+  assert.equal(claim.threadId, threadId);
+  assert.equal(claim.ownerKind, 'thread');
+  assert.equal(stateStore.getThread(threadId).owner, actor.principal);
+  assert.equal(stateStore.getThread(threadId).activeSessionId, null);
+  assert.deepEqual(stateStore.listClaims({ threadId }).map(c => c.claimId), [claim.claimId]);
+  assert.equal(stateStore.listClaims({ threadId: 'legacy-thread' }).length, 0);
+  const projection = stateStore.getThread(threadId);
+  const snapshot = await callOp(cp, 'observatory.snapshot', {}, actor);
+  const projectedSnapshot = snapshot.threads.find(record => record.threadId === threadId);
+  assert.equal(projectedSnapshot.activeSessionId, sessionId);
+  assert.equal(projectedSnapshot.executionRevision, executionRevision);
+  assert.deepEqual(stateStore.getThread(threadId), projection);
+  const handback = { threadId, sessionId, expectedRevision: projection.revision, expectedExecutionRevision: executionRevision,
+    handback: { summary: 'Review the worktree changes' } };
+  const submit = overrides => cp.dispatch({ op: 'threads.handback', params: { ...handback, ...overrides } }, actor);
+  assert.equal((await submit({ expectedExecutionRevision: projection.executionRevision })).code, 'conflict');
+  assert.equal((await submit({ expectedExecutionRevision: undefined })).code, 'invalid-input');
+  const saved = await callOp(cp, 'threads.handback', handback, actor);
+  assert.equal(saved.handback.updatedBySessionId, sessionId);
+  assert.equal(saved.handback.summary, handback.handback.summary);
+  assert.equal((await submit()).code, 'conflict');
+});
+
+test('confirmed idle retirement releases the Forum worker lease without settling its custody', async t => {
+  const stateStore = createGatewayStateStore();
+  const forum = openForumStore(':memory:');
+  t.after(() => { forum.close(); stateStore.close(); });
+  const actor = { principal: 'operator', roles: ['admin'] };
+  const sessionId = 'forum-worker';
+  stateStore.upsertHost({ hostId: 'host', machineId: 'machine' });
+  stateStore.upsertSession({ sessionId, machineId: 'machine', provider: 'ahp', status: 'idle', metadata: { hostId: 'host' } });
+  stateStore.upsertSession({ sessionId: 'next-worker', machineId: 'machine' });
+  let confirmClose = false;
+  const cp = createControlPlane({
+    stateStore, getForumStore: () => forum,
+    listLiveProviders: () => [{ registrationId: 'host-registration', generation: 1 }],
+    openHubStream: localRpcProvider(req => {
+      assert.equal(req.op, 'session.close');
+      return confirmClose ? { ok: true, sessionId, closed: true, ahpIdle: true, queuedTurns: 0, retirementId: req.retirementId }
+        : { ok: false, code: 'session-not-idle', closeRefused: true };
+    }),
+  });
+  const { threadId } = await callOp(cp, 'forum.threads.create', { title: 'Forum worktree', mode: 'Autopilot' }, actor);
+  const admitted = await callOp(cp, 'forum.threads.admitContract', { threadId, activeSessionId: sessionId }, actor);
+  const projection = stateStore.upsertThread({ threadId, metadata: { forumCustodyProjection: true } });
+  const claim = stateStore.upsertClaim({ threadId, resourceId: 'worktree', resourceKind: 'worktree', dirtyState: 'dirty' });
+  assert.equal(forum.retireWorkerLease({ threadId, sessionId, executionRevision: admitted.executionRevision + 1 }), false);
+  const retire = () => callOp(cp, 'sessions.retireIdle', { sessionId, quietBoundary: { ahpIdle: true } }, actor);
+  assert.equal((await retire()).retired, false);
+  assert.equal(forum.getThread(threadId).activeSessionId, sessionId);
+  confirmClose = true;
+  const retired = await retire();
+  assert.equal(retired.session.status, 'closed');
+  assert.deepEqual(retired.preservedThreadClaims.map(record => record.claimId), [claim.claimId]);
+  const released = forum.getThread(threadId);
+  assert.equal(released.activeSessionId, null);
+  assert.deepEqual(released.contract, admitted.contract);
+  assert.equal(released.executionRevision, admitted.executionRevision);
+  assert.equal(released.custodyRetained, true);
+  assert.deepEqual(stateStore.getClaim(claim.claimId), claim);
+  const replacement = await callOp(cp, 'forum.threads.admitContract', { threadId, activeSessionId: 'next-worker' }, actor);
+  assert.equal(replacement.executionRevision, admitted.executionRevision + 1);
+  assert.equal(forum.retireWorkerLease({ threadId, sessionId, executionRevision: admitted.executionRevision }), false);
+  assert.equal(forum.getThread(threadId).activeSessionId, 'next-worker');
+  const late = await cp.dispatch({ op: 'threads.handback', params: {
+    threadId, sessionId, expectedRevision: projection.revision, expectedExecutionRevision: replacement.executionRevision,
+    handback: { summary: 'Stale worker' },
+  } }, actor);
+  assert.equal(late.code, 'forbidden');
+  assert.deepEqual(stateStore.getThread(threadId), projection);
+});
+
+test('explicit close and forced-close reconciliation release only the confirmed Forum worker lease', async t => {
+  const stateStore = createGatewayStateStore();
+  const forum = openForumStore(':memory:');
+  t.after(() => { forum.close(); stateStore.close(); });
+  const actor = { principal: 'operator', roles: ['admin'] };
+  let online = true;
+  stateStore.upsertHost({ hostId: 'host', machineId: 'machine' });
+  const makePlane = () => createControlPlane({
+    stateStore, getForumStore: () => forum,
+    listLiveProviders: () => online ? [{ registrationId: 'host-registration', generation: 1 }] : [],
+    openHubStream: localRpcProvider(req => {
+      assert.equal(req.op, 'session.close');
+      const binding = forum.getWorkerBinding(req.sessionId);
+      assert.equal(forum.getThread(binding.threadId).activeSessionId, req.sessionId);
+      return { ok: true, closed: true, sessionId: req.sessionId };
+    }),
+  });
+  for (const force of [false, true]) {
+    const sessionId = force ? 'forced-worker' : 'ordinary-worker';
+    const nextWorker = `${sessionId}-next`;
+    for (const sid of [sessionId, nextWorker]) {
+      stateStore.upsertSession({ sessionId: sid, machineId: 'machine', provider: 'ahp', metadata: { hostId: 'host' } });
+    }
+    const { threadId } = await callOp(makePlane(), 'forum.threads.create', { title: 'Forum worktree', mode: 'Autopilot' }, actor);
+    const admitted = await callOp(makePlane(), 'forum.threads.admitContract', { threadId, activeSessionId: sessionId }, actor);
+    stateStore.upsertThread({ threadId, metadata: { forumCustodyProjection: true } });
+    const claim = stateStore.upsertClaim({ threadId, resourceId: `${sessionId}-worktree`, resourceKind: 'worktree', dirtyState: 'dirty' });
+    online = !force;
+    const first = await callOp(makePlane(), 'sessions.close', { sessionId, ...(force ? { force, reason: 'Host offline' } : {}) }, actor);
+    assert.equal(first.hostClosed, !force);
+    assert.equal(forum.getThread(threadId).activeSessionId, force ? sessionId : null);
+    if (force) {
+      online = true;
+      assert.equal((await callOp(makePlane(), 'sessions.close', { sessionId }, actor)).hostClosed, true);
+    }
+    const released = forum.getThread(threadId);
+    assert.equal(released.activeSessionId, null);
+    assert.equal(released.custodyRetained, true);
+    assert.deepEqual(released.contract, admitted.contract);
+    assert.deepEqual(stateStore.getClaim(claim.claimId), claim);
+    const next = await callOp(makePlane(), 'forum.threads.admitContract', { threadId, activeSessionId: nextWorker }, actor);
+    assert.equal(next.executionRevision, admitted.executionRevision + 1);
+    await callOp(makePlane(), 'sessions.close', { sessionId }, actor);
+    assert.equal(forum.getThread(threadId).activeSessionId, nextWorker);
+  }
+});
+
+test('closing a Forum worker under a pending writer fence permits a replacement contract', async t => {
+  const stateStore = createGatewayStateStore();
+  const forum = openForumStore(':memory:');
+  t.after(() => { forum.close(); stateStore.close(); });
+  const actor = { principal: 'operator', roles: ['admin'] };
+  const sessionId = 'fenced-worker';
+  stateStore.upsertHost({ hostId: 'host', machineId: 'machine' });
+  stateStore.upsertSession({ sessionId, machineId: 'machine', provider: 'ahp', metadata: { hostId: 'host' } });
+  stateStore.upsertSession({ sessionId: 'replacement', machineId: 'machine' });
+  const cp = createControlPlane({
+    stateStore, getForumStore: () => forum,
+    listLiveProviders: () => [{ registrationId: 'host-registration', generation: 1 }],
+    openHubStream: localRpcProvider(req => ({ ok: true, sessionId: req.sessionId, closed: true })),
+    onStopActiveWriters: () => false,
+  });
+  const call = (op, params) => callOp(cp, op, params, actor);
+  const { threadId } = await call('forum.threads.create', { title: 'Fenced work', mode: 'Autopilot' });
+  const admitted = await call('forum.threads.admitContract', { threadId, activeSessionId: sessionId });
+  const { thread: fenced } = await call('forum.threads.setMode', { threadId, mode: 'Plan' });
+  const lease = { threadId, sessionId, executionRevision: fenced.executionRevision, workerExecutionRevision: admitted.executionRevision };
+  assert.equal(fenced.quiescenceState, 'pending-quiescence');
+  assert.equal(fenced.activeSessionId, sessionId);
+  assert.equal(forum.retireWorkerLease({ ...lease, executionRevision: admitted.executionRevision }), false);
+  assert.equal(forum.retireWorkerLease({ ...lease, workerExecutionRevision: fenced.executionRevision }), false);
+  assert.equal((await call('sessions.close', { sessionId })).hostClosed, true);
+  assert.equal(forum.getThread(threadId).activeSessionId, null);
+  assert.equal(forum.getThread(threadId).writerFence, null);
+  await call('forum.threads.setMode', { threadId, mode: 'Autopilot' });
+  const next = await call('forum.threads.admitContract', { threadId, activeSessionId: 'replacement' });
+  assert.equal(next.activeSessionId, 'replacement');
+  assert.ok(next.executionRevision > fenced.executionRevision);
+  assert.equal(forum.retireWorkerLease(lease), false);
 });
 
 test('Inbox backfills Forum work and applies the canonical answer before removing the card', async t => {
@@ -1235,6 +1405,8 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
         metadata: { hostId: 'worker-host' },
       });
       await ctrl.call('forum.threads.admitContract', { threadId: terminal.threadId, activeSessionId: 'worker-terminal' });
+      stateStore.upsertThread({ threadId: terminal.threadId, metadata: { forumCustodyProjection: true } });
+      stateStore.upsertClaim({ threadId: terminal.threadId, resourceId: 'terminal-worktree', resourceKind: 'worktree', dirtyState: 'dirty' });
       await ctrl.call('sessions.close', { sessionId: 'worker-terminal' });
       const closedFence = await ctrl.call('forum.threads.setMode', { threadId: terminal.threadId, mode: 'Plan' });
       assert.equal(closedFence.writersStopped, true);

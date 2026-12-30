@@ -149,6 +149,11 @@ export async function main(argv) {
       generation: flags.generation ? Number(flags.generation) : Math.floor(Date.now() / 1000),
       workspace,
       baseDir,
+      sessionLogging: {
+        sessionStateDir: typeof flags['session-state-dir'] === 'string' ? resolve(flags['session-state-dir']) : undefined,
+        spoolDir: typeof flags['session-log-spool-dir'] === 'string' ? resolve(flags['session-log-spool-dir']) : undefined,
+        scopeKey: typeof flags['session-log-scope'] === 'string' ? flags['session-log-scope'] : undefined,
+      },
       pluginDir: typeof flags['plugin-dir'] === 'string' ? flags['plugin-dir'] : null,
       harnessMode: typeof flags['harness-mode'] === 'string' ? flags['harness-mode'] : null,
       stateVolume: typeof flags['state-volume'] === 'string' ? flags['state-volume'] : null,
