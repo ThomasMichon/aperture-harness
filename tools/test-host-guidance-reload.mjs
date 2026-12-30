@@ -584,6 +584,48 @@ test('reload control and state transfer ignore newer registrations with the wron
   ]);
 });
 
+test('checkpoint rollout fences, drains and resumes only the selected Host on a shared provider route', async t => {
+  const { dispatch, opens, calls, state, providers } = reloadFixture(t, {
+    onRequest(request) {
+      if (request.op === 'host.quiesce') return { ok: true, quiet: true };
+      if (request.op === 'host.drain') return { ok: true, drained: true, pausedSessionIds: [] };
+      assert.equal(request.op, 'host.undrain');
+      return { ok: true };
+    },
+  });
+  providers.reverse();
+  const paused = await dispatch('rollout.pauseCheckpoint', { hostId: 'host-old' });
+  assert.equal(paused.result?.paused, true, JSON.stringify(paused));
+  assert.equal(state.getHost('host-old').status, 'draining');
+  assert.equal(state.getHost('host-new').status, 'online');
+  const resumed = await dispatch('rollout.resume', { hostId: 'host-old' });
+  assert.equal(resumed.ok, true, JSON.stringify(resumed));
+  assert.deepEqual(calls.map(request => request.op), ['host.quiesce', 'host.drain', 'host.undrain']);
+  assert.deepEqual(opens.map(request => request.providerHostId), ['host-old', 'host-old', 'host-old']);
+  assert.ok(calls.every(request => request.registrationId === 'host-old'));
+});
+
+test('instantiation rollback closes the original Host rather than its newer same-route sibling', async t => {
+  const createdId = 'rollback-session';
+  const { dispatch, opens, calls, state, providers } = reloadFixture(t, {
+    onRequest(request) {
+      if (request.op === 'session.create') return { ok: true, sessionId: createdId };
+      if (request.op === 'venue.attach') return { ok: false, code: 'fixture-rejection' };
+      assert.equal(request.op, 'session.close');
+      return { ok: true, closed: true, sessionId: createdId };
+    },
+  });
+  providers.reverse();
+  state.upsertVenue({ venueId: 'worktree', machineId: 'machine-a', prefix: 'sample', owner: actor.principal });
+  const reply = await dispatch('sessions.instantiate', { hostId: 'host-old', sessionId: createdId, venueIds: ['worktree'] });
+  assert.equal(reply.code, 'venue-attach-rejected', JSON.stringify(reply));
+  assert.equal(state.getSession(createdId).status, 'closed');
+  assert.deepEqual(calls.filter(request => request.op.startsWith('session.')).map(request => [request.op, request.registrationId]), [
+    ['session.create', 'host-old'], ['session.close', 'host-old'],
+  ]);
+  assert.deepEqual(opens.filter(request => request.service === 'ahp-host').map(request => request.providerHostId), ['host-old', 'host-old']);
+});
+
 async function blueprintReloadFixture(t) {
   const service = { principal: 'svc-host', machineId: 'machine-a', connectionId: 'host-old', roles: [] };
   const fixture = reloadFixture(t, {

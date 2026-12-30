@@ -402,7 +402,13 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     const api = createControlPlane({
       stateStore: store, getAgendaScheduler: () => sched,
       ...providers,
-      listLiveProviders: filter => providers.listLiveProviders(filter).map(provider => ({ ...provider, metadata: { hostId: 'host' } })),
+      listLiveProviders: filter => providers.listLiveProviders(filter).map(provider => ({
+        ...provider, principal: actor.principal, metadata: { hostId: 'host' },
+      })),
+      openHubStream: route => {
+        assert.equal(route.providerHostId, 'host');
+        return providers.openHubStream(route);
+      },
     });
     const call = (op, params) => api.dispatch({ op, params }, actor);
     const unbound = ['no-host-id', 'removed-host', 'mismatched-host', 'offline-worker', 'starting-worker', 'disconnected-worker'];

@@ -1586,7 +1586,7 @@ export function createGatewayHub({
     for (const reg of registrations.values()) {
       if (!matchesFilter(reg, { service, role, machineId })) continue;
       if (providerVenueId && reg.metadata?.venueId !== providerVenueId) continue;
-      if (!connections.has(reg.connId) || !hasCurrentHostBinding(reg) || !predicate(reg)) continue;
+      if (!connections.has(reg.connId) || !hasCurrentHostBinding(reg) || (!providerHostId && !predicate(reg))) continue;
       matches.push(reg);
     }
     if (!matches.length) return null;
@@ -1609,7 +1609,7 @@ export function createGatewayHub({
     if (!binding) return null;
     return selectHostProvider(matches, providerHostId, () => hostsOnProviderRoute({
       service, role: binding.role, machineId: machineId || binding.machineId,
-    }), authorizeRegisteredHostProvider);
+    }), (host, reg) => predicate(reg) && authorizeRegisteredHostProvider(host, reg));
   }
 
   function listProviders(filter = {}) {

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { classifyAttachTurnBoundary, isReservedMuxedVenuePrefix, normalizeVenueProjection, venueProjectionOptions } from './venue-projection.mjs';
+import { classifyAttachTurnBoundary, hostProviderSelector, isReservedMuxedVenuePrefix, normalizeVenueProjection, venueProjectionOptions } from './venue-projection.mjs';
 import { isNonCoreVenueTool, projectAhpNonCoreCatalog, resolveVenueResourceUri } from '../ahp/ahp-muxer.mjs';
 import { MAX_VENUE_FILE_REQUEST_BYTES } from './venue-file-contract.mjs';
 import { AgendaSchedulerError } from './agenda-scheduler.mjs';
@@ -2778,8 +2778,7 @@ export function createControlPlane({
       .map(machine => redactMachineVenuePolicy(store, machine, actor, statePolicy, admin));
     const hosts = store.listHosts(filter.machineId ? { machineId: filter.machineId } : {}).map(h => ({
       ...projectGuidanceForActor(h, actor, admin),
-      liveProvider: providers.some(p => p.service === h.service && p.role === h.role && p.machineId === h.machineId
-        && (!p.metadata?.hostId || p.metadata.hostId === h.hostId)),
+      liveProvider: Boolean(findHostProvider(h, h.service, providers)),
     }));
     const venueSources = store.listVenueSources(filter.machineId ? { machineId: filter.machineId } : {});
     const hiddenVenueIds = new Set();
@@ -2871,6 +2870,9 @@ export function createControlPlane({
     providerInstanceId = null, providerGeneration = null, providerPrincipal = null,
     actor, request, timeoutMs = 3000, maxReplyBytes = 128 * 1024, sendUnderLock = null, beforeSend = null,
   }) {
+    if (/^(?:host|session)\./u.test(request.op) && !providerHostId) {
+      return { ok: false, code: 'invalid-input', message: 'Host RPC requires a Host ID selector', notSent: true };
+    }
     if (typeof openHubStream !== 'function') {
       return { ok: false, code: 'probe-unavailable', message: 'Hub stream probing is unavailable', notSent: true };
     }
@@ -3066,8 +3068,17 @@ export function createControlPlane({
     return { sess, hostRec, hostControlService };
   }
 
-  function findHostProvider(host, service = host.metadata?.controlService || host.service) {
-    const providers = listLiveProviders?.({ service, role: host.role, machineId: host.machineId }) ?? [];
+  function controlServiceForHost(host) {
+    return typeof host.metadata?.controlService === 'string' && host.metadata.controlService.trim()
+      ? host.metadata.controlService.trim() : host.service;
+  }
+
+  function hostRpcRoute(host, service = controlServiceForHost(host)) {
+    return { service, role: host.role, machineId: host.machineId, ...hostProviderSelector(host) };
+  }
+
+  function findHostProvider(host, service = controlServiceForHost(host),
+    providers = listLiveProviders?.({ service, role: host.role, machineId: host.machineId }) ?? []) {
     const candidates = providers.filter(provider =>
       (!provider.service || provider.service === service) && (!provider.role || provider.role === host.role)
       && (!provider.machineId || provider.machineId === host.machineId))
@@ -3220,7 +3231,7 @@ export function createControlPlane({
     const target = suspensionHost(store, session);
     if (!target) return;
     void requestProviderJsonRpc({
-      service: host.metadata.controlService, role: host.role, machineId: host.machineId,
+      ...hostRpcRoute(host),
       registrationId: target.registrationId, actor, request: { op: 'session.refreshVenueProjection', sessionId, hostId: host.hostId },
     }).catch(() => {});
   }
@@ -3281,13 +3292,11 @@ export function createControlPlane({
         throw new StateStoreError(err.code || 'forbidden', err.message, { explicitRejection: true });
       }
     }
-    const controlService = typeof host.metadata?.controlService === 'string' ? host.metadata.controlService.trim() : '';
-    const route = { service: controlService || host.service, role: host.role, machineId: host.machineId };
     const resolveTarget = current => suspensionHost(stateStore, {
       ...current, machineId: host.machineId, metadata: { hostId },
     });
     const target = resolveTarget(session);
-    if (!target && listLiveProviders && !listLiveProviders(route).length) {
+    if (!target && !findHostProvider(host)) {
       throw new StateStoreError('host-close-failed', `AHP Host "${hostId}" is offline`, { explicitRejection: true });
     }
     const ack = await requestSessionLifecycle(stateStore, session.sessionId, host, actor, 'session.close', 4000,
@@ -3450,9 +3459,7 @@ export function createControlPlane({
         if (store.closed || store.standby || sessionLifecycleLocks.has(session.sessionId)) return;
         const host = store.getHost(session.metadata.hostId);
         if (!host) return;
-        const service = typeof host.metadata?.controlService === 'string' && host.metadata.controlService.trim()
-          ? host.metadata.controlService.trim() : host.service;
-        if (!listLiveProviders?.({ service, role: host.role, machineId: host.machineId })?.length) return;
+        if (!findHostProvider(host)) return;
         const params = { sessionId: session.sessionId, quietBoundary: { ahpIdle: true, queuedTurns: 0 } };
         if (!pendingIdleRetirement(session)) {
           const attachments = store.listAttachments({ sessionId: session.sessionId });
@@ -3460,7 +3467,7 @@ export function createControlPlane({
           if (!eligible.eligible) return;
           if (eligible.reason !== 'suspension-ttl-expired') {
             const probe = await requestProviderJsonRpc({
-              service, role: host.role, machineId: host.machineId, actor: retirementActor,
+              ...hostRpcRoute(host), actor: retirementActor,
               request: { op: 'session.quietBoundary', sessionId: session.sessionId }, timeoutMs: 2000,
             });
             if (!probe.ok || probe.ahpIdle !== true || probe.queuedTurns !== 0) return;
@@ -3663,9 +3670,7 @@ export function createControlPlane({
       const hostId = typeof session.metadata?.hostId === 'string' ? session.metadata.hostId.trim() : null;
       const host = hostId ? store.getHost(hostId) : null;
       if (!host || host.machineId !== worker.machineId || host.status !== 'online') return null;
-      const service = typeof host.metadata?.controlService === 'string' && host.metadata.controlService.trim()
-        ? host.metadata.controlService.trim() : host.service;
-      if (!listLiveProviders?.({ service, role: host.role, machineId: host.machineId }).length) return null;
+      if (!findHostProvider(host)) return null;
       return worker;
     };
     ids.forEach(resolveWorker);
@@ -3805,13 +3810,10 @@ export function createControlPlane({
       sessionId, sessionRevision: session.revision, hostId: host.hostId, hostRevision: host.revision, operation,
     });
     try {
-      const service = typeof host.metadata?.controlService === 'string' && host.metadata.controlService.trim()
-        ? host.metadata.controlService.trim() : host.service;
-      const provider = registrationId ? null : findHostProvider(host, service);
+      const provider = registrationId ? null : findHostProvider(host);
       if (!registrationId && !provider) return { ok: false, code: 'host-unreachable', message: 'No matching Host provider is registered', notSent: true };
       return await requestProviderJsonRpc({
-        service, role: host.role, machineId: host.machineId, registrationId: registrationId ?? provider?.registrationId,
-        providerHostId: host.hostId, actor, timeoutMs,
+        ...hostRpcRoute(host), registrationId: registrationId ?? provider?.registrationId, actor, timeoutMs,
         request: { op: operation, sessionId, authorityToken, ...options },
       });
     } finally {
@@ -3846,14 +3848,11 @@ export function createControlPlane({
         continue;
       }
       const target = suspensionHost(store, { ...session, machineId: host.machineId, metadata: { hostId: id } });
-      if (!target && !agenda && listLiveProviders && !listLiveProviders({ service: host.metadata?.controlService || host.service,
-        machineId: host.machineId, role: host.role }).length) {
+      if (!target && !agenda && !findHostProvider(host)) {
         errors.set(id, { notSent: true, code: 'provider-not-found', message: `AHP Host "${id}" is offline` });
         continue;
       }
-      const route = target || {
-        service: host.metadata?.controlService || host.service, machineId: host.machineId, role: host.role,
-      };
+      const route = target || hostRpcRoute(host);
       assertWriter?.();
       const sameHost = id === session.metadata?.hostId && host.machineId === session.machineId;
       const ack = await requestSessionLifecycle(store, session.sessionId, host, actor, 'session.close', 4000,
@@ -3945,10 +3944,8 @@ export function createControlPlane({
     const hostId = Object.hasOwn(metadata, 'hostId') && typeof metadata.hostId === 'string' ? metadata.hostId.trim() : '';
     const host = hostId ? store.getHost(hostId) : null;
     if (!host || host.machineId !== session.machineId) return null;
-    const service = typeof host.metadata?.controlService === 'string' && host.metadata.controlService.trim()
-      ? host.metadata.controlService.trim() : host.service;
-    const route = { service, machineId: host.machineId, role: host.role };
-    const provider = findHostProvider(host, service);
+    const route = hostRpcRoute(host);
+    const provider = findHostProvider(host, route.service);
     if (!provider?.registrationId) return null;
     return {
       ...route,
@@ -4290,8 +4287,7 @@ export function createControlPlane({
           const providers = listLiveProviders({});
           result = store.listHosts(params).map(h => ({
             ...projectGuidanceForActor(h, actor, admin),
-            liveProvider: providers.some(p => p.service === h.service && p.role === h.role && p.machineId === h.machineId
-              && (!p.metadata?.hostId || p.metadata.hostId === h.hostId)),
+            liveProvider: Boolean(findHostProvider(h, h.service, providers)),
           }));
           break;
         }
@@ -4908,10 +4904,7 @@ export function createControlPlane({
               throw new StateStoreError('conflict', `AHP Host "${host.hostId}" is not accepting new sessions`);
             }
             const hostReply = await requestProviderJsonRpc({
-              service: hostControlService,
-              role: host.role,
-              machineId: host.machineId,
-              providerHostId: host.hostId,
+              ...hostRpcRoute(host, hostControlService),
               actor,
               request: {
                 op: 'session.create',
@@ -5087,9 +5080,7 @@ export function createControlPlane({
                 const known = store.getSession(sessionId);
                 const lifecycleGeneration = known ? advanceSessionLifecycle(store, known) : undefined;
                 const hostCloseAck = await requestProviderJsonRpc({
-                  service: hostControlService,
-                  role: host.role,
-                  machineId: host.machineId,
+                  ...hostRpcRoute(host, hostControlService),
                   actor,
                   request: { op: 'session.close', sessionId, lifecycleGeneration, discardUnregistered: !known, terminal: false },
                   timeoutMs: 2000,
@@ -5541,11 +5532,8 @@ export function createControlPlane({
                     throw new StateStoreError('host-unreachable', `Source AHP Host "${sourceHostRec.hostId}" has no matching registration for state export`);
                   }
                   const exported = await requestProviderJsonRpc({
-                    service: sourceControlService,
-                    role: sourceHostRec.role,
-                    machineId: sourceHostRec.machineId,
+                    ...hostRpcRoute(sourceHostRec, sourceControlService),
                     registrationId: sourceReg.registrationId,
-                    providerHostId: sourceHostRec.hostId,
                     actor,
                     request: { op: 'session.state.export', sessionId: sid },
                     timeoutMs: 30_000,
@@ -5559,11 +5547,8 @@ export function createControlPlane({
                     throw new StateStoreError('host-unreachable', `Target AHP Host "${hostRec.hostId}" has no matching registration for state import`);
                   }
                   const imported = await requestProviderJsonRpc({
-                    service: hostControlService,
-                    role: hostRec.role,
-                    machineId: hostRec.machineId,
+                    ...hostRpcRoute(hostRec, hostControlService),
                     registrationId: targetReg.registrationId,
-                    providerHostId: hostRec.hostId,
                     actor,
                     request: {
                       op: 'session.state.import',
@@ -6328,10 +6313,7 @@ export function createControlPlane({
             : undefined;
           admittedSessionSends.set(sid, (admittedSessionSends.get(sid) || 0) + 1);
           const reply = await requestProviderJsonRpc({
-            service: hostControlService,
-            role: hostRec.role,
-            machineId: hostRec.machineId,
-            providerHostId: hostRec.hostId,
+            ...hostRpcRoute(hostRec, hostControlService),
             actor,
             request: { op: 'session.send', sessionId: sid, text: params.text, wait, timeoutMs, idempotencyKey: scopedIdempotencyKey,
               ...(params.flushProjection === true ? { flushProjection: true } : {}),
@@ -6378,10 +6360,7 @@ export function createControlPlane({
           }
           const { hostRec, hostControlService } = resolveChatHost(store, sid, actor, admin);
           const reply = await requestProviderJsonRpc({
-            service: hostControlService,
-            role: hostRec.role,
-            machineId: hostRec.machineId,
-          providerHostId: hostRec.hostId,
+            ...hostRpcRoute(hostRec, hostControlService),
             actor,
             request: { op: 'session.transcript', sessionId: sid, limit },
             timeoutMs: 5000,
@@ -6433,12 +6412,6 @@ export function createControlPlane({
             }
             const hostIds = new Set(targetHosts.map(h => h.hostId));
 
-            const hostControlSvc = h => (
-              typeof h.metadata?.controlService === 'string' && h.metadata.controlService.trim()
-                ? h.metadata.controlService.trim()
-                : h.service
-            );
-
             const listAffectedSessions = () => store.listSessions({}).filter(s => {
               if (s.provider !== 'ahp') return false;
               if (!['active', 'idle', 'starting'].includes(s.status) && !(s.status === 'suspended' && s.agendaAssignmentId)) return false;
@@ -6470,17 +6443,14 @@ export function createControlPlane({
             };
 
             const undrainHost = async (h, releaseErrors) => {
-              const svc = hostControlSvc(h);
-              const live = listLiveProviders({ service: svc, role: h.role, machineId: h.machineId })[0];
+              const live = findHostProvider(h);
               if (!live) {
                 releaseErrors.push({ hostId: h.hostId, code: 'host-offline', message: `AHP Host "${h.hostId}" offline during host.undrain` });
                 return false;
               }
               try {
                 const ack = await requestProviderJsonRpc({
-                  service: svc,
-                  role: h.role,
-                  machineId: h.machineId,
+                  ...hostRpcRoute(h),
                   actor,
                   request: { op: 'host.undrain' },
                   timeoutMs: 4000,
@@ -6552,8 +6522,7 @@ export function createControlPlane({
               }
 
               await Promise.all(allFenceHosts.map(async h => {
-                const svc = hostControlSvc(h);
-                const live = listLiveProviders({ service: svc, role: h.role, machineId: h.machineId })[0];
+                const live = findHostProvider(h);
                 if (!live) {
                   // Under deferIfBusy, an unreachable control provider cannot prove idle/fenced status!
                   busyHostIds.push(h.hostId);
@@ -6570,9 +6539,7 @@ export function createControlPlane({
                 const fenceSessionIds = isRemote ? (remoteFenceSessionIdsByHost.get(h.hostId) || []) : [];
                 try {
                   const ack = await requestProviderJsonRpc({
-                    service: svc,
-                    role: h.role,
-                    machineId: h.machineId,
+                    ...hostRpcRoute(h),
                     actor,
                     request: {
                       op: 'host.quiesce',
@@ -6820,8 +6787,7 @@ export function createControlPlane({
 
               for (const h of targetHosts) {
                 store.upsertHost({ ...h, status: 'draining' });
-                const svc = hostControlSvc(h);
-                const liveHostProv = listLiveProviders({ service: svc, role: h.role, machineId: h.machineId })[0];
+                const liveHostProv = findHostProvider(h);
                 if (!liveHostProv) {
                   if (deferIfBusy) {
                     return await rollbackPhase2({ busyHostIds: [h.hostId], deferReason: 'host-control-disappeared' });
@@ -6832,9 +6798,7 @@ export function createControlPlane({
                   let drainAck;
                   try {
                     drainAck = await requestProviderJsonRpc({
-                      service: svc,
-                      role: h.role,
-                      machineId: h.machineId,
+                      ...hostRpcRoute(h),
                       actor,
                       request: { op: 'host.drain', waitIdleMs, reason, ...(deferIfBusy ? { deferIfBusy: true } : {}) },
                       timeoutMs: waitIdleMs + 5000,
@@ -6940,8 +6904,7 @@ export function createControlPlane({
                     if (freshRemoteHost) {
                       assertMachineAuthorized(freshRemoteHost.machineId, actor, admin);
                       assertOwnedOrAdmin(freshRemoteHost, actor, admin, `host "${freshRemoteHost.hostId}"`);
-                      const remoteSvc = hostControlSvc(freshRemoteHost);
-                      const liveRemote = listLiveProviders({ service: remoteSvc, role: freshRemoteHost.role, machineId: freshRemoteHost.machineId })[0];
+                      const liveRemote = findHostProvider(freshRemoteHost);
                       if (liveRemote) {
                         try {
                           const gen = advanceSessionLifecycle(store, latest);
@@ -7061,11 +7024,6 @@ export function createControlPlane({
             }
             if (targetMachineId) assertMachineAuthorized(targetMachineId, actor, admin);
 
-            const hostControlSvc = h => (
-              typeof h.metadata?.controlService === 'string' && h.metadata.controlService.trim()
-                ? h.metadata.controlService.trim()
-                : h.service
-            );
             const resumeErrors = [];
             const failedHostIds = new Set();
 
@@ -7073,8 +7031,7 @@ export function createControlPlane({
               assertMachineAuthorized(h.machineId, actor, admin);
               assertOwnedOrAdmin(h, actor, admin, `host "${h.hostId}"`);
               const wasDraining = h.status === 'draining';
-              const svc = hostControlSvc(h);
-              const liveHostProv = listLiveProviders({ service: svc, role: h.role, machineId: h.machineId })[0];
+              const liveHostProv = findHostProvider(h);
               if (!liveHostProv) {
                 if (wasDraining) {
                   failedHostIds.add(h.hostId);
@@ -7084,9 +7041,7 @@ export function createControlPlane({
               }
               try {
                 const ack = await requestProviderJsonRpc({
-                  service: svc,
-                  role: h.role,
-                  machineId: h.machineId,
+                  ...hostRpcRoute(h),
                   actor,
                   request: { op: 'host.undrain' },
                   timeoutMs: 4000,
@@ -7176,8 +7131,7 @@ export function createControlPlane({
               for (const psid of pendingSuspendIds) {
                 const sRec = store.getSession(psid);
                 if (!sRec || sRec.status === 'closed') continue;
-                const svc = hostControlSvc(rh);
-                const liveRemote = listLiveProviders({ service: svc, role: rh.role, machineId: rh.machineId })[0];
+                const liveRemote = findHostProvider(rh);
                 if (!liveRemote) {
                   suspendPendingFailed = true;
                   stillPending.push(psid);
@@ -7209,8 +7163,7 @@ export function createControlPlane({
                 });
                 continue;
               }
-              const svc = hostControlSvc(rh);
-              const liveRemote = listLiveProviders({ service: svc, role: rh.role, machineId: rh.machineId })[0];
+              const liveRemote = findHostProvider(rh);
               if (!liveRemote) {
                 if (rh.metadata?.needsUndrainForMachine || pendingSuspendIds.length > 0) {
                   failedHostIds.add(rh.hostId);
@@ -7224,9 +7177,7 @@ export function createControlPlane({
               }
               try {
                 const ack = await requestProviderJsonRpc({
-                  service: svc,
-                  role: rh.role,
-                  machineId: rh.machineId,
+                  ...hostRpcRoute(rh),
                   actor,
                   request: { op: 'host.undrain' },
                   timeoutMs: 4000,
@@ -8976,13 +8927,9 @@ export function createControlPlane({
             if (!targetHost) {
               checks.push({ hop: `host:${params.hostId}`, ok: false, detail: 'Host record not found' });
             } else {
-              const hostControlService = typeof targetHost.metadata?.controlService === 'string' && targetHost.metadata.controlService.trim()
-                ? targetHost.metadata.controlService.trim()
-                : targetHost.service;
+              const hostControlService = controlServiceForHost(targetHost);
               const hostProbe = await requestProviderJsonRpc({
-                service: hostControlService,
-                role: targetHost.role,
-                machineId: targetHost.machineId,
+                ...hostRpcRoute(targetHost, hostControlService),
                 actor,
                 request: { op: 'ping', hostId: targetHost.hostId },
                 timeoutMs: 3000,
