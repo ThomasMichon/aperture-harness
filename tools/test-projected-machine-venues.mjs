@@ -15,6 +15,7 @@ import {
   saveKnowledgeBlueprint, validateKnowledgeBlueprint,
 } from '../modules/gateway/blueprint.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
+import { normalizeResourceKey } from '../modules/gateway/resource-fence.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 
@@ -128,7 +129,7 @@ test('Host projection uses ordered allowlists, scopes, and Knowledge override wi
   assert.deepEqual(readdirSync(join(output, 'rules')), ['shared.md']);
   assert.deepEqual(readdirSync(output).sort(), ['.github', 'AGENTS.md', 'harness-provenance.json', 'plugins', 'rules']);
   assert.equal(lstatSync(join(output, 'AGENTS.md')).mode & 0o222, 0);
-  if (process.platform !== 'win32') assert.equal(lstatSync(output).mode & 0o777, 0o555);
+  if (process.platform !== 'win32') assert.equal(lstatSync(output).mode & 0o777, 0o500);
 });
 
 test('Projection digest is stable across loadout key order and replacement of a frozen generation', t => {
@@ -439,7 +440,7 @@ test('Projected executable scripts retain execute permission and mode-only chang
     assert.equal(hookMode(before).executable, false);
     assert.equal(hookMode(after).executable, true);
     assert.notEqual(before.projectionDigest, after.projectionDigest);
-    assert.equal(lstatSync(join(output, 'hooks', 'check.sh')).mode & 0o777, 0o555);
+    assert.equal(lstatSync(join(output, 'hooks', 'check.sh')).mode & 0o777, 0o500);
     after.retirePrevious();
   });
 
@@ -558,6 +559,110 @@ test('Reconciliation removes revoked policy fields but preserves Gateway-only N+
   assert.deepEqual(f.state.getMachine(f.venueId).blueprintVenuePolicy, {
     futureRoot: { value: 'retained' }, machineVenue: { futureMounts: ['later'] }, homeEscapeHatch: { futureConsent: 'later' },
   });
+});
+
+test('Standalone custody takeover and release target the exact home Venue provider', async t => {
+  const calls = [];
+  let custody;
+  const fence = { authorityIncarnation: 'test-generation', getCustody: () => custody };
+  const f = policyFixture(t, null, {
+    getResourceFence: () => fence,
+    listLiveProviders: ({ service, role }) => service === 'workspace-lifecycle' && role === 'custodian'
+      ? [{ machineId: 'worker-a', metadata: { venueId: 'other-venue' } },
+        { machineId: 'worker-a', metadata: { venueId: 'home-venue' } }] : [],
+    async openHubStream({ service, role, providerVenueId }) {
+      let onData;
+      return { ok: true, stream: {
+        onData: handler => { onData = handler; }, onClose() {}, end() {},
+        write(bytes) {
+          const request = JSON.parse(String(bytes));
+          calls.push({ service, role, providerVenueId, op: request.op, expectedToken: request.expectedContainmentToken });
+          custody = request.op === 'custody.takeover'
+            ? { ...custody, ownerKind: 'operator', ownerId: request.operatorId, containmentToken: 'operator-token' }
+            : { ...custody, state: 'released' };
+          onData(Buffer.from(`${JSON.stringify({ ok: true, custody })}\n`));
+        },
+      } };
+    },
+  });
+  const workspace = '/home/example';
+  f.reconcile(null, { machines: [{ machineId: f.venueId, homeDir: workspace, homeEscapeHatch: { allowHomeEscapeHatch: true } }] });
+  f.state.upsertVenue({
+    venueId: 'home-venue', machineId: f.venueId, kind: 'home-escape-hatch', prefix: 'home_venue',
+    workspace, metadata: { service: 'workspace-lifecycle', role: 'custodian' },
+  }, { authorizedHomeApproval: true });
+  const resourceKey = normalizeResourceKey({ kind: 'worktree', machineId: f.venueId, resolvedPath: workspace });
+  custody = { resourceKey, machineId: f.venueId, ownerKind: 'worker', ownerId: 'home-venue',
+    containmentToken: 'worker-token', authorityIncarnation: fence.authorityIncarnation, state: 'active' };
+  const takeover = await f.dispatch('custody.takeover', { resourceKey });
+  assert.equal(takeover.ok, true, takeover.message);
+  const release = await f.dispatch('custody.release', { resourceKey, confirmStopped: true });
+  assert.equal(release.ok, true, release.message);
+  const route = { service: 'workspace-lifecycle', role: 'custodian', providerVenueId: 'home-venue' };
+  assert.deepEqual(calls, [
+    { ...route, op: 'custody.takeover', expectedToken: 'worker-token' },
+    { ...route, op: 'custody.release', expectedToken: 'operator-token' },
+  ]);
+});
+
+test('Current and retained projections use an owner-only parent and private permissions',
+  { skip: process.platform === 'win32' && 'Windows does not expose POSIX permission bits' }, t => {
+    const { args, root, base } = machineFixture(t);
+    const shared = join(root, 'shared');
+    mkdirSync(shared);
+    chmodSync(shared, 0o755);
+    assert.throws(() => buildProjectedContext({ ...args, outputDir: join(shared, 'output') }), /owner-only/u);
+    assert.equal(lstatSync(shared).mode & 0o777, 0o755);
+    assert.deepEqual(readdirSync(shared), []);
+
+    const parent = join(shared, 'private');
+    const output = join(parent, 'output');
+    put(base, 'rules/guide.md', 'original instructions');
+    buildProjectedContext({ ...args, outputDir: output });
+    put(base, 'rules/guide.md', 'updated instructions');
+    const { previousDir, retirePrevious } = buildProjectedContext({ ...args, outputDir: output });
+    const mode = path => lstatSync(path).mode & 0o777;
+    assert.equal(mode(parent), 0o700);
+    for (const generation of [output, previousDir]) {
+      assert.equal(mode(generation), 0o500);
+      assert.equal(mode(join(generation, 'rules')), 0o500);
+      assert.equal(mode(join(generation, 'rules', 'guide.md')), 0o400);
+      assert.equal(mode(join(generation, 'harness-provenance.json')), 0o400);
+      assert.equal(mode(join(generation, 'machine-facts.json')), 0o400);
+    }
+    retirePrevious();
+    assert.equal(existsSync(previousDir), false);
+  });
+
+test('Changing only the declared home invalidates the previously applied Machine Venue policy', async t => {
+  const homes = [];
+  const f = policyFixture(t, (_venue, { desiredPolicyDigest }) => {
+    homes.push(f.state.getMachine(f.venueId).blueprintVenuePolicy.homeDir);
+    return { projectionDigest: desiredPolicyDigest };
+  });
+  const declare = homeDir => f.reconcile(null, { machines: [
+    { machineId: f.venueId, homeDir, machineVenue: { enabled: true } },
+  ] });
+  declare('/home/first');
+  const first = await f.refresh();
+  assert.equal(first.ok, true, first.message);
+  declare('/home/second');
+  assert.equal((await f.attach()).code, 'unavailable');
+  const second = await f.refresh();
+  assert.notEqual(second.result.appliedPolicyDigest, first.result.appliedPolicyDigest);
+  assert.deepEqual(homes, ['/home/first', '/home/second']);
+  assert.equal((await f.attach()).result.status, 'pending');
+});
+
+test('Saving a retained machine removes an omitted homeDir but preserves unknown fields', t => {
+  const root = fixture(t);
+  const path = put(root, 'aperture/blueprint.json', JSON.stringify({
+    schemaVersion: 1, machines: [{ machineId: 'worker-a', homeDir: '/home/old', future: { label: 'keep' } }],
+  }));
+  saveKnowledgeBlueprint(path, { machines: [{ machineId: 'worker-a' }] });
+  const [machine] = loadKnowledgeBlueprint(path).machines;
+  assert.equal(Object.hasOwn(machine, 'homeDir'), false);
+  assert.deepEqual(machine.future, { label: 'keep' });
 });
 
 test('Aperture discovery prefers aperture/ and preserves additive Blueprint and loadout fields', t => {

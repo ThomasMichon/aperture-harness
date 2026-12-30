@@ -137,8 +137,24 @@ function removeFrozenTree(root) {
   }
 }
 
+function projectionParent(path, { create = false } = {}) {
+  let directory = checkPath(path, { optional: true });
+  if (!directory) {
+    const ancestor = checkPath(dirname(path));
+    path = join(ancestor.path, basename(path));
+    if (!create) return path;
+    try { mkdirSync(path, { mode: 0o700 }); }
+    catch (err) { if (err.code !== 'EEXIST') throw err; }
+    directory = checkPath(path);
+  }
+  if (process.platform !== 'win32' && (directory.stat.uid !== process.geteuid() || (directory.stat.mode & 0o777) !== 0o700)) {
+    throw new Error('Projection parent must be an owner-only (0700) directory; choose a private projection parent');
+  }
+  return directory.path;
+}
+
 function publishProjection(output, files, provenance, retainPrevious) {
-  const parent = dirname(output);
+  const parent = projectionParent(dirname(output), { create: true });
   const current = statIfPresent(output);
   if (current) {
     const marker = join(output, 'harness-provenance.json');
@@ -149,7 +165,10 @@ function publishProjection(output, files, provenance, retainPrevious) {
     if (existing.schemaVersion !== 1 || existing.targetKind !== provenance.targetKind || !/^[a-f0-9]{64}$/u.test(existing.projectionDigest)) {
       throw new Error('Refusing to replace a directory that is not a compatible Aperture projection');
     }
-    if (existing.projectionDigest === provenance.projectionDigest) return { provenance: existing, previousDir: null };
+    if (existing.projectionDigest === provenance.projectionDigest
+      && (process.platform === 'win32' || (current.mode & 0o777) === 0o500)) {
+      return { provenance: existing, previousDir: null };
+    }
   }
   const stage = mkdtempSync(join(parent, `.${basename(output)}.stage-`));
   const backup = join(parent, `.${basename(output)}.previous-${randomUUID()}`);
@@ -159,13 +178,13 @@ function publishProjection(output, files, provenance, retainPrevious) {
     for (const [name, { bytes, executable }] of [...files, ['harness-provenance.json', { bytes: `${JSON.stringify(provenance, null, 2)}\n` }]]) {
       const path = join(stage, ...name.split('/'));
       for (let dir = dirname(path); !directories.has(dir); dir = dirname(dir)) directories.add(dir);
-      mkdirSync(dirname(path), { recursive: true });
-      const mode = executable ? 0o555 : 0o444;
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+      const mode = executable ? 0o500 : 0o400;
       writeFileSync(path, bytes, { flag: 'wx', mode });
       chmodSync(path, mode);
     }
     if (process.platform !== 'win32') {
-      for (const dir of directories) chmodSync(dir, 0o555);
+      for (const dir of directories) chmodSync(dir, 0o500);
     }
     if (current) {
       // Node cannot replace a nonempty directory in one rename. Readers may need to
@@ -188,6 +207,7 @@ function publishProjection(output, files, provenance, retainPrevious) {
 /**
  * Each layer supplies { rootDir, id?, sourceRepoKey?, blueprintSourceId?, slotOrRef?,
  * subpath?, subpaths?: { host?, 'machine-venue'? } }. Knowledge rootDir is the repo root.
+ * The immediate output parent must be private; a missing parent is created if its parent exists.
  * The caller retires the previous generation only after its readers drain.
  */
 export function buildProjectedContext({
@@ -202,13 +222,15 @@ export function buildProjectedContext({
   if (machineId !== undefined) validateProjectionId(machineId, 'machineId', { pathSegment: true });
   if (profile !== null) validateProjectionId(profile, 'profile');
   const requestedOutput = localPath(outputDir, 'outputDir');
-  const parent = checkPath(dirname(requestedOutput)).path;
+  const homePaths = [homedir(), machineFacts?.homeDir].filter(path => path && isAbsolute(path))
+    .map(home => statIfPresent(home) ? realpathSync(home) : resolve(home));
+  const assertOutsideHome = path => {
+    if (homePaths.some(home => overlaps(home, path))) throw new Error('Refusing to project into or above a home directory');
+  };
+  assertOutsideHome(requestedOutput);
+  const parent = projectionParent(dirname(requestedOutput));
   const output = join(parent, basename(requestedOutput));
-  const homePaths = [homedir(), machineFacts?.homeDir].filter(path => path && isAbsolute(path));
-  for (const home of homePaths) {
-    const realHome = statIfPresent(home) ? realpathSync(home) : resolve(home);
-    if (overlaps(realHome, output)) throw new Error('Refusing to project into or above a home directory');
-  }
+  assertOutsideHome(output);
   if (!Array.isArray(consumingLayers)) throw new Error('consumingLayers must be an array');
   const candidates = new Map();
   for (const descriptor of consumingLayers) {

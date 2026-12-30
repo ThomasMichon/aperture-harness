@@ -8530,7 +8530,8 @@ export function createControlPlane({
           for (const venue of venues) {
             const source = venue.sourceId ? store.getVenueSource?.(venue.sourceId) : null;
             const metadata = source?.machineId?.trim().toLowerCase() === custody.machineId ? source.metadata : null;
-            const standalone = venue.kind === 'static' && !venue.sourceId && venue.metadata?.service;
+            const standalone = (venue.kind === 'static' || venue.kind === 'home-escape-hatch')
+              && !venue.sourceId && venue.metadata?.service;
             const route = standalone
               ? [venue.metadata.service, venue.metadata.role || 'provider', venue.venueId]
               : [metadata?.allocatorService || 'venue-allocator', metadata?.allocatorRole || 'provider', null];

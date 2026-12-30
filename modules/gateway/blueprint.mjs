@@ -250,6 +250,7 @@ function effectiveVenuePolicy(blueprint, machine) {
   const machineVenue = { enabled: false, ...os.machineVenue, ...machine.machineVenue };
   const desiredPolicyDigest = createHash('sha256').update(JSON.stringify({
     os: machine.os,
+    homeDir: machine.homeDir ?? null,
     enabled: machineVenue.enabled,
     syncRoots: machineVenue.syncRoots ?? [],
     authorizedPaths: machineVenue.authorizedPaths ?? [],
@@ -565,6 +566,7 @@ export function saveKnowledgeBlueprint(blueprintPath, blueprintDoc) {
   // Merge retained entries by stable ID so N+1 fields on entries survive while removed entries are cleanly dropped!
   merged.machines = mergeEntriesById(existing?.machines, validated.machines, 'machineId');
   for (const [index, machine] of validated.machines.entries()) {
+    if (machine.homeDir === undefined) delete merged.machines[index].homeDir;
     replaceKnownVenuePolicyFields(merged.machines[index], machine);
   }
   if (existing?.osPolicies || validated.osPolicies) {
