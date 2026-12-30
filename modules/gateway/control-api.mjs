@@ -2928,12 +2928,13 @@ export function createControlPlane({
     }
   }
 
-  function queueSession(store, sessionId, actor, admin, { assign = false } = {}) {
+  function queueSession(store, sessionId, actor, admin, { assign = false, write = false } = {}) {
     if (typeof sessionId !== 'string' || !sessionId) throw new StateStoreError('invalid-input', 'sessionId is required');
     const session = store.getSession(sessionId);
     if (!session) throw new StateStoreError('not-found', 'Queue session not found');
     assertQueueMachine(session.machineId, actor, admin);
     assertQueueOwner(session.owner, actor, admin);
+    if (write) assertCurrentAhpSchema(session, `Session "${session.sessionId}"`, StateStoreError);
     if (assign) assertQueueSessionLive(session);
     return session;
   }
@@ -2958,8 +2959,15 @@ export function createControlPlane({
   }
 
   function queueTaskBinding(store, session) {
+    if (session.taskAdmissionAmbiguous === true) {
+      throw new StateStoreError('task-switch-isolation-required', 'The session has ambiguous Task admission history');
+    }
+    const recordedAdmission = session.admittedThreadId;
     const forum = getForumStore?.();
     const binding = forum?.getWorkerBinding?.(session.sessionId);
+    if (binding?.threadId && recordedAdmission != null && binding.threadId !== recordedAdmission) {
+      throw new StateStoreError('task-switch-isolation-required', 'The Forum binding conflicts with the session’s recorded Task admission');
+    }
     if (session.forumBound && !binding?.threadId) {
       throw new StateStoreError('forum-unavailable', 'Forum worker binding cannot be verified; repair the Forum store');
     }
@@ -2973,12 +2981,11 @@ export function createControlPlane({
       }
       threads.set(binding.threadId, binding.executionRevision);
     }
-    if ((!binding && session.taskAdmissionAmbiguous === true) || threads.size > 1 || (binding && threads.size && !threads.has(binding.threadId))) {
+    if (threads.size > 1 || (binding && threads.size && !threads.has(binding.threadId))) {
       throw new StateStoreError('task-switch-isolation-required', 'The session has ambiguous Task bindings');
     }
     const [current = null, executionRevision = null] = threads.entries().next().value ?? [];
-    const admitted = binding?.threadId
-      ?? (session.admittedThreadId === undefined ? current : session.admittedThreadId);
+    const admitted = recordedAdmission ?? binding?.threadId ?? (recordedAdmission === undefined ? current : null);
     return { current, executionRevision, admitted, priorForumTask: binding?.threadId ?? null, priorForumRevision: binding?.executionRevision ?? null };
   }
 
@@ -3175,11 +3182,12 @@ export function createControlPlane({
   }
 
   async function runQueueOperation(op, store, params, actor, admin) {
-    if (op === 'agents.queue.list' && (store.standby || store.readOnly)) {
+    const write = op !== 'agents.queue.list';
+    if (!write && (store.standby || store.readOnly)) {
       throw new StateStoreError('standby-writer', 'Agent queues can only be listed on the current Gateway writer');
     }
     let queue;
-    if (op !== 'agents.queue.list') {
+    if (write) {
       store.assertWritable();
       queue = getAgentQueueStore();
       if (!queue) {
@@ -3195,11 +3203,12 @@ export function createControlPlane({
       assertQueueMachine(machineId, actor, admin);
       if (bound) assertQueueOwner(bound.owner, actor, admin);
       assertQueueOwner(item.owner, actor, admin);
+      if (write && bound) assertCurrentAhpSchema(bound, `Session "${bound.sessionId}"`, StateStoreError);
       if (record) scopes.push({ owner: item.owner, machineId }, ...(bound ? [bound] : []));
       return item;
     };
     const session = (sessionId, options) => {
-      const result = queueSession(store, sessionId, actor, admin, options);
+      const result = queueSession(store, sessionId, actor, admin, { ...options, write });
       scopes.push(result);
       return result;
     };

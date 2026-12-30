@@ -816,6 +816,54 @@ test('rebinding a Thread lease cannot change the Session’s admitted Task', asy
   assert.equal(find(queue, item).status, 'queued');
 });
 
+test('a Forum binding cannot override recorded or ambiguous Task admission', async t => {
+  const forum = openForumStore(':memory:');
+  t.after(() => forum.close());
+  const { state, dispatch, queue } = controlFixture(t, { getForumStore: () => forum });
+  releaseThread(state, state.upsertThread({ threadId: 'original-task', activeSessionId: 'session-a' }));
+  const item = add(queue, { threadId: 'new-forum-task' });
+  forum.createThread({ threadId: item.threadId, title: item.title, mode: 'Autopilot' });
+  forum.admitExecutionContract({ threadId: item.threadId, activeSessionId: item.sessionId });
+  state.markForumBound(item.sessionId);
+  const next = () => dispatch('agents.queue.next', {
+    sessionId: item.sessionId, currentThreadId: item.threadId, idempotencyKey: 'forum-next',
+  });
+  const conflict = await next();
+  assert.equal(conflict.code, 'task-switch-isolation-required');
+  assert.match(conflict.message, /recorded Task admission/u);
+  const getSession = state.getSession;
+  t.mock.method(state, 'getSession', sessionId => sessionId === item.sessionId
+    ? { ...getSession(sessionId), admittedThreadId: undefined, taskAdmissionAmbiguous: true } : getSession(sessionId));
+  const ambiguous = await next();
+  assert.equal(ambiguous.code, 'task-switch-isolation-required');
+  assert.match(ambiguous.message, /ambiguous Task admission/u);
+  assert.deepEqual(find(queue, item), item);
+});
+
+test('newer Session schemas allow queue reads but cannot authorize queue writes', async t => {
+  const { state, dispatch, queue } = controlFixture(t);
+  const item = add(queue);
+  const { queueItemId, revision: expectedRevision, sessionId, threadId } = item;
+  const getSession = state.getSession;
+  t.mock.method(state, 'getSession', id => id === sessionId ? { ...getSession(id), schemaVersion: 99 } : getSession(id));
+  const call = (name, params) => dispatch(`agents.queue.${name}`, params);
+  assert.deepEqual((await call('list', { sessionId })).result.items, [item]);
+  const itemRevision = { queueItemId, expectedRevision };
+  for (const [name, params] of [
+    ['enqueue', { sessionId, threadId, title: 'Follow up' }],
+    ['reorder', { sessionId, orderedItemIds: [queueItemId], expectedRevisions: { [queueItemId]: expectedRevision } }],
+    ['reassign', { ...itemRevision, toSessionId: 'session-d' }],
+    ['updateStatus', { ...itemRevision, status: 'done' }],
+    ['remove', itemRevision],
+    ['next', { sessionId, currentThreadId: threadId, idempotencyKey: 'next-a' }],
+    ['handoffToSuccessor', { fromSessionId: 'session-d', toSessionId: sessionId, idempotencyKey: 'handoff-a' }],
+    ['reclaimOrphaned', { sessionId }],
+  ]) {
+    assert.equal((await call(name, params)).code, 'incompatible-schema', name);
+  }
+  assert.deepEqual(find(queue, item), item);
+});
+
 test('legacy leases resolve the current Task and preserve it before a rebind', async t => {
   const legacySession = sessionId => ({ sessionId, owner, machineId: 'node-a', status: 'idle', provider: 'ahp', revision: 1 });
   const legacyThread = (threadId, activeSessionId) => ({ threadId, activeSessionId, status: 'active', revision: 1 });

@@ -238,7 +238,7 @@ Use `--agent-queue-store-path` with offline `aperture gateway state backup` to s
 
 Offline `aperture gateway state session-upsert --state-file` checks the queue before reusing a closed session ID. Pass `--agent-queue-store-path` if the queue uses a custom path. If offline verification or return fails, use the live Gateway to resolve the outstanding work before retrying.
 
-On Windows, keep Gateway state in an owner-only directory so SQLite can protect its sidecar files. A Gateway that encounters a newer queue schema leaves the database untouched and reports the mismatch under `agentQueues` in its health response.
+On Windows, keep Gateway state in an owner-only directory so SQLite can protect its sidecar files. A Gateway that encounters a newer queue schema leaves the database untouched and reports the mismatch under `agentQueues` in its health response. If only a session record uses a newer schema, authorized callers can still list its queue but cannot make queue writes that rely on that session.
 
 An empty database does not restore a Forum worker's authority. If Gateway state marks a Session as Forum-bound but the binding is missing, restore the matching Forum snapshot or use a fresh Session. Admitting the old Session to a new Thread does not repair the binding.
 
