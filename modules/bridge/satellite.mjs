@@ -132,6 +132,7 @@ export function createBridgeSatellite({
   dispatch = {},
   policy = {},
   drainGraceMs = DEFAULT_DRAIN_GRACE_MS,
+  terminalReportRetryMs = 500,
   nowMs = () => Date.now(),
   onError = null,
 } = {}) {
@@ -141,6 +142,9 @@ export function createBridgeSatellite({
   }
 
   const registry = createBackendRegistry(backends, backendFactories);
+  const maxTerminalReportRetryMs = 30_000;
+  const reportRetryBase = Number.isSafeInteger(terminalReportRetryMs) && terminalReportRetryMs > 0
+    ? Math.min(terminalReportRetryMs, maxTerminalReportRetryMs) : 500;
   const bridgeInstanceId = randomUUID();
   const ownsStateClient = !stateClient;
   const gwState = stateClient || createGatewayStateClient({ connector, machineId: hubMachineId });
@@ -314,7 +318,8 @@ export function createBridgeSatellite({
           backendExited = true;
           if (!entry || hostedSessions.get(sessionId) !== entry) return;
           entry.backendStopped = true;
-          return stopHostedSession(entry, { status: 'failed', reason: 'backend-exited' }).catch(() => {});
+          entry.pendingTerminalReport ??= { status: 'failed', activity: 'backend-exited', bridgeExecutionEnded: true };
+          return retryTerminalReport(entry);
         };
         const backend = await registry.create(backendName, {
           sessionId,
@@ -617,6 +622,28 @@ export function createBridgeSatellite({
     return await turnPromise;
   }
 
+  function clearTerminalReportTimer(entry) {
+    clearTimeout(entry.terminalReportTimer);
+    entry.terminalReportTimer = null;
+  }
+
+  function retryTerminalReport(entry) {
+    if (closed || !entry.pendingTerminalReport || hostedSessions.get(entry.sessionId) !== entry) return;
+    if (entry.terminalReportAttempt) return entry.terminalReportAttempt;
+    clearTerminalReportTimer(entry);
+    entry.terminalReportAttempt = stopHostedSession(entry, { status: entry.pendingTerminalReport.status }).catch(() => {
+      if (closed || !entry.pendingTerminalReport || hostedSessions.get(entry.sessionId) !== entry) return;
+      const attempt = Math.min(entry.terminalReportAttempts ?? 0, 15);
+      entry.terminalReportAttempts = attempt + 1;
+      entry.terminalReportTimer = setTimeout(() => {
+        entry.terminalReportTimer = null;
+        if (connector.connected !== false) void retryTerminalReport(entry);
+      }, Math.min(maxTerminalReportRetryMs, reportRetryBase * (2 ** attempt)));
+      entry.terminalReportTimer.unref?.();
+    }).finally(() => { entry.terminalReportAttempt = null; });
+    return entry.terminalReportAttempt;
+  }
+
   async function stopHostedSession(entry, { status = 'closed', reason = null } = {}) {
     if (entry.stopPromise) return entry.stopPromise;
     const terminal = ['closed', 'failed', 'error'];
@@ -625,7 +652,7 @@ export function createBridgeSatellite({
     entry.stopRequested = true;
     entry.stopPromise = (async () => {
       const activeTurn = entry.activeTurn;
-      if (activeTurn) {
+      if (activeTurn && !entry.backendStopped) {
         try { await entry.backend.cancel(activeTurn.turnId); } catch {}
       }
       if (!entry.backendStopped) {
@@ -636,9 +663,15 @@ export function createBridgeSatellite({
       await Promise.all([...pendingDrainLeases].filter(([, tracker]) => tracker.entry === entry)
         .map(([taskId, tracker]) => releaseDrainLease(taskId, tracker)));
       if (activeTurn) await activeTurn.promise.catch(() => {});
-      const gwRecord = await reportHostedSessionStatus(entry, {
+      const patch = entry.pendingTerminalReport ?? {
         status, activity: reason ? String(reason) : null, ...(terminal.includes(status) ? { bridgeExecutionEnded: true } : {}),
-      });
+      };
+      let gwRecord = await reportHostedSessionStatus(entry, patch);
+      if (!terminal.includes(patch.status) && entry.pendingTerminalReport) {
+        gwRecord = await reportHostedSessionStatus(entry, entry.pendingTerminalReport);
+      }
+      clearTerminalReportTimer(entry);
+      entry.pendingTerminalReport = null;
       hostedSessions.delete(entry.sessionId);
       return gwRecord;
     })();
@@ -1522,6 +1555,8 @@ export function createBridgeSatellite({
           backends: registry.list().map(b => b.name),
         },
         onStream: handleInboundStream,
+        onRegistered: () => Promise.all([...hostedSessions.values()]
+          .filter(entry => entry.pendingTerminalReport).map(retryTerminalReport)),
       });
 
       if (dispatchCfg.enabled) {

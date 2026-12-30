@@ -1423,6 +1423,29 @@ export function createAhpControlOps({
     };
   }
 
+  function recordVerifiedTaskAdmission(sessionId, threadId, expectedRevision) {
+    assertWritable();
+    assertValidId(sessionId, 'sessionId');
+    assertValidId(threadId, 'threadId');
+    const sessions = ensureCollection('sessions');
+    const before = sessions[sessionId];
+    if (!before) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
+    assertCurrentAhpSchema(before, `Session "${sessionId}"`, StateStoreError);
+    checkExpectedRevision(before, expectedRevision, `sessions/${sessionId}`);
+    if (before.taskAdmissionAmbiguous || (before.admittedThreadId != null && before.admittedThreadId !== threadId)
+      || (before.admittedThreadId === undefined && Object.values(ensureCollection('threads')).some(thread =>
+        thread?.previousActiveSessionId === sessionId && thread.threadId !== threadId))) {
+      throw new StateStoreError('task-switch-isolation-required', 'The original Task admission is ambiguous');
+    }
+    if (before.admittedThreadId === threadId) return structuredClone(before);
+    const revision = (before.revision ?? 0) + 1;
+    const after = { ...before, ...advanceQueueAwareRevision(before, revision), admittedThreadId: threadId,
+      revision, updatedAt: currentIso() };
+    sessions[sessionId] = after;
+    commitMutation(() => { sessions[sessionId] = before; }, { durable: true });
+    return structuredClone(after);
+  }
+
   function upsertThread({
     threadId = null,
     title = null,
@@ -2013,6 +2036,7 @@ export function createAhpControlOps({
     detachVenue,
     listAttachments,
     upsertThread,
+    recordVerifiedTaskAdmission,
     getThread,
     listThreads,
     archiveThread,

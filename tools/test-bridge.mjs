@@ -45,8 +45,13 @@ function statusFixture(t, close, beforeReport = () => {}, onDeregister = () => {
   const satellite = createBridgeSatellite({
     machineId: actor.machineId, connector: {
       principal: actor.principal,
-      async registerProvider() { return { registrationId: 'bridge-provider', deregister: onDeregister }; },
+      get connected() { return worker.isConnected?.() ?? true; },
+      async registerProvider({ onRegistered }) {
+        worker.onRegistration?.(onRegistered);
+        return { registrationId: 'bridge-provider', deregister: onDeregister };
+      },
     }, stateClient,
+    terminalReportRetryMs: worker.terminalReportRetryMs,
     backendFactories: { test: ({ sessionId, onUnexpectedExit }) => {
       worker.onCreate?.(sessionId, onUnexpectedExit);
       return {
@@ -166,6 +171,50 @@ test('unexpected backend exit records verified failure instead of reporting idle
   await reported;
   assert.deepEqual(reports.map(patch => patch.status), ['active', 'failed']);
   assert.equal(state.getSession(sessionId).metadata.terminalStatus, 'failed');
+  assert.equal(state.getSession(sessionId).bridgeExecutionEndConfirmed, true);
+  assert.equal(satellite.hostedSessionCount, 0);
+});
+
+test('a confirmed unexpected exit retries on provider reconnect and backoff without closing again', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let connected = true;
+  let notifyExit;
+  let providerRegistered;
+  let reports = 0;
+  let closes = 0;
+  const accepted = Promise.withResolvers();
+  const { state, satellite, call } = statusFixture(t, () => { closes++; }, patch => {
+    assert.equal(patch.bridgeExecutionEnded, true);
+    reports++;
+    if (reports <= 2) throw new BridgeError('stream-closed', 'Gateway did not accept the report');
+    accepted.resolve();
+  }, undefined, {
+    onCreate(_id, onUnexpectedExit) { notifyExit = onUnexpectedExit; },
+    onRegistration(onRegistered) { providerRegistered = onRegistered; },
+    isConnected: () => connected,
+    terminalReportRetryMs: 1,
+  });
+  await satellite.start();
+  const sessionId = 'retry-exit-report';
+  assert.equal((await call('sessions.create', sessionId)).ok, true);
+  connected = false;
+  await notifyExit({ code: 1, signal: null });
+  assert.equal(satellite.hostedSessionCount, 1);
+  assert.equal(state.getSession(sessionId).status, 'idle');
+  t.mock.timers.tick(1);
+  assert.equal(reports, 1);
+
+  connected = true;
+  await providerRegistered();
+  assert.equal(reports, 2);
+  t.mock.timers.tick(1);
+  assert.equal(reports, 2);
+  t.mock.timers.tick(1);
+  await accepted.promise;
+  await providerRegistered();
+  t.mock.timers.tick(30_000);
+  assert.equal(reports, 3);
+  assert.equal(closes, 0);
   assert.equal(state.getSession(sessionId).bridgeExecutionEndConfirmed, true);
   assert.equal(satellite.hostedSessionCount, 0);
 });

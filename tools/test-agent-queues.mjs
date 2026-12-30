@@ -1260,7 +1260,7 @@ test('newer Session schemas allow queue reads but cannot authorize queue writes'
   assert.deepEqual(find(queue, item), item);
 });
 
-test('legacy leases resolve the current Task and preserve it before a rebind', async t => {
+function legacyAdmissionFixture(t) {
   const legacySession = sessionId => ({
     sessionId, owner, machineId: 'node-a', status: 'idle', provider: 'ahp', revision: 1, queueAwareRevision: 1,
   });
@@ -1270,9 +1270,20 @@ test('legacy leases resolve the current Task and preserve it before a rebind', a
     threads: { original: legacyThread('original', 'legacy'), first: legacyThread('first', 'ambiguous'),
       second: legacyThread('second', 'ambiguous') },
   };
+  let failCommit = false;
+  let durableAdmissions = 0;
   const state = {
     ...createAhpControlOps({
-      getDoc: () => legacy, assertOpen() {}, assertWritable() {}, commitMutation() {},
+      getDoc: () => legacy, assertOpen() {}, assertWritable() {},
+      commitMutation(rollback, { durable } = {}) {
+        if (!durable) return;
+        if (failCommit) {
+          failCommit = false;
+          rollback();
+          throw new StateStoreError('write-failed', 'Admission could not be saved');
+        }
+        durableAdmissions++;
+      },
       currentIso: () => new Date(0).toISOString(),
       helpers: {
         StateStoreError,
@@ -1290,6 +1301,12 @@ test('legacy leases resolve the current Task and preserve it before a rebind', a
   const next = (sessionId, currentThreadId, idempotencyKey) => control.dispatch({
     op: 'agents.queue.next', params: { sessionId, currentThreadId, idempotencyKey },
   }, operator);
+  return { legacy, state, queue, next, legacyThread, failNextCommit: () => { failCommit = true; },
+    get durableAdmissions() { return durableAdmissions; } };
+}
+
+test('legacy leases resolve the current Task and preserve it before a rebind', async t => {
+  const { state, queue, next } = legacyAdmissionFixture(t);
   assert.equal(state.getSession('legacy').admittedThreadId, undefined);
   const original = add(queue, { sessionId: 'legacy', threadId: 'original' });
   assert.equal((await next('legacy', 'original', 'legacy-next')).result.queueItemId, original.queueItemId);
@@ -1304,6 +1321,29 @@ test('legacy leases resolve the current Task and preserve it before a rebind', a
   releaseThread(state, state.getThread('first'));
   assert.equal(state.getSession('ambiguous').taskAdmissionAmbiguous, true);
   assert.equal((await next('ambiguous', 'second', 'ambiguous-next')).code, 'task-switch-isolation-required');
+});
+
+test('next records legacy admission durably before activation and fences a rollback-era lease move', async t => {
+  const fixture = legacyAdmissionFixture(t);
+  const { state, queue, next, legacy, legacyThread } = fixture;
+  const original = add(queue, { sessionId: 'legacy', threadId: 'original' });
+  fixture.failNextCommit();
+  const blocked = await next('legacy', 'original', 'legacy-next');
+  assert.equal(blocked.code, 'task-switch-isolation-required');
+  assert.match(blocked.message, /fresh successor/);
+  assert.equal(state.getSession('legacy').admittedThreadId, undefined);
+  assert.equal(find(queue, original).status, 'queued');
+  const activated = await next('legacy', 'original', 'legacy-next');
+  assert.equal(activated.result?.status, 'active', activated.message);
+  assert.equal(fixture.durableAdmissions, 1);
+  assert.equal(state.getSession('legacy').admittedThreadId, 'original');
+  setStatus(queue, activated.result, 'done');
+  // An older writer changes the live lease without updating the admission.
+  legacy.threads.original.activeSessionId = null;
+  legacy.threads.replacement = legacyThread('replacement', 'legacy');
+  const followup = add(queue, { sessionId: 'legacy', threadId: 'replacement' });
+  assert.equal((await next('legacy', 'replacement', 'legacy-replacement')).code, 'task-switch-isolation-required');
+  assert.equal(find(queue, followup).status, 'queued');
 });
 
 test('queue admission routes to the current registered Host, not a stale instance or newer generation', async t => {

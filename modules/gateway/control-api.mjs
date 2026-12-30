@@ -3440,16 +3440,24 @@ export function createControlPlane({
             const knownPredecessorTask = binding.current ?? binding.priorForumTask
               ?? (store.getThread(currentThreadId)?.previousActiveSessionId === predecessor.sessionId ? currentThreadId : null);
             if (binding.admitted !== currentThreadId || knownPredecessorTask !== currentThreadId || (sameTask && !binding.current)) {
-              throw new StateStoreError('task-switch-isolation-required', 'The reported current Task does not match a verified session binding');
+              throw new StateStoreError('task-switch-isolation-required', 'The reported current Task does not match a verified session binding; use a fresh successor');
             }
             if (sameTask) {
               assertQueueCanExecute(predecessor);
               assertQueueTargetOwner(candidate.owner, predecessor);
               assertForumWorkerAuthority(predecessor.sessionId);
-              return binding.executionRevision;
             } else if (store.listThreads({ activeSessionId: predecessor.sessionId }).some(thread => thread.status !== 'archived')) {
               throw new StateStoreError('task-switch-isolation-required', 'Release the predecessor Task execution lease before switching Tasks');
             }
+            if (predecessor.admittedThreadId == null) {
+              try {
+                const recorded = store.recordVerifiedTaskAdmission(predecessor.sessionId, currentThreadId, predecessor.revision);
+                if (recorded?.admittedThreadId !== currentThreadId) throw new Error('Task admission was not recorded');
+              } catch {
+                throw new StateStoreError('task-switch-isolation-required', 'Cannot verify and record the original Task admission; use a fresh successor');
+              }
+            }
+            if (sameTask) return binding.executionRevision;
           },
           authorizeSuccessor: (id, candidate) => {
             successor = session(id, { assign: true });
