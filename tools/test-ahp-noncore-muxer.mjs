@@ -310,13 +310,14 @@ test('the Host republishes after a dropped projection, backs off on failure, and
     canRefresh: () => true,
     readRoster: () => roster,
     onError: (_id, err) => errors.push(err.message),
-    connectProjection: (id, onUnexpectedClose) => connectAhpVenueProjection({
+    connectProjection: (id, callbacks) => connectAhpVenueProjection({
       hostUrl: 'in-process', sessionUri: `ahp-session:/${id}`, clientId: `aggregate-${attempts + 1}`, AhpClient: Client,
       WebSocketTransport: { connect() {
         if (++attempts === 2) throw new Error('transport not ready');
         return { close() {} };
       } },
-      onUnexpectedClose(projection) { drops++; onUnexpectedClose(projection); },
+      ...callbacks,
+      onUnexpectedClose(projection) { drops++; callbacks.onUnexpectedClose(projection); },
     }),
   });
   try {
@@ -351,6 +352,146 @@ test('the Host republishes after a dropped projection, backs off on failure, and
     t.mock.timers.tick(8000);
     await nextTick();
     assert.equal(attempts, 4);
+  } finally { await lifecycle.closeAll(); }
+});
+
+const nextEventLoop = () => new Promise(resolve => setImmediate(resolve));
+const projectionRoster = (tools = [tool()], nonce = 'one') => [venue('alpha', tools, {
+  projectionClientId: 'live-alpha', admitting: true, customizations: [{ ...plugin, nonce }],
+})];
+
+function projectionPeer(onDispatch = () => {}) {
+  const events = new EventEmitter(), sent = [];
+  const echo = action => events.emit('action', { type: 'action', params: { action } });
+  class Client {
+    connect() {}
+    initialize() {}
+    subscribe() {
+      const incoming = on(events, 'action');
+      return {
+        subscription: { async *[Symbol.asyncIterator]() { for await (const [event] of incoming) yield event; }, close: () => incoming.return() },
+        result: { snapshot: { state: { activeClients: [{ clientId: 'live-alpha' }] } } },
+      };
+    }
+    dispatch(_uri, action) { sent.push(action); onDispatch(action, sent.length); }
+    shutdown() {}
+  }
+  return {
+    sent, echo,
+    connect: callbacks => connectAhpVenueProjection({
+      hostUrl: 'in-process', sessionUri: 'ahp-session:/unit', clientId: 'aggregate',
+      AhpClient: Client, WebSocketTransport: { connect: () => ({ close() {} }) }, ...callbacks,
+    }),
+  };
+}
+
+test('debounced dispatch and acknowledgement failures retain the retry budget until publication succeeds', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let roster = projectionRoster(), reads = 0;
+  const errors = [];
+  const peer = projectionPeer((action, count) => {
+    if (count === 1 || count === 3) throw new Error('dispatch failed');
+    if (count > 3) peer.echo(action);
+  });
+  const lifecycle = createHostVenueProjectionLifecycle({
+    canRefresh: () => true,
+    readRoster: () => { reads++; return roster; },
+    connectProjection: (_id, callbacks) => peer.connect(callbacks),
+    onError: (_id, err) => errors.push(err.message),
+  });
+  const tick = async ms => { t.mock.timers.tick(ms); await nextEventLoop(); };
+  try {
+    await lifecycle.refresh('unit');
+    await tick(119);
+    assert.equal(peer.sent.length, 0);
+    await tick(1);
+    assert.deepEqual(errors, ['dispatch failed']);
+    await tick(249);
+    assert.equal(reads, 1);
+    await tick(1);
+    assert.equal(peer.sent.length, 2);
+    await tick(8000);
+    assert.match(errors[1], /did not acknowledge/u);
+
+    roster = projectionRoster([tool('updated')]);
+    await lifecycle.refresh('unit');
+    await tick(119);
+    assert.equal(peer.sent.length, 2);
+    await tick(1);
+    assert.deepEqual(sortedNames(peer.sent[2]), ['alpha_updated']);
+    assert.equal(errors[2], 'dispatch failed');
+    await tick(380);
+    assert.deepEqual(sortedNames(peer.sent[3]), ['alpha_updated']);
+    assert.equal(reads, 4, 'queuing a debounced publication does not cancel the outstanding retry');
+    await tick(8000);
+    assert.equal(reads, 4, 'acknowledgement cancels further retries');
+  } finally { await lifecycle.closeAll(); }
+});
+
+test('late echoes for older tools or customizations do not acknowledge an explicit flush', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const peer = projectionPeer();
+  const connection = await peer.connect({});
+  try {
+    const first = assert.rejects(connection.update(projectionRoster(), { flush: true }), /did not acknowledge/u);
+    await nextEventLoop();
+    t.mock.timers.tick(8000);
+    await first;
+
+    let acknowledged = false;
+    const second = connection.update(projectionRoster([tool('updated')], 'two'), { flush: true })
+      .then(result => { acknowledged = true; return result; });
+    await nextEventLoop();
+    const [older, expected] = peer.sent;
+    for (const fields of [
+      { tools: older.activeClient.tools },
+      { customizations: older.activeClient.customizations },
+    ]) {
+      peer.echo({ ...expected, activeClient: { ...expected.activeClient, ...fields } });
+      await nextEventLoop();
+      assert.equal(acknowledged, false);
+    }
+    peer.echo(expected);
+    assert.equal((await second).requiresTurnBoundary, true);
+  } finally { await connection.close(); }
+});
+
+test('initial roster, connection, and explicit flush failures retry without another notification', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let reads = 0, connects = 0, flushes = 0;
+  const errors = [];
+  const lifecycle = createHostVenueProjectionLifecycle({
+    canRefresh: () => true,
+    readRoster() {
+      if (++reads === 1) throw new Error('roster unavailable');
+      return projectionRoster();
+    },
+    connectProjection() {
+      if (++connects === 1) throw new Error('connection unavailable');
+      return {
+        update(_roster, { flush }) {
+          assert.equal(flush, true);
+          if (++flushes === 1) throw new Error('flush failed');
+        },
+        close() {},
+      };
+    },
+    onError: (_id, err) => errors.push(err.message),
+  });
+  const tick = async ms => { t.mock.timers.tick(ms); await nextEventLoop(); };
+  try {
+    await assert.rejects(lifecycle.refresh('unit', { flush: true }), /roster unavailable/u);
+    await tick(250);
+    assert.deepEqual(errors, ['roster unavailable', 'connection unavailable']);
+    await tick(500);
+    assert.deepEqual(errors, ['roster unavailable', 'connection unavailable', 'flush failed']);
+    await tick(999);
+    assert.equal(flushes, 1);
+    await tick(1);
+    assert.equal(flushes, 2);
+    assert.equal(reads, 4);
+    await tick(8000);
+    assert.equal(reads, 4);
   } finally { await lifecycle.closeAll(); }
 });
 

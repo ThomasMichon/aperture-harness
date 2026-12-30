@@ -256,17 +256,20 @@ export function projectAhpNonCoreCatalog(venues, reservedToolNames = []) {
 
 export async function connectAhpVenueProjection({
   hostUrl, sessionUri, clientId, AhpClient, WebSocketTransport, reservedToolNames = [],
-  onError = () => {}, onUnexpectedClose = () => {},
+  onError = () => {}, onUnexpectedClose = () => {}, onPublished = () => {}, onPublishError = (_, err) => onError(err),
 }) {
   const transport = await WebSocketTransport.connect(hostUrl);
   const ahp = new AhpClient(transport);
   const liveClients = new Set();
   let subscription, roster = [], confirmation, closing, deliberatelyClosed = false;
   const muxer = createAhpNonCoreToolMuxer({
-    clientId, onError,
+    clientId, onError: err => onPublishError(projection, err),
+    onPublished: boundary => onPublished(projection, boundary),
     async onSnapshot(action) {
       const { promise, resolve, reject } = Promise.withResolvers();
-      confirmation = { resolve, reject };
+      const { tools, customizations } = action.activeClient;
+      const expected = JSON.parse(JSON.stringify({ tools, customizations }));
+      confirmation = { resolve, reject, expected };
       const timer = setTimeout(() => reject(new Error('Host did not acknowledge the Venue projection')), 8000);
       timer.unref?.();
       try {
@@ -338,8 +341,13 @@ export async function connectAhpVenueProjection({
         const action = event.type === 'action' && event.params?.action;
         if (action?.type === 'session/activeClientSet') {
           const id = action.activeClient?.clientId;
-          if (id === clientId) confirmation?.resolve();
-          else if (id && !liveClients.has(id)) {
+          if (id === clientId) {
+            const expected = confirmation?.expected;
+            if (expected && isDeepStrictEqual(action.activeClient.tools, expected.tools)
+              && isDeepStrictEqual(action.activeClient.customizations ?? [], expected.customizations)) {
+              confirmation.resolve();
+            }
+          } else if (id && !liveClients.has(id)) {
             liveClients.add(id);
             if (roster.some(venue => venue.projectionClientId === id)) applyRoster();
           }
@@ -362,12 +370,14 @@ export async function connectAhpVenueProjection({
 }
 
 export function createAhpNonCoreToolMuxer({
-  debounceMs = 120, clientId = 'aperture-venue-muxer', onSnapshot = () => {}, onError = () => {},
+  debounceMs = 120, clientId = 'aperture-venue-muxer', onSnapshot = () => {}, onError = () => {}, onPublished = () => {},
 } = {}) {
   let venues = new Map();
   let reserved = [];
   let timer;
   let closed = false;
+  // A timed-out dispatch may have applied, even if the next catalog matches the last acknowledged one.
+  let publicationUncertain = false;
   let published = { tools: [], customizations: [], routes: new Map() };
   let publishing = Promise.resolve();
   const router = createCustomizationUriRouter({ getVenue: id => venues.get(id) });
@@ -383,13 +393,15 @@ export function createAhpNonCoreToolMuxer({
       });
       const previous = published;
       published = next;
-      if (boundary.requiresTurnBoundary) {
+      if (boundary.requiresTurnBoundary || publicationUncertain) {
         try {
           await onSnapshot({ type: 'session/activeClientSet', activeClient: {
             clientId, displayName: 'Aperture Venues', tools: structuredClone(next.tools), customizations: structuredClone(next.customizations),
           } }, boundary);
+          publicationUncertain = false;
         } catch (err) {
           published = previous;
+          publicationUncertain = true;
           throw err;
         }
       }
@@ -420,7 +432,9 @@ export function createAhpNonCoreToolMuxer({
     venues = nextVenues;
     reserved = [...reservedToolNames];
     clearTimeout(timer);
-    timer = setTimeout(() => flush().catch(onError), debounceMs);
+    timer = setTimeout(() => {
+      void flush().then(boundary => { if (!closed) onPublished(boundary); }).catch(onError);
+    }, debounceMs);
     timer.unref?.();
   }
   async function executeToolCall({ toolName, arguments: args = {}, toolCallId }) {

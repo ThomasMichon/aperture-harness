@@ -1429,7 +1429,7 @@ export function createHostVenueProjectionLifecycle({ canRefresh, readRoster, con
     entry.retryTimer = setTimeout(() => {
       entry.retryTimer = undefined;
       if (current(sessionId, entry)) {
-        refresh(sessionId, { flush: true }).catch(() => retry(sessionId, entry));
+        refresh(sessionId, { flush: true }).catch(() => {});
       }
     }, 250 * 2 ** entry.attempts++);
     entry.retryTimer.unref?.();
@@ -1451,28 +1451,41 @@ export function createHostVenueProjectionLifecycle({ canRefresh, readRoster, con
           resetRetry(entry);
           return;
         }
-        const projection = await connectProjection(sessionId, lost => {
-          if (current(sessionId, entry) && entry.projection === lost) {
-            entry.projection = null;
-            retry(sessionId, entry);
-          }
+        const projection = await connectProjection(sessionId, {
+          onUnexpectedClose(lost) {
+            if (current(sessionId, entry) && entry.projection === lost) {
+              entry.projection = null;
+              retry(sessionId, entry);
+            }
+          },
+          onPublished(published) {
+            if (current(sessionId, entry) && entry.projection === published && !published.closed) resetRetry(entry);
+          },
+          onPublishError(failed, err) {
+            if (current(sessionId, entry) && entry.projection === failed) {
+              onError(sessionId, err);
+              retry(sessionId, entry);
+            }
+          },
         });
         if (!current(sessionId, entry)) {
           await projection.close();
           return;
         }
         if (projection.closed) {
-          retry(sessionId, entry);
           throw new Error('Venue projection subscription ended during connect');
         }
         entry.projection = projection;
       }
       const projection = entry.projection;
-      const boundary = await projection.update(roster, { flush: flush || entry.attempts > 0 });
-      if (entry.projection === projection && !projection.closed) resetRetry(entry);
+      const boundary = await projection.update(roster, { flush });
+      if (flush && current(sessionId, entry) && entry.projection === projection && !projection.closed) resetRetry(entry);
       return boundary;
     });
-    entry.tail = update.catch(err => onError(sessionId, err));
+    entry.tail = update.catch(err => {
+      onError(sessionId, err);
+      retry(sessionId, entry);
+    });
     return update;
   }
 
@@ -1582,10 +1595,10 @@ export async function startProductionAhpHost({
         };
       });
     },
-    connectProjection(sessionId, onUnexpectedClose) {
+    connectProjection(sessionId, callbacks) {
       return connectAhpVenueProjection({
         hostUrl: host.url, sessionUri: sessionCache.get(sessionId).sessionUri, clientId: `aperture-venue-mux-${randomUUID()}`,
-        AhpClient: sdkPackages.AhpClient, WebSocketTransport: sdkPackages.WebSocketTransport, onUnexpectedClose,
+        AhpClient: sdkPackages.AhpClient, WebSocketTransport: sdkPackages.WebSocketTransport, ...callbacks,
         onError: err => log({ event: 'host-venue-projection-error', hostId, sessionId, error: err.message }),
         reservedToolNames: AGENT_TOOL_OPS.map(spec => spec.name),
       });
