@@ -127,6 +127,16 @@ export function authorizeStateRequest({ op, params = {}, actor, policy = {} }) {
   return { admin };
 }
 
+export function configuredMachineOwnerAllows(machineOwners, canonicalMachineId, principal) {
+  let matched = false;
+  for (const [id, owner] of Object.entries(machineOwners ?? {})) {
+    if (id.trim().toLowerCase() !== canonicalMachineId) continue;
+    matched = true;
+    if (!(Array.isArray(owner) ? owner : [owner]).includes(principal)) return false;
+  }
+  return matched ? true : null;
+}
+
 function resolveTargetMachine(stateStore, requestedMachineId, actor, admin, policy = {}, fieldName = 'machineId') {
   const target = requestedMachineId || actor.machineId;
   if (!admin && target !== actor.machineId) {

@@ -8,6 +8,7 @@ import { after, describe, test } from 'node:test';
 import { createWorktreeAllocator } from '../modules/ahp/worktree-allocator.mjs';
 import { captureHostTerminalBoundary, persistHostRetirementReply, readHostRetirementRecord, schedulePostIdleContinuation, startProductionAhpHost } from '../modules/ahp/host-runtime.mjs';
 import { startVenueRuntime } from '../modules/ahp/venue-runtime.mjs';
+import { createWorkspaceFileDispatcher } from '../modules/ahp/workspace-file-tools.mjs';
 import { openAgendaScheduler } from '../modules/gateway/agenda-scheduler.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
@@ -128,9 +129,10 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
     }
   });
 
-  test('[os-boundary] allocator stops Venue writers and disposes only clean worktrees with upstream coverage', async () => {
+  test('[os-boundary] allocator stops Venue writers and disposes only clean worktrees with upstream coverage', async t => {
     const root = makeTmp('p84-allocator-detach-');
     const mainDir = join(root, 'anchor');
+    const hostFenceDir = join(root, 'custody');
     mkdirSync(mainDir);
     const runtimeEvents = [];
     const checkedRefs = [];
@@ -138,13 +140,20 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
     const options = {
       machineId: 'box-1',
       worktreesRoot: join(root, 'worktrees'),
+      hostFenceDir,
       sources: [{ sourceId: 'source-a', path: mainDir, kind: 'worktree-root', baseRef: 'main' }],
-      gitRunner: async ([, cwd, op, sub, refOrTarget, branch, workspace]) => {
+      gitRunner: async args => {
+        const [cwd, op, sub, refOrTarget, branch, workspace] = args.slice(args.indexOf('-C') + 1);
         let stdout = '';
         if (op === 'worktree' && sub === 'add') {
           mkdirSync(join(workspace, '.git'), { recursive: true });
           branches.set(workspace, branch);
         } else if (op === 'worktree' && sub === 'remove') {
+          const held = allocator.resourceFence.listCustody({ state: 'active' }).find(row => row.ownerId === `venue-${basename(refOrTarget)}`);
+          assert.ok(held);
+          const reservations = readdirSync(hostFenceDir).filter(name => name.endsWith('.lock'))
+            .map(name => JSON.parse(readFileSync(join(hostFenceDir, name), 'utf8')));
+          assert.ok(reservations.some(row => row.resourceKey === held.resourceKey && row.reservationToken && row.boundaryId));
           rmSync(refOrTarget, { recursive: true });
         } else if (op === 'status') {
           assert.ok(runtimeEvents.includes(`stop:venue-${basename(cwd)}`));
@@ -173,7 +182,7 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
         dispose: async () => runtimeEvents.push(`stop:${venueId}`),
       }),
     };
-    const allocator = createWorktreeAllocator(options);
+    let allocator = createWorktreeAllocator(options);
     try {
       const clean = await allocator.provision({ sourceId: 'source-a', baseRef: 'feat/old-worktree', intendedUpstreamRef: 'upstream/dev' });
       const dirty = await allocator.provision({ sourceId: 'source-a' });
@@ -183,6 +192,7 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
       assert.equal(existsSync(join(dirty.workspace, 'unique.txt')), true);
       await allocator.disposeAll();
       runtimeEvents.pop();
+      allocator = createWorktreeAllocator(options);
       const removed = await allocator.handleVenueRpc({
         op: 'venue.detach', venueId: clean.venueId, sessionId: 'sess-1', leaseId: 'lease-1', disposeIfClean: true,
         workspace: clean.workspace, sourceId: clean.sourceId, branch: clean.branch,
@@ -192,7 +202,9 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
       assert.deepEqual(checkedRefs, ['refs/heads/main^{commit}..HEAD', 'refs/remotes/upstream/dev^{commit}..HEAD']);
       assert.equal(existsSync(clean.workspace), false);
       assert.deepEqual(await detach(clean.venueId), removed);
+      assert.deepEqual(allocator.resourceFence.listCustody({ state: 'active' }), []);
       const restarted = createWorktreeAllocator(options);
+      t.after(() => restarted.disposeAll());
       const retried = request => restarted.handleVenueRpc({
         op: 'venue.detach', venueId: clean.venueId, sessionId: 'sess-1', leaseId: 'lease-1',
         workspace: clean.workspace, disposeIfClean: true, ...request,
@@ -223,7 +235,8 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
     const removed = [];
     const branches = new Map();
     const options = { machineId: 'machine', worktreesRoot, launchVenue,
-      async gitRunner([, cwd, op, sub, arg, branch, workspace]) {
+      async gitRunner(args) {
+        const [cwd, op, sub, arg, branch, workspace] = args.slice(args.indexOf('-C') + 1);
         if (op === 'worktree' && sub === 'add') {
           assert.equal(cwd, anchor);
           mkdirSync(join(workspace, '.git'), { recursive: true });
@@ -621,7 +634,8 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
     const allocator = createWorktreeAllocator({
       machineId: 'machine', worktreesRoot: join(root, 'worktrees'),
       sources: [{ sourceId: 'source', path: anchor, kind: 'worktree-root', baseRef: 'main' }],
-      async gitRunner([, cwd, op, sub, arg, branch, workspace]) {
+      async gitRunner(args) {
+        const [cwd, op, sub, arg, branch, workspace] = args.slice(args.indexOf('-C') + 1);
         if (op === 'worktree' && sub === 'add') {
           mkdirSync(join(workspace, '.git'), { recursive: true });
           branches.set(workspace, branch);
@@ -690,8 +704,12 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
     }
   });
 
-  async function startFixtureVenue(root, { beforeSubscribe = async () => {}, beforeClose = async () => {}, execute = async () => {}, ...options } = {}) {
+  async function startFixtureVenue(root, {
+    beforeSubscribe = async () => {}, beforeClose = async () => {}, execute = async () => {},
+    toolNames = ['view'], onToolComplete = () => {}, ...options
+  } = {}) {
     const published = [];
+    const completions = [];
     const clients = [];
     class FakeAhpClient {
       constructor() {
@@ -728,6 +746,10 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
         } };
       }
       dispatch(_channel, action) {
+        if (action.type === 'chat/toolCallComplete') {
+          completions.push(action);
+          onToolComplete(action);
+        }
         if (action.type === 'session/activeClientSet' && action.activeClient.tools.length) {
           published.push(action);
           this.push(action);
@@ -735,7 +757,7 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
       }
     }
     class FakeCopilotClient {
-      rpc = { tools: { list: async () => ({ tools: [{ name: 'view' }] }) } };
+      rpc = { tools: { list: async () => ({ tools: toolNames.map(name => ({ name })) }) } };
       async start() {}
       async stop() {}
       async createSession() {
@@ -748,14 +770,237 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
 
     const venue = await startVenueRuntime({
       venueId: 'venue-regression', prefix: 'sample', workspace: join(root, 'worktree'), baseDir: join(root, 'runtime'),
+      isCustodyValid: () => true,
+      processBoundary: {
+        createSdkConnection: () => ({}), assertSdkEnrolled() {}, getLivePids: () => [],
+        async terminateAll() { this.closed = true; },
+        verifyStopped() { return { stopped: this.closed === true }; },
+      },
+      openWorkspaceFiles: () => ({ execute, close() {} }),
       sdkPackages: {
         AhpClient: FakeAhpClient, CopilotClient: FakeCopilotClient,
         RuntimeConnection: { forDefault: () => ({}) }, WebSocketTransport: { connect: async () => ({}) },
       },
       ...options,
     });
-    return { venue, clients, published };
+    return { venue, clients, completions, published };
   }
+
+  test('[os-boundary] custody revocation fails a live tool call but does not complete a detached call', { timeout: 4_000 }, async () => {
+    let held = true;
+    const detachedClosing = Promise.withResolvers();
+    const finishDetach = Promise.withResolvers();
+    const liveClosed = Promise.withResolvers();
+    const { venue, clients, completions } = await startFixtureVenue(makeTmp('p84-tool-custody-'), {
+      isCustodyValid: () => held,
+      execute: () => assert.fail('A revoked or detached call must not execute a tool'),
+      async beforeClose(client, all) {
+        if (client === all[0]) {
+          detachedClosing.resolve();
+          await finishDetach.promise;
+        } else liveClosed.resolve();
+      },
+    });
+    const request = callId => ({
+      type: 'session/inputNeededSet',
+      request: {
+        kind: 'toolClientExecution', chat: 'chat', turnId: 'turn',
+        toolCall: { toolCallId: callId, toolName: 'sample_view', toolInput: '{}' },
+      },
+    });
+    try {
+      await venue.attach({ sessionId: 'detached', leaseId: 'lease-detached' });
+      await venue.attach({ sessionId: 'live', leaseId: 'lease-live' });
+      const detaching = venue.detach({ sessionId: 'detached', leaseId: 'lease-detached' });
+      await detachedClosing.promise;
+      held = false;
+      clients[0].push(request('detached-call'));
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(completions, []);
+      clients[1].push(request('live-call'));
+      await liveClosed.promise;
+      assert.equal(venue.processBoundary.closed, true);
+      assert.deepEqual(completions.map(({ toolCallId, result }) => [toolCallId, result.success]), [['live-call', false]]);
+      assert.match(completions[0].result.error.message, /custody.*revoked/u);
+      finishDetach.resolve();
+      await detaching;
+    } finally {
+      finishDetach.resolve();
+      await venue.dispose();
+    }
+  });
+
+  test('queued edits recheck custody and attachment before starting', async t => {
+    for (const reason of ['custody revoked', 'attachment detached']) {
+      await t.test(`[os-boundary] ${reason} while a same-file edit is queued`, { timeout: 4_000 }, async () => {
+        const root = makeTmp('p84-queued-edit-');
+        const file = join(root, 'worktree', 'sample.txt');
+        const firstStarted = Promise.withResolvers();
+        const releaseFirst = Promise.withResolvers();
+        const secondQueued = Promise.withResolvers();
+        const secondCompleted = Promise.withResolvers();
+        const attachmentClosing = Promise.withResolvers();
+        const starts = [];
+        let held = true;
+        const { venue, clients } = await startFixtureVenue(root, {
+          toolNames: ['edit'], isCustodyValid: () => held,
+          beforeClose: () => attachmentClosing.resolve(),
+          onToolComplete(action) {
+            if (action.toolCallId === 'second') secondCompleted.resolve(action.result);
+          },
+          openWorkspaceFiles(workspace) {
+            const dispatch = createWorkspaceFileDispatcher(workspace, async (_name, [filename], args) => {
+              starts.push(args.new_str);
+              writeFileSync(join(workspace, filename), args.new_str);
+              if (args.new_str === 'first') {
+                firstStarted.resolve();
+                await releaseFirst.promise;
+              }
+              return 'Edited file';
+            });
+            return {
+              execute(...args) {
+                const pending = dispatch(...args);
+                if (args[1].new_str === 'second') secondQueued.resolve();
+                return pending;
+              },
+              close() {},
+            };
+          },
+        });
+        const attachment = { sessionId: 'live', leaseId: 'lease-live' };
+        const edit = (callId, old_str) => clients[0].push({
+          type: 'session/inputNeededSet',
+          request: {
+            kind: 'toolClientExecution', chat: 'chat', turnId: 'turn',
+            toolCall: { toolCallId: callId, toolName: 'sample_edit', toolInput: { path: 'sample.txt', old_str, new_str: callId } },
+          },
+        });
+        try {
+          writeFileSync(file, 'original');
+          await venue.attach(attachment);
+          edit('first', 'original');
+          await firstStarted.promise;
+          edit('second', 'first');
+          await secondQueued.promise;
+          assert.deepEqual(starts, ['first']);
+          let detaching;
+          if (reason === 'custody revoked') held = false;
+          else detaching = venue.detach(attachment);
+          releaseFirst.resolve();
+          const failure = await secondCompleted.promise;
+          assert.equal(failure.success, false);
+          assert.match(failure.error.message, reason === 'custody revoked' ? /custody.*revoked/u : /admissions are closed/u);
+          await attachmentClosing.promise;
+          await detaching;
+          if (reason === 'custody revoked') assert.equal(venue.processBoundary.closed, true);
+          assert.deepEqual(starts, ['first']);
+          assert.equal(readFileSync(file, 'utf8'), 'first');
+        } finally {
+          releaseFirst.resolve();
+          await venue.dispose();
+        }
+      });
+    }
+  });
+
+  test('[os-boundary] Venue disposal drains both active and already-detaching file tools before terminating', { timeout: 4_000 }, async () => {
+    const activeStarted = Promise.withResolvers();
+    const detachingStarted = Promise.withResolvers();
+    const releaseActive = Promise.withResolvers();
+    const releaseDetaching = Promise.withResolvers();
+    const activeCompleted = Promise.withResolvers();
+    const detachStarted = Promise.withResolvers();
+    const { venue, clients } = await startFixtureVenue(makeTmp('p84-dispose-tool-drain-'), {
+      async execute(_name, { path }) {
+        if (path === 'active.txt') {
+          activeStarted.resolve();
+          await releaseActive.promise;
+        } else {
+          detachingStarted.resolve();
+          await releaseDetaching.promise;
+        }
+        return 'Done';
+      },
+      beforeClose(client, all) {
+        if (client === all[1]) detachStarted.resolve();
+      },
+      onToolComplete(action) {
+        if (action.toolCallId === 'active.txt') activeCompleted.resolve();
+      },
+    });
+    const active = { sessionId: 'active', leaseId: 'lease-active' };
+    const detaching = { sessionId: 'detaching', leaseId: 'lease-detaching' };
+    let detachWork;
+    let disposal;
+    try {
+      await venue.attach(active);
+      await venue.attach(detaching);
+      for (const [index, path] of ['active.txt', 'detaching.txt'].entries()) {
+        clients[index].push({
+          type: 'session/inputNeededSet',
+          request: {
+            kind: 'toolClientExecution', chat: 'chat', turnId: 'turn',
+            toolCall: { toolCallId: path, toolName: 'sample_view', toolInput: { path } },
+          },
+        });
+      }
+      await Promise.all([activeStarted.promise, detachingStarted.promise]);
+      detachWork = venue.detach(detaching);
+      await detachStarted.promise;
+      disposal = venue.dispose({ drainTimeoutMs: 2000 });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.notEqual(venue.processBoundary.closed, true);
+      releaseActive.resolve();
+      await activeCompleted.promise;
+      assert.notEqual(venue.processBoundary.closed, true, 'the detaching tool is still running');
+      releaseDetaching.resolve();
+      await disposal;
+      assert.equal(venue.processBoundary.closed, true);
+    } finally {
+      releaseActive.resolve();
+      releaseDetaching.resolve();
+      await Promise.all([detachWork, disposal || venue.dispose()]);
+    }
+  });
+
+  test('[os-boundary] Venue disposal terminates a file tool that exceeds its drain timeout', { timeout: 4_000 }, async () => {
+    const started = Promise.withResolvers();
+    const finished = Promise.withResolvers();
+    const { venue, clients } = await startFixtureVenue(makeTmp('p84-dispose-tool-timeout-'), {
+      async execute() {
+        started.resolve();
+        await finished.promise;
+        return 'Stopped';
+      },
+    });
+    const boundary = venue.processBoundary;
+    const terminate = boundary.terminateAll.bind(boundary);
+    boundary.terminateAll = async () => {
+      await terminate();
+      finished.resolve();
+    };
+    let disposal;
+    try {
+      await venue.attach({ sessionId: 'worker', leaseId: 'lease-worker' });
+      clients[0].push({
+        type: 'session/inputNeededSet',
+        request: {
+          kind: 'toolClientExecution', chat: 'chat', turnId: 'turn',
+          toolCall: { toolCallId: 'held', toolName: 'sample_view', toolInput: { path: 'note.txt' } },
+        },
+      });
+      await started.promise;
+      disposal = venue.dispose({ drainTimeoutMs: 150 });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.notEqual(boundary.closed, true);
+      await disposal;
+      assert.equal(boundary.closed, true);
+    } finally {
+      finished.resolve();
+      await (disposal || venue.dispose());
+    }
+  });
 
   test('[os-boundary] duplicate detach waits for the old subscription without blocking a replacement lease', { timeout: 4_000 }, async () => {
     const entered = Promise.withResolvers();

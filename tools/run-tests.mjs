@@ -43,10 +43,12 @@ const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-search.mjs'),
   join(REPO_ROOT, 'tools', 'test-chronicle.mjs'),
   join(REPO_ROOT, 'tools', 'test-telemetry.mjs'),
+  join(REPO_ROOT, 'tools', 'test-fencing-and-broker.mjs'),
   join(REPO_ROOT, 'tools', 'test-session-logging.mjs'),
   join(REPO_ROOT, 'tools', 'test-telemetry-pod.mjs'),
   join(REPO_ROOT, 'tools', 'test-compute-pools.mjs'),
 ];
+const CONTAINER_FILES = [join(REPO_ROOT, 'tools', 'test-venue-process-boundary-container.mjs')];
 
 const INTEGRATION_FILES = [
   join(REPO_ROOT, 'tools', 'test-routines-and-inbox-integration.mjs'),
@@ -178,6 +180,7 @@ function runInContainer(opts) {
     'run', '--rm', '--network=none',
     '-v', `${REPO_ROOT}:/workspace:ro`,
     '--tmpfs', '/tmp:rw,size=256m',
+    '--tmpfs', '/aperture-test-fixtures:rw,size=32m,mode=0755',
     '-e', 'HOME=/tmp/home',
     '-e', 'TMPDIR=/tmp',
     '-w', '/workspace',
@@ -203,7 +206,7 @@ async function main() {
   if (opts.tier !== 'unit') {
     throw new Error(`Unsupported --tier "${opts.tier}" (expected: unit | container)`);
   }
-  const files = opts.inContainer ? [...UNIT_FILES, ...INTEGRATION_FILES] : UNIT_FILES;
+  const files = opts.inContainer ? [...UNIT_FILES, ...INTEGRATION_FILES, ...CONTAINER_FILES] : UNIT_FILES;
 
   const budgets = JSON.parse(readFileSync(join(REPO_ROOT, 'budgets.json'), 'utf8'));
   const sandboxRoot = mkdtempSync(join(tmpdir(), 'aperture-harness-sandbox-'));
@@ -214,6 +217,7 @@ async function main() {
   try {
     for (const k of Object.keys(process.env)) delete process.env[k];
     Object.assign(process.env, sandboxEnv);
+    if (opts.inContainer) process.env.APERTURE_CONTAINER_FIXTURE_ROOT = '/aperture-test-fixtures';
 
     const leafCases = [runHygieneLint(sandboxEnv)];
     const suiteFailures = [];
