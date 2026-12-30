@@ -28,6 +28,8 @@ const WINDOWS_SERIAL_UNIT_FILES = new Set([
   join(REPO_ROOT, 'tools', 'test-compute-pools.mjs'),
   join(REPO_ROOT, 'tools', 'test-agenda-scheduler.mjs'),
   join(REPO_ROOT, 'tools', 'test-forum-and-steering-cards.mjs'),
+  join(REPO_ROOT, 'tools', 'test-routines-and-inbox.mjs'),
+  join(REPO_ROOT, 'tools', 'test-session-logging.mjs'),
 ]);
 const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-gateway.mjs'),
