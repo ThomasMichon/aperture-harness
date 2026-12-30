@@ -553,7 +553,7 @@ function projectionPeer(onDispatch = () => {}, state = { activeClients: [{ clien
     connect() {}
     initialize() {}
     subscribe() {
-      const incoming = on(events, 'action');
+      const incoming = on(events, 'action', { close: ['end'] });
       return {
         subscription: { async *[Symbol.asyncIterator]() { for await (const [event] of incoming) yield event; }, close: () => incoming.return() },
         result: { snapshot: { state } },
@@ -563,7 +563,7 @@ function projectionPeer(onDispatch = () => {}, state = { activeClients: [{ clien
     shutdown() {}
   }
   return {
-    sent, echo,
+    sent, echo, disconnect: () => events.emit('end'),
     connect: callbacks => connectAhpVenueProjection({
       hostUrl: 'in-process', sessionUri: 'ahp-session:/unit', clientId: 'aggregate',
       AhpClient: Client, WebSocketTransport: { connect: () => ({ close() {} }) }, ...callbacks,
@@ -587,6 +587,44 @@ test('a reconnect clears the aggregate catalog retained by the Host when no Venu
     assert.deepEqual(peer.sent[0].activeClient.tools, []);
     assert.deepEqual(peer.sent[0].activeClient.customizations, []);
   } finally { await connection.close(); }
+});
+
+test('Host recovery connects with an empty roster and clears a retained catalog only once', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let roster = projectionRoster(), retained;
+  const peers = [];
+  const lifecycle = createHostVenueProjectionLifecycle({
+    canRefresh: () => true,
+    readRoster: () => roster,
+    onError: (_id, err) => assert.fail(err),
+    connectProjection(id, callbacks) {
+      const peer = projectionPeer(action => {
+        retained = action.activeClient;
+        peer.echo(action);
+      }, { activeClients: [{ clientId: 'live-alpha' }, ...(retained ? [retained] : [])] });
+      peers.push(peer);
+      return peer.connect(callbacks);
+    },
+  });
+  try {
+    assert.equal((await lifecycle.refresh('unit', { flush: true })).requiresTurnBoundary, true);
+    assert.deepEqual(retained.tools.map(tool => tool.name), ['alpha_query']);
+    assert.equal(retained.customizations.length, 1);
+    peers[0].disconnect();
+    roster = [];
+    await nextEventLoop();
+    t.mock.timers.tick(250);
+    await nextEventLoop();
+    assert.equal(peers.length, 2);
+    assert.equal(peers[1].sent.length, 1);
+    assert.deepEqual(retained.tools, []);
+    assert.deepEqual(retained.customizations, []);
+
+    await lifecycle.close('unit');
+    assert.equal((await lifecycle.refresh('unit', { flush: true })).requiresTurnBoundary, false);
+    assert.equal(peers.length, 3);
+    assert.deepEqual(peers[2].sent, []);
+  } finally { await lifecycle.closeAll(); }
 });
 
 test('Venue subscription loss fences new and returning custom calls before signalling cancellation', async () => {

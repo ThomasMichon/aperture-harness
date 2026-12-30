@@ -1457,10 +1457,6 @@ export function createHostVenueProjectionLifecycle({ canRefresh, readRoster, con
       const roster = await readRoster(sessionId);
       if (!current(sessionId, entry)) return;
       if (!entry.projection || entry.projection.closed) {
-        if (!roster.some(venue => venue.projectionClientId && (venue.tools.length || venue.customizations.length))) {
-          resetRetry(entry);
-          return;
-        }
         const projection = await connectProjection(sessionId, {
           clientId: `aperture-venue-mux-${sessionId}`,
           onUnexpectedClose(lost) {
