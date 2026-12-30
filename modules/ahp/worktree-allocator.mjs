@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { venueProjectionOptions } from './venue-tool-muxer.mjs';
 import {
   chownSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
@@ -1894,6 +1895,12 @@ export function createWorktreeAllocator({
         const res = await entry.runtime.attach(req);
         return { ok: true, venueId: entry.venueId, sessionId: req.sessionId, ...res };
       }
+      if (req.op === 'venue.executeMuxed') {
+        if (disposingVenues.has(entry.venueId) || typeof entry.runtime?.executeMuxed !== 'function') {
+          return { ok: false, code: 'venue-unavailable', message: 'Venue is not accepting muxed tool calls' };
+        }
+        return { ok: true, result: await entry.runtime.executeMuxed(req) };
+      }
       if (req.op === 'venue.verifyQuiescent') {
         const quiescent = typeof entry.runtime?.verifyQuiescent === 'function'
           && await entry.runtime.verifyQuiescent() === true;
@@ -2077,6 +2084,7 @@ export function createWorktreeAllocator({
         const attachReq = {
           op: 'venue.attach',
           sessionId: att.sessionId,
+          ...venueProjectionOptions(hostRec),
           venueId: v.venueId,
           prefix: att.prefix || v.prefix,
           leaseId: att.leaseId,

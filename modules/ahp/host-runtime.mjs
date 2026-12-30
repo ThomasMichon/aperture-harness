@@ -4,7 +4,8 @@ import { createConnection } from 'node:net';
 import { hostname } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { createGatewayControlClient } from '../gateway/control-api.mjs';
+import { createGatewayControlClient, VENUE_ATTACH_SELECTION } from '../gateway/control-api.mjs';
+import { CORE_MUXED_VENUE_TOOLS, CORE_VENUE_TOOL_SCHEMAS, createVenueToolMuxer, VENUE_MUX_CAPABILITY } from './venue-tool-muxer.mjs';
 import { isGatewayStateId } from '../gateway/state-store.mjs';
 import { clearSourceTerminal, markSourceTerminal } from '../session-logging/ingest.mjs';
 import { createGatewayStateClient } from '../gateway/state-client.mjs';
@@ -350,7 +351,7 @@ const AGENT_TOOL_OPS = [
     op: 'venues.provision',
     defaultSessionId: true,
     isTerminal: true,
-    description: 'Create a real durable Git worktree from a declared repository Venue source, launch its zero-inference tool adapter, and attach its prefixed tools (<prefix>_view, <prefix>_grep, <prefix>_glob, <prefix>_edit, <prefix>_create, <prefix>_powershell or <prefix>_bash) directly to this live session. Terminal turn-boundary tool: calling it ends the current turn immediately and the Host automatically starts the next turn once the new tools are active in your callable catalog.',
+    description: 'Create and attach a durable Git worktree from a declared Venue source. The Host resumes the request in a new turn when the Venue is ready.',
     parameters: {
       type: 'object',
       properties: {
@@ -368,15 +369,12 @@ const AGENT_TOOL_OPS = [
     name: 'aperture_venues_attach',
     op: 'venues.attach',
     defaultSessionId: true,
-    isTerminal: true,
-    description: 'Attach an existing Venue to this live session so its prefixed tools become callable. Terminal turn-boundary tool: calling it ends the current turn immediately and the Host automatically starts the next turn once the new tools are active in your callable catalog.',
+    description: 'Attach one or more existing Venues. Use venueId, venueIds, or targets with optional per-Venue prefixes. Returns the tools available at each Venue.',
     parameters: {
       type: 'object',
-      required: ['venueId'],
       properties: {
-        venueId: { type: 'string' },
+        ...VENUE_ATTACH_SELECTION,
         sessionId: { type: 'string', description: 'Target sessionId (defaults to the current live session).' },
-        prefix: { type: 'string' },
       },
     },
   },
@@ -413,12 +411,9 @@ const AGENT_TOOL_OPS = [
 ];
 
 const HOST_SYSTEM_GUIDANCE = [
-  'You are running inside an Aperture AHP Host session connected to the Aperture Gateway Control Plane.',
-  'Repository workspaces and host filesystems are projected onto this session as zero-inference AHP Venues with collision-free prefixed tools such as `<prefix>_view`, `<prefix>_grep`, `<prefix>_glob`, `<prefix>_edit`, `<prefix>_create`, and `<prefix>_powershell` or `<prefix>_bash`.',
-  'When the user asks you to connect another repository or create a worktree for another repo:',
-  '1. Call `aperture_venue_sources_list` if you need to see declared repository sources.',
-  '2. Call `aperture_venues_provision` with `repo` (or `sourceId`). `sessionId` defaults to your current live session.',
-  '3. `aperture_venues_provision` and `aperture_venues_attach` are terminal turn-boundary tools (`isTerminal: true`): calling them immediately ends the current turn while the Host finishes connecting the Venue, and then the Host automatically starts a new turn telling you the newly attached `<prefix>_*` tools are live so you can immediately use them to finish the user request.',
+  'Use `aperture_venues_*` to manage Venues. Attach existing Venues in one call with `venueIds` or `targets`. To create a worktree, use `aperture_venues_provision` with `repo` or `sourceId`.',
+  'Run work on attached Venues with the static `venue_*` tools. Pass the returned `venue` handle and run independent calls in parallel. Use `venue_powershell` on win32 and `venue_bash` on linux or darwin when the Venue offers shell access.',
+  'Use the reported `<prefix>_<tool>` fallback when a tool is not muxed. If attachments change tools or guidance, the Host resumes the request in one new turn.',
 ].join('\n');
 
 /**
@@ -1022,6 +1017,7 @@ export function schedulePostIdleContinuation({
   onLog,
   pendingMap = pendingContinuations,
   onSettled = null,
+  interrupt = false,
 }) {
   if (!session || !sessionId || !prompt || typeof session.on !== 'function' || typeof dispatchTurn !== 'function') return;
   let state = pendingMap.get(sessionId);
@@ -1067,19 +1063,31 @@ export function schedulePostIdleContinuation({
     }
   }, 15_000);
   guardTimer.unref();
+  if (interrupt && typeof session.abort === 'function') {
+    setImmediate(() => {
+      if (!fired && pendingMap.get(sessionId) === state) {
+        Promise.resolve().then(() => session.abort()).catch(err => {
+          onLog?.({ event: 'host-venue-turn-interrupt-error', sessionId, error: err.message });
+        });
+      }
+    }).unref();
+  }
 }
 
-function buildControlToolsForSession({
+export function buildControlToolsForSession({
   defineTool,
   controlClient,
+  hostId,
+  muxer,
   getSessionId,
   getSession,
   dispatchContinuation,
   onLog,
   pendingContinuationsMap = pendingContinuations,
   onContinuationSettled = null,
+  scheduleContinuation = schedulePostIdleContinuation,
 }) {
-  return AGENT_TOOL_OPS.map(spec => defineTool(spec.name, {
+  const controlTools = AGENT_TOOL_OPS.map(spec => defineTool(spec.name, {
     description: spec.description,
     parameters: spec.parameters,
     skipPermission: true,
@@ -1091,6 +1099,34 @@ function buildControlToolsForSession({
         args.sessionId = currentSid;
       }
       if (typeof onLog === 'function') onLog({ event: 'host-control-tool-call', tool: spec.name, args });
+
+      if (spec.op === 'venues.attach') {
+        if (args.venueId !== undefined && args.venueIds === undefined && args.targets === undefined) {
+          const { venueId, prefix } = args;
+          args.targets = [{ venueId, ...(prefix !== undefined ? { prefix } : {}) }];
+          delete args.venueId;
+          delete args.prefix;
+        }
+        const res = await controlClient.call(spec.op, args);
+        const session = getSession?.();
+        if (res.requiresTurnBoundary && session && args.sessionId === currentSid) {
+          scheduleContinuation({
+            session, sessionId: currentSid, interrupt: true,
+            prompt: `[Aperture Host] Venue attachment updated the callable tools or guidance. Finished attachments: ${JSON.stringify(res.attachments)}. Continue fulfilling the user's request.`,
+            dispatchTurn: prompt => dispatchContinuation(currentSid, prompt),
+            pendingMap: pendingContinuationsMap, onSettled: onContinuationSettled, onLog,
+          });
+        }
+        return JSON.stringify(res, null, 2);
+      }
+
+      if (spec.op === 'venues.list' && currentSid) {
+        const [venues, attached] = await Promise.all([
+          controlClient.call(spec.op, args),
+          controlClient.call('venues.muxRoster', { sessionId: currentSid, hostId }).catch(() => []),
+        ]);
+        return JSON.stringify({ venues, attached: attached.map(({ attachmentId, leaseId, ...capability }) => capability) }, null, 2);
+      }
 
       if (!spec.isTerminal) {
         const res = await controlClient.call(spec.op, args);
@@ -1104,20 +1140,21 @@ function buildControlToolsForSession({
         if (targetsThisSession && session) {
           const venue = res?.venue || null;
           const att = res?.attachment || (res?.attachmentId ? res : null);
-          const prefix = venue?.prefix || att?.prefix || args.prefix || 'venue';
+          const prefix = att?.prefix || venue?.prefix || args.prefix || 'venue';
           const repo = venue?.metadata?.repo || venue?.sourceId || args.repo || args.sourceId || '';
           const workspace = venue?.workspace || '';
-          const toolsList = Array.isArray(venue?.tools) && venue.tools.length > 0 ? venue.tools.join(', ') : `${prefix}_*`;
+          const tools = [...(att?.muxedTools ?? []), ...(att?.fallbackTools ?? venue?.tools ?? [])];
+          const toolsList = tools.length ? tools.join(', ') : `${prefix}_*`;
           const details = [
             repo ? `repo=${repo}` : null,
             workspace ? `worktree=${workspace}` : null,
             `prefix=${prefix}`,
             `tools=[${toolsList}]`,
           ].filter(Boolean).join(', ');
-          schedulePostIdleContinuation({
+          scheduleContinuation({
             session,
             sessionId: currentSid,
-            prompt: `[Aperture Host] Venue "${prefix}" is now attached (${details}) and its prefixed tools are live in your callable tool catalog. Continue fulfilling the user's request now using these tools.`,
+            prompt: `[Aperture Host] Venue "${prefix}" is now attached (${details}). Continue fulfilling the user's request using its available tools.`,
             dispatchTurn: promptText => dispatchContinuation(currentSid, promptText),
             onLog,
             pendingMap: pendingContinuationsMap,
@@ -1127,7 +1164,7 @@ function buildControlToolsForSession({
         return JSON.stringify(res, null, 2);
       } catch (err) {
         if (targetsThisSession && session) {
-          schedulePostIdleContinuation({
+          scheduleContinuation({
             session,
             sessionId: currentSid,
             prompt: `[Aperture Host] Venue attachment via ${spec.name} failed: ${err.message}. Report this error clearly to the user.`,
@@ -1141,6 +1178,17 @@ function buildControlToolsForSession({
       }
     },
   }));
+  const executionTools = CORE_MUXED_VENUE_TOOLS.map(({ name, description, parameters }) => defineTool(name, {
+    description,
+    parameters,
+    skipPermission: true,
+    handler: async (args, invocation) => {
+      const result = await muxer.execute(getSessionId(), name, args, invocation?.toolCallId);
+      if (result?.success !== true) throw new Error(result?.error?.message || 'Venue tool execution failed');
+      return result.content?.map(item => item.text ?? '').join('\n') ?? '';
+    },
+  }));
+  return [...controlTools, ...executionTools];
 }
 
 export function createHostSessionLifecycle({
@@ -1403,6 +1451,17 @@ export async function startProductionAhpHost({
   let initPromise = null;
 
   const controlClient = createGatewayControlClient({ connector });
+  const muxer = createVenueToolMuxer({
+    async getAttachments(sessionId) {
+      const attachments = await controlClient.call('venues.muxRoster', { sessionId, hostId });
+      return attachments.map(attachment => ({
+        ...attachment,
+        executor: call => controlClient.call('venues.executeMuxed', {
+          ...call, sessionId, hostId, attachmentId: attachment.attachmentId, leaseId: attachment.leaseId,
+        }),
+      }));
+    },
+  });
   const stateClient = createGatewayStateClient({ connector });
   // Authority callbacks must not wait behind the Host's own rollout.resume request.
   const lifecycleAuthorityClient = createGatewayControlClient({ connector });
@@ -1648,6 +1707,7 @@ export async function startProductionAhpHost({
     const tools = buildControlToolsForSession({
       defineTool: sdkPackages.defineTool,
       controlClient,
+      hostId, muxer,
       getSessionId: () => boundSessionId,
       getSession: () => boundSession,
       dispatchContinuation,
@@ -1724,6 +1784,7 @@ export async function startProductionAhpHost({
       const tools = buildControlToolsForSession({
         defineTool: sdkPackages.defineTool,
         controlClient,
+        hostId, muxer,
         getSessionId: () => targetSessionId,
         getSession: () => resumedRef,
         dispatchContinuation,
@@ -1834,9 +1895,10 @@ export async function startProductionAhpHost({
       harnessMode: effectiveHarnessMode,
       ...(stateVolume ? { stateVolume } : {}),
       workspace: absWorkspace,
-      capabilities: ['ahp/1.0', 'copilot-sdk', 'control-tools', 'dynamic-venues'],
+      capabilities: ['ahp/1.0', 'copilot-sdk', 'control-tools', 'dynamic-venues', VENUE_MUX_CAPABILITY],
       metadata: {
         controlService,
+        venueCoreSchemas: CORE_VENUE_TOOL_SCHEMAS,
         model,
         hostname: hostname(),
         pluginDir: pluginDir ? resolve(pluginDir) : null,

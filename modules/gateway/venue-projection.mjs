@@ -1,0 +1,32 @@
+import { isDeepStrictEqual } from 'node:util';
+
+export const VENUE_MUX_CAPABILITY = 'venue-core-mux/1';
+
+const isRecord = value => Boolean(value && typeof value === 'object' && !Array.isArray(value));
+
+export function venueProjectionOptions(host) {
+  return host?.capabilities?.includes(VENUE_MUX_CAPABILITY) && isRecord(host.metadata?.venueCoreSchemas)
+    ? { projectionMode: 'muxed', hostCoreSchemas: host.metadata.venueCoreSchemas }
+    : {};
+}
+
+export function classifyAttachTurnBoundary({
+  previousTools = [], nextTools = [], previousCustomizations = [], nextCustomizations = [],
+} = {}) {
+  const byName = (a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+  return { requiresTurnBoundary: !isDeepStrictEqual(previousTools.toSorted(byName), nextTools.toSorted(byName))
+    || !isDeepStrictEqual(previousCustomizations, nextCustomizations) };
+}
+
+export function normalizeVenueProjection(projection) {
+  if (!['muxed', 'prefixed'].includes(projection?.projectionMode)) return {};
+  const patch = { projectionMode: projection.projectionMode };
+  if (typeof projection.platform === 'string') patch.platform = projection.platform;
+  for (const key of ['muxedTools', 'fallbackTools']) {
+    if (Array.isArray(projection[key]) && projection[key].every(value => typeof value === 'string')) patch[key] = projection[key];
+  }
+  for (const key of ['schemaDrift', 'projectedTools', 'customizations']) {
+    if (Array.isArray(projection[key]) && projection[key].every(isRecord)) patch[key] = projection[key];
+  }
+  return structuredClone(patch);
+}

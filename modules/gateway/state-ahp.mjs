@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { assertValidName } from './protocol.mjs';
 import { CLAIM_OWNER_KINDS, isConfirmedDeliberateDetach, normalizeThreadHandback, THREAD_STATUSES } from './thread-custody.mjs';
+import { normalizeVenueProjection } from './venue-projection.mjs';
 
 export const HOST_STATUSES = new Set(['online', 'starting', 'draining', 'offline']);
 export const HARNESS_MODES = new Set(['ro-slot', 'resident-sidecar', 'checkout-free']);
@@ -804,7 +806,7 @@ export function createAhpControlOps({
   }
 
   // Confirms ONLY a specific pending attachment reservation (never creates a new attachment or reacquires a released lease).
-  function confirmAttachment(attachmentId) {
+  function confirmAttachment(attachmentId, projection) {
     assertWritable();
     assertValidId(attachmentId, 'attachmentId');
     const attachments = ensureCollection('attachments');
@@ -822,13 +824,15 @@ export function createAhpControlOps({
     }
     const now = nowMs();
     const venue = venues[existing.venueId];
-    if (!venue || !isLeaseLive(venue.lease, now) || (venue.lease?.sessionId && venue.lease.sessionId !== existing.sessionId)) {
+    if (!venue || !isLeaseLive(venue.lease, now) || (existing.leaseId && venue.lease?.leaseId !== existing.leaseId)
+      || (venue.lease?.sessionId && venue.lease.sessionId !== existing.sessionId)) {
       throw new StateStoreError('conflict', `Lease for attachment "${attachmentId}" is no longer held by session "${existing.sessionId}"`);
     }
     assertCompatibleAhpSchema(venue, `Venue ${existing.venueId}`);
     const nowIso = currentIso();
     const prevVenue = venue;
     attachments[attachmentId] = deepMergePreservingUnknown(existing, {
+      ...normalizeVenueProjection(projection),
       status: 'attached',
       updatedAt: nowIso,
       revision: existing.revision + 1,
@@ -927,6 +931,7 @@ export function createAhpControlOps({
     health = 'connected',
     reconnectCount = undefined,
     lastError = undefined,
+    projection = undefined,
   }) {
     assertWritable();
     assertValidEnum(health, VENUE_HEALTH_STATES, 'venue connectivity health');
@@ -996,11 +1001,15 @@ export function createAhpControlOps({
       || (prevConnectivity.lastError || null) !== (nextConnectivity.lastError || null)
       || (prevConnectivity.reconnectCount || 0) !== nextConnectivity.reconnectCount;
     const leaseSignificantlyExtended = (nextExpMs - prevExpMs) >= 60_000 || (prevExpMs - now) < (ttl * 500);
-    const shouldPersist = healthChanged || leaseSignificantlyExtended;
+    const projectionPatch = leaseId && leaseId === target.leaseId && health === 'connected'
+      ? normalizeVenueProjection(projection) : {};
+    const projectionChanged = Object.entries(projectionPatch).some(([key, value]) => !isDeepStrictEqual(target[key], value));
+    const shouldPersist = healthChanged || leaseSignificantlyExtended || projectionChanged;
 
     if (!shouldPersist) {
       // Steady-state heartbeat: update in-memory connectivity without triggering a redundant whole-file disk rewrite!
       attachments[target.attachmentId] = deepMergePreservingUnknown(target, {
+        ...projectionPatch,
         connectivity: nextConnectivity,
       });
       venues[target.venueId] = deepMergePreservingUnknown(venue, {
@@ -1042,7 +1051,8 @@ export function createAhpControlOps({
       // Reflect expired venue leases honestly so stale attachments never report as active!
       if (copy.status === 'pending' || copy.status === 'attached') {
         const v = venues[copy.venueId];
-        const live = Boolean(v && isLeaseLive(v.lease, now) && (!v.lease?.sessionId || v.lease.sessionId === copy.sessionId));
+        const live = Boolean(v && isLeaseLive(v.lease, now) && (!copy.leaseId || v.lease?.leaseId === copy.leaseId)
+          && (!v.lease?.sessionId || v.lease.sessionId === copy.sessionId));
         if (!live) {
           copy.status = 'detached';
           copy.detachReason = copy.detachReason || 'lease-expired';

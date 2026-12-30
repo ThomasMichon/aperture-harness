@@ -1,7 +1,7 @@
 import {
   closeSync, constants, fstatSync, ftruncateSync, openSync, readSync, readdirSync, writeSync,
 } from 'node:fs';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { isAbsolute, matchesGlob, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const MAX_BYTES = 512 * 1024;
@@ -44,7 +44,70 @@ function listDirectory(fd, segments) {
   }).slice(0, 1000).join('\n');
 }
 
+function searchWorkspace(rootFd, name, segments, args) {
+  if (typeof args.pattern !== 'string' || !args.pattern || args.pattern.length > 1024) {
+    throw new Error('Expected a non-empty search pattern no longer than 1024 characters');
+  }
+  const expression = name === 'grep' ? new RegExp(args.pattern, '-i' in args && args['-i'] ? 'iu' : 'u') : null;
+  const output = [];
+  let visited = 0;
+  let bytes = 0;
+  function walk(dir, base, depth) {
+    for (const entry of readdirSync(fdPath(dir), { withFileTypes: true })) {
+      if (++visited > 10_000 || output.length >= 100 || bytes >= 4 * MAX_BYTES) return;
+      const current = [...base, entry.name];
+      try { checkSegments(current); } catch { continue; }
+      const path = current.join('/');
+      const local = current.slice(segments.length).join('/');
+      if (entry.isDirectory() && depth < 24) {
+        let next;
+        try {
+          next = openSync(`${fdPath(dir)}/${entry.name}`, DIR_FLAGS);
+          walk(next, current, depth + 1);
+        } catch (err) {
+          if (!err.code) throw err;
+        } finally {
+          if (next !== undefined) closeSync(next);
+        }
+      } else if (entry.isFile()) {
+        if (name === 'glob') {
+          if (matchesGlob(local, args.pattern)) output.push(path);
+        } else if (!args.glob || matchesGlob(local, args.glob)) {
+          let text;
+          try { text = readWorkspaceText(dir, entry.name); } catch { continue; }
+          bytes += Buffer.byteLength(text);
+          const line = text.split('\n').findIndex(line => expression.test(line));
+          if (line !== -1) output.push(`${path}:${line + 1}`);
+        }
+      }
+    }
+  }
+  if (segments.length) checkSegments(segments);
+  const fd = openDirectory(rootFd, segments);
+  try { walk(fd, segments, 0); } finally { if (fd !== rootFd) closeSync(fd); }
+  return output.join('\n');
+}
+
+function readWorkspaceText(dir, name) {
+  const fd = openSync(`${fdPath(dir)}/${name}`, FILE_FLAGS | constants.O_RDONLY);
+  try { return readWorkspaceTextFromFd(fd, fstatSync(fd)); } finally { closeSync(fd); }
+}
+
+function readWorkspaceTextFromFd(fd, st) {
+  if (!st.isFile() || st.nlink !== 1 || st.size > MAX_BYTES) throw new Error('Expected a regular, singly linked text file no larger than 512 KiB');
+  const bytes = Buffer.alloc(MAX_BYTES + 1);
+  let count = 0;
+  while (count < bytes.length) {
+    const read = readSync(fd, bytes, count, bytes.length - count, count);
+    if (!read) break;
+    count += read;
+  }
+  if (count > MAX_BYTES) throw new Error('Workspace file exceeds 512 KiB');
+  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, count));
+}
+
 export function executeWorkspaceFileTool(rootFd, name, segments, args) {
+  if (name === 'grep' || name === 'glob') return searchWorkspace(rootFd, name, segments, args);
   if (name === 'view' && Array.isArray(segments) && segments.length === 0) return listDirectory(rootFd, segments);
   checkSegments(segments);
   const parent = openDirectory(rootFd, segments.slice(0, -1));
@@ -61,16 +124,7 @@ export function executeWorkspaceFileTool(rootFd, name, segments, args) {
     fd = openSync(leaf, FILE_FLAGS | (name === 'view' ? constants.O_RDONLY : constants.O_RDWR));
     const st = fstatSync(fd);
     if (name === 'view' && st.isDirectory()) return listDirectory(fd, segments);
-    if (!st.isFile() || st.nlink !== 1 || st.size > MAX_BYTES) throw new Error('Expected a regular, singly linked text file no larger than 512 KiB');
-    const bytes = Buffer.alloc(MAX_BYTES + 1);
-    let count = 0;
-    while (count < bytes.length) {
-      const read = readSync(fd, bytes, count, bytes.length - count, count);
-      if (!read) break;
-      count += read;
-    }
-    if (count > MAX_BYTES) throw new Error('Workspace file exceeds 512 KiB');
-    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, count));
+    const text = readWorkspaceTextFromFd(fd, st);
     if (name === 'view') {
       const range = args.view_range;
       if (range === undefined) return text;
@@ -111,8 +165,10 @@ export const WORKSPACE_FILE_TOOLS = [
   { name: 'view', description: 'Read a text file or list one directory', properties: { view_range: { type: 'array', items: { type: 'integer' } } }, required: [] },
   { name: 'edit', description: 'Replace a unique text match in an existing file', properties: { old_str: { type: 'string' }, new_str: { type: 'string' } }, required: ['old_str', 'new_str'] },
   { name: 'create', description: 'Create a new text file without overwriting an existing file', properties: { file_text: { type: 'string' } }, required: ['file_text'] },
-].map(({ name, description, properties, required }) => ({
-  name, description, parameters: { type: 'object', properties: { path: { type: 'string' }, ...properties }, required: ['path', ...required] },
+  { name: 'glob', description: 'Find workspace files matching a glob pattern', properties: { pattern: { type: 'string' } }, required: ['pattern'], search: true },
+  { name: 'grep', description: 'Find workspace files matching a regular expression', properties: { pattern: { type: 'string' }, glob: { type: 'string' }, '-i': { type: 'boolean' } }, required: ['pattern'], search: true },
+].map(({ name, description, properties, required, search }) => ({
+  name, description, parameters: { type: 'object', properties: { path: { type: 'string' }, ...properties }, required: search ? required : ['path', ...required] },
 }));
 
 const helperPath = fileURLToPath(import.meta.url);
@@ -130,9 +186,11 @@ export function workspaceFileSegments(root, path) {
 export function createWorkspaceFileDispatcher(root, execute) {
   const tails = new Map();
   return function dispatch(name, args, { beforeExecute } = {}) {
-    if (typeof args?.path !== 'string' || !args.path.trim()) throw new Error('A workspace file path is required');
-    const segments = workspaceFileSegments(root, args.path);
-    if (segments.length || name !== 'view') checkSegments(segments);
+    const search = name === 'glob' || name === 'grep';
+    const path = args?.path ?? (search ? '.' : null);
+    if (typeof path !== 'string' || !path.trim()) throw new Error('A workspace file path is required');
+    const segments = workspaceFileSegments(root, path);
+    if (segments.length || (!search && name !== 'view')) checkSegments(segments);
     const key = segments.join('/');
     // Wait for the entire helper, including its write and exit, before starting another call on this path.
     const operation = (tails.get(key) ?? Promise.resolve()).then(() => {
@@ -174,6 +232,11 @@ export function createWorkspaceFileTools(workspace, boundary) {
         const chunks = [];
         let size = 0;
         let childError;
+        const timer = (name === 'grep' || name === 'glob') ? setTimeout(() => {
+          childError = new Error('Workspace search exceeded its time limit');
+          child.kill('SIGKILL');
+        }, 2000) : null;
+        timer?.unref();
         child.stdout.on('data', chunk => {
           size += chunk.length;
           if (size <= 4 * MAX_BYTES) chunks.push(chunk);
@@ -181,6 +244,7 @@ export function createWorkspaceFileTools(workspace, boundary) {
         child.stdin.on('error', err => { childError = err; });
         child.once('error', err => { childError = err; });
         child.once('close', code => {
+          clearTimeout(timer);
           if (childError) { reject(childError); return; }
           if (code !== 0 || size > 4 * MAX_BYTES) { reject(new Error('Contained workspace file tool did not complete')); return; }
           try {

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { classifyAttachTurnBoundary, venueProjectionOptions } from './venue-projection.mjs';
 import { AgendaSchedulerError } from './agenda-scheduler.mjs';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
 import { runWithForgeRequestContext } from './forge-adapters.mjs';
@@ -24,6 +25,17 @@ export const GATEWAY_CONTROL_SERVICE = 'gateway-control';
 export const GATEWAY_CONTROL_PROTOCOL = 'gateway-control/1';
 export const MAX_CONTROL_RPC_BYTES = 512 * 1024;
 export const MAX_CONTROL_REPLY_BYTES = 16 * 1024 * 1024;
+const MAX_VENUE_ATTACH_TARGETS = 16;
+const MUXED_EXECUTION_TIMEOUT_MS = 125_000;
+
+export const VENUE_ATTACH_SELECTION = {
+  venueId: { type: 'string' },
+  prefix: { type: 'string' },
+  venueIds: { type: 'array', minItems: 1, maxItems: MAX_VENUE_ATTACH_TARGETS, items: { type: 'string' } },
+  targets: { type: 'array', minItems: 1, maxItems: MAX_VENUE_ATTACH_TARGETS, items: {
+    type: 'object', required: ['venueId'], properties: { venueId: { type: 'string' }, prefix: { type: 'string' } },
+  } },
+};
 
 // Single canonical operation catalog consumed identically by:
 //   - Gateway stream RPC (`service: "gateway-control", role: "authority"`)
@@ -479,20 +491,34 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'venues.attach',
     mcpName: 'aperture_venues_attach',
     mutating: true,
-    description: 'Idempotently attach a Venue to a Host session with prefix-collision and exclusive-lease validation.',
+    description: 'Attach one or more Venues to a Host session with prefix-collision and exclusive-lease validation.',
     inputSchema: {
       type: 'object',
-      required: ['sessionId', 'venueId'],
+      required: ['sessionId'],
       properties: {
         sessionId: { type: 'string' },
-        venueId: { type: 'string' },
+        ...VENUE_ATTACH_SELECTION,
         hostId: { type: 'string' },
-        prefix: { type: 'string' },
         idempotencyKey: { type: 'string' },
         ttlSec: { type: 'integer' },
         metadata: { type: 'object' },
       },
     },
+  },
+  {
+    op: 'venues.muxRoster',
+    mutating: false,
+    description: 'Read the live Venue routes for an authorized Host session.',
+    inputSchema: { type: 'object', required: ['sessionId', 'hostId'], properties: { sessionId: { type: 'string' }, hostId: { type: 'string' } } },
+  },
+  {
+    op: 'venues.executeMuxed',
+    mutating: true,
+    description: 'Forward a registered core tool call from its Host to an attached Venue.',
+    inputSchema: { type: 'object', required: ['sessionId', 'hostId', 'attachmentId', 'leaseId', 'name', 'arguments', 'toolCallId'], properties: {
+      sessionId: { type: 'string' }, hostId: { type: 'string' }, attachmentId: { type: 'string' }, leaseId: { type: 'string' },
+      name: { type: 'string' }, arguments: { type: 'object' }, toolCallId: { type: 'string' },
+    } },
   },
   {
     op: 'venues.detach',
@@ -2831,6 +2857,60 @@ export function createControlPlane({
     return dispatchRequest(request, actor, null, heldSessionId);
   }
 
+  function authorizedMuxSession(store, params, actor, admin) {
+    const session = typeof params.sessionId === 'string' && store.getSession(params.sessionId);
+    if (!session) throw new StateStoreError('not-found', 'Session not found');
+    const host = typeof params.hostId === 'string' && store.getHost(params.hostId);
+    if (!host || !venueProjectionOptions(host).projectionMode || session.metadata?.hostId !== host.hostId
+      || host.machineId !== session.machineId || actor.machineId !== host.machineId) {
+      throw new StateStoreError('forbidden', 'Muxed Venue calls must come from the current Host of the session');
+    }
+    assertMachineAuthorized(session.machineId, actor, admin);
+    assertOwnedOrAdmin(host, actor, admin, 'Host');
+    assertOwnedOrAdmin(session, actor, admin, 'session');
+    assertForumWorkerAuthority(session.sessionId);
+    if (['closed', 'draining', 'suspended'].includes(session.status) || session.metadata?.hostClosePending === true
+      || (session.metadata?.pendingMigrationTargetHostId && session.metadata.pendingMigrationTargetHostId !== host.hostId)) {
+      throw new StateStoreError('conflict', 'Session is not accepting Venue tool calls');
+    }
+    return session;
+  }
+
+  function venueCapability(store, attachment) {
+    const venue = store.getVenue(attachment.venueId);
+    const oldTools = (venue?.tools ?? []).map(name => name.startsWith(`${venue.prefix}_`)
+      ? `${attachment.prefix}_${name.slice(venue.prefix.length + 1)}` : name);
+    const fallbackTools = attachment.fallbackTools ?? oldTools;
+    const platform = attachment.platform ?? venue?.platform ?? venue?.metadata?.platform ?? null;
+    return {
+      venue: attachment.prefix, venueId: attachment.venueId, machineId: venue?.machineId ?? null,
+      platform: platform === 'windows' ? 'win32' : platform === 'macos' ? 'darwin' : platform,
+      kind: venue?.kind ?? null, workspace: venue?.workspace ?? null,
+      supportedTools: attachment.status === 'attached' ? [...(attachment.muxedTools ?? []), ...fallbackTools] : [],
+      fallbackTools, schemaDrift: attachment.schemaDrift ?? [],
+      projectionMode: attachment.projectionMode ?? 'prefixed', status: attachment.status,
+    };
+  }
+
+  function visibleAttachmentCatalog(store, sessionId) {
+    const attachments = store.listAttachments({ sessionId, status: 'attached' });
+    return {
+      tools: attachments.flatMap(att => att.projectedTools ?? (
+        att.fallbackTools ?? store.getVenue(att.venueId)?.tools ?? []
+      ).map(name => ({ name }))),
+      customizations: attachments.toSorted((a, b) => a.attachmentId.localeCompare(b.attachmentId))
+        .flatMap(att => att.customizations ?? []),
+    };
+  }
+
+  function confirmedVenueProjection(ack, venue, prefix) {
+    return ack.projectionMode ? ack : {
+      projectionMode: 'prefixed',
+      fallbackTools: Array.isArray(ack.tools) ? ack.tools
+        : (venue.tools ?? []).map(name => `${prefix}_${name.startsWith(`${venue.prefix}_`) ? name.slice(venue.prefix.length + 1) : name}`),
+    };
+  }
+
   async function closeHostSession(session, actor, { required = false, idleOnly = false, admin = false, targetHostId = null, retirementId = null } = {}) {
     const hostId = targetHostId || (typeof session.metadata?.hostId === 'string' ? session.metadata.hostId.trim() : '');
     if (!hostId) {
@@ -4232,9 +4312,11 @@ export function createControlPlane({
                     service: venueSvc,
                     role: venueRole,
                     machineId: v.machineId,
+                    ...(v.metadata?.standaloneProvider === true ? { providerVenueId: v.venueId } : {}),
                     actor,
                     request: {
                       op: 'venue.attach',
+                      ...venueProjectionOptions(host),
                       sessionId: session.sessionId,
                       venueId: vid,
                       prefix: resAtt.prefix,
@@ -4258,7 +4340,7 @@ export function createControlPlane({
                   if (venueAck.ok === true) {
                     if (isNewForAttempt) runtimeActiveOrUncertain.add(resAtt.attachmentId);
                     try {
-                      return store.confirmAttachment(resAtt.attachmentId);
+                      return store.confirmAttachment(resAtt.attachmentId, confirmedVenueProjection(venueAck, v, resAtt.prefix));
                     } catch (confirmErr) {
                       await requestProviderJsonRpc({
                         service: venueSvc,
@@ -4963,9 +5045,11 @@ export function createControlPlane({
                     service: venueSvc,
                     role: venueRole,
                     machineId: v.machineId,
+                    ...(v.metadata?.standaloneProvider === true ? { providerVenueId: v.venueId } : {}),
                     actor,
                     request: {
                       op: 'venue.attach',
+                      ...venueProjectionOptions(hostRec),
                       sessionId: sid,
                       venueId: vid,
                       prefix: reserved.prefix,
@@ -4987,7 +5071,7 @@ export function createControlPlane({
                     timeoutMs: 15_000,
                   });
                   assertAgendaWriter?.();
-                  if (ack.ok === true) return store.confirmAttachment(reserved.attachmentId);
+                  if (ack.ok === true) return store.confirmAttachment(reserved.attachmentId, confirmedVenueProjection(ack, v, reserved.prefix));
                   if (ack.explicitRejection) {
                     try { store.detachVenue({ attachmentId: reserved.attachmentId, reason: 'resume-reattach-rejected' }); } catch {}
                     throw new StateStoreError('venue-attach-failed', `Venue "${vid}" rejected reattach: ${ack.message || 'rejected'}`);
@@ -6932,6 +7016,7 @@ export function createControlPlane({
                   actor,
                   request: {
                     op: 'venue.attach',
+                    ...venueProjectionOptions(resolvedHost),
                     sessionId: reserved.sessionId,
                     venueId: reserved.venueId,
                     prefix: reserved.prefix,
@@ -6954,7 +7039,7 @@ export function createControlPlane({
                 });
                 if (ack.ok === true) {
                   try {
-                    return store.confirmAttachment(reserved.attachmentId);
+                    return store.confirmAttachment(reserved.attachmentId, confirmedVenueProjection(ack, venue, reserved.prefix));
                   } catch (confirmErr) {
                     const detAck = await requestProviderJsonRpc({
                       service: venueSvc,
@@ -7017,8 +7102,48 @@ export function createControlPlane({
         }
         case 'venues.attach': {
           const requestedWorker = typeof params.sessionId === 'string' ? params.sessionId.trim() : '';
+          if (!requestedWorker) throw new StateStoreError('invalid-input', 'venues.attach requires a sessionId');
           if (requestedWorker && requestedWorker !== heldSessionId) {
             return await withSessionLifecycleLock(requestedWorker, () => dispatchInternal(request, actor, requestedWorker));
+          }
+          if (params.venueIds !== undefined || params.targets !== undefined) {
+            if (params.venueId !== undefined || params.prefix !== undefined
+              || (params.venueIds !== undefined && params.targets !== undefined)) {
+              throw new StateStoreError('invalid-input', 'Use exactly one of venueId, venueIds, or targets; set batch prefixes in targets');
+            }
+            const targets = params.targets ?? (Array.isArray(params.venueIds) ? params.venueIds.map(venueId => ({ venueId })) : null);
+            if (!Array.isArray(targets) || !targets.length || targets.length > MAX_VENUE_ATTACH_TARGETS
+              || targets.some(target => !isPlainObject(target) || typeof target.venueId !== 'string'
+                || !target.venueId.trim() || (target.prefix !== undefined && typeof target.prefix !== 'string'))
+              || new Set(targets.map(target => target.venueId)).size !== targets.length) {
+              throw new StateStoreError('invalid-input', `Provide 1 to ${MAX_VENUE_ATTACH_TARGETS} distinct Venue IDs with optional prefixes`);
+            }
+            const session = store.getSession(requestedWorker);
+            if (!session) throw new StateStoreError('not-found', `Session not found: ${requestedWorker}`);
+            assertMachineAuthorized(session.machineId, actor, admin);
+            assertOwnedOrAdmin(session, actor, admin, 'session');
+            assertForumWorkerAuthority(requestedWorker);
+            const previous = visibleAttachmentCatalog(store, requestedWorker);
+            const { targets: _targets, venueIds: _ids, idempotencyKey, ...shared } = params;
+            if (idempotencyKey !== undefined && (typeof idempotencyKey !== 'string' || !idempotencyKey.trim())) {
+              throw new StateStoreError('invalid-input', 'Batch idempotencyKey must be a non-empty string');
+            }
+            const attachments = await Promise.all(targets.map(async ({ venueId, prefix }) => {
+              const out = await dispatchInternal({ op: 'venues.attach', params: {
+                ...shared, venueId, ...(prefix !== undefined ? { prefix } : {}),
+                ...(idempotencyKey ? { idempotencyKey: `batch-${createHash('sha256').update(JSON.stringify([idempotencyKey, venueId])).digest('hex')}` } : {}),
+              } }, actor, heldSessionId);
+              if (!out.ok) return { venueId, ...(prefix ? { venue: prefix } : {}), ok: false, code: out.code, error: out.message };
+              return { ...out.result.capability, ok: true, attachmentId: out.result.attachmentId };
+            }));
+            const next = visibleAttachmentCatalog(store, requestedWorker);
+            const boundary = classifyAttachTurnBoundary({
+              previousTools: previous.tools, nextTools: next.tools,
+              previousCustomizations: previous.customizations, nextCustomizations: next.customizations,
+            });
+            result = { attachments, requiresTurnBoundary: boundary.requiresTurnBoundary
+              || attachments.some(item => item.code === 'venue-attach-uncertain') };
+            break;
           }
           result = await withVenueLock(params.venueId, async () => {
             const session = typeof params.sessionId === 'string' ? store.getSession(params.sessionId) : null;
@@ -7051,6 +7176,10 @@ export function createControlPlane({
               assertMachineAuthorized(hostRec.machineId, actor, admin);
               assertOwnedOrAdmin(hostRec, actor, admin, `host "${effectiveHostId}"`);
             }
+            const negotiation = venueProjectionOptions(hostRec);
+            if (negotiation.projectionMode && ['venue', 'venue_read'].includes(params.prefix || venue?.prefix)) {
+              throw new StateStoreError('invalid-input', 'This prefix is reserved for statically registered Venue tools; choose another prefix');
+            }
 
             // Never trust caller-supplied runtimeConfirmed: reserve as `pending` first, then confirm ONLY after provider ack!
             const reserved = attachVenueWithComputeGuard(store, {
@@ -7079,9 +7208,11 @@ export function createControlPlane({
               service: venueSvc,
               role: venueRole,
               machineId: venue.machineId,
+              ...(venue.metadata?.standaloneProvider === true ? { providerVenueId: venue.venueId } : {}),
               actor,
               request: {
                 op: 'venue.attach',
+                ...negotiation,
                 sessionId: reserved.sessionId,
                 venueId: reserved.venueId,
                 prefix: reserved.prefix,
@@ -7104,7 +7235,7 @@ export function createControlPlane({
             });
             if (ack.ok === true) {
               try {
-                return store.confirmAttachment(reserved.attachmentId);
+                return store.confirmAttachment(reserved.attachmentId, confirmedVenueProjection(ack, venue, reserved.prefix));
               } catch (confirmErr) {
                 await requestProviderJsonRpc({
                   service: venueSvc,
@@ -7138,6 +7269,78 @@ export function createControlPlane({
             prefix: result.prefix,
             status: result.status,
           });
+          result = { ...result, capability: venueCapability(store, result) };
+          break;
+        }
+        case 'venues.muxRoster': {
+          const session = authorizedMuxSession(store, params, actor, admin);
+          result = [];
+          for (const att of store.listAttachments({ sessionId: session.sessionId, hostId: params.hostId, status: 'attached' })) {
+            const venue = store.getVenue(att.venueId);
+            if (!venue || venue.state === 'draining') continue;
+            try {
+              assertMachineAuthorized(venue.machineId, actor, admin);
+              assertOwnedOrAdmin(venue, actor, admin, 'Venue');
+              assertOwnedOrAdmin(att, actor, admin, 'Venue attachment');
+            } catch (err) {
+              if (err.code === 'forbidden') continue;
+              throw err;
+            }
+            result.push({
+              ...venueCapability(store, att), prefix: att.prefix, leaseId: att.leaseId, attachmentId: att.attachmentId,
+              muxedTools: att.muxedTools ?? [],
+            });
+          }
+          break;
+        }
+        case 'venues.executeMuxed': {
+          store.assertWritable();
+          if (typeof params.name !== 'string' || !/^[a-z][a-z0-9_]{0,63}$/u.test(params.name)
+            || typeof params.toolCallId !== 'string' || !params.toolCallId || params.toolCallId.length > 256
+            || typeof params.attachmentId !== 'string' || typeof params.leaseId !== 'string' || !params.leaseId
+            || !isPlainObject(params.arguments) || Object.hasOwn(params.arguments, 'venue')) {
+            throw new StateStoreError('invalid-input', 'Invalid muxed Venue tool execution request');
+          }
+          function currentRoute() {
+            const session = authorizedMuxSession(store, params, actor, admin);
+            const att = store.findAttachmentForDetach({ attachmentId: params.attachmentId });
+            if (!att || att.sessionId !== session.sessionId || att.hostId !== params.hostId
+              || (att.schemaVersion !== undefined && att.schemaVersion !== 1)
+              || att.status !== 'attached' || att.projectionMode !== 'muxed' || att.leaseId !== params.leaseId
+              || !att.muxedTools?.includes(`venue_${params.name}`)
+              || !Object.hasOwn(store.getHost(params.hostId).metadata.venueCoreSchemas, params.name)) {
+              throw new StateStoreError('conflict', 'Venue attachment or muxed tool is no longer active');
+            }
+            const venue = store.getVenue(att.venueId);
+            if (!venue || venue.state === 'draining' || venue.lease?.leaseId !== att.leaseId
+              || venue.lease?.sessionId !== session.sessionId || !(Date.parse(venue.lease.expiresAt) > Date.now())) {
+              throw new StateStoreError('conflict', 'Venue lease has expired or been revoked');
+            }
+            assertMachineAuthorized(venue.machineId, actor, admin);
+            assertOwnedOrAdmin(venue, actor, admin, 'Venue');
+            assertOwnedOrAdmin(att, actor, admin, 'Venue attachment');
+            return venue;
+          }
+          const venue = currentRoute();
+          const reply = await requestProviderJsonRpc({
+            service: venue.metadata?.service || 'venue', role: venue.metadata?.role || 'provider',
+            machineId: venue.machineId, actor, timeoutMs: MUXED_EXECUTION_TIMEOUT_MS, maxReplyBytes: MAX_CONTROL_REPLY_BYTES,
+            ...(venue.metadata?.standaloneProvider === true ? { providerVenueId: venue.venueId } : {}),
+            request: {
+              op: 'venue.executeMuxed', venueId: venue.venueId, sessionId: params.sessionId,
+              leaseId: params.leaseId, name: params.name, arguments: params.arguments, toolCallId: params.toolCallId,
+            },
+            sendUnderLock: send => withSessionLifecycleLock(params.sessionId, () => {
+              const current = currentRoute();
+              if (current.machineId !== venue.machineId || current.metadata?.service !== venue.metadata?.service
+                || current.metadata?.role !== venue.metadata?.role) {
+                throw new StateStoreError('conflict', 'Venue route changed before the tool call was sent');
+              }
+              send();
+            }),
+          });
+          if (!reply.ok) throw new StateStoreError(reply.code || 'venue-execute-failed', reply.message || 'Venue rejected the tool call');
+          result = reply.result;
           break;
         }
         case 'venues.detach': {
@@ -7251,6 +7454,7 @@ export function createControlPlane({
               health: typeof params.health === 'string' ? params.health : 'connected',
               reconnectCount: params.reconnectCount,
               lastError: typeof params.lastError === 'string' ? params.lastError : undefined,
+              projection: params.projection,
             });
           });
           emitChange('venue.health', {
@@ -9004,7 +9208,7 @@ export function createControlPlane({
           } catch {}
           return;
         }
-        const isWait = req?.op === 'prs.wait' || req?.op === 'prs.waitReconcile';
+        const isWait = ['prs.wait', 'prs.waitReconcile', 'venues.executeMuxed'].includes(req?.op);
         const limit = isWait ? MAX_CONCURRENT_STREAM_WAITS : MAX_QUEUED_STREAM_REQUESTS;
         if ((isWait ? waiting : queued) >= limit) {
           try {
@@ -9194,7 +9398,9 @@ export function createGatewayControlClient({
     const t = await ensureTransport();
     const id = randomUUID();
     // Provision retries and shared release can each make two serial provider calls.
-    const defaultOpTimeout = ['compute.provision', 'compute.lease.release', 'compute.custody.settle'].includes(op)
+    const defaultOpTimeout = op === 'venues.executeMuxed'
+      ? Math.max(timeoutMs, MUXED_EXECUTION_TIMEOUT_MS * 2 + 5000)
+      : ['compute.provision', 'compute.lease.release', 'compute.custody.settle'].includes(op)
       ? Math.max(timeoutMs, 125_000)
       : ['venues.provision', 'venue.commission', 'compute.lease.exclusive', 'compute.lease.subvenue', 'rollout.pause', 'rollout.pauseCheckpoint', 'rollout.resume', 'sessions.resume'].includes(op)
       ? Math.max(timeoutMs, 65_000)

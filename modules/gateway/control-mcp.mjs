@@ -7,10 +7,10 @@ const MCP_SERVER_INFO = Object.freeze({
   version: '1.0.0',
 });
 
-const MCP_TOOL_TO_OP = new Map(CONTROL_OPERATIONS.map(entry => [entry.mcpName, entry]));
+const MCP_TOOL_TO_OP = new Map(CONTROL_OPERATIONS.filter(entry => entry.mcpName).map(entry => [entry.mcpName, entry]));
 
 export function listControlMcpTools() {
-  return CONTROL_OPERATIONS.map(entry => ({
+  return [...MCP_TOOL_TO_OP.values()].map(entry => ({
     name: entry.mcpName,
     description: entry.description,
     inputSchema: entry.inputSchema,

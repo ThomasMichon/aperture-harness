@@ -694,6 +694,7 @@ export async function main(argv) {
                     reply = { ok: false, code: 'venue-unsettled', message: 'Standalone Venue is not accepting tool calls' };
                   } else if (req.op === 'status') reply = await runtime.status();
                   else if (req.op === 'venue.attach') reply = { ok: true, ...(await runtime.attach(req)) };
+                  else if (req.op === 'venue.executeMuxed' && req.venueId === venueId) reply = { ok: true, result: await runtime.executeMuxed(req) };
                   else if (req.op === 'venue.detach') { await runtime.detach(req); reply = { ok: true, detached: true }; }
                   else reply = { ok: false, message: `Unsupported op: ${req.op}` };
                 } catch (err) {
@@ -717,7 +718,7 @@ export async function main(argv) {
         tools: runtime?.tools ?? [],
         state: runtime ? 'available' : 'draining',
         venueModelRequests: 0,
-        metadata: { service: venueService, role: venueRole },
+        metadata: { service: venueService, role: venueRole, standaloneProvider: true },
       });
 
       // Publish active standalone custody to Hub and periodically renew lease / pull Hub fencing updates.

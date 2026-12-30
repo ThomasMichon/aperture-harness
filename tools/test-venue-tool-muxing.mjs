@@ -1,0 +1,319 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { buildControlToolsForSession } from '../modules/ahp/host-runtime.mjs';
+import { createVenueToolExecution } from '../modules/ahp/venue-runtime.mjs';
+import {
+  CORE_MUXED_VENUE_TOOLS, CORE_VENUE_TOOL_SCHEMAS, VENUE_MUX_CAPABILITY,
+  checkCoreToolSchemaCompatibility, classifyAttachTurnBoundary, createVenueToolMuxer, projectVenueTools,
+} from '../modules/ahp/venue-tool-muxer.mjs';
+import { createControlPlane } from '../modules/gateway/control-api.mjs';
+import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
+
+function native(schema) {
+  const copy = structuredClone(schema);
+  delete copy.properties.venue;
+  copy.required = copy.required.filter(key => key !== 'venue');
+  return copy;
+}
+
+function projection(prefix, names, overrides = {}) {
+  return projectVenueTools({
+    prefix, projectionMode: 'muxed',
+    tools: names.map(nativeName => {
+      const parameters = overrides[nativeName] ?? native(CORE_VENUE_TOOL_SCHEMAS[nativeName]);
+      return { nativeName, parameters, definition: { inputSchema: parameters, description: nativeName } };
+    }),
+  });
+}
+
+test('full schema comparison folds matching and widened contracts and projects only drifted tools', () => {
+  const text = { type: 'string' };
+  const baseline = {
+    type: 'object', additionalProperties: true, required: ['path', 'venue'],
+    properties: {
+      path: { ...text, minLength: 1 }, venue: text, output: { enum: ['a', 'b'] },
+      flag: { const: true }, nested: { type: 'array', items: {
+        type: 'object', properties: { count: { type: 'integer', maximum: 6 } },
+      } },
+      combined: { oneOf: [{ type: 'number' }, { type: 'string', pattern: '^a' }] },
+    },
+  };
+  const identical = native(baseline);
+  identical.properties.path.description = 'Annotation only';
+  identical.properties.output.enum.reverse();
+  identical.properties.combined.oneOf.reverse();
+  const match = checkCoreToolSchemaCompatibility(baseline, identical);
+  assert.equal(match.compatible, true);
+  assert.equal(match.hostSchemaHash, match.venueSchemaHash);
+  const wide = native(baseline);
+  wide.properties.nested.items.properties.count = { type: 'number', maximum: 7 };
+  wide.properties.path.minLength = 0;
+  wide.required = [];
+  assert.equal(checkCoreToolSchemaCompatibility(baseline, wide).compatible, true);
+
+  for (const [label, change] of [
+    ['required', schema => { schema.required.push('extra'); }],
+    ['enum', schema => { schema.properties.output.enum = ['a']; }],
+    ['type', schema => { schema.properties.path.type = 'number'; }],
+    ['const', schema => { schema.properties.flag.const = false; }],
+    ['properties.flag', schema => { schema.additionalProperties = false; delete schema.properties.flag; }],
+    ['maximum', schema => { schema.properties.nested.items.properties.count.maximum = 5; }],
+    ['oneOf', schema => { schema.properties.combined.oneOf.pop(); }],
+    ['anyOf', schema => { schema.anyOf = [{ required: ['extra'] }, { required: ['missing'] }]; }],
+    ['allOf', schema => { schema.allOf = [{ required: ['extra'] }]; }],
+    ['format', schema => { schema.properties.path.format = 'uri'; }],
+  ]) {
+    const schema = native(baseline);
+    change(schema);
+    const drift = checkCoreToolSchemaCompatibility(baseline, schema);
+    assert.equal(drift.compatible, false, label);
+    assert.match(drift.reason, new RegExp(label));
+    assert.notEqual(drift.venueSchemaHash, drift.hostSchemaHash);
+  }
+  const drifted = native(CORE_VENUE_TOOL_SCHEMAS.view);
+  drifted.required.push('encoding');
+  const result = projection('repo_a', ['view', 'glob'], { view: drifted });
+  assert.deepEqual(result.muxedTools, ['venue_glob']);
+  assert.deepEqual(result.fallbackTools, ['repo_a_view']);
+  assert.deepEqual(result.tools[0].inputSchema, drifted);
+  assert.deepEqual(result.schemaDrift, [{
+    tool: 'view', reason: '$.required: Venue requires "encoding"',
+    hostSchemaHash: checkCoreToolSchemaCompatibility(CORE_VENUE_TOOL_SCHEMAS.view, drifted).hostSchemaHash,
+    venueSchemaHash: checkCoreToolSchemaCompatibility(CORE_VENUE_TOOL_SCHEMAS.view, drifted).venueSchemaHash,
+  }]);
+  const custom = projectVenueTools({ prefix: 'repo_a', projectionMode: 'muxed',
+    tools: [{ nativeName: 'format_report', definition: { inputSchema: { type: 'object' } } }],
+  });
+  assert.deepEqual(custom.fallbackTools, ['repo_a_format_report']);
+  assert.deepEqual(custom.schemaDrift, []);
+});
+
+test('static tools keep identical definitions through routing changes and return actionable errors', async () => {
+  const muxer = createVenueToolMuxer();
+  const buildTools = () => buildControlToolsForSession({ defineTool: (name, spec) => ({ name, ...spec }), muxer,
+    getSessionId: () => 's1' }).filter(tool => tool.name.startsWith('venue_'));
+  const definitions = () => JSON.stringify(buildTools());
+  const initial = definitions();
+  const calls = [];
+  const executor = venue => async call => {
+    calls.push({ venue, ...call });
+    return { success: true, content: [{ text: `${venue}:${call.name}` }] };
+  };
+  muxer.setAttachments('s1', [
+    { prefix: 'win', platform: 'win32', ...projection('win', ['powershell', 'glob', 'create']), executor: executor('win') },
+    { prefix: 'work', platform: 'linux', ...projection('work', ['bash', 'view']), executor: executor('work') },
+  ]);
+  assert.equal(definitions(), initial);
+  assert.deepEqual(buildTools().map(tool => tool.name).sort(), [
+    'venue_bash', 'venue_create', 'venue_edit', 'venue_glob', 'venue_grep', 'venue_powershell',
+    'venue_read_bash', 'venue_read_powershell', 'venue_view',
+  ]);
+  for (const tool of CORE_MUXED_VENUE_TOOLS) {
+    assert.ok(tool.description.length < 85 && tool.parameters.required.includes('venue'));
+    assert.equal(tool.parameters.properties.venue.type, 'string');
+  }
+  const operations = [
+    ['venue_glob', { venue: 'win', pattern: '*.md' }],
+    ['venue_create', { venue: 'win', path: 'example.md', file_text: 'text' }],
+    ['venue_view', { venue: 'work', path: 'example.md' }],
+    ['venue_powershell', { venue: 'win', command: 'Get-Location' }],
+    ['venue_bash', { venue: 'work', command: 'pwd' }],
+  ];
+  assert.deepEqual(await Promise.all(operations.map(([name, args], index) =>
+    buildTools().find(tool => tool.name === name).handler(Object.freeze(args), { toolCallId: `call-${index}` }))),
+  ['win:glob', 'win:create', 'work:view', 'win:powershell', 'work:bash']);
+  assert.deepEqual(calls[0], { venue: 'win', name: 'glob', arguments: { pattern: '*.md' }, toolCallId: 'call-0' });
+  await assert.rejects(muxer.execute('s1', 'venue_bash', { venue: 'win' }, 'call'), /venue_powershell.*supporting venue_bash: work/);
+  await assert.rejects(muxer.execute('s1', 'venue_view', { venue: '' }, 'call'), /non-empty venue/);
+  await assert.rejects(muxer.execute('s2', 'venue_view', { venue: 'work' }, 'call'), /Attached Venues: none/);
+  const drift = native(CORE_VENUE_TOOL_SCHEMAS.view);
+  drift.required.push('encoding');
+  muxer.setAttachments('s1', [{ prefix: 'work', ...projection('work', ['view'], { view: drift }), executor: executor('work') }]);
+  await assert.rejects(muxer.execute('s1', 'venue_view', { venue: 'work' }, 'call'), /schema differs.*Call work_view/);
+  await assert.rejects(muxer.execute('s1', 'venue_view', { venue: 'win' }, 'call'), /Attached Venues: work/);
+  muxer.setAttachments('s1', []);
+  assert.equal(definitions(), initial);
+});
+
+test('shared Venue execution fences the call, runs SDK hooks, and deduplicates before and after completion', async () => {
+  let attached = true, custody = true, expired = false;
+  const events = [];
+  const completed = new Map();
+  const execute = createVenueToolExecution({
+    sessionId: 's1', leaseId: 'lease-1', venueId: 'v1', prefix: 'repo',
+    isAttached: () => attached, isCustodyValid: () => custody, isExpired: () => expired,
+    onRevoked: () => events.push('revoked'), onExpired: () => events.push('expired'),
+    completedToolCalls: completed, recordCompletedToolCall: (id, result) => completed.set(id, result),
+    inFlightToolCalls: new Map(), inFlightExecutions: new Set(),
+    shellActivity: { beforeToolCall: name => events.push(`fence:${name}`) },
+    venueSession: { rpc: { tools: { execute: async call => {
+      events.push(`venue-hook:${call.toolCallId}`);
+      return { resultType: 'success', textResultForLlm: call.arguments.command };
+    } } } },
+    workspaceFiles: { execute: async (name, args, { beforeExecute }) => {
+      beforeExecute();
+      events.push(`workspace:${name}`);
+      return args.path;
+    } },
+  });
+  const call = { toolName: 'venue_bash', mapped: { nativeName: 'bash', kind: 'sdk' }, args: { command: 'pwd' }, toolCallId: 'one' };
+  const [first, duplicate] = await Promise.all([execute(call), execute(call)]);
+  assert.equal(first.content[0].text, 'pwd');
+  assert.equal(duplicate, first);
+  assert.equal(await execute(call), first);
+  assert.deepEqual(events, ['fence:bash', 'venue-hook:one']);
+  const file = await execute({ toolName: 'venue_view', mapped: { nativeName: 'view', kind: 'workspace-file' }, args: { path: 'README.md' }, toolCallId: 'two' });
+  assert.equal(file.content[0].text, 'README.md');
+  assert.deepEqual(events.slice(-2), ['fence:view', 'workspace:view']);
+  custody = false;
+  assert.match((await execute(call)).error.message, /custody.*revoked/);
+  custody = true;
+  expired = true;
+  assert.match((await execute(call)).error.message, /lease.*expired/);
+  attached = false;
+  assert.match((await execute(call)).error.message, /admissions are closed/);
+  assert.deepEqual(events.slice(-2), ['revoked', 'expired']);
+});
+
+const actor = { principal: 'operator@example.org', machineId: 'host-node' };
+const sessionId = 'test-session';
+const hostId = 'test-host';
+function seed(store, venues) {
+  store.upsertHost({ hostId, machineId: actor.machineId, service: 'ahp-host', owner: actor.principal,
+    capabilities: [VENUE_MUX_CAPABILITY], metadata: { venueCoreSchemas: CORE_VENUE_TOOL_SCHEMAS } });
+  store.upsertSession({ sessionId, machineId: actor.machineId, provider: 'ahp', status: 'active', owner: actor.principal, metadata: { hostId } });
+  for (const v of venues) {
+    store.upsertVenue({ venueId: v.id, prefix: v.id, machineId: 'venue-node', workspace: '/workspace', owner: v.owner ?? actor.principal });
+  }
+}
+
+test('Gateway batch attachment authorizes each Venue and Host schedules one handoff only when the catalog changes', async () => {
+  const store = createGatewayStateStore();
+  const calls = [];
+  const continuations = [];
+  const providers = new Map();
+  for (const id of ['one', 'two', 'drifted', 'guide']) {
+    const changed = native(CORE_VENUE_TOOL_SCHEMAS.view);
+    changed.required.push('encoding');
+    const { tools, ...projected } = projection(id, ['view'], id === 'drifted' ? { view: changed } : {});
+    providers.set(id, { ...projected, projectedTools: tools, platform: 'linux',
+      customizations: id === 'guide' ? [{ uri: 'aperture-venue://guide/plugin' }] : [] });
+  }
+  seed(store, [...providers.keys()].map(id => ({ id })).concat({ id: 'foreign', owner: 'other@example.org' }));
+  const api = createControlPlane({
+    stateStore: store, listLiveProviders: () => [{}],
+    openHubStream: async () => {
+      let respond;
+      return { ok: true, stream: {
+        onData: cb => { respond = cb; }, onClose() {}, end() {},
+        write(bytes) {
+          const req = JSON.parse(bytes.toString());
+          calls.push(req);
+          const result = req.op === 'venue.attach'
+            ? { ...providers.get(req.venueId) }
+            : { result: { success: true, content: [{ text: req.arguments.path }] } };
+          queueMicrotask(() => respond(Buffer.from(`${JSON.stringify({ ok: true, ...result })}\n`)));
+        },
+      } };
+    },
+  });
+  async function rpc(op, params) {
+    const reply = await api.dispatch({ op, params }, actor);
+    if (!reply.ok) throw new Error(reply.message);
+    return reply.result;
+  }
+  const tools = buildControlToolsForSession({ defineTool: (name, options) => ({ name, ...options }), hostId,
+    getSessionId: () => sessionId, getSession: () => ({}), controlClient: { call: rpc },
+    scheduleContinuation: update => continuations.push(update),
+  });
+  const attach = async args => JSON.parse(await tools.find(tool => tool.name === 'aperture_venues_attach').handler(args));
+  try {
+    const quiet = await attach({ venueIds: ['one', 'two', 'foreign'] });
+    assert.equal(quiet.requiresTurnBoundary, false);
+    assert.deepEqual(quiet.attachments.map(item => [item.venueId, item.ok]), [['one', true], ['two', true], ['foreign', false]]);
+    assert.equal(continuations.length, 0);
+    assert.deepEqual(quiet.attachments[0].supportedTools, ['venue_view']);
+    assert.deepEqual(calls.map(call => call.venueId).sort(), ['one', 'two']);
+    assert.equal(calls[0].projectionMode, 'muxed');
+    assert.deepEqual(calls[0].hostCoreSchemas.view, CORE_VENUE_TOOL_SCHEMAS.view);
+
+    const changed = await attach({ targets: [{ venueId: 'drifted' }, { venueId: 'guide' }] });
+    assert.equal(changed.requiresTurnBoundary, true);
+    assert.equal(continuations.length, 1);
+    assert.equal(continuations[0].interrupt, true);
+    assert.deepEqual(changed.attachments[0].fallbackTools, ['drifted_view']);
+    assert.equal((await attach({ venueId: 'guide' })).requiresTurnBoundary, false);
+    assert.equal(continuations.length, 1);
+
+    const roster = await rpc('venues.muxRoster', { hostId, sessionId });
+    const one = roster.find(entry => entry.venue === 'one');
+    const call = { hostId, sessionId, attachmentId: one.attachmentId, leaseId: one.leaseId,
+      name: 'view', arguments: { path: 'README.md' }, toolCallId: 'unique-call' };
+    assert.equal((await rpc('venues.executeMuxed', call)).content[0].text, 'README.md');
+    assert.equal(calls.at(-1).toolCallId, call.toolCallId);
+    await assert.rejects(rpc('venues.executeMuxed', { ...call, leaseId: 'stale-lease' }), /no longer active/);
+    assert.equal((await api.dispatch({ op: 'venues.executeMuxed', params: call }, { ...actor, machineId: 'elsewhere' })).code, 'forbidden');
+    store.detachVenue({ attachmentId: one.attachmentId, cleanupConfirmed: true });
+    await assert.rejects(rpc('venues.executeMuxed', call), /no longer active/);
+  } finally { store.close(); }
+});
+
+test('turn-boundary classification detects customizations and changes to existing definitions', () => {
+  const tool = { name: 'repo_view', description: 'Read one file' };
+  const guidance = { uri: 'aperture-venue://repo/plugin', nonce: 'one' };
+  const classify = options => classifyAttachTurnBoundary({ previousTools: [tool], nextTools: [tool],
+    previousCustomizations: [guidance], nextCustomizations: [guidance], ...options }).requiresTurnBoundary;
+  assert.equal(classify({}), false);
+  assert.equal(classify({ nextTools: [{ ...tool, description: 'Read text' }] }), true);
+  assert.equal(classify({ nextTools: [] }), true);
+  assert.equal(classify({ nextCustomizations: [{ ...guidance, nonce: 'two' }] }), true);
+  assert.equal(classify({ nextCustomizations: [] }), true);
+});
+
+test('version 1 state round-trips projection and drift while preserving legacy and future records', () => {
+  const dir = `.venue-state-test-${randomUUID()}`;
+  const path = join(dir, 'state.json');
+  mkdirSync(dir);
+  const store = createGatewayStateStore();
+  let reopened;
+  try {
+    seed(store, [{ id: 'legacy' }, { id: 'modern' }, { id: 'future' }]);
+    const reserve = venueId => store.attachVenue({ sessionId, hostId, venueId });
+    const legacy = store.confirmAttachment(reserve('legacy').attachmentId);
+    const modern = reserve('modern');
+    const future = reserve('future');
+    const drift = native(CORE_VENUE_TOOL_SCHEMAS.view);
+    drift.required.push('encoding');
+    const { tools: _tools, ...projected } = projection('modern', ['view', 'glob'], { view: drift });
+    store.confirmAttachment(modern.attachmentId, projected);
+    const state = {
+      schemaVersion: store.schemaVersion,
+      sessions: { [sessionId]: store.getSession(sessionId) },
+      hosts: { [hostId]: store.getHost(hostId) },
+      venues: Object.fromEntries(store.listVenues().map(venue => [venue.venueId, venue])),
+      attachments: Object.fromEntries(store.listAttachments().map(attachment => [attachment.attachmentId, attachment])),
+    };
+    state.attachments[future.attachmentId].schemaVersion = 2;
+    state.attachments[future.attachmentId].unknownFutureField = { retained: true };
+    state.attachments[modern.attachmentId].unknownAdditiveField = { retained: true };
+    const expectedFuture = state.attachments[future.attachmentId];
+    writeFileSync(path, JSON.stringify(state));
+    reopened = createGatewayStateStore({ statePath: path, readOnly: true });
+    assert.equal(reopened.schemaVersion, 1);
+    const get = attachmentId => reopened.findAttachmentForDetach({ attachmentId });
+    assert.equal(get(legacy.attachmentId).projectionMode, undefined);
+    assert.deepEqual(get(modern.attachmentId).schemaDrift, projected.schemaDrift);
+    assert.equal(get(modern.attachmentId).projectionMode, 'muxed');
+    assert.deepEqual(get(modern.attachmentId).muxedTools, ['venue_glob']);
+    assert.deepEqual(get(modern.attachmentId).fallbackTools, ['modern_view']);
+    assert.deepEqual(get(future.attachmentId), expectedFuture);
+    assert.deepEqual(get(modern.attachmentId).unknownAdditiveField, { retained: true });
+  } finally {
+    reopened?.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
