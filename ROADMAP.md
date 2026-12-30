@@ -41,10 +41,10 @@ No fifth host daemon, no host-side agent orchestrator, and no host-side Python v
 
 | Phase | Focus | Status | Plan |
 |---|---|---|---|
-| **Phase 6** | Telemetry Sinks, Incremental Session Logging & Live Release Health | **Shipped** *(PRs #68, #70, #73 merged to `dev`)* | [docs/roadmap/phase-6-observability-and-session-logging.md](docs/roadmap/phase-6-observability-and-session-logging.md) |
+| **Phase 6** | Telemetry Sinks, Incremental Session Logging & Live Release Health | **In Progress** *(PRs #68, #70, #73 merged to `dev`; Gantry pod deployment & automated Connector backfill remaining)* | [docs/roadmap/phase-6-observability-and-session-logging.md](docs/roadmap/phase-6-observability-and-session-logging.md) |
 | **Phase 7** | Four-Tier Gateway Storage, Resource-Boundary Fencing & Whole-System Backups | **Shipped** *(PRs #71, #72, #74, #75 merged to `dev`)* | [docs/roadmap/phase-7-storage-fencing-and-recovery.md](docs/roadmap/phase-7-storage-fencing-and-recovery.md) |
 | **Phase 8** | Declarative Blueprint, Multi-Forge PRs, Reusable Compute & Thread-Custody Ephemeral Sessions | **Shipped** *(PRs #78, #80, #81, #83 merged to `dev`)* | [docs/roadmap/phase-8-blueprint-venues-and-ephemeral-sessions.md](docs/roadmap/phase-8-blueprint-venues-and-ephemeral-sessions.md) |
 | **Phase 9** | Slow Chat Forum, Steering Cards, Global Agenda DAG & Fresh-Session Automated Routines | **Shipped** *(PRs #84, #85, #86, #87 merged to `dev`)* | [docs/roadmap/phase-9-slow-chat-forum-and-routines.md](docs/roadmap/phase-9-slow-chat-forum-and-routines.md) |
 | **Phase 10** | Minimal Machine Harness Venues, Multi-Venue Tool Muxing (`venue_*`) & Immutable Host Guidance Reload | **Planned** | [docs/roadmap/phase-10-machine-harnesses-tool-muxing-and-guidance-reload.md](docs/roadmap/phase-10-machine-harnesses-tool-muxing-and-guidance-reload.md) |
 
-> **Sequencing note:** Phase 10 builds directly on the shipped Phases 6–9 substrate and breaks into four independently shippable vertical slices gated by unit, AHP-protocol, and containerized verification.
+> **Sequencing note:** Phase 10 builds directly on the shipped Phases 7–9 and Phase 6 core substrate (while Phase 6's remaining Gantry telemetry-pod deployment and automated Connector backfill finish independently) and breaks into four independently shippable vertical slices gated by unit, AHP-protocol, and containerized verification.

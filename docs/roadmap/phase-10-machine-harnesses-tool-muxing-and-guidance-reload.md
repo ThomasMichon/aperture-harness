@@ -6,7 +6,7 @@ Part of the [Aperture Harness Roadmap](../../ROADMAP.md).
 
 ## Current Status
 
-- **Shipped (Phases 5–9):** Containerized AHP Hosts with immutable `/harness:ro` slots, zero-inference Venue adapters projecting `<prefix>_<tool>` over AHP `session/activeClientSet`, Blueprint commissioning, Multi-Forge PRs, Tiered Compute pools, Thread-level custody, and Slow Chat Forum / Agenda / Routines.
+- **Shipped baseline (Phases 5 & 7–9 shipped; Phase 6 core telemetry/logging shipped with Gantry pod deployment & automated Connector backfill remaining):** Containerized AHP Hosts with immutable `/harness:ro` slots, zero-inference Venue adapters projecting `<prefix>_<tool>` over AHP `session/activeClientSet`, Blueprint commissioning, Multi-Forge PRs, Tiered Compute pools, Thread-level custody, and Slow Chat Forum / Agenda / Routines.
 - **Next (Phase 10):** Eliminate `7 × N` core tool duplication and sequential turn-restart churn through static muxed `venue_*` tools with full-schema Copilot SDK version-skew protection and debounced AHP non-core muxing; introduce the **3-Layer Composed Guidance Stack** (Base Suite → optional Consuming Harness Suite(s) → Single Private User Knowledge Repo with an explicit `aperture/` overlay boundary) projecting **non-Git, read-only Host and Machine Venue contexts** with `harness-provenance.json` assembly breadcrumbs and on-demand `venues.refresh`; and add immutable Host core-guidance reload (`hosts.reload`) with coalesced stale-guidance notifications.
 
 ---
@@ -59,7 +59,7 @@ Part of the [Aperture Harness Roadmap](../../ROADMAP.md).
    - Whenever compatibility cannot be proven (for example a newly required field, narrowed string enum, or changed parameter type), that specific tool falls back to `<prefix>_<tool>` and records `{ tool, hostSchemaHash, venueSchemaHash, reason }` under `attachment.schemaDrift` in `gateway-state` and the Workbench UI.
 3. **Debounced non-core tool muxing & collision-safe routing argument:**
    - When multiple Venues project custom/plugin tools over AHP, the muxer debounces rapid attach/detach updates before issuing `session/activeClientSet` to the Host.
-   - Tools matching on `(nativeName, normalizedSchemaHash)` across ≥ 2 Venues fold into a single `venue_<nativeName>` tool whose description lists the currently supporting Venue handles.
+   - A non-core `nativeName` folds into a single `venue_<nativeName>` tool (listing currently supporting Venue handles in its description) **only when ≥ 2 Venues offer that `nativeName` and all attached Venues offering it share one single `normalizedSchemaHash` cohort**. If two or more distinct schema cohorts exist for the same `nativeName`, every Venue retains its `<prefix>_<nativeName>` projection so projected tool names remain unique and unambiguous.
    - The muxer selects a deterministic routing property name absent from the native schema (trying `venue`, then `aperture_venue`, `aperture_target_venue`, etc., preserving all native arguments verbatim when forwarding). If safe non-colliding injection is not possible (for example a closed/opaque schema that cannot safely accept an injected routing key), the tool stays projected under `<prefix>_<tool>`.
 4. **Selective turn-boundary sync (exact change condition):**
    - Attaching one or more Venues (via single or batched `aperture_venues_attach`) runs **non-terminally** (no forced turn restart) **only when both callable tool definitions AND AHP `customizations` remain unchanged**.
@@ -117,7 +117,7 @@ Part of the [Aperture Harness Roadmap](../../ROADMAP.md).
 - Preserve `toolCallId` idempotency, custody/incarnation checks, shell-activity fencing, and Venue-local SDK hook execution end-to-end through the muxer.
 
 ### 10.2 — Debounced AHP Non-Core Tool Muxer & Customization URI Router
-- Implement an AHP-aware Tool Muxer capable of intercepting and debouncing Venue `session/activeClientSet` bursts, folding shared non-core/plugin tools with identical `(toolName, normalizedSchemaHash)` across Venues into `venue_<tool>` with a deterministic unused routing property (falling back to `<prefix>_<tool>` whenever safe non-colliding injection is impossible) and live supporting-Venue lists in the description.
+- Implement an AHP-aware Tool Muxer capable of intercepting and debouncing Venue `session/activeClientSet` bursts, folding shared non-core/plugin tools into `venue_<tool>` only when ≥ 2 Venues offer that `nativeName` and all attached Venues offering it share one single `normalizedSchemaHash` cohort (retaining `<prefix>_<tool>` whenever multiple cohorts exist, choosing a deterministic unused routing property with `<prefix>_<tool>` fallback whenever safe injection is impossible, and listing supporting Venues in the description).
 - Proxy `SessionActiveClient.customizations` (`ClientPluginCustomization`) and bidirectional `resourceList`/`resourceRead` requests with per-Venue URI namespacing (`aperture-venue://<venueId>/...`) and cold-resume recovery (`degraded` → `loaded`), coalescing batch-attach tool/customization updates into a single turn-boundary handoff.
 
 ### 10.3 — 3-Layer Composed Non-Git Projected Contexts, Machine Venues, `venues.refresh` & `~/` Escape Hatch
