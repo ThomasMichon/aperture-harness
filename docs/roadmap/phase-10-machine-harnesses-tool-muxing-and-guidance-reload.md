@@ -7,7 +7,7 @@ Part of the [Aperture Harness Roadmap](../../ROADMAP.md).
 ## Current Status
 
 - **Shipped (Phases 5–9):** Containerized AHP Hosts with immutable `/harness:ro` slots, zero-inference Venue adapters projecting `<prefix>_<tool>` over AHP `session/activeClientSet`, Blueprint commissioning, Multi-Forge PRs, Tiered Compute pools, Thread-level custody, and Slow Chat Forum / Agenda / Routines.
-- **Next (Phase 10):** Eliminate `7 × N` core tool duplication and sequential turn-restart churn through static muxed `venue_*` tools with Copilot SDK schema-skew protection and debounced AHP non-core muxing; introduce dedicated **Minimal Machine Harness** repos as each machine's default Venue (reserving `~/` as an explicit operator-approved escape hatch); and add immutable Host core-guidance reload (`hosts.reload`) with coalesced stale-guidance notifications.
+- **Next (Phase 10):** Eliminate `7 × N` core tool duplication and sequential turn-restart churn through static muxed `venue_*` tools with full-schema Copilot SDK version-skew protection and debounced AHP non-core muxing; introduce the **3-Layer Composed Guidance Stack** (Base Suite → optional Consuming Harness Suite(s) → Single Private User Knowledge Repo with an explicit `aperture/` overlay boundary) projecting **non-Git, read-only Host and Machine Venue contexts** with `harness-provenance.json` assembly breadcrumbs and on-demand `venues.refresh`; and add immutable Host core-guidance reload (`hosts.reload`) with coalesced stale-guidance notifications.
 
 ---
 
@@ -17,25 +17,27 @@ Part of the [Aperture Harness Roadmap](../../ROADMAP.md).
 
 | Tool Family | Owner | Purpose |
 |---|---|---|
-| `aperture_*` | Host Control Plane (`gateway-control/1`) | Fleet and session orchestration (`aperture_venues_list`, `aperture_venues_provision`, `aperture_venues_attach`, `aperture_venues_detach`, `aperture_venues_destroy`, `aperture_host_reload`). |
-| `venue_*` | Host / AHP Tool Muxer | Static muxed core workspace tools (`venue_view`, `venue_grep`, `venue_glob`, `venue_edit`, `venue_create`, `venue_bash`, `venue_read_bash`, `venue_powershell`, `venue_read_powershell`) plus debounced muxed shared non-core tools, each taking a target `venue` handle argument. |
-| `<prefix>_<tool>` | Fallback / Unique Venue Projection | Automatic per-Venue fallback for any core tool exhibiting incompatible SDK schema drift, or any non-core/plugin tool unique to one Venue. |
+| `aperture_*` | Host Control Plane (`gateway-control/1`) | Fleet and session orchestration (`aperture_venues_list`, `aperture_venues_provision`, `aperture_venues_attach`, `aperture_venues_detach`, `aperture_venues_refresh`, `aperture_venues_destroy`, `aperture_host_reload`). |
+| `venue_*` | Host / AHP Tool Muxer | Static muxed core workspace tools (`venue_view`, `venue_grep`, `venue_glob`, `venue_edit`, `venue_create`, `venue_bash`, `venue_read_bash`, `venue_powershell`, `venue_read_powershell`) plus debounced muxed shared non-core tools, each taking a target Venue routing argument. |
+| `<prefix>_<tool>` | Fallback / Unique Venue Projection | Automatic per-Venue fallback for any core tool exhibiting incompatible/unproven SDK schema drift, any non-core tool that cannot safely accept a non-colliding routing argument, or any custom tool unique to one Venue. |
 
 ### 2. Multi-Venue Tool Muxing & AHP Customization Flow
 
 ```text
-  AHP Host Session (inference + static `venue_*` + `aperture_*`)
+  AHP Host Session (inference + static `venue_*` + `aperture_*` + 3-layer projected read-only Host context)
        │
        ├── Direct static core `venue_*({ venue, ...args })`
        │        │
        │        ▼
        │   AHP Venue Tool Muxer (Host-side or Gateway-connected AHP aggregator)
        │    • Validates `venue` handle, lease, custody, and platform/shell match
-       │    • Verifies Venue core-tool schema fingerprint against static `venue_*`
-       │        ├─ Compatible  ──▶ strips `venue`, forwards native tool call into Venue
-       │        └─ Drifted     ──▶ falls back to `<prefix>_<tool>` + records `schemaDrift`
+       │    • Compares Venue core-tool full accepted JSON Schema shape (excluding routing arg)
+       │      against the static `venue_*` contract:
+       │        ├─ Proven compatible ──▶ strips routing arg, forwards native call into Venue
+       │        └─ Drifted/unproven  ──▶ falls back to `<prefix>_<tool>` + records `schemaDrift`
        │    • Debounces non-core Venue `session/activeClientSet` bursts (e.g. 100–250 ms)
        │      and folds identical `(toolName, schemaHash)` tools into muxed `venue_<tool>`
+       │      with a deterministic unused routing property (falling back to `<prefix>_<tool>` if unsafe)
        │    • Proxies `SessionActiveClient.customizations` + `resourceList`/`resourceRead`
        │      with per-Venue URI namespacing (`aperture-venue://<venueId>/...`)
        │
@@ -51,73 +53,88 @@ Part of the [Aperture Harness Roadmap](../../ROADMAP.md).
 1. **Terse static core descriptions & prompt KV-cache stability:**
    - Core `venue_*` tool descriptions stay fixed and minimal (for example: `"Same as built-in view, executed on the specified Venue."`), eliminating ~80–90% of redundant documentation tokens and preventing KV-cache invalidation when Venues attach or detach.
    - Live Venue capabilities (`venue`, `machineId`, `platform`, `kind`, `workspace`, `supportedTools`, `repo`, `branch`) are returned in `aperture_venues_attach` and `aperture_venues_list` tool results (and compact turn-start rosters when needed) rather than mutating static core tool schemas.
-2. **Schema-alignment fingerprinting across Copilot SDK versions:**
-   - On attach (and reconnect), the Venue reports its canonicalized `tools.list()` parameter schemas (`schemaHash` + normalized required/property type map).
-   - A Venue core tool is eligible for static `venue_<tool>` folding if and only if every required parameter of the Venue tool is present in the static `venue_<tool>` schema with a compatible JSON Schema type, and every parameter exposed by the static schema is accepted or safely ignored by the Venue tool.
-   - Incompatible drift (for example a newer Venue SDK adding a new required field or changing a parameter type) automatically routes that specific tool to `<prefix>_<tool>` and records `{ tool, hostSchemaHash, venueSchemaHash, reason }` under `attachment.schemaDrift` in `gateway-state` and the Workbench UI.
-3. **Debounced non-core tool muxing & parameter collision safety:**
+2. **Full-schema alignment verification across Copilot SDK versions:**
+   - On attach (and reconnect), the Venue reports its canonicalized `tools.list()` JSON Schemas (`schemaHash` + full normalized parameter schema).
+   - A Venue core tool is eligible for static `venue_<tool>` folding **only** when its full accepted argument shape (excluding the routing argument—including `required`, types, `enum`/`const`, `additionalProperties`, and nested constraints) is verified compatible with the static Host `venue_<tool>` schema so that any call valid under the static Host schema is guaranteed valid under the Venue schema.
+   - Whenever compatibility cannot be proven (for example a newly required field, narrowed string enum, or changed parameter type), that specific tool falls back to `<prefix>_<tool>` and records `{ tool, hostSchemaHash, venueSchemaHash, reason }` under `attachment.schemaDrift` in `gateway-state` and the Workbench UI.
+3. **Debounced non-core tool muxing & collision-safe routing argument:**
    - When multiple Venues project custom/plugin tools over AHP, the muxer debounces rapid attach/detach updates before issuing `session/activeClientSet` to the Host.
    - Tools matching on `(nativeName, normalizedSchemaHash)` across ≥ 2 Venues fold into a single `venue_<nativeName>` tool whose description lists the currently supporting Venue handles.
-   - If the underlying tool schema already declares a `venue` property, the muxer injects `aperture_venue` instead of colliding with the tool's own argument.
-4. **Selective turn-boundary sync:**
-   - Attaching one or more Venues (via single or batched `aperture_venues_attach`) runs **non-terminally** (no forced turn restart) when all core tools fold into static `venue_*` and no new AHP `customizations` or unmuxed/drifted tools are introduced.
-   - When a batch attach introduces new Venue `customizations` (such as a Machine Harness skill/plugin or repo instructions) or unmuxed/drifted tools, the Host performs **at most one coalesced** quiet-boundary turn handoff for the entire batch.
+   - The muxer selects a deterministic routing property name absent from the native schema (trying `venue`, then `aperture_venue`, `aperture_target_venue`, etc., preserving all native arguments verbatim when forwarding). If safe non-colliding injection is not possible (for example a closed/opaque schema that cannot safely accept an injected routing key), the tool stays projected under `<prefix>_<tool>`.
+4. **Selective turn-boundary sync (exact change condition):**
+   - Attaching one or more Venues (via single or batched `aperture_venues_attach`) runs **non-terminally** (no forced turn restart) **only when both callable tool definitions AND AHP `customizations` remain unchanged**.
+   - Whenever an attach or batch attach adds or changes *any* tool definition (including a newly introduced shared non-core `venue_<tool>`, an unmuxed custom tool, or a schema-drifted `<prefix>_<tool>`) or introduces/updates AHP `customizations`, the Host performs **one coalesced** quiet-boundary turn handoff for the entire batch.
 
-### 3. Minimal Machine Harness Venues & `~/` Escape Hatch
+### 3. 3-Layer Composed Guidance Stack, Non-Git Projected Contexts & Machine Venues
 
-- **Problem:** Landing agents directly in `$HOME` (`~/`) either pollutes user home directories with Copilot-specific `AGENTS.md` / `.github/` files, pushes operators toward noisy global Copilot hooks, or causes per-user Aperture state directories (`~/.aperture/`, `$LOCALAPPDATA/aperture-harness/`) to sit inside the Venue workspace.
-- **Default Machine Venue (`kind: "machine-harness"`):**
-  - Declared per machine (or per OS family with per-machine overrides) in the Knowledge Repo Blueprint under `machines[].machineHarness` (repo URL / ref or Switchframe-managed read-only/worktree slot, plus optional declared accessible user-data roots such as sync folders).
-  - Contains a clean, minimal `AGENTS.md`, machine-scoped skills/instructions (OS shell conventions, sync-root/OneDrive paths, local service conventions, safe boundaries), and scoped `preToolUse`/`postToolUse` hooks.
-  - Because the Venue runs a real tools-only Copilot SDK session rooted in the Machine Harness directory, its hooks enforce host-operation guardrails locally and its instructions/skills project into any attaching Host session via AHP `customizations`—with zero `$HOME` pollution and zero global hooks.
-- **Operator-approved `~/` escape hatch (`kind: "home-escape-hatch"`):**
-  - Must be explicitly declared and operator-approved per machine (`allowHomeEscapeHatch: true` + explicit approval policy).
-  - Never auto-selected as a fallback when a Machine Harness Venue is missing or unhealthy; refusal reports the exact missing Machine Harness configuration.
+- **Inheritance model (zero file copying, single private user repo):**
+  1. **Layer 1 — Base Suite (`aperture-harness`):** Immutable Switchframe slot with core runtime, Aperture skills, rules, and base Machine Venue template.
+  2. **Layer 2 — Consuming Harness Suite(s) (`0..N`):** Immutable Switchframe slot(s) for shareable domain/org harnesses; selectively adopted (allowlist / enable / disable) via `loadout.json` so operators cherry-pick pieces while still receiving automatic Switchframe updates.
+  3. **Layer 3 — Single Private User Knowledge Repo:** One consolidated repo owning both personal Aperture overlay and working knowledge with a clear directory boundary:
+     ```text
+     <knowledge-repo>/
+       aperture/                 # Read-only projected overlay (Host & Machine Venues)
+         loadout.json            # Layer 1 + Layer 2 suite adoption, plugin allowlists/overrides
+         blueprint.json          # Machines, Venue sources, compute profiles, routines
+         host-overlay/           # Personal Host skills, rules, AGENTS.md additions
+         machine-venue/          # Optional per-OS / per-machine Venue overlays (win32/, linux/, <machineId>/)
+       efforts/                  # Working content (shared read-only mirror/Search; 1-call writable Worktree Venue to edit)
+       docs/  journal/  artifacts/
+     ```
+- **Non-Git read-only projected folders + `harness-provenance.json` breadcrumb:**
+  - Both the **Host context** and every machine's built-in **Machine Venue ("exit-node Venue", `kind: "machine-harness"`, handle `<machineId>`)** are **non-Git, read-only projected folders** reconstructed atomically on demand from the 3-layer merge (plus `machine-facts.json` declaring `{ machineId, os, homeDir, syncRoots, authorizedPaths }` for Machine Venues).
+  - Because neither folder contains a `.git/` tree, merging files from multiple upstream layers creates zero Git tracking issues and routine machine work never leaves dirty worktrees behind.
+  - Every projected context includes a generated **`harness-provenance.json`** breadcrumb (summarized in bootstrap instructions) mapping each projected layer/file back to its owning `(layer, sourceRepoKey, blueprintSourceId, slotOrRef, digest)` so any agent immediately knows how its harness was assembled and which repo to provision as a writable Worktree Venue to edit any piece.
+- **Knowledge working content & refreshable read-only Venues:**
+  - Working Knowledge content (`efforts/`, `docs/`, `journal/`, `artifacts/`) stays outside the Host context: sessions read concurrently via a shared read-only Knowledge mirror (`knowledge-ro`), Search, or Tier 3 Working Wiki, and commission a single-writer **Knowledge Worktree Venue** in 1 call when writing (interactive/planning profiles may optionally pre-attach one).
+  - Any read-only projected Venue (Machine Venue or `knowledge-ro`) can be refreshed on demand via **`venues.refresh` / `aperture_venues_refresh`**, atomically reconstructing its projection and re-publishing updated AHP customizations/hooks.
+- **Explicit `~/` escape hatch (`kind: "home-escape-hatch"`):**
+  - Must be explicitly declared and operator-approved per machine (`allowHomeEscapeHatch: true` + explicit approval policy); never auto-selected as a fallback when a Machine Venue is unavailable.
 
 ### 4. Immutable Host Core-Guidance Updates, `hosts.reload` & Stale-Guidance Notifications
 
-- **Hard boundary:** AHP Hosts mount `/harness:ro` (immutable Switchframe slot or OCI digest) and **never** write back to their own in-container harness.
+- **Hard boundary:** AHP Hosts mount their 3-layer composed projected context read-only and **never** write back to it.
 - **Standard update workflow:**
-  1. Agent commissions a writable worktree Venue for the target harness repo or bound Knowledge Repo (`aperture_venues_provision` / `venue_commission`).
+  1. Agent follows `harness-provenance.json` to identify the owning repo (Layer 1, Layer 2, or Layer 3 Knowledge Repo) and commissions a writable worktree Venue (`aperture_venues_provision` / `venue_commission`).
   2. Agent edits, validates (`hygiene-lint` / harness validation), and lands changes through that repository's normal PR/review/merge or commit policy.
   3. Switchframe / Gantry materializes the updated immutable slot/mirror as generation `N+1`. (Pre-merge live testing uses an isolated preview Host or an ephemeral Venue `ClientPluginCustomization` overlay.)
-  4. Either Gantry rolls generation `N+1` gracefully (routing new sessions to `N+1`), or the operator/agent invokes `hosts.reload` / `aperture_host_reload`.
+  4. Gantry rolls generation `N+1` gracefully or the operator/agent invokes `hosts.reload` / `aperture_host_reload` (and `venues.refresh` / `aperture_venues_refresh` for read-only Machine Venues).
 - **Quiet-boundary `hosts.reload` handover:**
-  - Inside a live session, `aperture_host_reload` is a terminal turn-boundary tool (`isTerminal: true`) that waits for in-flight Venue calls to settle, checkpoints session state durably to `/state`, re-launches or migrates the session onto the Host generation mounting the latest `/harness:ro` + Knowledge Repo overlay, reconciles preserved Venue attachments, and dispatches a single continuation turn confirming the active `guidanceFingerprint`.
+  - Inside a live session, `aperture_host_reload` is a terminal turn-boundary tool (`isTerminal: true`) that waits for in-flight Venue calls to settle, checkpoints session state durably to `/state`, re-binds or migrates the session onto the Host generation mounting the reconstructed projected context, reconciles preserved Venue attachments, and dispatches a single continuation turn confirming the active `guidanceFingerprint`.
 - **Host-side `guidanceFingerprint` & coalesced stale-guidance notices:**
-  - Every Host and live session records `guidanceFingerprint = sha256(harnessSlotDigest + knowledgeOverlayDigest)` alongside `loadedAt` and source revisions.
-  - Switchframe/Gantry slot watchers update `availableGuidanceFingerprint` in Gateway state whenever a newer immutable guidance digest is published (`guidanceStatus: "current" | "stale"`, `changedSources`, `severity: "routine" | "required"`).
-  - At the next turn start after `availableGuidanceFingerprint` advances past a session's last-notified digest, the Host injects **one** concise `[Aperture Host]` notice naming the changed source(s), old/new short digests, and the `aperture_host_reload` action—coalescing multiple intermediate commits and never repeating for the same digest. Workbench UI and CLI render a matching non-blocking reload indicator.
+  - Every Host and live session records `guidanceFingerprint = sha256(layer1Digest + layer2Digests + knowledgeOverlayDigest)` alongside `loadedAt` and per-layer source revisions.
+  - Switchframe/Gantry watchers update `availableGuidanceFingerprint` in Gateway state whenever any layer advances (`guidanceStatus: "current" | "stale"`, `changedSources`, `severity: "routine" | "required"`).
+  - At the next turn start after `availableGuidanceFingerprint` advances past a session's last-notified digest, the Host injects **one** concise `[Aperture Host]` notice naming the changed layer(s), old/new short digests, and the `aperture_host_reload` action—coalescing multiple intermediate commits and never repeating for the same digest. Workbench UI and CLI render a matching non-blocking reload indicator.
 
 ---
 
 ## Deliverable Slices
 
-### 10.1 — Static Core `venue_*` Muxer, Batch Attach & Schema-Skew Fallback
+### 10.1 — Static Core `venue_*` Muxer, Batch Attach & Full-Schema Skew Fallback
 - Register the static muxed core `venue_*` tool catalog (`venue_view`, `venue_grep`, `venue_glob`, `venue_edit`, `venue_create`, `venue_bash`, `venue_read_bash`, `venue_powershell`, `venue_read_powershell`) with terse static descriptions and a required `venue` parameter.
-- Implement normalized core-tool schema fingerprinting on Venue connect/reconnect, folding compatible tools into `venue_*` and falling back automatically to `<prefix>_<tool>` with `schemaDrift` diagnostics on incompatible SDK version skew.
-- Extend `aperture_venues_attach` to support single and batched Venue attachment, executing non-terminally when no new AHP `customizations` or unmuxed/drifted tools require a turn boundary, and returning each Venue's handle, OS platform, workspace, and supported tool list.
+- Implement full accepted JSON Schema compatibility verification on Venue connect/reconnect (excluding the routing argument), folding proven-compatible tools into `venue_*` and falling back automatically to `<prefix>_<tool>` with `schemaDrift` diagnostics whenever compatibility cannot be established.
+- Extend `aperture_venues_attach` to support single and batched Venue attachment, executing non-terminally only when both tool definitions and AHP `customizations` remain unchanged, and coalescing any tool/customization additions into a single quiet-boundary turn handoff.
 - Preserve `toolCallId` idempotency, custody/incarnation checks, shell-activity fencing, and Venue-local SDK hook execution end-to-end through the muxer.
 
 ### 10.2 — Debounced AHP Non-Core Tool Muxer & Customization URI Router
-- Implement an AHP-aware Tool Muxer capable of intercepting and debouncing Venue `session/activeClientSet` bursts, folding shared non-core/plugin tools with identical `(toolName, normalizedSchemaHash)` across Venues into `venue_<tool>` (with collision-safe target-venue argument naming and live supporting-Venue lists in the description).
-- Proxy `SessionActiveClient.customizations` (`ClientPluginCustomization`) and bidirectional `resourceList`/`resourceRead` requests with per-Venue URI namespacing (`aperture-venue://<venueId>/...`) and cold-resume recovery (`degraded` → `loaded`), coalescing batch-attach customization updates into a single turn-boundary handoff.
+- Implement an AHP-aware Tool Muxer capable of intercepting and debouncing Venue `session/activeClientSet` bursts, folding shared non-core/plugin tools with identical `(toolName, normalizedSchemaHash)` across Venues into `venue_<tool>` with a deterministic unused routing property (falling back to `<prefix>_<tool>` whenever safe non-colliding injection is impossible) and live supporting-Venue lists in the description.
+- Proxy `SessionActiveClient.customizations` (`ClientPluginCustomization`) and bidirectional `resourceList`/`resourceRead` requests with per-Venue URI namespacing (`aperture-venue://<venueId>/...`) and cold-resume recovery (`degraded` → `loaded`), coalescing batch-attach tool/customization updates into a single turn-boundary handoff.
 
-### 10.3 — Minimal Machine Harness Venues & Explicit `~/` Escape Hatch
-- Extend the Knowledge Repo Blueprint schema (`schemaVersion: 1`, additive `N-1`/`N+1` compatible) with per-machine / per-OS `machineHarness` Venue source declarations (`kind: "machine-harness"`) and explicit opt-in `home-escape-hatch` policy (`allowHomeEscapeHatch`, operator approval gate).
-- Reconcile and expose each machine's default Machine Harness Venue through Gateway Control Plane (`venues.list`, `venues.attach`, `observatory.snapshot`) and Workbench Topology, ensuring local `AGENTS.md`, skills, and `preToolUse`/`postToolUse` hooks load cleanly without writing into `$HOME` or requiring global Copilot hooks.
-- Update minimal Host bootstrap instructions so attaching Machine Harness Venues and calling `venue_*` is the clear, zero-ceremony default for cross-machine work.
+### 10.3 — 3-Layer Composed Non-Git Projected Contexts, Machine Venues, `venues.refresh` & `~/` Escape Hatch
+- Implement the deterministic 3-layer merger (`Layer 1 base slot → Layer 2 consuming harness slot(s) filtered by loadout.json → Layer 3 <knowledge-repo>/aperture/`) producing atomic, read-only, non-Git projected directories for Hosts (`host-overlay/`) and per-machine Exit-Node Machine Venues (`machine-venue/` + `machine-facts.json`) alongside a generated `harness-provenance.json` assembly breadcrumb.
+- Expose each machine's built-in Machine Venue (`kind: "machine-harness"`, handle `<machineId>`) and shared read-only Knowledge mirror (`knowledge-ro`) through Gateway Control Plane (`venues.list`, `venues.attach`, `venues.refresh`) and Workbench Topology, plus explicit operator-approved `home-escape-hatch` policy (`allowHomeEscapeHatch`).
+- Update minimal Host bootstrap instructions so agents understand the projected context, follow `harness-provenance.json` when editing harness/Knowledge sources via writable Worktree Venues, and naturally use `aperture_venues_attach` + `venue_*` for cross-machine work.
 
 ### 10.4 — Immutable Host Guidance Fingerprinting, Stale-Guidance Notices & `hosts.reload`
-- Compute and expose `guidanceFingerprint` / `guidanceStatus` (`loadedDigest`, `availableDigest`, `changedSources`, `severity`) on Hosts and Sessions in `gateway-state`, `/api/v1/observatory`, CLI, and Workbench UI.
+- Compute and expose 3-layer `guidanceFingerprint` / `guidanceStatus` (`loadedDigest`, `availableDigest`, `changedSources`, `severity`) on Hosts and Sessions in `gateway-state`, `/api/v1/observatory`, CLI, and Workbench UI.
 - Wire Switchframe slot / Knowledge Repo mirror watch events to deliver **one coalesced, deduplicated quiet-boundary `[Aperture Host]` notice** per new `availableDigest` into live sessions.
-- Implement `hosts.reload` and the terminal Host tool `aperture_host_reload` to checkpoint a session cleanly at a quiet boundary, re-bind/migrate onto the new immutable `/harness:ro` Host generation `N+1`, re-attach preserved Venues, and resume with updated core guidance active—never writing back into `/harness:ro`.
+- Implement `hosts.reload` and the terminal Host tool `aperture_host_reload` to checkpoint a session cleanly at a quiet boundary, re-bind/migrate onto the new generation `N+1` Host mounting the reconstructed read-only projected context, re-attach preserved Venues, and resume with updated core guidance active—never writing back into the projected context.
 
 ---
 
 ## Exit & Verification Gates
 
-- **Multi-machine OneDrive / sync-root propagation scenario:** End-to-end test where a Host session discovers multiple simulated machines (mixed `win32` + `linux`), batch-attaches their Minimal Machine Harness Venues in one call, verifies Venue hooks and AHP `customizations` (machine `AGENTS.md` + skills) are honored, creates a date-stamped `Test.md` via `venue_create` on `machine-a`, and fans out parallel `venue_glob`/`venue_view` probes across sibling machines without raw SSH or `7 × N` duplicated core tool schemas.
-- **Version-skew & collision resilience:** Unit and AHP protocol tests verify compatible SDK versions fold into static `venue_*` (zero catalog mutation), incompatible schema drift falls back selectively to `<prefix>_<tool>` with `schemaDrift` diagnostics, non-core tools with existing `venue` params use `aperture_venue`, and debounced bursts emit bounded `session/activeClientSet` updates.
-- **Machine Harness isolation:** Tests verify zero files written into `$HOME`, zero global hook modifications, and fail-closed refusal of `home-escape-hatch` without explicit operator approval.
-- **Immutable guidance reload & stale-notice hygiene:** Tests verify read-only `/harness:ro` enforcement, worktree-Venue update → slot advance → single coalesced stale-guidance notice across multi-commit bursts (no repeat nagging on same digest), and clean `aperture_host_reload` handover preserving durable transcripts and attached Venues across generation `N` → `N+1`.
+- **Multi-machine OneDrive / sync-root propagation scenario:** End-to-end test where a Host session discovers multiple simulated machines (mixed `win32` + `linux`), batch-attaches their projected Machine Venues in one call, verifies Venue hooks and AHP `customizations` (composed machine `AGENTS.md` + skills) are honored, creates a date-stamped `Test.md` via `venue_create` inside an authorized sync root on `machine-a`, and fans out parallel `venue_glob`/`venue_view` probes across sibling machines without raw SSH or `7 × N` duplicated core tool schemas.
+- **Version-skew, schema & collision resilience:** Unit and AHP protocol tests verify proven-compatible SDK versions fold into static `venue_*` (zero catalog mutation), incompatible or unproven drift (such as narrowed enums or newly required fields) falls back selectively to `<prefix>_<tool>` with `schemaDrift` diagnostics, non-core tools declaring both `venue` and `aperture_venue` receive a deterministic unused routing property (or stay prefixed if unsafe), and any tool-definition or customization change triggers one coalesced quiet-boundary handoff.
+- **Machine Venue isolation & non-Git projection hygiene:** Tests verify zero unwanted Copilot configuration (`AGENTS.md`, `.github/`) or global-hook pollution in `$HOME` while permitting writes inside explicitly authorized data roots (such as OneDrive / sync roots beneath `$HOME`), verify `harness-provenance.json` maps every projected layer accurately with zero `.git/` inside projected folders, verify `venues.refresh` reconstructs updated read-only Machine Venues cleanly, and verify fail-closed refusal of `home-escape-hatch` without explicit operator approval.
+- **Immutable guidance reload & stale-notice hygiene:** Tests verify read-only projected Host context enforcement, provenance-guided worktree-Venue update → slot advance → single coalesced stale-guidance notice across multi-commit bursts (no repeat nagging on same digest), and clean `aperture_host_reload` handover preserving durable transcripts and attached Venues across generation `N` → `N+1`.
