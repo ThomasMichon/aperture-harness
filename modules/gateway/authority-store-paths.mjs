@@ -44,8 +44,7 @@ export function findAuthorityRecoveryState(statePath) {
   const candidate = join(dirname(state), 'recovery-state.json');
   const recovery = readRecoveryState(candidate);
   if (recovery === UNREADABLE_RECOVERY_STATE) return candidate;
-  if (!recovery || (!recovery.authorityStores && hasSupportedRecoverySchema(recovery))
-      || typeof recovery.tier1Path !== 'string' || basename(recovery.tier1Path) !== recovery.tier1Path) {
+  if (typeof recovery?.tier1Path !== 'string' || basename(recovery.tier1Path) !== recovery.tier1Path) {
     return null;
   }
   return canonicalAuthorityPath(join(dirname(candidate), recovery.tier1Path)) === canonicalAuthorityPath(state) ? candidate : null;
@@ -55,7 +54,6 @@ export function restoredAuthorityAdmission(path, { explicit = Boolean(path) } = 
   const recovery = readRecoveryState(path);
   if (recovery === undefined) return { ready: !explicit, floor: 1 };
   if (!hasSupportedRecoverySchema(recovery)) return { ready: false, floor: 1 };
-  if (!recovery?.authorityStores) return { ready: true, floor: 1 };
   const floor = recovery.freshAuthorityIncarnation;
   if (!Number.isSafeInteger(floor) || floor < 1) throw new Error('Restored authority incarnation is invalid');
   return {

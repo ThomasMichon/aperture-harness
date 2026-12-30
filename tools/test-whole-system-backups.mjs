@@ -1751,6 +1751,23 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     }
   });
 
+  test('[os-boundary] backup rejects output at the discovered recovery file or a hard link to it', async () => {
+    const dir = makeTmp('backup-recovery-output-');
+    const statePath = join(dir, 'state.json');
+    const recoveryStatePath = join(dir, 'recovery-state.json');
+    const alias = join(dir, 'recovery-alias');
+    const recovery = JSON.stringify({ tier1Path: 'state.json', freshAuthorityIncarnation: 20 });
+    writeFileSync(statePath, '{"schemaVersion":1}');
+    writeFileSync(recoveryStatePath, recovery);
+    linkSync(recoveryStatePath, alias);
+    const backupKey = randomBytes(32);
+    for (const outputPath of [recoveryStatePath, alias]) {
+      await assert.rejects(createWholeSystemBackup({ tier1: { statePath }, outputPath, backupKey }),
+        /backup output path overlaps a configured source/iu);
+      assert.equal(readFileSync(outputPath, 'utf8'), recovery);
+    }
+  });
+
   test('[os-boundary] Gateway recovery health tracks whether its live state store is writable', async () => {
     const dir = makeTmp('recovery-writer-health-');
     const recoveryStatePath = join(dir, 'recovery-state.json');

@@ -2673,6 +2673,25 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     assert.deepEqual(restoredAuthorityAdmission(missing), { ready: false, floor: 1 });
   });
 
+  test('legacy recovery without authority snapshots is discovered and requires fencing and revocation', () => {
+    const dir = makeTmp('authority-recovery-legacy-');
+    const statePath = join(dir, 'state.json');
+    const recoveryPath = join(dir, 'recovery-state.json');
+    const legacy = { tier1Path: 'state.json', freshAuthorityIncarnation: 20 };
+    for (const [fenced, revoked] of [[false, false], [true, false], [false, true], [true, true]]) {
+      writeFileSync(recoveryPath, JSON.stringify({
+        ...legacy, priorGatewayStoppedOrFenced: fenced, priorIncarnationGrantsRevoked: revoked,
+      }));
+      assert.deepEqual(restoredAuthorityAdmission(recoveryPath), { ready: fenced && revoked, floor: 20 });
+    }
+    const discovered = findAuthorityRecoveryState(statePath);
+    assert.ok(discovered);
+    assert.equal(realpathSync.native(discovered), realpathSync.native(recoveryPath));
+    assert.equal(findAuthorityRecoveryState(join(dir, 'another-state.json')), null);
+    writeFileSync(join(dir, '.resume-transition.json'), '{}');
+    assert.deepEqual(restoredAuthorityAdmission(recoveryPath), { ready: false, floor: 20 });
+  });
+
   async function withServingGateway(configPath, args, check) {
     const child = spawn(process.execPath, ['modules/gateway/cli.mjs', 'serve', '--config', configPath, ...args],
       { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -2755,7 +2774,11 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
             assert.equal((await response.json()).code, 'authority-unavailable', route);
           }
         });
-        if (source === 'automatic') assert.equal(findAuthorityRecoveryState(relationalPath), recoveryPath);
+        if (source === 'automatic') {
+          const discovered = findAuthorityRecoveryState(relationalPath);
+          assert.ok(discovered);
+          assert.equal(realpathSync.native(discovered), realpathSync.native(recoveryPath));
+        }
         assert.deepEqual(restoredAuthorityAdmission(recoveryPath, { explicit: false }), { ready: problem === 'missing', floor: 1 });
         assert.equal(gatewayAuthorityStorePaths({ relationalPath, recoveryStatePath: recoveryPath, cfg: { writeBrokerPath } }), null);
         for (const path of Object.values(defaultPaths)) assert.equal(existsSync(path), false);
@@ -2767,17 +2790,24 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     }
   });
 
-  test('[os-boundary] HTTP requests disconnected before or during body reads do not pin the Gateway writer', async () => {
-    const dir = makeTmp('fence-disconnected-http-');
-    for (const disconnectDuringAuth of [true, false]) {
-      const statePath = join(dir, `state-${disconnectDuringAuth}.json`);
+  test('HTTP requests disconnected before or during body reads do not pin the Gateway writer', async (t) => {
+    for (const endpoint of ['rpc', 'artifacts']) {
+      for (const during of ['auth', 'body read']) {
+        await t.test(`[os-boundary] ${endpoint} disconnect during ${during}`, () => checkDisconnectedHttpRequest(endpoint, during));
+      }
+    }
+
+    async function checkDisconnectedHttpRequest(endpoint, during) {
+      const statePath = join(makeTmp('fence-disconnected-http-'), 'state.json');
       const stateStore = createGatewayStateStore({ statePath });
       const authStarted = Promise.withResolvers();
       const authResult = Promise.withResolvers();
       const requestClosed = Promise.withResolvers();
       const bodyReading = Promise.withResolvers();
+      let artifactsStored = 0;
       const hub = createGatewayHub({
         stateStore, closeStateStore: true,
+        artifactStore: { put() { artifactsStored += 1; } },
         async verifyAuth() {
           authStarted.resolve();
           return authResult.promise;
@@ -2789,7 +2819,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       });
       const { port } = await hub.listen();
       const client = httpRequest({
-        hostname: '127.0.0.1', port, path: '/api/v1/rpc', method: 'POST',
+        hostname: '127.0.0.1', port, path: `/api/v1/${endpoint}`, method: 'POST',
         headers: { Authorization: 'Bearer test-token', 'Content-Length': '32' },
       });
       client.on('error', () => {});
@@ -2799,7 +2829,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         const run = async () => {
           client.write('{"op":');
           await authStarted.promise;
-          if (!disconnectDuringAuth) {
+          if (during === 'body read') {
             allowAuth();
             await bodyReading.promise;
           }
@@ -2810,6 +2840,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
           allowAuth();
           await closing;
           assert.equal(req.listenerCount('data'), 0);
+          assert.equal(artifactsStored, 0);
           assert.equal(stateStore.closed, true);
           createGatewayStateStore({ statePath }).close();
         };

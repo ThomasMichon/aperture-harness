@@ -911,12 +911,15 @@ function agendaSessionsForSnapshot(state, snapshot) {
 
 function assertSeparateBackupOutput(outputPath, {
   tier1, artifactStoreDir, wikiRepoDir, sessionLogDbPath, sessionLogBlobDir, sessionLogSpoolDir,
-  agendaStorePath, forumStorePath, routinesStorePath, computePoolStorePath, authorityPaths,
+  agendaStorePath, forumStorePath, routinesStorePath, computePoolStorePath, authorityPaths, recoveryStatePath,
 }) {
   if (!outputPath) return;
   const outputs = pathAliases(outputPath);
   const outputStat = statSync(outputPath, { bigint: true, throwIfNoEntry: false });
   const files = new Set();
+  if (recoveryStatePath) {
+    for (const path of pathAliases(recoveryStatePath)) files.add(path);
+  }
   if (tier1?.statePath) {
     for (const path of pathAliases(tier1.statePath)) {
       for (const suffix of ['', '.lock', '.lock.reclaim', '.resume-guard']) files.add(`${path}${suffix}`);
@@ -1010,6 +1013,7 @@ export async function createWholeSystemBackup({
     tier1, artifactStoreDir, wikiRepoDir, sessionLogDbPath, sessionLogBlobDir, sessionLogSpoolDir,
     agendaStorePath: agendaPath,
     forumStorePath: forumStorePath || defaultForumPath, routinesStorePath: routinesStorePath || defaultRoutinesPath,
+    recoveryStatePath,
     authorityPaths: [...Object.values(authorityPaths), executorGuardPath, ...Object.values(authorityPaths)
       .filter(Boolean).map(path => join(dirname(path), AUTHORITY_RESTORE_GUARD_FILENAME))],
     computePoolStorePath: computeSource || defaultComputePath,
