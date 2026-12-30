@@ -181,6 +181,38 @@ test('shared Venue execution fences the call, runs SDK hooks, and deduplicates b
   assert.deepEqual(events.slice(-2), ['revoked', 'expired']);
 });
 
+test('a same-lease reconnect replays a custom result that completed on the replaced attachment', async () => {
+  const started = Promise.withResolvers(), finished = Promise.withResolvers();
+  const completed = new Map(), inFlightToolCalls = new Map();
+  const result = { success: true, content: [{ type: 'text', text: 'completed once' }] };
+  let attachment = 'original', executions = 0;
+  const createExecution = client => createVenueToolExecution({
+    sessionId: 'unit', leaseId: 'same-lease', venueId: 'work', prefix: 'work',
+    isAttached: () => attachment === client, isCustodyValid: () => true, isExpired: () => false,
+    completedToolCalls: completed, recordCompletedToolCall: (id, value) => completed.set(id, value),
+    inFlightToolCalls, inFlightExecutions: new Set(), shellActivity: { beforeToolCall() {} },
+  });
+  const call = {
+    toolName: 'work_query', toolCallId: 'same-call', args: {},
+    mapped: {
+      nativeName: 'query',
+      async executor(_call, { assertToolAuthorized }) {
+        assertToolAuthorized();
+        executions++;
+        started.resolve();
+        return finished.promise;
+      },
+    },
+  };
+  const original = createExecution('original')(call);
+  await started.promise;
+  attachment = 'replacement';
+  finished.resolve(result);
+  assert.match((await original).error.message, /admissions are closed/u);
+  assert.deepEqual(await createExecution('replacement')(call), result);
+  assert.equal(executions, 1);
+});
+
 const actor = { principal: 'operator@example.org', machineId: 'host-node' };
 const sessionId = 'test-session';
 const hostId = 'test-host';
@@ -340,12 +372,15 @@ test('Gateway batch attachment authorizes each Venue and Host schedules one hand
   seed(store, [...providers.keys()].map(id => ({ id })).concat({ id: 'foreign', owner: 'other@example.org' }));
   const api = createControlPlane({
     stateStore: store, listLiveProviders: () => [{}],
-    openHubStream: async () => inProcessProvider(req => {
-      calls.push(req);
-      const result = req.op === 'venue.attach'
-        ? { ...providers.get(req.venueId) }
-        : { result: { success: true, content: [{ text: req.arguments.path }] } };
-      return { ok: true, ...result };
+    openHubStream: async ({ registrationId }) => ({
+      ...inProcessProvider(req => {
+        calls.push(req);
+        const result = req.op === 'venue.attach'
+          ? { ...providers.get(req.venueId) }
+          : { result: { success: true, content: [{ text: req.arguments.path }] } };
+        return { ok: true, ...result };
+      }),
+      providerRegistrationId: registrationId ?? 'venue-registration',
     }),
   });
   async function rpc(op, params) {

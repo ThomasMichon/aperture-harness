@@ -1902,6 +1902,12 @@ export function createWorktreeAllocator({
         }
         return { ok: true, result: await entry.runtime.executeMuxed(req) };
       }
+      if (req.op === 'venue.readCustomizationResource') {
+        if (disposingVenues.has(entry.venueId) || typeof entry.runtime?.readCustomizationResource !== 'function') {
+          return { ok: false, code: 'venue-unavailable', message: 'Venue is not accepting customization requests' };
+        }
+        return { ok: true, result: await entry.runtime.readCustomizationResource(req) };
+      }
       if (req.op === 'venue.verifyQuiescent') {
         const quiescent = typeof entry.runtime?.verifyQuiescent === 'function'
           && await entry.runtime.verifyQuiescent() === true;

@@ -1,5 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { canonicalizeJsonSchema, hashJsonSchema, projectVenueTools, CORE_VENUE_TOOL_SCHEMAS } from './venue-tool-muxer.mjs';
+import { isNonCoreVenueTool, projectAhpNonCoreCatalog, resolveVenueResourceUri } from './ahp-muxer.mjs';
 import { isReservedMuxedVenuePrefix } from '../gateway/venue-projection.mjs';
 import { createServer as createHttpServer } from 'node:http';
 import { chmodSync, closeSync, constants, existsSync, fchownSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -278,10 +279,16 @@ export async function drainVenueLeaseTools(sessionId, leaseId, inFlightToolCalls
   if (pending.length) await Promise.allSettled(pending);
 }
 
+export function disconnectVenueAttachment(attachment) {
+  attachment.disconnected = true;
+  attachment.admitting = false;
+  attachment.projectionAbort.abort(new Error('Venue attachment disconnected'));
+}
+
 export function createVenueToolExecution({
   sessionId, leaseId, venueId, prefix, isAttached, isCustodyValid, isExpired,
   onRevoked, onExpired, inFlightToolCalls, completedToolCalls, recordCompletedToolCall,
-  inFlightExecutions, venueSession, workspaceFiles, shellActivity, log = () => {},
+  inFlightExecutions, venueSession, workspaceFiles, shellActivity, signal, log = () => {},
 }) {
   const failure = (message, detail) => ({ success: false, pastTenseMessage: detail, error: { message } });
   function admissionFailure() {
@@ -318,12 +325,14 @@ export function createVenueToolExecution({
         shellActivity.beforeToolCall(mapped.nativeName);
         log({ event: 'venue-tool-executing', venueId, toolName, nativeName: mapped.nativeName });
         const sdk = mapped.kind === 'sdk';
-        const raw = sdk
+        const raw = mapped.executor
+          ? await mapped.executor({ name: mapped.nativeName, arguments: args, toolCallId }, { assertToolAuthorized, signal })
+          : sdk
           ? await venueSession.rpc.tools.execute({ name: mapped.nativeName, arguments: args, toolCallId })
           : await workspaceFiles.execute(mapped.nativeName, args, { beforeExecute: assertToolAuthorized });
-        const text = sdk && typeof raw?.textResultForLlm === 'string' ? raw.textResultForLlm : sdk ? JSON.stringify(raw) : raw;
+        const text = typeof raw?.textResultForLlm === 'string' ? raw.textResultForLlm : typeof raw === 'string' ? raw : JSON.stringify(raw);
         const success = !sdk || !['failure', 'rejected'].includes(raw?.resultType);
-        result = {
+        result = mapped.executor && typeof raw?.success === 'boolean' ? raw : {
           success,
           pastTenseMessage: `Executed ${toolName} on venue ${prefix} (${hostname()})`,
           content: [{ type: 'text', text }],
@@ -339,7 +348,10 @@ export function createVenueToolExecution({
     });
     inFlightToolCalls.set(cacheKey, { sessionId, leaseId, promise });
     inFlightExecutions.add(promise);
-    try { return await promise; }
+    try {
+      const result = await promise;
+      return mapped.executor ? admissionFailure() ?? result : result;
+    }
     finally {
       inFlightToolCalls.delete(cacheKey);
       inFlightExecutions.delete(promise);
@@ -499,7 +511,11 @@ export async function startVenueRuntime({
   workspace,
   repo = null,
   branch = null,
+  tools = [],
+  executor = null,
   customizations = [],
+  resourceList = null,
+  resourceRead = null,
   baseDir = null,
   sdkDir = null,
   sdkPackages = null,
@@ -525,6 +541,12 @@ export async function startVenueRuntime({
     throw new Error('Venue startup requires active workspace custody');
   }
   if (!Number.isSafeInteger(maxRevokedLeases) || maxRevokedLeases < 1) throw new Error('maxRevokedLeases must be a positive integer');
+  if (tools.some(tool => !isNonCoreVenueTool(tool?.name)) || (tools.length && typeof executor !== 'function')) {
+    throw new Error('Custom Venue tools require distinct non-core names and an explicit executor');
+  }
+  if (tools.length || customizations.length) projectAhpNonCoreCatalog([{ venueId, prefix, leaseId: 'startup', tools, customizations }]);
+  tools = structuredClone(tools);
+  customizations = structuredClone(customizations);
   const log = ev => { if (typeof onLog === 'function') onLog(ev); };
   mkdirSync(workspace, { recursive: true });
   const shellActivity = createVenueShellActivityFence(workspace);
@@ -558,7 +580,7 @@ export async function startVenueRuntime({
   let venueState = null;
   let workspaceFiles = null;
   const nativeMap = new Map();
-  const projectedTools = [];
+  const projectedTools = tools.map(tool => ({ ...tool, name: `${prefix}_${tool.name}` }));
   let coreToolSchemas;
   try {
     venueState = createVenueStateDirectories({ baseDir, workerIdentity: boundary.workerIdentity });
@@ -878,9 +900,9 @@ export async function startVenueRuntime({
     completedToolCalls.set(key, result);
   }
 
-  function clearProjectedTools({ ahp, sessionUri, clientId, prefix: toolPrefix }) {
+  function clearProjectedTools({ ahp, sessionUri, clientId, prefix: toolPrefix, projection }) {
     try {
-      ahp.dispatch(sessionUri, {
+      ahp.dispatch(sessionUri, projection?.projectionClientId ? { type: 'session/activeClientRemoved', clientId } : {
         type: 'session/activeClientSet',
         activeClient: { clientId, displayName: `Aperture Venue (${toolPrefix} detaching)`, tools: [] },
       });
@@ -941,6 +963,7 @@ export async function startVenueRuntime({
       }
       att.admitting = false;
       att.explicitlyDetached = true;
+      att.projectionAbort.abort(new Error('Venue attachment detached'));
       activeAttachments.delete(sid);
       if (att.expiryTimer) clearTimeout(att.expiryTimer);
       teardowns.push(trackLeaseTeardown(sid, att.leaseId, Promise.resolve().then(async () => {
@@ -1005,7 +1028,8 @@ export async function startVenueRuntime({
     const effectivePrefix = typeof req.prefix === 'string' && req.prefix.trim() ? req.prefix.trim() : prefix;
     const projectionMode = req.projectionMode ?? (req.hostCoreSchemas ? 'muxed' : 'prefixed');
     if (!['muxed', 'prefixed'].includes(projectionMode)) throw new Error('Invalid Venue projection mode');
-    const contractHash = hashJsonSchema(req.hostCoreSchemas);
+    const aggregate = projectionMode === 'muxed' && req.aggregateVenueProjection === true;
+    const contractHash = hashJsonSchema([req.hostCoreSchemas, aggregate]);
 
     // Idempotent replay: return existing healthy attachment without interrupting live calls when lease/prefix/route match.
     const existing = activeAttachments.get(sessionId);
@@ -1048,7 +1072,7 @@ export async function startVenueRuntime({
       return await connectAttachment({
         sessionId, leaseId, expiresAtMs, hostService, hostRole, hostMachineId,
         requestedSessionUri, effectivePrefix, existing, isAttachmentCurrent, isCurrent, isReconnect, req, signal: controller.signal,
-        projectionMode, contractHash,
+        projectionMode, contractHash, aggregate,
       });
     } catch (err) {
       if (!isCurrent()) throw revokedAttachError();
@@ -1063,12 +1087,13 @@ export async function startVenueRuntime({
   async function connectAttachment({
     sessionId, leaseId, expiresAtMs, hostService, hostRole, hostMachineId,
     requestedSessionUri, effectivePrefix, existing, isAttachmentCurrent, isCurrent, isReconnect, req, signal,
-    projectionMode, contractHash,
+    projectionMode, contractHash, aggregate,
   }) {
     if (existing) {
       // Tear down previous socket/relay before re-attaching while keeping desired state intact on reconnect.
       existing.admitting = false;
       existing.explicitlyDetached = true;
+      existing.projectionAbort.abort(new Error('Venue attachment replaced'));
       activeAttachments.delete(sessionId);
       if (existing.expiryTimer) clearTimeout(existing.expiryTimer);
       clearProjectedTools(existing);
@@ -1095,9 +1120,16 @@ export async function startVenueRuntime({
           description: `[Venue ${effectivePrefix} on ${hostname()} (${process.platform}),${repoTag}${branchTag} cwd=${workspace}] ${tool.description || ''}`,
           inputSchema: tool.parameters || { type: 'object', properties: {} },
         },
-      })),
+      })).concat(aggregate ? [] : tools.map(({ name, description, inputSchema }) => ({
+        nativeName: name, parameters: inputSchema, definition: { description, inputSchema },
+      }))),
     });
-    const projection = { ...toolProjection, projectedTools: activeTools, customizations: structuredClone(customizations), platform: process.platform };
+    const projection = {
+      ...toolProjection, projectedTools: activeTools, customizations: structuredClone(customizations), platform: process.platform,
+      nonCoreTools: aggregate ? tools : [], projectionClientId: aggregate ? clientId : '',
+    };
+    const customByName = new Map(tools.map(tool => [tool.name, { nativeName: tool.name, kind: 'custom', executor }]));
+    if (!aggregate) for (const [name, mapped] of customByName) byNativeName.set(name, mapped);
     const activeNativeMap = new Map(activeTools.map(tool => [tool.name, byNativeName.get(tool.name.slice(effectivePrefix.length + 1))]));
 
     // Authenticated per-attachment loopback WebSocket upgrade relay (prevents local OS user hijacking!).
@@ -1235,6 +1267,7 @@ export async function startVenueRuntime({
         disconnected: false,
         explicitlyDetached: false,
         admitting: true,
+        projectionAbort: new AbortController(),
         inFlightExecutions: new Set(),
       };
 
@@ -1249,7 +1282,8 @@ export async function startVenueRuntime({
           detach({ sessionId, leaseId }).catch(() => {});
         },
         inFlightToolCalls, completedToolCalls, recordCompletedToolCall, inFlightExecutions: attRecord.inFlightExecutions,
-        venueSession, workspaceFiles, shellActivity, log: event => log({ ...event, venueModelRequests }),
+        venueSession, workspaceFiles, shellActivity, signal: attRecord.projectionAbort.signal,
+        log: event => log({ ...event, venueModelRequests }),
       });
 
       async function handleExecutionRequest(execReq) {
@@ -1258,7 +1292,9 @@ export async function startVenueRuntime({
         if (!callId) return;
         const toolName = direct ? `venue_${direct.name}` : execReq.toolCall?.toolName;
         const mapped = direct
-          ? projection.muxedTools.includes(toolName) && byNativeName.get(direct.name)
+          ? direct.nonCore === true
+            ? aggregate && customByName.get(direct.name)
+            : projection.muxedTools.includes(toolName) && byNativeName.get(direct.name)
           : activeNativeMap.get(toolName);
         if (direct && !mapped) throw new Error(`Tool "${direct.name}" is not muxed for this Venue attachment`);
         if (!mapped) return;
@@ -1311,7 +1347,7 @@ export async function startVenueRuntime({
           log({ event: 'venue-subscription-ended', venueId, sessionId, error: loopErr.message });
         } finally {
           if (!attRecord.explicitlyDetached && isCurrent() && activeAttachments.get(sessionId) === attRecord) {
-            attRecord.disconnected = true;
+            disconnectVenueAttachment(attRecord);
             const desired = desiredAttachments.get(sessionId);
             const curExp = attRecord.expiresAtMs;
             if (desired && (curExp === null || Date.now() < curExp)) {
@@ -1339,7 +1375,7 @@ export async function startVenueRuntime({
           clientId,
           displayName: `Aperture Venue (${effectivePrefix}${repo ? ` · ${repo}` : ''} @ ${hostname()})`,
           tools: activeTools,
-          ...(projection.customizations.length ? { customizations: projection.customizations } : {}),
+          ...(!aggregate && projection.customizations.length ? { customizations: projection.customizations } : {}),
         },
       });
 
@@ -1409,7 +1445,7 @@ export async function startVenueRuntime({
         venueModelRequests,
       };
     } catch (err) {
-      if (projectedSessionUri) clearProjectedTools({ ahp, sessionUri: projectedSessionUri, clientId, prefix: effectivePrefix });
+      if (projectedSessionUri) clearProjectedTools({ ahp, sessionUri: projectedSessionUri, clientId, prefix: effectivePrefix, projection });
       try { await subscription?.close?.(); } catch {}
       try { await ahp?.close?.(); } catch {}
       try { await transport?.close?.(); } catch {}
@@ -1491,16 +1527,41 @@ export async function startVenueRuntime({
     tools: projectedTools.map(t => t.name),
     coreToolSchemas,
     attach,
-    async executeMuxed({ sessionId, leaseId, name, arguments: args, toolCallId }) {
+    async executeMuxed({ sessionId, leaseId, projectionClientId, name, arguments: args, toolCallId, nonCore }) {
       const attachment = activeAttachments.get(sessionId);
-      if (!attachment || !leaseId || attachment.leaseId !== leaseId || attachment.disconnected) {
+      if (!attachment || !leaseId || attachment.leaseId !== leaseId || attachment.disconnected
+        || (nonCore && (!projectionClientId || attachment.clientId !== projectionClientId))) {
         throw new Error('Venue attachment is not active for this lease');
       }
       if (typeof name !== 'string' || typeof toolCallId !== 'string' || !toolCallId
         || !args || typeof args !== 'object' || Array.isArray(args)) {
         throw new Error('Invalid muxed Venue tool execution request');
       }
-      return attachment.executeMuxed({ name, arguments: args, toolCallId });
+      return attachment.executeMuxed({ name, arguments: args, toolCallId, nonCore });
+    },
+    async readCustomizationResource({ sessionId, leaseId, projectionClientId, method, params }) {
+      const attachment = activeAttachments.get(sessionId);
+      const admitted = () => attachment && activeAttachments.get(sessionId) === attachment && attachment.admitting
+        && !attachment.disconnected && attachment.leaseId === leaseId && Boolean(leaseId) && isCustodyValid()
+        && Boolean(projectionClientId) && attachment.clientId === projectionClientId
+        && (attachment.expiresAtMs === null || attachment.expiresAtMs > Date.now());
+      if (!admitted()) throw new Error('Venue attachment is not admitting customization requests');
+      const read = method === 'resourceList' ? resourceList : method === 'resourceRead' ? resourceRead : null;
+      if (typeof read !== 'function') throw new Error(`Unsupported customization resource operation "${method}"`);
+      const { namespacedUri, uri: _uri, ...options } = params;
+      const uri = resolveVenueResourceUri(venueId, customizations, namespacedUri);
+      const pending = Promise.resolve().then(() => {
+        attachment.projectionAbort.signal.throwIfAborted();
+        return read({ ...options, uri }, { signal: attachment.projectionAbort.signal });
+      });
+      attachment.inFlightExecutions.add(pending);
+      try {
+        const result = await pending;
+        if (!admitted()) throw new Error('Venue detached while accessing the customization resource');
+        return result;
+      } finally {
+        attachment.inFlightExecutions.delete(pending);
+      }
     },
     reconcileAttachment,
     detach,
