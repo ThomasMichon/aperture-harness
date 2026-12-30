@@ -1042,6 +1042,7 @@ export async function startVenueRuntime({
       && existing.hostService === hostService
       && existing.hostRole === hostRole
       && existing.hostMachineId === hostMachineId
+      && existing.providerHostId === req.providerHostId
       && existing.projection.projectionMode === projectionMode
       && existing.contractHash === contractHash
     ) {
@@ -1175,6 +1176,7 @@ export async function startVenueRuntime({
             service: hostService,
             role: hostRole,
             ...(hostMachineId ? { machineId: hostMachineId } : {}),
+            ...(req.providerHostId ? { providerHostId: req.providerHostId } : {}),
           });
           if (pairClosed || socket.destroyed) { stream.end(0, 'venue-closed-early'); return; }
           upstreamCleanup = () => stream.end(0, 'venue-closed');
@@ -1188,6 +1190,7 @@ export async function startVenueRuntime({
             service: hostService,
             role: hostRole,
             ...(hostMachineId ? { machineId: hostMachineId } : {}),
+            ...(req.providerHostId ? { providerHostId: req.providerHostId } : {}),
           });
           if (pairClosed || socket.destroyed) { gwSock.destroy(); return; }
           upstreamCleanup = () => { if (!gwSock.destroyed) gwSock.destroy(); };
@@ -1261,6 +1264,7 @@ export async function startVenueRuntime({
         hostService,
         hostRole,
         hostMachineId,
+        providerHostId: req.providerHostId,
         leaseId,
         expiresAtMs,
         expiryTimer: null,

@@ -13,13 +13,20 @@ export function isReservedMuxedVenuePrefix(prefix) {
   return prefix === 'venue' || prefix === 'venue_read';
 }
 
+export function hostProviderSelector(host) {
+  return host?.hostId ? { providerHostId: host.hostId } : {};
+}
+
 export function venueProjectionOptions(host) {
-  return supportsVenueMuxing(host) && isRecord(host.metadata?.venueCoreSchemas)
-    ? {
-      projectionMode: 'muxed', hostCoreSchemas: host.metadata.venueCoreSchemas,
-      ...(host.capabilities.includes(AHP_NON_CORE_MUX_CAPABILITY) ? { aggregateVenueProjection: true } : {}),
-    }
-    : {};
+  return {
+    ...(supportsVenueMuxing(host) && isRecord(host.metadata?.venueCoreSchemas)
+      ? {
+          projectionMode: 'muxed', hostCoreSchemas: host.metadata.venueCoreSchemas,
+          ...(host.capabilities.includes(AHP_NON_CORE_MUX_CAPABILITY) ? { aggregateVenueProjection: true } : {}),
+        }
+      : {}),
+    ...hostProviderSelector(host),
+  };
 }
 
 export function classifyAttachTurnBoundary({

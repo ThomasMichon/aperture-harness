@@ -2090,15 +2090,17 @@ export async function main(argv) {
           `  AHP Hosts: ${snap.hosts.length} | Venues: ${snap.venues.length} (Sources: ${snap.venueSources.length})`,
           `  Repos: ${snap.repos.length} | Worktrees: ${snap.worktrees.length} | Sessions: ${snap.sessions.length}`,
         ];
+        const guidance = record => record.guidanceStatus === 'stale'
+          ? ` · stale guidance (${record.guidanceSeverity || 'routine'} reload)` : '';
         for (const h of snap.hosts) {
-          lines.push(`  [host] ${h.hostId} @ ${h.machineId} (${h.harnessMode}, live=${h.liveProvider})`);
+          lines.push(`  [host] ${h.hostId} @ ${h.machineId} (${h.harnessMode}, live=${h.liveProvider})${guidance(h)}`);
         }
         for (const v of snap.venues) {
           lines.push(`  [venue] ${v.venueId} @ ${v.machineId} prefix=${v.prefix} state=${v.state} tools=${(v.tools || []).length}`);
         }
         for (const s of snap.sessions) {
           const att = (s.attachments || []).map(a => `${a.venueId}:${a.prefix}`).join(', ') || 'none';
-          lines.push(`  [session] ${s.sessionId} @ ${s.metadata?.hostId || s.machineId} status=${s.status} venues=${att}`);
+          lines.push(`  [session] ${s.sessionId} @ ${s.metadata?.hostId || s.machineId} status=${s.status} venues=${att}${guidance(s)}`);
         }
         console.log(lines.join('\n'));
       } else {

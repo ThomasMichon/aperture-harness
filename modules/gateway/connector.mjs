@@ -594,6 +594,7 @@ export function createGatewayConnector({
               service: req.service,
               role: req.role || null,
               machineId: req.machineId || null,
+              providerHostId: req.providerHostId || null,
               grant: req.grant || null,
               metadata: req.metadata || {},
             }).then(({ stream, meta }) => {
@@ -706,7 +707,7 @@ export function createGatewayConnector({
       return res.providers;
     },
 
-    openStream({ service, role = null, machineId: targetMachine = null, grant = null, metadata = {}, timeoutMs = 10_000 }) {
+    openStream({ service, role = null, machineId: targetMachine = null, providerHostId = null, grant = null, metadata = {}, timeoutMs = 10_000 }) {
       assertValidName(service, 'service');
       // Consumer-initiated streams use odd uint32 IDs (1, 3, 5, ...), isolated from Hub's even IDs.
       const streamId = allocateStreamId(oddIdState, 1, activeStreams);
@@ -727,6 +728,7 @@ export function createGatewayConnector({
             service,
             ...(role ? { role } : {}),
             ...(targetMachine ? { machineId: targetMachine } : {}),
+            ...(providerHostId ? { providerHostId } : {}),
             ...(grant ? { grant } : {}),
             metadata,
           }));
