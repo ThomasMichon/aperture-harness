@@ -5,7 +5,7 @@ import { createServer as createHttpsServer } from 'node:https';
 import { StringDecoder } from 'node:string_decoder';
 import { dirname, join } from 'node:path';
 import {
-  selectHostProvider,
+  isAuthorizedHostProvider, selectHostProvider,
   FRAME_CLOSE, FRAME_CONTROL, FRAME_DATA, MAX_DATA_CHUNK_BYTES, PROTOCOL_V1,
   allocateStreamId, assertValidName, assertValidRole, computeWebSocketAccept,
   createLengthPrefixedParser, createWsServerFrameParser, decodeFrame, encodeClose,
@@ -750,6 +750,12 @@ export function createGatewayHub({
         message: `No live provider for service="${service}"${role ? ` role="${role}"` : ''}${machineId ? ` machine="${machineId}"` : ''}`,
       });
     }
+    if (!providerReg.metadata?.hostId && !providerHostId && activeStateStore && !activeStateStore.closed) {
+      const hosts = hostsOnProviderRoute(providerReg);
+      if (hosts.length > 1 || (hosts.length === 1 && !authorizeRegisteredHostProvider(hosts[0], providerReg))) {
+        return Promise.resolve({ ok: false, code: 'forbidden', message: 'Provider is not bound to the selected Host route' });
+      }
+    }
     if (requiredCapability && !providerReg.capabilities.includes(requiredCapability)) {
       return Promise.resolve({
         ok: false,
@@ -1296,7 +1302,8 @@ export function createGatewayHub({
         if (service && reg.service !== service) continue;
         if (role && reg.role !== role) continue;
         if (machineId && reg.machineId !== machineId) continue;
-        if (hostId && (reg.metadata?.hostId !== hostId || conn.id !== connectionId)) continue;
+        if (hostId && (reg.metadata?.hostId !== hostId || conn.id !== connectionId
+          || !authorizeRegisteredHostProvider(activeStateStore.getHost(hostId), reg))) continue;
         if (conn.principal === principal) return true;
       }
       return false;
@@ -1537,7 +1544,38 @@ export function createGatewayHub({
     return true;
   }
 
+  function hostsOnProviderRoute({ machineId, role, service }) {
+    if (!machineId || !activeStateStore || activeStateStore.closed) return [];
+    return activeStateStore.listHosts({ machineId }).filter(host => matchesHostProviderRoute(host, { machineId, role, service }));
+  }
+
+  function matchesHostProviderRoute(host, provider) {
+    return host.machineId === provider.machineId && host.role === provider.role
+      && (host.service === provider.service || (typeof host.metadata?.controlService === 'string'
+        && host.metadata.controlService.trim() === provider.service));
+  }
+
+  function hostProviderIdentity(conn, machineId) {
+    return {
+      principal: conn.principal,
+      hostAdmin: isAdminActor(conn, statePolicy) && isProviderMachineAllowedForActor(machineId, conn),
+    };
+  }
+
+  function authorizeRegisteredHostProvider(host, reg) {
+    const conn = connections.get(reg.connId);
+    return Boolean(host && conn?.authenticated && matchesHostProviderRoute(host, reg)
+      && isAuthorizedHostProvider(host, hostProviderIdentity(conn, reg.machineId)));
+  }
+
+  function hasCurrentHostBinding(reg) {
+    const hostId = reg.metadata?.hostId;
+    return !hostId || Boolean(activeStateStore && !activeStateStore.closed
+      && authorizeRegisteredHostProvider(activeStateStore.getHost(hostId), reg));
+  }
+
   function findProvider({ service, role = null, machineId = null, providerVenueId = null, providerHostId = null, predicate = () => true }) {
+    if (providerHostId && !isGatewayStateId(providerHostId)) return null;
     const matches = [];
     if (!providerVenueId && !providerHostId && builtinStateProvider && matchesFilter(builtinStateProvider, { service, role, machineId }) && predicate(builtinStateProvider)) {
       matches.push(builtinStateProvider);
@@ -1548,7 +1586,7 @@ export function createGatewayHub({
     for (const reg of registrations.values()) {
       if (!matchesFilter(reg, { service, role, machineId })) continue;
       if (providerVenueId && reg.metadata?.venueId !== providerVenueId) continue;
-      if (!connections.has(reg.connId) || !predicate(reg)) continue;
+      if (!connections.has(reg.connId) || !hasCurrentHostBinding(reg) || !predicate(reg)) continue;
       matches.push(reg);
     }
     if (!matches.length) return null;
@@ -1567,9 +1605,11 @@ export function createGatewayHub({
       return b.registeredAtMs - a.registeredAtMs;
     });
     if (!providerHostId) return matches[0];
-    return selectHostProvider(matches, providerHostId, () => !machineId ? [] :
-      (activeStateStore?.listHosts({ machineId }) ?? []).filter(host => host.role === matches[0].role
-        && (host.service === service || (typeof host.metadata?.controlService === 'string' && host.metadata.controlService.trim() === service))));
+    const binding = activeStateStore && !activeStateStore.closed ? activeStateStore.getHost(providerHostId) : null;
+    if (!binding) return null;
+    return selectHostProvider(matches, providerHostId, () => hostsOnProviderRoute({
+      service, role: binding.role, machineId: machineId || binding.machineId,
+    }), authorizeRegisteredHostProvider);
   }
 
   function listProviders(filter = {}) {
@@ -1589,7 +1629,8 @@ export function createGatewayHub({
       }
     }
     for (const reg of registrations.values()) {
-      if (!connections.has(reg.connId)) continue;
+      const conn = connections.get(reg.connId);
+      if (!conn || !hasCurrentHostBinding(reg)) continue;
       if (!matchesFilter(reg, filter)) continue;
       out.push({
         registrationId: reg.registrationId,
@@ -1599,6 +1640,7 @@ export function createGatewayHub({
         generation: reg.generation,
         capabilities: reg.capabilities,
         metadata: reg.metadata,
+        ...hostProviderIdentity(conn, reg.machineId),
         registeredAt: reg.registeredAt,
       });
     }
@@ -1762,6 +1804,22 @@ export function createGatewayHub({
             const generation = Number.isSafeInteger(msg.generation) && msg.generation >= 1 ? msg.generation : 1;
             const providerInstanceId = msg.providerInstanceId === undefined ? null
               : assertValidName(msg.providerInstanceId, 'providerInstanceId');
+            const metadata = msg.metadata && typeof msg.metadata === 'object' && !Array.isArray(msg.metadata) ? msg.metadata : {};
+            if (metadata.hostId != null) {
+              const { hostId } = metadata;
+              if (!isGatewayStateId(hostId)) throw new Error('Invalid provider Host ID');
+              const host = activeStateStore && !activeStateStore.closed ? activeStateStore.getHost(hostId) : null;
+              if (host && (host.machineId !== machineId || !isAuthorizedHostProvider(host, hostProviderIdentity(conn, machineId)))) {
+                throw new Error(`Provider is not authorized to register Host "${hostId}"`);
+              }
+              for (const live of registrations.values()) {
+                const other = connections.get(live.connId);
+                if (other?.authenticated && other.principal !== conn.principal && live.machineId === machineId
+                  && live.service === service && live.metadata?.hostId === hostId) {
+                  throw new Error(`Host "${hostId}" is already registered by another principal on this route`);
+                }
+              }
+            }
             const registrationId = randomUUID();
             const nowMs = Date.now();
             registrations.set(registrationId, {
@@ -1773,7 +1831,7 @@ export function createGatewayHub({
               generation,
               providerInstanceId,
               capabilities: Array.isArray(msg.capabilities) ? msg.capabilities.map(String) : [],
-              metadata: msg.metadata && typeof msg.metadata === 'object' ? msg.metadata : {},
+              metadata,
               registeredAt: new Date(nowMs).toISOString(),
               registeredAtMs: nowMs,
             });
@@ -1957,7 +2015,7 @@ export function createGatewayHub({
             let matchedHost;
             if (hasHostIdentity) {
               const exact = activeStateStore.getHost(resolvedHostId);
-              if (!exact || !matchesFilter(exact, providerReg)) {
+              if (!exact || !matchesFilter(exact, providerReg) || !authorizeRegisteredHostProvider(exact, providerReg)) {
                 conn.sendFrame(encodeControl({
                   op: 'open-err', streamId: consumerStreamId, code: 'forbidden', message: 'Cannot verify the selected Host identity',
                 }));
@@ -1975,6 +2033,12 @@ export function createGatewayHub({
               [matchedHost] = legacyHosts;
             }
             if (matchedHost) {
+              if (!authorizeRegisteredHostProvider(matchedHost, providerReg)) {
+                conn.sendFrame(encodeControl({
+                  op: 'open-err', streamId: consumerStreamId, code: 'forbidden', message: 'Provider is not bound to the selected Host route',
+                }));
+                return;
+              }
               const tunnelActor = {
                 principal: conn.principal,
                 roles: conn.roles,

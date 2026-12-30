@@ -75,40 +75,47 @@ test('raw AHP tunnel admission authorizes the chosen Host, not a sibling on its 
   stateStore.upsertHost({ hostId: 'legacy-host', machineId, service: 'legacy-ahp', owner: 'operator-a' });
   const hub = createGatewayHub({
     stateStore, closeStateStore: true,
-    verifyAuth: createStaticTokenVerifier({ 'fixture-token': { principal: 'operator-a', roles: [] } }),
+    statePolicy: { machineOwners: { [machineId]: ['operator-a', 'operator-b'] } },
+    verifyAuth: createStaticTokenVerifier({
+      'fixture-token': { principal: 'operator-a', roles: [] },
+      'other-token': { principal: 'operator-b', roles: [] },
+    }),
   });
-  const incoming = new PassThrough();
-  const outgoing = new PassThrough();
-  hub.attachStdio(incoming, outgoing);
-  const connector = createGatewayConnector({
-    machineId,
-    auth: { scheme: 'bearer', token: 'fixture-token' },
-    async openCarrier() {
-      const listeners = [];
-      outgoing.on('data', createLengthPrefixedParser(frame => listeners.forEach(fn => fn(frame))));
-      return {
-        url: 'stdio://fixture', ready: Promise.resolve(),
-        send: frame => incoming.write(packLengthPrefixed(frame)),
-        close() { incoming.end(); outgoing.end(); },
-        onFrame: fn => listeners.push(fn), onClose: fn => outgoing.on('close', fn), onError() {},
-      };
-    },
-  });
-  t.after(async () => { try { await connector.close(); } finally { await hub.close(); } });
-  await connector.start();
+  function connect(token) {
+    const incoming = new PassThrough();
+    const outgoing = new PassThrough();
+    hub.attachStdio(incoming, outgoing);
+    return createGatewayConnector({
+      machineId, auth: { scheme: 'bearer', token },
+      async openCarrier() {
+        const listeners = [];
+        outgoing.on('data', createLengthPrefixedParser(frame => listeners.forEach(fn => fn(frame))));
+        return {
+          url: 'stdio://fixture', ready: Promise.resolve(),
+          send: frame => incoming.write(packLengthPrefixed(frame)),
+          close() { incoming.end(); outgoing.end(); },
+          onFrame: fn => listeners.push(fn), onClose: fn => outgoing.on('close', fn), onError() {},
+        };
+      },
+    });
+  }
+  const connector = connect('fixture-token');
+  const other = connect('other-token');
+  t.after(async () => { try { await Promise.all([connector.close(), other.close()]); } finally { await hub.close(); } });
+  await Promise.all([connector.start(), other.start()]);
   const delivered = [];
-  const register = (hostId, generation, service = 'ahp-host') => connector.registerProvider({
+  const register = (hostId, generation, service = 'ahp-host', conn = connector) => conn.registerProvider({
     service, role: 'provider', generation,
     metadata: hostId ? { hostId } : {},
     onStream() { delivered.push(hostId ?? service); return { ok: true }; },
   });
   await register('host-a', 1);
-  await register('host-b', 2);
+  await register('host-b', 2, 'ahp-host', other);
   const route = { service: 'ahp-host', role: 'provider', machineId };
   await assert.rejects(() => connector.openStream({ ...route, providerHostId: 'host-b' }), /^Error: forbidden:/u);
   await assert.rejects(() => connector.openStream(route), /^Error: forbidden:/u);
   await register('unregistered-host', 3);
-  await assert.rejects(() => connector.openStream({ ...route, providerHostId: 'unregistered-host' }), /forbidden: Cannot verify/u);
+  await assert.rejects(() => connector.openStream({ ...route, providerHostId: 'unregistered-host' }), /provider-not-found/u);
   await register(null, 4);
   await assert.rejects(() => connector.openStream(route), /forbidden: Multiple Hosts/u);
   assert.deepEqual(delivered, []);

@@ -9,7 +9,7 @@ import { runWithForgeRequestContext } from './forge-adapters.mjs';
 import { assertValidBranchName, normalizeForgeRepo } from './forge-normalize.mjs';
 import { isForgePrClaimResourceId, MAX_PR_WAIT_EVENTS, resolvePrOwningThread } from './forge-store.mjs';
 import { isHomeWorkspace } from './projection-policy.mjs';
-import { selectHostProvider } from './protocol.mjs';
+import { isAuthorizedHostProvider, selectHostProvider } from './protocol.mjs';
 import { assertCustodyOperatorId, normalizeResourceKey } from './resource-fence.mjs';
 import { evaluateRoutineEvidence, MAX_ROUTINE_EXIT_CRITERIA, queryEmptyInbox } from './routines-and-inbox.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
@@ -3074,7 +3074,9 @@ export function createControlPlane({
       .sort((a, b) => b.generation - a.generation || String(b.registeredAt).localeCompare(String(a.registeredAt)));
     return selectHostProvider(candidates, host.hostId, () => requireStore().listHosts({ machineId: host.machineId })
       .filter(record => record.role === host.role
-        && ((typeof record.metadata?.controlService === 'string' && record.metadata.controlService.trim()) || record.service) === service));
+        && (record.service === service || (typeof record.metadata?.controlService === 'string' && record.metadata.controlService.trim() === service))),
+    // An unlabelled legacy route hint is not binding evidence; the Host-scoped Hub open verifies it.
+    (record, provider) => (!provider.metadata?.hostId && provider.principal === undefined) || isAuthorizedHostProvider(record, provider));
   }
 
   const activeDispatches = new Set();
@@ -5543,6 +5545,7 @@ export function createControlPlane({
                     role: sourceHostRec.role,
                     machineId: sourceHostRec.machineId,
                     registrationId: sourceReg.registrationId,
+                    providerHostId: sourceHostRec.hostId,
                     actor,
                     request: { op: 'session.state.export', sessionId: sid },
                     timeoutMs: 30_000,
@@ -5560,6 +5563,7 @@ export function createControlPlane({
                     role: hostRec.role,
                     machineId: hostRec.machineId,
                     registrationId: targetReg.registrationId,
+                    providerHostId: hostRec.hostId,
                     actor,
                     request: {
                       op: 'session.state.import',

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { after, before, describe, test } from 'node:test';
 import {
   computeGuidanceFingerprint, consumeRecordedGuidanceNotice, createGuidanceSourceWatcher, createStaleGuidanceTracker,
@@ -9,13 +10,16 @@ import {
 } from '../modules/ahp/guidance-reload.mjs';
 import {
   buildControlToolsForSession, createHostReloadQueue, createHostSessionLifecycle, createSendDeduplicator,
-  exportSessionStateFiles, importSessionStateFiles, readHostQuietBoundary, runHostSessionSend, startProductionAhpHost,
+  exportSessionStateFiles, importSessionStateFiles, readHostQuietBoundary, runHostSessionSend, schedulePostIdleContinuation, startProductionAhpHost,
 } from '../modules/ahp/host-runtime.mjs';
 import { buildMachineVenueContainerSpec, buildProjectedContext } from '../modules/ahp/projected-context.mjs';
 import { CORE_VENUE_TOOL_SCHEMAS, VENUE_MUX_CAPABILITY, createVenueToolMuxer, projectVenueTools } from '../modules/ahp/venue-tool-muxer.mjs';
 import { reconcileBlueprintToGateway } from '../modules/gateway/blueprint.mjs';
-import { createControlPlane } from '../modules/gateway/control-api.mjs';
-import { selectHostProvider } from '../modules/gateway/protocol.mjs';
+import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
+import { createGatewayConnector } from '../modules/gateway/connector.mjs';
+import { createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
+import { createLengthPrefixedParser, packLengthPrefixed, selectHostProvider } from '../modules/gateway/protocol.mjs';
+import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 import { hostProviderSelector, venueProjectionOptions } from '../modules/gateway/venue-projection.mjs';
 
@@ -162,6 +166,66 @@ function scheduleReload({ reloadQueue, call, rosterClient, reloadRetryDelay }) {
     },
   };
 }
+
+test('a queued Host reload survives a long Venue turn and cancels only when its session closes', async () => {
+  const callbacks = new Map();
+  const session = {
+    on(name, fn) {
+      callbacks.set(name, fn);
+      return () => callbacks.delete(name);
+    },
+  };
+  const timers = new Map();
+  let time = 0;
+  const setTimer = (fn, delay) => {
+    const timer = {};
+    timers.set(timer, { at: time + delay, fn });
+    return timer;
+  };
+  const advance = ms => {
+    time += ms;
+    for (const [timer, task] of timers) {
+      if (task.at <= time) {
+        timers.delete(timer);
+        task.fn();
+      }
+    }
+  };
+  const queue = createHostReloadQueue();
+  const called = [];
+  let settled = Promise.withResolvers();
+  const reload = buildControlToolsForSession({
+    hostId: 'host-old', reloadQueue: queue,
+    defineTool: (name, spec) => ({ name, ...spec }),
+    controlClient: { call() { assert.fail('Unexpected roster call'); } },
+    reloadControlClient: { async call(op) { called.push(op); return {}; } },
+    getSessionId: () => sessionId, getSession: () => session,
+    onContinuationSettled: () => settled.resolve(),
+    scheduleContinuation: update => schedulePostIdleContinuation({
+      ...update, setTimer, clearTimer: timer => timers.delete(timer),
+    }),
+  }).find(tool => tool.name === 'aperture_host_reload');
+  await reload.handler({});
+  advance(125_000);
+  assert.equal(queue.has(sessionId), true);
+  assert.equal(typeof callbacks.get('session.idle'), 'function');
+  assert.deepEqual(called, []);
+  callbacks.get('session.idle')();
+  advance(200);
+  await settled.promise;
+  assert.deepEqual(called, ['hosts.reload']);
+  assert.equal(queue.size, 0);
+
+  settled = Promise.withResolvers();
+  await reload.handler({});
+  callbacks.get('session.idle')();
+  callbacks.get('session.shutdown')();
+  advance(125_000);
+  await settled.promise;
+  assert.deepEqual(called, ['hosts.reload']);
+  assert.equal(callbacks.size, 0);
+  assert.equal(queue.size, 0);
+});
 
 test('terminal reload retries the same key and reports an exhausted continuation to the session', async () => {
   const calls = [];
@@ -333,7 +397,7 @@ test('state transfer refuses an unavailable or mismatched generation before send
         state.upsertHost({ hostId, machineId: 'machine-a', owner: actor.principal, guidanceFingerprint: fingerprints(hostId) });
       }
       state.upsertSession({ sessionId, machineId: 'machine-a', owner: actor.principal, status: 'suspended', metadata: { hostId: 'host-old' } });
-      const providers = ['host-old', 'host-new'].map(hostId => ({ registrationId: hostId, metadata: { hostId } }));
+      const providers = ['host-old', 'host-new'].map(hostId => ({ registrationId: hostId, principal: actor.principal, metadata: { hostId } }));
       const sent = [];
       let missingId = gone === 'host-old' ? gone : null;
       const control = createControlPlane({
@@ -360,17 +424,85 @@ test('state transfer refuses an unavailable or mismatched generation before send
 });
 
 test('Host routing pins older named generations and only accepts a uniquely bound legacy provider', () => {
-  const legacy = { hostId: 'host-old' };
-  const updated = { hostId: 'host-new', guidanceFingerprint: fingerprints('new') };
-  const olderRegistration = { registrationId: 'old', metadata: { hostId: legacy.hostId } };
-  const newerRegistration = { registrationId: 'new', metadata: { hostId: updated.hostId } };
-  const unlabelled = { registrationId: 'legacy' };
+  const principal = 'fixture-owner';
+  const legacy = { hostId: 'host-old', owner: principal };
+  const updated = { hostId: 'host-new', owner: principal, guidanceFingerprint: fingerprints('new') };
+  const olderRegistration = { registrationId: 'old', principal, metadata: { hostId: legacy.hostId } };
+  const newerRegistration = { registrationId: 'new', principal, metadata: { hostId: updated.hostId } };
+  const unlabelled = { registrationId: 'legacy', principal };
   assert.deepEqual(hostProviderSelector(legacy), { providerHostId: legacy.hostId });
   assert.deepEqual(venueProjectionOptions(legacy), { providerHostId: legacy.hostId });
   assert.equal(selectHostProvider([newerRegistration, olderRegistration], legacy.hostId, () => [legacy, updated]), olderRegistration);
   assert.equal(selectHostProvider([newerRegistration], legacy.hostId, () => [legacy, updated]), null);
   assert.equal(selectHostProvider([unlabelled], legacy.hostId, () => [legacy]), unlabelled);
   assert.equal(selectHostProvider([unlabelled], legacy.hostId, () => [legacy, updated]), null);
+  assert.equal(selectHostProvider([unlabelled], updated.hostId, () => [updated]), unlabelled);
+});
+
+test('Host routing rejects unauthorized registrations and rechecks the owner when opening a route', async t => {
+  const machineId = 'shared-machine';
+  const owner = 'host-owner';
+  const neighbor = 'other-provider';
+  const state = createGatewayStateStore();
+  state.upsertHost({ hostId: 'bound-host', machineId, owner, metadata: { controlService: 'ahp-host-control' } });
+  state.upsertSession({ sessionId, machineId, owner, status: 'suspended', metadata: { hostId: 'bound-host' } });
+  const hub = createGatewayHub({
+    stateStore: state, closeStateStore: true,
+    statePolicy: { machineOwners: { [machineId]: [owner, neighbor] } },
+    verifyAuth: createStaticTokenVerifier({ owner: { principal: owner }, neighbor: { principal: neighbor } }),
+  });
+  function connect(token) {
+    const incoming = new PassThrough();
+    const outgoing = new PassThrough();
+    hub.attachStdio(incoming, outgoing);
+    return createGatewayConnector({
+      machineId, auth: { scheme: 'bearer', token },
+      async openCarrier() {
+        const listeners = [];
+        outgoing.on('data', createLengthPrefixedParser(frame => listeners.forEach(fn => fn(frame))));
+        return {
+          url: 'stdio://fixture', ready: Promise.resolve(),
+          send: frame => incoming.write(packLengthPrefixed(frame)),
+          close() { incoming.end(); outgoing.end(); },
+          onFrame: fn => listeners.push(fn), onClose: fn => outgoing.on('close', fn), onError() {},
+        };
+      },
+    });
+  }
+  const trusted = connect('owner');
+  const other = connect('neighbor');
+  const control = createGatewayControlClient({ connector: trusted });
+  t.after(async () => {
+    control.close();
+    try { await Promise.all([trusted.close(), other.close()]); } finally { await hub.close(); }
+  });
+  await Promise.all([trusted.start(), other.start()]);
+  const delivered = [];
+  const register = (conn, hostId, service, generation = 1) => conn.registerProvider({
+    service, role: 'provider', generation, metadata: { hostId },
+    onStream(stream) {
+      delivered.push([hostId, service]);
+      stream.onData(bytes => {
+        const request = JSON.parse(String(bytes));
+        assert.equal(request.op, 'session.resume');
+        stream.write(Buffer.from(`${JSON.stringify({ ok: true, sessionId, resumed: true })}\n`));
+      });
+      return { ok: true };
+    },
+  });
+  await assert.rejects(() => register(other, 'bound-host', 'ahp-host', 99), /not authorized to register Host/u);
+  await assert.rejects(() => register(other, 'bound-host', 'ahp-host-control', 99), /not authorized to register Host/u);
+  await register(trusted, 'bound-host', 'ahp-host');
+  await register(trusted, 'bound-host', 'ahp-host-control');
+  await register(trusted, 'starting-host', 'ahp-host');
+  await assert.rejects(() => register(other, 'starting-host', 'ahp-host', 99), /already registered by another principal/u);
+  await register(other, 'provisional-host', 'ahp-host', 99);
+  state.upsertHost({ hostId: 'provisional-host', machineId, owner });
+  await assert.rejects(() => trusted.openStream({ service: 'ahp-host', machineId, providerHostId: 'provisional-host' }), /provider-not-found/u);
+  const tunnel = await trusted.openStream({ service: 'ahp-host', machineId, providerHostId: 'bound-host' });
+  tunnel.stream.end();
+  assert.equal((await control.call('sessions.resume', { sessionId })).session.status, 'active');
+  assert.deepEqual(delivered, [['bound-host', 'ahp-host'], ['bound-host', 'ahp-host-control']]);
 });
 
 test('turn notice consumption forgets current, stale, and failed tracker entries', () => {
@@ -402,7 +534,7 @@ function reloadFixture(t, { status = 'active', legacySource = false, hostOwner =
   host('host-old', legacySource ? null : fingerprints());
   host('host-new');
   state.upsertSession({ sessionId, machineId, owner: actor.principal, status, metadata: { hostId: 'host-old' } });
-  const route = (service, id, metadata) => ({ service, machineId, role: 'provider', registrationId: id, metadata });
+  const route = (service, id, metadata) => ({ service, machineId, role: 'provider', registrationId: id, principal: hostOwner, metadata });
   const providers = [
     route('ahp-host', 'host-old', { hostId: 'host-old' }),
     route('ahp-host', 'host-new', { hostId: 'host-new' }),
@@ -437,6 +569,20 @@ function reloadFixture(t, { status = 'active', legacySource = false, hostOwner =
     restart() { control = makeControl(); },
     dispatch: (op, params = {}, who = actor) => control.dispatch({ op, params: { sessionId, ...params } }, who) };
 }
+
+test('reload control and state transfer ignore newer registrations with the wrong Host principal', async t => {
+  const { providers, dispatch, calls } = reloadFixture(t);
+  for (const hostId of ['host-old', 'host-new']) {
+    providers.unshift({ ...providers.find(provider => provider.registrationId === hostId),
+      registrationId: `${hostId}-untrusted`, principal: 'other-provider', generation: 99 });
+  }
+  const reply = await dispatch('hosts.reload', { targetHostId: 'host-new' });
+  assert.equal(reply.result?.targetHostId, 'host-new', JSON.stringify(reply));
+  assert.deepEqual(calls.map(request => [request.op, request.registrationId]), [
+    ['session.suspend', 'host-old'], ['session.state.export', 'host-old'],
+    ['session.state.import', 'host-new'], ['session.resume', 'host-new'],
+  ]);
+});
 
 async function blueprintReloadFixture(t) {
   const service = { principal: 'svc-host', machineId: 'machine-a', connectionId: 'host-old', roles: [] };
@@ -884,7 +1030,7 @@ async function exerciseFleet(t, fleet) {
     machineId, machineVenue: { enabled: true, authorizedPaths },
   })) } });
   const route = (service, machineId, metadata) => ({ service, role: 'provider', machineId, metadata,
-    registrationId: `${service}-${metadata.hostId ?? metadata.venueId}` });
+    principal: actor.principal, registrationId: `${service}-${metadata.hostId ?? metadata.venueId}` });
   const providers = [...hosts.map(host => route('ahp-host', host.machineId, { hostId: host.hostId })),
     ...nodeFacts.map(facts => route('venue', facts.machineId, { venueId: facts.machineId }))];
   const resumeOps = [];

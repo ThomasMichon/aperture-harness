@@ -1062,6 +1062,9 @@ export function schedulePostIdleContinuation({
   pendingMap = pendingContinuations,
   onSettled = null,
   interrupt = false,
+  keepQueued = false,
+  setTimer = setTimeout,
+  clearTimer = clearTimeout,
 }) {
   if (!session || !sessionId || !prompt || typeof session.on !== 'function' || typeof dispatchTurn !== 'function') return;
   let state = pendingMap.get(sessionId);
@@ -1075,38 +1078,53 @@ export function schedulePostIdleContinuation({
 
   let fired = false;
   let unsub = null;
+  let unsubShutdown = null;
+  let guardTimer;
+  let nextTurnTimer;
+  const unsubscribe = fn => { if (typeof fn === 'function') { try { fn(); } catch {} } };
+  const settled = () => { if (typeof onSettled === 'function') { try { onSettled(sessionId); } catch {} } };
+  state.cancel = () => {
+    if (pendingMap.get(sessionId) !== state) return;
+    fired = true;
+    clearTimer(guardTimer);
+    clearTimer(nextTurnTimer);
+    unsubscribe(unsub);
+    unsubscribe(unsubShutdown);
+    pendingMap.delete(sessionId);
+    settled();
+  };
   const trigger = () => {
     if (fired) return;
     fired = true;
-    if (typeof unsub === 'function') { try { unsub(); } catch {} }
-    clearTimeout(guardTimer);
+    unsubscribe(unsub);
+    unsub = null;
+    clearTimer(guardTimer);
     // Allow a brief settle tick for AHP turn completion + activeClientSet confirmation before starting the next turn.
-    const nextTurnTimer = setTimeout(() => {
-      const current = pendingMap.get(sessionId);
-      const combinedPrompt = current?.notes?.length ? current.notes.join('\n') : String(prompt);
-      if (typeof onLog === 'function') onLog({ event: 'host-venue-auto-continue', sessionId, coalescedCount: current?.notes?.length || 1 });
+    nextTurnTimer = setTimer(() => {
+      if (pendingMap.get(sessionId) !== state) return;
+      unsubscribe(unsubShutdown);
+      const combinedPrompt = state.notes.join('\n');
+      if (typeof onLog === 'function') onLog({ event: 'host-venue-auto-continue', sessionId, coalescedCount: state.notes.length });
       // Invoke dispatchTurn before deleting pendingMap entry so Host continuation tracking sees zero gap.
-      const turnPromise = Promise.resolve(dispatchTurn(combinedPrompt));
+      let turnPromise;
+      try { turnPromise = Promise.resolve(dispatchTurn(combinedPrompt)); }
+      catch (err) { turnPromise = Promise.reject(err); }
       pendingMap.delete(sessionId);
       turnPromise
         .catch(err => {
           if (typeof onLog === 'function') onLog({ event: 'host-venue-auto-continue-error', sessionId, error: err?.message || String(err) });
         })
-        .finally(() => {
-          if (typeof onSettled === 'function') { try { onSettled(sessionId); } catch {} }
-        });
+        .finally(settled);
     }, 200);
-    nextTurnTimer.unref();
+    nextTurnTimer?.unref?.();
   };
   unsub = session.on('session.idle', trigger);
-  const guardTimer = setTimeout(() => {
-    if (!fired) {
-      pendingMap.delete(sessionId);
-      if (typeof unsub === 'function') { try { unsub(); } catch {} }
-      if (typeof onSettled === 'function') { try { onSettled(sessionId); } catch {} }
-    }
-  }, 15_000);
-  guardTimer.unref();
+  if (keepQueued) {
+    unsubShutdown = session.on('session.shutdown', state.cancel);
+  } else {
+    guardTimer = setTimer(state.cancel, 15_000);
+    guardTimer?.unref?.();
+  }
   if (interrupt && typeof session.abort === 'function') {
     setImmediate(() => {
       if (!fired && pendingMap.get(sessionId) === state) {
@@ -1123,6 +1141,7 @@ export function createHostReloadQueue() {
   const active = new Set();
   return {
     pending,
+    cancel: id => pending.get(id)?.cancel?.(),
     has: id => pending.has(id) || active.has(id),
     isActive: id => active.has(id),
     get size() { return pending.size + active.size; },
@@ -1179,7 +1198,7 @@ export function buildControlToolsForSession({
         if (!reloadQueue.has(currentSid)) {
           const reloadKey = randomUUID();
           scheduleContinuation({
-            session, sessionId: currentSid, pendingMap: reloadQueue.pending, onLog, onSettled: onContinuationSettled,
+            session, sessionId: currentSid, pendingMap: reloadQueue.pending, onLog, onSettled: onContinuationSettled, keepQueued: true,
             prompt: 'Reload Host guidance',
             dispatchTurn: () => reloadQueue.run(currentSid, async () => {
               const request = {
@@ -1784,6 +1803,7 @@ export async function startProductionAhpHost({
   }
 
   function detachSessionActivity(sessionId) {
+    reloadQueue.cancel(sessionId);
     guidanceTracker.forgetSession(sessionId);
     const st = sessionActivity.get(sessionId);
     if (!st) return;
