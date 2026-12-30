@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { StringDecoder } from 'node:string_decoder';
@@ -485,7 +485,8 @@ export function createGatewayHub({
         for (const sessionId of activeAgentQueueStore.listBoundSessionIds()) {
           if (sessionId === excludeSessionId) continue;
           const session = activeStateStore?.getSession(sessionId);
-          if ((!session || ['closed', 'failed', 'error'].includes(session.status)) && !pendingQueueReclaims.has(sessionId)) {
+          if ((!session || session.hostLossConfirmed === true || ['closed', 'failed', 'error'].includes(session.status))
+            && !pendingQueueReclaims.has(sessionId)) {
             pendingQueueReclaims.set(sessionId, { principal: hubMachineId, reason: 'session-closed', after: 0 });
           }
         }
@@ -494,7 +495,7 @@ export function createGatewayHub({
       for (const [sessionId, retry] of pendingQueueReclaims) {
         if (sessionId === excludeSessionId || retry.after > Date.now()) continue;
         const session = activeStateStore?.getSession(sessionId);
-        if (session && !['closed', 'failed', 'error'].includes(session.status)) {
+        if (session && session.hostLossConfirmed !== true && !['closed', 'failed', 'error'].includes(session.status)) {
           continue;
         }
         try {
@@ -517,7 +518,7 @@ export function createGatewayHub({
     create ||= agentQueueOpenRetry?.create === true;
     try {
       if (!create) {
-        try { statSync(resolvedAgentQueuePath); }
+        try { lstatSync(resolvedAgentQueuePath); }
         catch (err) { if (err.code === 'ENOENT') return null; throw err; }
       }
       activeAgentQueueStore = openAgentQueueStore(resolvedAgentQueuePath, { withWriterLease: activeStateStore?.withWriterLease });
@@ -1373,13 +1374,15 @@ export function createGatewayHub({
     })).catch(() => {}).finally(() => { computeReconcileInFlight = false; });
   }
 
-  function isAuthenticatedProviderPrincipal({ hostId, service, role, machineId, principal, connectionId }) {
+  function isAuthenticatedProviderPrincipal({ hostId, service, role, machineId, principal, connectionId, generation, queueAdmissionInstanceId }) {
     for (const reg of registrations.values()) {
       const conn = connections.get(reg.connId);
       if (!conn?.authenticated || conn.principal !== principal) continue;
       if (service && reg.service !== service) continue;
       if (role && reg.role !== role) continue;
       if (machineId && reg.machineId !== machineId) continue;
+      if (generation !== undefined && reg.generation !== generation) continue;
+      if (queueAdmissionInstanceId !== undefined && reg.metadata?.queueAdmissionInstanceId !== queueAdmissionInstanceId) continue;
       if (hostId && (reg.metadata?.hostId !== hostId || conn.id !== connectionId
         || !authorizeRegisteredHostProvider(activeStateStore.getHost(hostId), reg))) continue;
       return true;
@@ -1444,6 +1447,8 @@ export function createGatewayHub({
     getForumStoreError: () => forumStoreError,
     getAgentQueueStore,
     getAgentQueueStoreError: () => agentQueueStoreError,
+    isQueueStoreCheckUnavailable: () => Boolean(resolvedAgentQueuePath || agentQueueStore)
+      && Boolean(agentQueueStoreError || activeStateStore?.standby || activeStateStore?.readOnly || activeStateStore?.closed),
     deferQueueReclaim,
     hasPendingQueueReclaim: sessionId => pendingQueueReclaims.has(sessionId),
     queueReclaimComplete: sessionId => pendingQueueReclaims.delete(sessionId),
@@ -2040,6 +2045,7 @@ export function createGatewayHub({
                   isAutonomyPaused: () => Boolean(readLiveRecoveryState()?.unattendedAutonomyPaused),
                   onSessionTerminal: (session, actor) => controlPlane.reclaimSessionQueue(session, actor.principal),
                   onSessionReuse: (session, actor) => controlPlane.assertSessionQueueReusable(session, actor.principal),
+                  onSessionOwnerChange: session => controlPlane.assertSessionQueueOwnerChange(session),
                   sendData: sendStreamData,
                   closeStream: closeBuiltInStream,
                 });

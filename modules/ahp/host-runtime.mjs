@@ -2289,7 +2289,7 @@ export async function startProductionAhpHost({
     if (authority?.allowed !== true) throw new Error('Gateway did not authorize the Session lifecycle command');
   }
 
-  async function upsertHostRecord(statusVal) {
+  async function upsertHostRecord(statusVal, { queueAdmissionRetired = false } = {}) {
     hostStatus = statusVal;
     return controlClient.call('hosts.upsert', {
       hostId,
@@ -2307,6 +2307,8 @@ export async function startProductionAhpHost({
       metadata: {
         controlService,
         hostGeneration: generation,
+        queueAdmissionInstanceId,
+        queueAdmissionRetired,
         venueCoreSchemas: CORE_VENUE_TOOL_SCHEMAS,
         model,
         hostname: hostname(),
@@ -2445,7 +2447,7 @@ export async function startProductionAhpHost({
     role,
     generation,
     capabilities: ['ahp/1.0', 'copilot-sdk', 'control-tools'],
-    metadata: { hostId, computeId: computeId || hostId, hostname: hostname(), pluginDir: Boolean(pluginDir) },
+    metadata: { hostId, computeId: computeId || hostId, hostname: hostname(), pluginDir: Boolean(pluginDir), queueAdmissionInstanceId },
     async onStream(gwStream) {
       try {
         await ensureHostReady();
@@ -3146,11 +3148,15 @@ export async function startProductionAhpHost({
       await closeVenueProjections();
       sessionLifecycle.dispose();
       try { await upsertHostRecord('offline'); } catch {}
+      let retired = (!host || typeof host.dispose === 'function') && (!client || typeof client.stop === 'function');
+      try { await host?.dispose?.(); } catch { retired = false; }
+      try { await client?.stop?.(); } catch { retired = false; }
+      if (retired) {
+        try { await upsertHostRecord('offline', { queueAdmissionRetired: true }); } catch {}
+      }
       controlClient.close();
       stateClient.close();
       lifecycleAuthorityClient.close();
-      try { await host?.dispose?.(); } catch {}
-      try { await client?.stop?.(); } catch {}
     },
   };
 }

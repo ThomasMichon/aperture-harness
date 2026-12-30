@@ -42,11 +42,11 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
   if (sub === 'restore') {
     const backupPath = flags['backup-file'] ?? subArgs[1];
     if (typeof flags['state-file'] !== 'string' || typeof backupPath !== 'string') {
-      throw new Error('Usage: gateway state restore <backup.json> --state-file <new-state.json> [--agenda-store-path <path>] [--forum-store-path <path>] [--routines-store-path <path>] [--forge-store-path <path>] [--compute-pool-db <path>]');
+      throw new Error('Usage: gateway state restore <backup.json> --state-file <new-state.json> [--agenda-store-path <path>] [--forum-store-path <path>] [--agent-queue-store-path <path>] [--routines-store-path <path>] [--forge-store-path <path>] [--compute-pool-db <path>]');
     }
     const output = restoreGatewayStateBackup({
       statePath: flags['state-file'], backupPath, agendaStorePath, forumStorePath: flags['forum-store-path'],
-      agentQueueStorePath: flags['agent-queue-store-path'],
+      agentQueueStorePath: resolveAgentQueueConfigPath(flags['agent-queue-store-path']),
       routinesStorePath: flags['routines-store-path'],
       forgeStorePath: flags['forge-store-path'],
       computePoolStorePath: flags['compute-pool-db'],

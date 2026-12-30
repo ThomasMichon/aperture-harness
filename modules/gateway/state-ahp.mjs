@@ -1419,6 +1419,8 @@ export function createAhpControlOps({
     }
     if (status !== undefined) assertValidEnum(status, THREAD_STATUSES, 'thread status');
     if (status === 'archived') throw new StateStoreError('invalid-input', 'Use threads.archive to archive a Thread');
+    let admissionSession;
+    let admittedThreadId;
     if (activeSessionId !== undefined && activeSessionId !== null) {
       if (existing?.status === 'archived' && status === undefined) {
         throw new StateStoreError('conflict', `Thread "${id}" is archived and cannot hold an execution lease`);
@@ -1429,6 +1431,16 @@ export function createAhpControlOps({
       if (session.status === 'closed' || session.status === 'draining') {
         const label = session.status === 'closed' ? 'Closed' : 'Draining';
         throw new StateStoreError('conflict', `${label} session "${activeSessionId}" cannot hold a Thread execution lease`);
+      }
+      if (!session.admittedThreadId) {
+        assertCurrentAhpSchema(session, `Session "${activeSessionId}"`, StateStoreError);
+        const prior = session.admittedThreadId === null ? [] : Object.values(threads).filter(thread => thread.activeSessionId === activeSessionId
+          || thread.previousActiveSessionId === activeSessionId);
+        if (prior.length > 1) {
+          throw new StateStoreError('conflict', `Cannot establish an admission Task for Session "${activeSessionId}" with multiple past bindings`);
+        }
+        admissionSession = session;
+        admittedThreadId = prior[0]?.threadId ?? id;
       }
     }
     if (existing && activeSessionId !== undefined && activeSessionId !== (existing.activeSessionId ?? null) && !hasRecordRevision) {
@@ -1474,9 +1486,15 @@ export function createAhpControlOps({
     };
 
     threads[id] = deepMergePreservingUnknown(base, patch);
+    if (admissionSession) {
+      ensureCollection('sessions')[activeSessionId] = {
+        ...admissionSession, admittedThreadId, updatedAt: nowIso, revision: (admissionSession.revision ?? 0) + 1,
+      };
+    }
     commitMutation(() => {
       if (existing) threads[id] = existing;
       else delete threads[id];
+      if (admissionSession) ensureCollection('sessions')[activeSessionId] = admissionSession;
     });
     return structuredClone(threads[id]);
   }

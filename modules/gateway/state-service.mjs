@@ -253,7 +253,8 @@ function assertPublicSessionLifecycle(existing, params, machineId = existing?.ma
 
 export function dispatchStateRpc(stateStore, request, actor, policy = {}, options = {}) {
   try {
-    const { isAutonomyPaused = null, isAuthenticatedProviderPrincipal = null, onSessionTerminal = null, onSessionReuse = null, ...backupOptions } =
+    const { isAutonomyPaused = null, isAuthenticatedProviderPrincipal = null, onSessionTerminal = null, onSessionReuse = null,
+      onSessionOwnerChange = null, ...backupOptions } =
       typeof options === 'function' ? {} : options;
     if (!isPlainObject(request)) {
       throw new StateStoreError('invalid-input', 'Request must be a JSON object');
@@ -335,11 +336,15 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
         if (!terminal && (!existing || existing.status === 'closed')) {
           onSessionReuse?.(existing ?? { sessionId: params.sessionId, machineId }, actor);
         }
+        const owner = resolvePrincipalField(params.owner, actor, admin);
+        if (existing && existing.owner !== owner) {
+          onSessionOwnerChange?.(existing, owner);
+        }
         const updated = stateStore.upsertSession({
           ...params,
           ...(existing?.agendaAssignmentId && { status: existing.status }),
           machineId,
-          owner: resolvePrincipalField(params.owner, actor, admin),
+          owner,
         });
         if (terminal) onSessionTerminal?.(updated, actor);
         result = projectSession(updated);
@@ -627,7 +632,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
  */
 export function createGatewayStateStreamSession({
   stateStore, actor, policy = {}, isAutonomyPaused = null, isAuthenticatedProviderPrincipal = null,
-  onSessionTerminal = null, onSessionReuse = null, backupOptions = {}, sendData, closeStream,
+  onSessionTerminal = null, onSessionReuse = null, onSessionOwnerChange = null, backupOptions = {}, sendData, closeStream,
 }) {
   let closed = false;
   const parser = createNdjsonLineParser({
@@ -651,7 +656,7 @@ export function createGatewayStateStreamSession({
       }
       const options = typeof backupOptions === 'function' ? backupOptions() : backupOptions;
       const reply = dispatchStateRpc(stateStore, req, actor, policy, {
-        ...options, isAutonomyPaused, isAuthenticatedProviderPrincipal, onSessionTerminal, onSessionReuse,
+        ...options, isAutonomyPaused, isAuthenticatedProviderPrincipal, onSessionTerminal, onSessionReuse, onSessionOwnerChange,
       });
       const payload = { id: req?.id ?? null, ...reply };
       const encoded = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');

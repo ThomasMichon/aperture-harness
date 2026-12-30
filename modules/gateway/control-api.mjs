@@ -63,6 +63,7 @@ const queueReason = { type: 'string', maxLength: 500 };
 const queuePriority = { type: 'integer', minimum: 0, maximum: 100 };
 const queueIdempotencyKey = { type: 'string', minLength: 1, maxLength: 256 };
 const queueStatus = { type: 'string', enum: ['queued', 'active', 'waiting', 'done', 'reassigned', 'returned'] };
+const queueUpdateStatus = { type: 'string', enum: queueStatus.enum.filter(status => status !== 'reassigned') };
 const queueAssignment = { type: 'string', enum: ['dedicated', 'queued'] };
 const queueOverride = { type: 'boolean', description: 'Explicitly override dedicated-agent assignment for this item.' };
 const queueItemRevision = { queueItemId: queueId, expectedRevision: queueRevision };
@@ -102,7 +103,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
     }),
   queueOperation('updateStatus', 'Record a queue item status and optional waiting blocker.',
     ['queueItemId', 'expectedRevision', 'status'], {
-      ...queueItemRevision, status: queueStatus, blockerInfo: { type: ['object', 'null'] }, reason: queueReason,
+      ...queueItemRevision, status: queueUpdateStatus, blockerInfo: { type: ['object', 'null'] }, reason: queueReason,
     }),
   queueOperation('remove', 'Remove a follow-up from the queue while retaining its audit history.',
     ['queueItemId', 'expectedRevision'], { ...queueItemRevision, reason: queueReason }),
@@ -2319,6 +2320,7 @@ export function createControlPlane({
   agentQueueStore = null,
   getAgentQueueStore = () => agentQueueStore,
   getAgentQueueStoreError = () => null,
+  isQueueStoreCheckUnavailable = () => false,
   deferQueueReclaim = null,
   hasPendingQueueReclaim = () => false,
   queueReclaimComplete = null,
@@ -2846,7 +2848,8 @@ export function createControlPlane({
       throw new StateStoreError('task-switch-isolation-required', 'The session has ambiguous Task bindings');
     }
     const [current = null, executionRevision = null] = threads.entries().next().value ?? [];
-    return { current, executionRevision, priorForumTask: binding?.threadId ?? null, priorForumRevision: binding?.executionRevision ?? null };
+    const admitted = binding?.threadId ?? session.admittedThreadId ?? null;
+    return { current, executionRevision, admitted, priorForumTask: binding?.threadId ?? null, priorForumRevision: binding?.executionRevision ?? null };
   }
 
   function assertQueueSessionHasNoWork(store, sessionId) {
@@ -2872,10 +2875,13 @@ export function createControlPlane({
         if (retry) deferQueueReclaim?.(session.sessionId, principal, reason);
         return null;
       }
-      const result = queue.reclaimOrphaned({ sessionId: session.sessionId, machineId: session.machineId, actor: principal, reason });
+      const realSession = stateStore.getSession(session.sessionId);
+      let scopes = [];
+      const result = queue.reclaimOrphaned({ sessionId: session.sessionId, machineId: realSession?.machineId, actor: principal, reason,
+        onReturnedScopes: returned => { scopes = returned; } });
       queueReclaimComplete?.(session.sessionId);
       if (result.reclaimedCount) emitChange('agents.queue_reclaimed',
-        { sessionId: session.sessionId, reclaimedCount: result.reclaimedCount }, [session, ...result.items]);
+        { sessionId: session.sessionId, reclaimedCount: result.reclaimedCount }, realSession ? [realSession, ...scopes] : scopes);
       return result;
     } catch (err) {
       if (!retry || !deferQueueReclaim) throw err;
@@ -2885,17 +2891,35 @@ export function createControlPlane({
   }
 
   function assertSessionQueueReusable(session, principal) {
-    if (session.status !== 'closed' && !hasPendingQueueReclaim(session.sessionId)) return;
-    if (session.status !== 'closed') {
-      throw new StateStoreError('queue-reclaim-pending', 'Old queue work must be returned before reusing this session ID');
+    if (session.status !== undefined && session.status !== 'closed') {
+      if (hasPendingQueueReclaim(session.sessionId)) {
+        throw new StateStoreError('queue-reclaim-pending', 'Old queue work must be returned before reusing this session ID');
+      }
+      return;
     }
     try {
+      const queue = getAgentQueueStore({ create: false, excludeSessionId: session.sessionId });
+      if (queue && !queue.hasNonterminalItems(session.sessionId)) {
+        queueReclaimComplete?.(session.sessionId);
+        return;
+      }
       const result = reclaimSessionQueue(session, principal, 'session-closed', { retry: false });
-      if (result || (!hasPendingQueueReclaim(session.sessionId) && !getAgentQueueStoreError())) return;
+      if (result || (!hasPendingQueueReclaim(session.sessionId) && !getAgentQueueStoreError()
+        && !isQueueStoreCheckUnavailable())) return;
     } catch (err) {
       deferQueueReclaim?.(session.sessionId, principal, 'session-closed', err);
     }
     throw new StateStoreError('queue-reclaim-pending', 'Old queue work must be returned before reusing this session ID');
+  }
+
+  function assertSessionQueueOwnerChange(session) {
+    const queue = getAgentQueueStore({ create: false, excludeSessionId: session.sessionId });
+    if (!queue && (getAgentQueueStoreError() || isQueueStoreCheckUnavailable())) {
+      throw new StateStoreError('agent-queue-unavailable', 'Cannot verify queue ownership while the queue store is unavailable');
+    }
+    if (queue?.hasNonterminalItems(session.sessionId)) {
+      throw new StateStoreError('queue-owner-conflict', 'Return or reassign the session’s outstanding queue work before changing its owner');
+    }
   }
 
   function requireQueueRequestKey(key) {
@@ -2918,6 +2942,7 @@ export function createControlPlane({
       throw new StateStoreError('task-switch-isolation-required', 'The successor Host cannot verify queue admission');
     }
     return { ...hostRpcRoute(host), registrationId: provider.registrationId, admissionInstance,
+      admissionGeneration: provider.generation,
       admissionPrincipal: provider.principal ?? null };
   }
 
@@ -2944,8 +2969,16 @@ export function createControlPlane({
     const claim = queue.getHostClaim(claimId);
     if (!claim) return true;
     const { route } = claim;
-    const provider = listLiveProviders?.({ service: route.service, role: route.role, machineId: route.machineId })
-      ?.find(candidate => candidate.metadata?.hostId === route.providerHostId
+    const host = stateStore.getHost(route.providerHostId);
+    if (host?.status === 'offline' && host.metadata?.queueAdmissionRetired === true
+      && host.machineId === route.machineId && host.role === route.role
+      && host.metadata.queueAdmissionInstanceId === route.admissionInstance
+      && host.metadata.hostGeneration === route.admissionGeneration) {
+      queue.acknowledgeHostClaim(claimId);
+      return true;
+    }
+    const providers = listLiveProviders?.({ service: route.service, role: route.role, machineId: route.machineId }) ?? [];
+    const provider = providers.find(candidate => candidate.metadata?.hostId === route.providerHostId
         && candidate.metadata?.queueAdmissionInstanceId === route.admissionInstance
         && (candidate.principal ?? null) === route.admissionPrincipal && candidate.registrationId);
     if (provider) {
@@ -2954,6 +2987,20 @@ export function createControlPlane({
         request: { op: 'session.finishQueueAdmission', sessionId: claim.successorSessionId, claimId, committed: claim.committed },
       });
       if (reply.ok && reply.sessionId === claim.successorSessionId && reply.claimId === claimId && reply.committed === claim.committed) {
+        queue.acknowledgeHostClaim(claimId);
+        return true;
+      }
+    } else {
+      const replacementId = host?.metadata?.queueAdmissionInstanceId;
+      const generation = host?.metadata?.hostGeneration;
+      const replacement = host?.status === 'online' && host.machineId === route.machineId && host.role === route.role
+        && typeof replacementId === 'string' && replacementId !== route.admissionInstance
+        && Number.isSafeInteger(generation) && generation >= (route.admissionGeneration ?? 1)
+        && providers.some(candidate => candidate.registrationId && candidate.metadata?.hostId === route.providerHostId
+          && candidate.metadata?.queueAdmissionInstanceId === replacementId && candidate.generation === generation
+          && candidate.capabilities?.includes('ahp-host-queue-admission/1')
+          && isAuthorizedHostProvider(host, candidate));
+      if (replacement) {
         queue.acknowledgeHostClaim(claimId);
         return true;
       }
@@ -3047,9 +3094,9 @@ export function createControlPlane({
       }
       case 'agents.queue.reorder': {
         session(params.sessionId);
-        const items = queue.reorder(args);
+        const reordered = queue.reorder(args);
         updated({ sessionId: params.sessionId });
-        return { items };
+        return reordered;
       }
       case 'agents.queue.reassign': {
         const target = session(params.toSessionId, { assign: true });
@@ -3107,7 +3154,7 @@ export function createControlPlane({
             const sameTask = candidate.threadId === currentThreadId;
             const knownPredecessorTask = binding.current ?? binding.priorForumTask
               ?? (store.getThread(currentThreadId)?.previousActiveSessionId === predecessor.sessionId ? currentThreadId : null);
-            if (knownPredecessorTask !== currentThreadId || (sameTask && !binding.current)) {
+            if (binding.admitted !== currentThreadId || knownPredecessorTask !== currentThreadId || (sameTask && !binding.current)) {
               throw new StateStoreError('task-switch-isolation-required', 'The reported current Task does not match a verified session binding');
             }
             if (sameTask) {
@@ -3131,9 +3178,10 @@ export function createControlPlane({
               && priorThread.executionStatus === 'running') {
               throw new StateStoreError('task-switch-isolation-required', 'The predecessor still has active Forum execution authority');
             }
+            const targetBinding = queueTaskBinding(store, successor);
             if (successor.freshQueueAdmission !== true || successor.provider !== 'ahp'
               || !['idle', 'active'].includes(successor.status)
-              || queueTaskBinding(store, successor).current !== candidate.threadId) {
+              || targetBinding.current !== candidate.threadId || targetBinding.admitted !== candidate.threadId) {
               throw new StateStoreError('task-switch-isolation-required', 'The successor has no fresh admission to the next Task');
             }
             assertForumWorkerAuthority(successor.sessionId);
@@ -3216,7 +3264,7 @@ export function createControlPlane({
           const from = fromBinding.current ?? fromBinding.priorForumTask
             ?? (priorLease?.previousActiveSessionId === predecessor.sessionId ? to : null);
           const revision = fromBinding.executionRevision ?? fromBinding.priorForumRevision ?? priorLease?.previousActiveExecutionRevision;
-          if (!from || from !== to || items.some(item => item.status === 'active'
+          if (!from || from !== to || fromBinding.admitted !== to || toBinding.admitted !== to || items.some(item => item.status === 'active'
             && (item.threadId !== to || revision !== toBinding.executionRevision))) {
             throw new StateStoreError('task-switch-isolation-required', 'Queue handoff requires a verified same-Task successor; use next to switch Tasks');
           }
@@ -3235,7 +3283,9 @@ export function createControlPlane({
             throw new StateStoreError('invalid-state', 'Cannot reclaim a live session queue');
           }
         }
-        const result = queue.reclaimOrphaned({ ...args, machineId: bound?.machineId ?? null });
+        const result = queue.reclaimOrphaned({ ...args, machineId: bound?.machineId ?? null, authorize: item => authorize(item, false),
+          onReturnedScopes: returned => { for (const scope of returned) scopes.push(scope); } });
+        queueReclaimComplete?.(params.sessionId);
         if (result.reclaimedCount) emitChange('agents.queue_reclaimed',
           { sessionId: params.sessionId, reclaimedCount: result.reclaimedCount }, scopes);
         return result;
@@ -3706,15 +3756,15 @@ export function createControlPlane({
     return dispatchRequest(request, actor, null, heldSessionId);
   }
 
-  function isAuthenticatedHostProvider(host, actor) {
+  function isAuthenticatedHostProvider(host, actor, generation, queueAdmissionInstanceId) {
     return actor.machineId === host.machineId && isAuthenticatedProviderPrincipal?.({
       hostId: host.hostId, service: host.service, role: host.role, machineId: host.machineId,
-      principal: actor.principal, connectionId: actor.connectionId,
+      principal: actor.principal, connectionId: actor.connectionId, generation, queueAdmissionInstanceId,
     });
   }
 
-  function isAuthenticatedCurrentHost(host, session, actor) {
-    return session.metadata?.hostId === host.hostId && session.machineId === host.machineId && isAuthenticatedHostProvider(host, actor);
+  function isAuthenticatedCurrentHost(host, session, actor, generation) {
+    return session.metadata?.hostId === host.hostId && session.machineId === host.machineId && isAuthenticatedHostProvider(host, actor, generation);
   }
 
   function authorizedMuxSession(store, params, actor, admin) {
@@ -4794,6 +4844,7 @@ export function createControlPlane({
             if (!currentHost || currentHost.guidanceDraining || currentHost.status === 'offline') {
               throw new StateStoreError('conflict', `AHP Host "${host.hostId}" is not accepting new sessions`);
             }
+            assertSessionQueueReusable({ sessionId: params.sessionId }, actor.principal);
             const session = store.upsertSession({
               sessionId: params.sessionId, machineId: host.machineId, owner: actor.principal, provider: 'ahp',
               metadata: {
@@ -4817,10 +4868,11 @@ export function createControlPlane({
             const host = store.getHost(params.hostId);
             if (!sess || !host) throw new StateStoreError('not-found', 'Session or Host not found');
             assertMachineAuthorized(sess.machineId, actor, admin);
-            if (!isAuthenticatedCurrentHost(host, sess, actor) || host.metadata?.hostGeneration !== params.hostGeneration) {
+            if (host.metadata?.hostGeneration !== params.hostGeneration
+              || !isAuthenticatedCurrentHost(host, sess, actor, params.hostGeneration)) {
               throw new StateStoreError('forbidden', 'Only the current authenticated Host may confirm permanent Session loss');
             }
-            if (sess.status === 'closed' && sess.metadata?.closeReason === params.reason) {
+            if (sess.hostLossConfirmed === true && ['draining', 'closed'].includes(sess.status)) {
               reclaimSessionQueue(sess, actor.principal);
               return sess;
             }
@@ -4830,13 +4882,13 @@ export function createControlPlane({
               throw new StateStoreError('conflict', 'Session state changed during Host rehydration');
             }
             // End the execution context, but do not infer that any Venue or resource custody was settled.
-            const closed = store.updateSessionStatus(sess.sessionId, {
-              status: 'closed', expectedRevision: sess.revision,
-              metadata: { closeReason: params.reason, closedAt: new Date().toISOString() },
-            }, { hostClosed: true });
-            reclaimSessionQueue(closed, actor.principal, params.reason);
-            emitChange('session.closed', { sessionId: closed.sessionId, reason: params.reason });
-            return closed;
+            const lost = store.updateSessionStatus(sess.sessionId, {
+              status: 'draining', expectedRevision: sess.revision,
+              metadata: { closeReason: params.reason, hostLossConfirmedAt: new Date().toISOString() },
+            }, { hostLossConfirmed: true });
+            reclaimSessionQueue(lost, actor.principal, params.reason);
+            emitChange('session.host_lost', { sessionId: lost.sessionId, reason: params.reason });
+            return lost;
           });
           break;
         }
@@ -4920,6 +4972,19 @@ export function createControlPlane({
           const existing = typeof params.hostId === 'string' ? store.getHost(params.hostId) : null;
           if (existing) assertMachineAuthorized(existing.machineId, actor, admin);
           assertOwnedOrAdmin(existing, actor, admin, `host "${params.hostId}"`);
+          if (params.status === 'offline' && existing?.metadata?.queueAdmissionInstanceId && params.metadata?.queueAdmissionInstanceId
+            && existing.metadata.queueAdmissionInstanceId !== params.metadata.queueAdmissionInstanceId) {
+            throw new StateStoreError('conflict', 'A replaced Host instance cannot mark its successor offline');
+          }
+          if (params.metadata?.queueAdmissionRetired === true) {
+            const { queueAdmissionInstanceId, hostGeneration } = params.metadata;
+            if (!existing || params.status !== 'offline' || !isGatewayStateId(queueAdmissionInstanceId)
+              || !Number.isSafeInteger(hostGeneration) || existing.metadata?.hostGeneration !== hostGeneration
+              || existing.metadata?.queueAdmissionInstanceId !== queueAdmissionInstanceId
+              || !isAuthenticatedHostProvider(existing, actor, hostGeneration, queueAdmissionInstanceId)) {
+              throw new StateStoreError('forbidden', 'Only the current authenticated Host instance may confirm its retirement');
+            }
+          }
           result = store.upsertHost({
             ...params,
             owner: admin && params.owner ? params.owner : actor.principal,
@@ -5457,8 +5522,8 @@ export function createControlPlane({
             const preExistingSession = deterministicSessionId ? store.getSession(deterministicSessionId) : null;
             const recreateCompensated = preExistingSession?.status === 'closed'
               && preExistingSession.compensatedInstantiationRevision === preExistingSession.revision;
-            if (!preExistingSession && deterministicSessionId && hasPendingQueueReclaim(deterministicSessionId)) {
-              assertSessionQueueReusable({ sessionId: deterministicSessionId, status: 'closed' }, actor.principal);
+            if (!preExistingSession && deterministicSessionId) {
+              assertSessionQueueReusable({ sessionId: deterministicSessionId }, actor.principal);
             }
             if (preExistingSession) {
               assertOwnedOrAdmin(preExistingSession, actor, admin, `session "${deterministicSessionId}"`);
@@ -5552,14 +5617,17 @@ export function createControlPlane({
 
           const finalizeInstantiation = async (sessionId, hostReply, venueIds) => {
             const existingAfterAck = store.getSession(sessionId);
-            if (!existingAfterAck && hasPendingQueueReclaim(sessionId)) {
-              assertSessionQueueReusable({ sessionId, status: 'closed' }, actor.principal);
+            if (!existingAfterAck && !deterministicSessionId) {
+              assertSessionQueueReusable({ sessionId }, actor.principal);
             }
             if (existingAfterAck) {
               assertOwnedOrAdmin(existingAfterAck, actor, admin, `session "${sessionId}"`);
               assertForumWorkerAuthority(sessionId);
               assertSessionCanInstantiate(existingAfterAck);
               if (!deterministicSessionId) assertSessionQueueReusable(existingAfterAck, actor.principal);
+              if (existingAfterAck.status !== 'closed' && existingAfterAck.owner !== actor.principal) {
+                assertSessionQueueOwnerChange(existingAfterAck);
+              }
               if (
                 existingAfterAck.machineId !== host.machineId
                 || (existingAfterAck.metadata?.hostId && existingAfterAck.metadata.hostId !== host.hostId)
@@ -5606,7 +5674,7 @@ export function createControlPlane({
                   sessionUri: typeof hostReply.sessionUri === 'string' ? hostReply.sessionUri : `ahp-session:/${sessionId}`,
                   ...(idemKey ? { idempotencyKey: idemKey } : {}),
                 },
-              });
+              }, { resetTaskAdmission: isCompensatedRetry && hostReply.deduplicated === false });
 
               for (const vid of venueIds) {
                 const att = await withVenueLock(vid, async () => {
@@ -6547,7 +6615,7 @@ export function createControlPlane({
             }
             if (routineCaller) assertMachineAuthorized(sess.machineId, routineCaller, true);
             const pendingTarget = typeof sess.metadata?.pendingMigrationTargetHostId === 'string' ? sess.metadata.pendingMigrationTargetHostId.trim() : null;
-            const targetsToClose = closeTargetIds(sess);
+            const targetsToClose = sess.hostLossConfirmed === true ? [] : closeTargetIds(sess);
             const requireHostAck = requireHostConfirmation || actor === routinesActor;
             for (const id of targetsToClose) {
               const host = store.getHost(id);
@@ -6644,7 +6712,8 @@ export function createControlPlane({
               }
               checkBlockingClaims();
               let latest = store.getSession(sid);
-              const acknowledged = latest.metadata?.hostCloseAcknowledged === true && latest.status === 'draining';
+              const acknowledged = latest.hostLossConfirmed === true
+                || (latest.metadata?.hostCloseAcknowledged === true && latest.status === 'draining');
               if (!acknowledged && (targetsToClose.length || requireHostAck) && latest.metadata?.hostClosePending !== true) {
                 latest = store.updateSessionStatus(sid, { status: requireHostConfirmation ? latest.status : 'draining', metadata: {
                   hostClosePending: true, hostCloseForumLease: forumLease, terminalLoggingHostId: terminalLoggingHostId(latest),
@@ -10627,6 +10696,7 @@ export function createControlPlane({
     reclaimSessionQueue,
     reconcileQueueHostClaims,
     assertSessionQueueReusable,
+    assertSessionQueueOwnerChange,
     runModeratorSweep,
     processIdleDistillation,
     buildObservatorySnapshot,

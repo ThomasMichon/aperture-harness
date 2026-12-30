@@ -52,7 +52,13 @@ async function getDatabaseSync() {
 // fencing and live host/forge reconciliation complete.
 
 export const BACKUP_ARCHIVE_FORMAT_VERSION = 1;
-export const BACKUP_MANIFEST_SCHEMA_VERSION = 2;
+const AUTHORITY_BACKUP_MANIFEST_VERSION = 2;
+export const BACKUP_MANIFEST_SCHEMA_VERSION = 3;
+
+export function selectBackupManifestVersion({ agentQueues, authorityStores } = {}) {
+  if (agentQueues) return BACKUP_MANIFEST_SCHEMA_VERSION;
+  return authorityStores ? AUTHORITY_BACKUP_MANIFEST_VERSION : 1;
+}
 export { RECOVERY_STATE_SCHEMA_VERSION };
 
 const ARCHIVE_MAGIC = Buffer.from('APBK\x01', 'binary');
@@ -1573,7 +1579,7 @@ export async function createWholeSystemBackup({
   }
 
   const manifest = {
-    schemaVersion: authoritySources.length ? BACKUP_MANIFEST_SCHEMA_VERSION : 1,
+    schemaVersion: selectBackupManifestVersion({ agentQueues: queueMeta, authorityStores: authoritySources.length }),
     archiveId,
     createdAt,
     releaseVersion: String(releaseVersion || '0.0.0-dev'),
@@ -2140,8 +2146,12 @@ function verifyRestoredBundleChecksums(bundle) {
     throw new Error('Malformed backup archive bundle: missing manifest or payloads');
   }
   const { manifest, payloads } = bundle;
-  if (manifest.schemaVersion > BACKUP_MANIFEST_SCHEMA_VERSION) {
+  if (!Number.isInteger(manifest.schemaVersion) || manifest.schemaVersion < 1
+    || manifest.schemaVersion > BACKUP_MANIFEST_SCHEMA_VERSION) {
     throw new Error(`Unsupported backup manifest schemaVersion ${manifest.schemaVersion}`);
+  }
+  if (manifest.schemaVersion === BACKUP_MANIFEST_SCHEMA_VERSION && !manifest.agentQueues) {
+    throw new Error('Backup manifest is missing its required agent queue SQLite snapshot');
   }
   const verify = (entry, payload, label) => {
     if (payload === undefined || payload === null) throw new Error(`Backup missing ${label}`);
@@ -2154,7 +2164,7 @@ function verifyRestoredBundleChecksums(bundle) {
   if (manifest.agentQueues) verify(manifest.agentQueues, payloads.agentQueuesSqliteB64, 'Agent queues SQLite snapshot');
   if (manifest.routines) verify(manifest.routines, payloads.routinesSqliteB64, 'Routines SQLite snapshot');
   if (manifest.forge) verify(manifest.forge, payloads.forgeSqliteB64, 'Forge SQLite snapshot');
-  if (manifest.schemaVersion >= 2 && !AUTHORITY_STORES.some(({ key }) => manifest.authorityStores?.[key])) {
+  if (manifest.schemaVersion === AUTHORITY_BACKUP_MANIFEST_VERSION && !AUTHORITY_STORES.some(({ key }) => manifest.authorityStores?.[key])) {
     throw new Error('Backup manifest is missing authority SQLite snapshots');
   }
   for (const { key, file } of AUTHORITY_STORES) {

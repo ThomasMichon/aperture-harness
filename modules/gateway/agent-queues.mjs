@@ -20,6 +20,7 @@ const AUDIT_LIMIT = 100;
 const MAX_LIMIT = 1000;
 const RECEIPT_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_REPLAY_RESULTS = 256;
+const MAX_RETURNED_ITEM_IDS = 200;
 const TRANSITIONS = {
   queued: ['active', 'waiting', 'done', 'returned'],
   active: ['waiting', 'done', 'returned'],
@@ -401,13 +402,14 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       }
       const time = at();
       const update = db.prepare('UPDATE agent_queue_items SET position = ?, revision = revision + 1, updated_at = ? WHERE queue_item_id = ?');
-      return orderedItemIds.map((id, position) => {
+      const items = orderedItemIds.map((id, position) => {
         const row = rows.get(id);
-        if (row.position === position) return project(row);
+        if (row.position === position) return { queueItemId: id, position, revision: row.revision };
         update.run(position, time, id);
         audit(row, 'reordered', actor, time, sessionId, { fromPosition: row.position, position });
-        return get(id);
+        return { queueItemId: id, position, revision: row.revision + 1 };
       });
+      return { sessionId, items };
     });
   }
   function reassign({ queueItemId, toSessionId, toAgentKey = toSessionId, machineId = null, assignmentMode,
@@ -644,23 +646,30 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       return replayReceipt.remember(summarize(rows.length, activeId));
     });
   }
-  function reclaimOrphaned({ sessionId, actor, reason = null, machineId, authorize }) {
+  function reclaimOrphaned({ sessionId, actor, reason = null, machineId, authorize, onReturnedScopes }) {
     actor = text(actor, 'actor', 1024);
     if (reason !== null) reason = text(reason, 'reason', 500);
     if (machineId != null) id(machineId, 'machineId');
-    return transaction(() => {
+    const scopes = new Map();
+    const result = transaction(() => {
       const rows = rowsForSession(sessionId);
       for (const row of rows) authorize?.(project(row));
       const time = at();
       const write = db.prepare(`UPDATE agent_queue_items SET status = 'returned', session_id = NULL,
         machine_id = COALESCE(?, machine_id), reason = ?, revision = revision + 1, updated_at = ? WHERE queue_item_id = ?`);
-      const items = rows.map(row => {
+      for (const row of rows) {
         write.run(machineId ?? null, reason ?? row.reason, time, row.queue_item_id);
         audit(row, 'orphaned-returned', actor, time, null, { fromStatus: row.status, reason });
-        return get(row.queue_item_id);
-      });
-      return { reclaimedCount: items.length, items };
+        if (onReturnedScopes) {
+          const scope = { owner: row.owner, machineId: machineId ?? row.machine_id };
+          scopes.set(JSON.stringify([scope.owner, scope.machineId]), scope);
+        }
+      }
+      return { sessionId, reclaimedCount: rows.length, returnedItemIds: rows.slice(0, MAX_RETURNED_ITEM_IDS).map(row => row.queue_item_id),
+        returnedItemIdsTruncated: rows.length > MAX_RETURNED_ITEM_IDS };
     });
+    onReturnedScopes?.([...scopes.values()]);
+    return result;
   }
   function remove({ queueItemId, expectedRevision, actor, reason = null, authorize }) {
     actor = text(actor, 'actor', 1024);
@@ -684,6 +693,8 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
   }
   return {
     dbPath, enqueue, get, list, listUnassigned: ({ owner, limit } = {}) => list({ owner, status: 'returned', limit }),
+    hasNonterminalItems: sessionId => Boolean(db.prepare(`SELECT 1 FROM agent_queue_items WHERE session_id = ? AND ${LIVE_SQL} LIMIT 1`)
+      .get(id(sessionId, 'sessionId'))),
     listBoundSessionIds: () => db.prepare(`SELECT DISTINCT session_id FROM agent_queue_items WHERE ${LIVE_SQL}
       AND session_id IS NOT NULL ORDER BY session_id`).all().map(row => row.session_id),
     recordHostClaim, getHostClaim, deferHostClaim, acknowledgeHostClaim,

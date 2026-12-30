@@ -23,6 +23,17 @@ import { resolveAgentQueueStorePath } from './authority-store-paths.mjs';
 import { isGatewayStateId } from './gateway-state-id.mjs';
 
 export const GATEWAY_STATE_SCHEMA_VERSION = SUPPORTED_STATE_SCHEMA_VERSION;
+const QUEUE_STATE_BACKUP_FORMAT = 2;
+
+export function encodeGatewayStateBackup(doc, companions) {
+  if (!Object.keys(companions).length) return doc;
+  if (!companions.agentQueueSnapshot) return { ...doc, gatewayBackup: companions };
+  return {
+    ...doc,
+    schemaVersion: QUEUE_STATE_BACKUP_FORMAT,
+    gatewayBackup: { ...companions, stateSchemaVersion: doc.schemaVersion },
+  };
+}
 export { isGatewayStateId };
 
 export function restoreGatewayStateBackup({ backupPath, statePath, agendaStorePath, forumStorePath, agentQueueStorePath,
@@ -37,12 +48,15 @@ export function restoreGatewayStateBackup({ backupPath, statePath, agendaStorePa
   const computeTarget = computePoolStorePath ? resolve(computePoolStorePath) : `${target}.compute-pools.sqlite`;
   assertNotSymlink(source, 'backup file');
   const doc = JSON.parse(readFileSync(source, 'utf8').replace(/^\uFEFF/u, ''));
-  const schemaVersion = doc?.schemaVersion ?? 0;
+  const queueFormat = doc?.schemaVersion === QUEUE_STATE_BACKUP_FORMAT
+    && doc.gatewayBackup?.agentQueueSnapshot === true && doc.gatewayBackup?.stateSchemaVersion === GATEWAY_STATE_SCHEMA_VERSION;
+  const schemaVersion = queueFormat ? doc.gatewayBackup.stateSchemaVersion : doc?.schemaVersion ?? 0;
   if (!isPlainObject(doc) || !Number.isInteger(schemaVersion)
     || (doc.schemaVersion != null && schemaVersion < 1) || schemaVersion > GATEWAY_STATE_SCHEMA_VERSION) {
     throw new StateStoreError('invalid-backup', 'Backup does not contain a supported Gateway state snapshot');
   }
   const { gatewayBackup, agendaSnapshotRequired, ...restored } = doc;
+  if (queueFormat) restored.schemaVersion = schemaVersion;
   for (const session of Object.values(restored.sessions ?? {})) {
     if (session?.freshQueueAdmission === true && (session.schemaVersion === undefined || Number(session.schemaVersion) === 1)) {
       session.freshQueueAdmission = false;
@@ -1332,7 +1346,7 @@ export function createGatewayStateStore({
           ...(hasQueues && { agentQueueSnapshot: true }),
           ...(hasRoutines && { routinesSnapshot: true }), ...(hasCompute && { computeSnapshot: true }),
           ...(hasForge && { forgeSnapshot: true }) };
-        writeFileFn(backupPath, Object.keys(gatewayBackup).length ? { ...doc, gatewayBackup } : doc, 0o600);
+        writeFileFn(backupPath, encodeGatewayStateBackup(doc, gatewayBackup), 0o600);
         wroteJson = true;
         fence.assert();
         return { backupPath, ...(hasAgenda && { agendaBackupPath }), ...(hasForum && { forumBackupPath }),
@@ -1482,7 +1496,7 @@ export function createGatewayStateStore({
     generation = undefined,
     metadata = undefined,
     expectedRevision = undefined,
-  }) {
+  }, { resetTaskAdmission = false } = {}) {
     assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidName(machineId, 'machineId');
@@ -1500,6 +1514,7 @@ export function createGatewayStateStore({
       machineId,
       provider: String(provider || existing?.provider || 'bridge'),
       status,
+      ...(resetTaskAdmission ? { admittedThreadId: null } : {}),
       ...(existing?.freshQueueAdmission && (
         ['draining', 'closed'].includes(status) || machineId !== existing.machineId
         || (owner !== null && owner !== existing.owner)
@@ -1508,7 +1523,7 @@ export function createGatewayStateStore({
       ) ? { freshQueueAdmission: false } : {}),
       ...(owner !== null ? { owner: String(owner) } : {}),
       ...(existing?.hostCloseConfirmed === true && status !== 'closed' ? { hostCloseConfirmed: false } : {}),
-      ...(existing?.status === 'closed' && status !== 'closed' ? { closeAcceptedRevision: null } : {}),
+      ...(existing?.status === 'closed' && status !== 'closed' ? { closeAcceptedRevision: null, hostLossConfirmed: false } : {}),
       ...(title !== undefined ? { title: String(title) } : {}),
       ...(activity !== undefined ? { activity: activity === null ? null : String(activity) } : {}),
       ...(worktreeAssetId !== undefined ? { worktreeAssetId: worktreeAssetId === null ? null : assertValidId(worktreeAssetId, 'worktreeAssetId') } : {}),
@@ -1578,7 +1593,7 @@ export function createGatewayStateStore({
     agendaAssignmentId = undefined,
     expectedRevision = undefined,
   }, { forumBound, hostClosed = false, pendingHostCloseIds, compensatedInstantiation = false, guidanceReloadReceipt,
-    freshQueueAdmission, closeAcceptedRevision } = {}) {
+    freshQueueAdmission, closeAcceptedRevision, hostLossConfirmed } = {}) {
     assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidEnum(status, SESSION_STATUSES, 'session status');
@@ -1593,6 +1608,8 @@ export function createGatewayStateStore({
       ...(forumBound !== undefined ? { forumBound } : {}),
       ...(closeAcceptedRevision !== undefined ? { closeAcceptedRevision }
         : existing.status === 'closed' && status !== 'closed' ? { closeAcceptedRevision: null } : {}),
+      ...(hostLossConfirmed !== undefined ? { hostLossConfirmed: hostLossConfirmed === true }
+        : existing.status === 'closed' && status !== 'closed' ? { hostLossConfirmed: false } : {}),
       ...(freshQueueAdmission !== undefined ? { freshQueueAdmission: freshQueueAdmission === true }
         : existing.freshQueueAdmission && (['draining', 'closed'].includes(status) || lifecycleGeneration !== undefined)
           ? { freshQueueAdmission: false } : {}),
