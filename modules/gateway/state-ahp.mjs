@@ -737,7 +737,7 @@ export function createAhpControlOps({
     ttlSec = 1800,
     runtimeConfirmed = false,
     metadata = undefined,
-  }, { authorizedHomeApproval = false } = {}) {
+  }, { authorizedHomeApproval = false, onCreated = null } = {}) {
     assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidId(venueId, 'venueId');
@@ -935,6 +935,7 @@ export function createAhpControlOps({
       for (const [id, oldAtt] of prevAttachmentsSnapshot.entries()) attachments[id] = oldAtt;
       venues[venueId] = prevVenue;
     });
+    onCreated?.();
     return structuredClone(record);
   }
 

@@ -727,6 +727,30 @@ test('A provider binding write failure cancels an unsent reservation and permits
   assert.deepEqual(operations, ['venue.attach']);
 });
 
+test('A retry rejected before sending preserves a legacy pending attachment and its lease', async t => {
+  const opens = [];
+  const f = policyFixture(t, () => ({ projectionDigest: sha256('projected') }), {
+    listLiveProviders: () => [{ registrationId: 'refusing-provider' }],
+    async openHubStream({ registrationId }) {
+      opens.push(registrationId);
+      return { ok: false, code: 'provider-not-found', message: 'Provider went offline' };
+    },
+  });
+  f.reconcile({});
+  assert.equal((await f.refresh()).ok, true);
+  const params = { venueId: f.venueId, sessionId: f.sessionId, idempotencyKey: 'legacy-pending' };
+  const pending = f.state.attachVenue({ ...params, owner: admin.principal });
+  assert.equal(pending.providerTarget, undefined);
+  const lease = f.state.getVenue(f.venueId).lease;
+  const failed = await f.dispatch('venues.attach', params);
+  assert.equal(failed.code, 'provider-not-found');
+  assert.deepEqual(opens, ['refusing-provider']);
+  const venue = f.state.getVenue(f.venueId);
+  assert.equal(venue.state, 'draining');
+  assert.deepEqual(venue.lease, lease);
+  assert.deepEqual(f.state.listAttachments(), [pending]);
+});
+
 test('Control and state machine read RPCs redact out-of-scope policies, including for scoped admins', async t => {
   const f = policyFixture(t);
   f.reconcile({ authorizedPaths: ['/data/private'], syncRoots: ['/data/sync'] });
@@ -825,6 +849,27 @@ test('Blueprint rejects a future Machine Venue schema before changing any machin
   } }), { code: 'incompatible-schema' });
   assert.deepEqual(state.listMachines(), before);
   assert.deepEqual(state.getVenue('worker-a'), venue);
+});
+
+test('Venue refresh rejects an incompatible persisted schema before calling the adapter', async t => {
+  const venueId = 'future-mirror';
+  const statePath = put(fixture(t), 'gateway-state.json', JSON.stringify({
+    schemaVersion: 1,
+    venues: { [venueId]: { venueId, machineId: 'worker-a', kind: 'knowledge-ro',
+      prefix: 'future_mirror', schemaVersion: 2, state: 'available', revision: 1 } },
+  }));
+  const state = createGatewayStateStore({ statePath });
+  t.after(() => state.close());
+  const before = state.getVenue(venueId);
+  let adapterCalls = 0;
+  const control = createControlPlane({
+    stateStore: state, listLiveProviders: () => [],
+    refreshProjectedVenue: () => { adapterCalls++; return { projectionDigest: sha256('must not reach adapter') }; },
+  });
+  const reply = await control.dispatch({ op: 'venues.refresh', params: { venueId } }, admin);
+  assert.equal(reply.code, 'incompatible-schema');
+  assert.equal(adapterCalls, 0);
+  assert.deepEqual(state.getVenue(venueId), before);
 });
 
 test('A failed policy removal preserves the rollback snapshot and persisted machine policy', t => {

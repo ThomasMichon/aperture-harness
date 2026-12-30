@@ -2270,7 +2270,9 @@ export function createControlPlane({
     if (pools?.hasExclusiveVenueLease(params.venueId)) {
       throw new StateStoreError('exclusive-lease-held', `Venue "${params.venueId}" is held by an exclusive compute lease`);
     }
-    return store.attachVenue(params, approval);
+    let createdByCurrentAttempt = false;
+    const attachment = store.attachVenue(params, { ...approval, onCreated: () => { createdByCurrentAttempt = true; } });
+    return { attachment, createdByCurrentAttempt };
   }
 
   function withSessionProvisionLock(sessionId, fn) {
@@ -2894,17 +2896,19 @@ export function createControlPlane({
     });
   }
 
-  async function requestVenueAttachment(store, attachment, options) {
+  async function requestVenueAttachment(store, attachment, { createdByCurrentAttempt, ...options }) {
     const ack = await requestProviderJsonRpc({
       ...options,
       beforeSend: provider => store.bindAttachmentProvider(attachment.attachmentId, attachment.leaseId, provider),
     });
     if (ack.ok !== true && ack.notSent === true) {
-      if (attachment.providerTarget === undefined) {
+      if (createdByCurrentAttempt === true && attachment.providerTarget === undefined) {
         store.detachVenue({
           attachmentId: attachment.attachmentId, leaseId: attachment.leaseId,
           reason: 'attach-not-sent', cleanupConfirmed: true,
         }, { cancelUnsent: true });
+      } else {
+        try { store.transitionVenueState(attachment.venueId, { state: 'draining' }); } catch {}
       }
       throw new StateStoreError(ack.code ?? 'venue-attach-not-sent',
         `Attachment request for Venue "${attachment.venueId}" was not sent: ${ack.message || 'provider unavailable'}`);
@@ -4169,6 +4173,7 @@ export function createControlPlane({
             if (!PROJECTED_VENUE_KINDS.has(venue.kind)) {
               throw new StateStoreError('invalid-input', 'Only read-only projected Venues can refresh; update a writable Venue in its own worktree');
             }
+            assertCurrentAhpSchema(venue, `Venue ${venue.venueId}`, StateStoreError);
             const managed = venue.kind === 'machine-harness';
             const blueprintPolicy = managed ? store.getMachine(venue.machineId)?.blueprintVenuePolicy : null;
             const policy = blueprintPolicy?.machineVenue ?? null;
@@ -4476,11 +4481,6 @@ export function createControlPlane({
             const isCompensatedRetry = isCompensatedSessionCreation(existingAfterAck);
             const createdHostSession = !existingAfterAck || isCompensatedRetry;
             const prevSessionStatus = isCompensatedRetry ? null : (existingAfterAck?.status || null);
-            const preExistingVenueIds = new Set(
-              existingAfterAck && !isCompensatedRetry
-                ? store.listAttachments({ sessionId }).filter(a => a.status === 'pending' || a.status === 'attached').map(a => a.venueId)
-                : [],
-            );
             const reserved = [];
             const createdByThisAttempt = [];
             const runtimeActiveOrUncertain = new Map();
@@ -4519,23 +4519,23 @@ export function createControlPlane({
               });
 
               for (const vid of venueIds) {
-                const isNewForAttempt = !preExistingVenueIds.has(vid);
                 const att = await withVenueLock(vid, async () => {
                   assertForumWorkerAuthority(sessionId);
-                  const resAtt = attachVenueWithComputeGuard(store, {
+                  const { attachment: resAtt, createdByCurrentAttempt } = attachVenueWithComputeGuard(store, {
                     sessionId: session.sessionId,
                     hostId: host.hostId,
                     venueId: vid,
                     owner: actor.principal,
                     runtimeConfirmed: false,
                   });
-                  if (isNewForAttempt) createdByThisAttempt.push(resAtt);
+                  if (createdByCurrentAttempt) createdByThisAttempt.push(resAtt);
                   if (resAtt.status === 'attached') return resAtt;
                   const v = store.getVenue(vid);
                   const route = venueAttachmentRoute(v, resAtt);
                   if (!route) return resAtt;
                   const venueAck = await requestVenueAttachment(store, resAtt, {
                     ...route,
+                    createdByCurrentAttempt,
                     actor,
                     request: {
                       op: 'venue.attach',
@@ -4561,7 +4561,7 @@ export function createControlPlane({
                     timeoutMs: 15_000,
                   });
                   if (venueAck.ok === true) {
-                    if (isNewForAttempt) {
+                    if (createdByCurrentAttempt) {
                       runtimeActiveOrUncertain.set(resAtt.attachmentId, venueAck.attachmentProvider);
                       return store.confirmAttachment(resAtt.attachmentId, confirmedVenueProjection(venueAck, v, resAtt.prefix));
                     }
@@ -5220,7 +5220,7 @@ export function createControlPlane({
                     });
                     return null;
                   }
-                  const reserved = attachVenueWithComputeGuard(store, {
+                  const { attachment: reserved, createdByCurrentAttempt } = attachVenueWithComputeGuard(store, {
                     sessionId: sid,
                     hostId: hostRec.hostId,
                     venueId: vid,
@@ -5234,6 +5234,7 @@ export function createControlPlane({
                   if (!route) return reserved;
                   const ack = await requestVenueAttachment(store, reserved, {
                     ...route,
+                    createdByCurrentAttempt,
                     actor,
                     request: {
                       op: 'venue.attach',
@@ -7175,7 +7176,7 @@ export function createControlPlane({
             if (targetSession) {
               attachment = await withVenueLock(venue.venueId, async () => {
                 assertForumWorkerAuthority(targetSession.sessionId);
-                const reserved = attachVenueWithComputeGuard(store, {
+                const { attachment: reserved, createdByCurrentAttempt } = attachVenueWithComputeGuard(store, {
                   sessionId: targetSession.sessionId,
                   venueId: venue.venueId,
                   hostId: targetSession.metadata?.hostId ?? null,
@@ -7191,6 +7192,7 @@ export function createControlPlane({
                 if (!route) return reserved;
                 const ack = await requestVenueAttachment(store, reserved, {
                   ...route,
+                  createdByCurrentAttempt,
                   actor,
                   request: {
                     op: 'venue.attach',
@@ -7342,7 +7344,7 @@ export function createControlPlane({
             const negotiation = venueProjectionOptions(hostRec);
 
             // Never trust caller-supplied runtimeConfirmed: reserve as `pending` first, then confirm ONLY after provider ack!
-            const reserved = attachVenueWithComputeGuard(store, {
+            const { attachment: reserved, createdByCurrentAttempt } = attachVenueWithComputeGuard(store, {
               sessionId: params.sessionId,
               venueId: params.venueId,
               hostId: effectiveHostId ?? null,
@@ -7364,6 +7366,7 @@ export function createControlPlane({
             }
             const ack = await requestVenueAttachment(store, reserved, {
               ...route,
+              createdByCurrentAttempt,
               actor,
               request: {
                 op: 'venue.attach',
