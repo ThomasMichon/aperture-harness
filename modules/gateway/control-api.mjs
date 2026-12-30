@@ -4295,8 +4295,9 @@ export function createControlPlane({
           if (!host) throw new StateStoreError('not-found', `AHP Host not found: ${params.hostId}`);
           assertMachineAuthorized(host.machineId, actor, admin);
           assertOwnedOrAdmin(host, actor, admin, `host "${host.hostId}"`);
-          if (op === 'hosts.get') result = host;
-          else if (op === 'hosts.ackGuidanceNotice') {
+          if (op === 'hosts.get') {
+            result = projectGuidanceForActor(host, actor, admin, Boolean(isAuthenticatedHostProvider(host, actor)));
+          } else if (op === 'hosts.ackGuidanceNotice') {
             assertCurrentAhpSchema(host, `Host "${host.hostId}"`, StateStoreError);
             const session = store.getSession(params.sessionId);
             if (!session) throw new StateStoreError('not-found', `Session not found: ${params.sessionId}`);

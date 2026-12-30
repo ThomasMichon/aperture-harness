@@ -1587,3 +1587,28 @@ test('guidance writes enforce machine and owner scope and retain old and future 
   assert.equal(persisted.sessions[sessionId].lastGuidanceNotifiedDigest, b.digest);
   assert.equal(persisted.sessions.future.schemaVersion, 2);
 });
+
+test('hosts.get redacts guidance on ownerless Hosts for unrelated callers but preserves it for admins and the authenticated Host', async t => {
+  const a = fingerprints('a'), b = fingerprints('b');
+  const state = createGatewayStateStore();
+  t.after(() => state.close());
+  state.upsertHost({ hostId: 'host-unowned', machineId: 'machine-a', guidanceFingerprint: a });
+  state.reportAvailableGuidance('host-unowned', { availableGuidanceFingerprint: b });
+  const hostActor = { principal: 'host-svc@example.org', machineId: 'machine-a', connectionId: 'conn-1', roles: [] };
+  const control = createControlPlane({
+    stateStore: state,
+    listLiveProviders: () => [],
+    isAuthenticatedProviderPrincipal: identity => identity.hostId === 'host-unowned'
+      && identity.principal === hostActor.principal && identity.connectionId === hostActor.connectionId,
+  });
+  const call = (who) => control.dispatch({ op: 'hosts.get', params: { hostId: 'host-unowned' } }, who);
+  const reader = { principal: 'reader@example.org', allowedMachines: ['machine-a'], roles: [] };
+  const adminActor = { principal: 'admin@example.org', allowedMachines: ['machine-a'], roles: ['admin'] };
+  const redacted = (await call(reader)).result;
+  assert.equal(redacted.hostId, 'host-unowned');
+  assert.equal(redacted.guidanceFingerprint, undefined);
+  assert.equal(redacted.availableGuidanceFingerprint, undefined);
+  assert.equal(redacted.guidanceStatus, undefined);
+  assert.equal((await call(hostActor)).result.guidanceFingerprint.digest, a.digest);
+  assert.equal((await call(adminActor)).result.availableGuidanceFingerprint.digest, b.digest);
+});
