@@ -77,6 +77,7 @@ export function createLinuxVenueProcessBoundary({ root, uid, gid, boundaryId = n
   return {
     get boundaryId() { return id; },
     get closed() { return closed; },
+    containmentKind: 'cgroup',
     workerIdentity: { uid, gid },
     prepareWorkerDirectory(path) { fs.chownSync(path, uid, gid); },
     getLivePids,

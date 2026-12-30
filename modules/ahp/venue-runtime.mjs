@@ -326,6 +326,7 @@ export function createVenueShellActivityFence(workspace, { stateDir = defaultVen
     return {
       beforeToolCall() {},
       verifyQuiescent: () => false,
+      clear() {},
     };
   }
   const key = createHash('sha256').update(identity).digest('hex');
@@ -356,6 +357,10 @@ export function createVenueShellActivityFence(workspace, { stateDir = defaultVen
       } catch {
         return false;
       }
+    },
+    clear() {
+      recorded = false;
+      try { rmSync(marker, { force: true }); } catch {}
     },
   };
 }
@@ -1497,9 +1502,14 @@ export async function startVenueRuntime({
     detach,
     drainInFlight,
     resumeAdmission,
-    verifyQuiescent() {
-      return !inFlightAttachments && !activeAttachments.size && !desiredAttachments.size && !inFlightToolCalls.size && !detachingLeases.size
-        && shellActivity.verifyQuiescent();
+    verifyQuiescent({ allowTerminatedShellBoundary = false } = {}) {
+      const noActiveWork = !inFlightAttachments && !activeAttachments.size && !desiredAttachments.size && !inFlightToolCalls.size && !detachingLeases.size;
+      if (!noActiveWork) return false;
+      // During disposal of an enforced kernel cgroup v2 boundary, cleanupManagedVenue runs
+      // cgroup.kill + verifyStopped() before inspecting/removing the worktree; for live reuse
+      // or non-cgroup boundaries, shell activity stays unverified and fails closed.
+      if (allowTerminatedShellBoundary && boundary?.containmentKind === 'cgroup') return true;
+      return shellActivity.verifyQuiescent();
     },
     async status() {
       const connectivity = {};
@@ -1571,6 +1581,7 @@ export async function startVenueRuntime({
       }
       try { await new Promise(r => dummyServer.close(() => r())); } catch {}
       if (errors.length === 0) {
+        if (boundary?.containmentKind === 'cgroup') shellActivity.clear?.();
         try { venueState.remove(); }
         catch (err) { errors.push(`Venue state cleanup: ${err?.message || err}`); }
       }
