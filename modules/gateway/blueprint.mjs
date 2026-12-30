@@ -6,7 +6,7 @@ import {
 } from './projection-policy.mjs';
 import { normalizeForgeRepo } from './forge-normalize.mjs';
 import { assertValidName } from './protocol.mjs';
-import { assertValidVenuePrefix } from './state-ahp.mjs';
+import { assertCurrentAhpSchema, assertValidVenuePrefix } from './state-ahp.mjs';
 import { assertBlueprintVenuePolicyVersion, StateStoreError } from './state-store.mjs';
 import {
   mergeVersionedState, readVersionedState, writeVersionedStateAtomic,
@@ -648,6 +648,7 @@ export function reconcileBlueprintToGateway({
   for (const [machineId, policy] of policies) {
     if (policy.machineVenue.enabled !== true) continue;
     const venue = stateStore.getVenue?.(machineId);
+    assertCurrentAhpSchema(venue, `Venue ${machineId}`, StateStoreError);
     if (venue && (venue.kind !== 'machine-harness' || venue.machineId !== machineId)) {
       throw new StateStoreError('conflict', `Cannot declare Machine Venue "${machineId}": its handle belongs to a ${venue.kind} Venue on "${venue.machineId}"`);
     }

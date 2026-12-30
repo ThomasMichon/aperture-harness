@@ -332,7 +332,9 @@ export function createAhpControlOps({
   }
 
   function assertPendingVenuePolicy(venue, attachment) {
-    if (isHomeVenue(venue)) assertHomeEscapeHatch(venue.machineId, attachment.homeEscapeHatchApproved === true);
+    if (attachment.homeEscapeHatchApproved === true || isHomeVenue(venue)) {
+      assertHomeEscapeHatch(venue.machineId, attachment.homeEscapeHatchApproved === true);
+    }
     if (venue.kind === 'machine-harness' && attachment.appliedPolicyDigest !== venue.appliedPolicyDigest) {
       throw new StateStoreError('conflict', 'Machine Venue policy changed after attachment was reserved; retry attachment');
     }
@@ -946,9 +948,12 @@ export function createAhpControlOps({
     }
     assertCompatibleAhpSchema(existing, `Attachment ${attachmentId}`);
     const venue = ensureCollection('venues')[existing.venueId];
-    if (venue?.lease?.leaseId !== leaseId || !isLeaseLive(venue.lease, nowMs())) {
+    if (!venue || !leaseId || venue.lease?.leaseId !== leaseId || !isLeaseLive(venue.lease, nowMs())) {
       throw new StateStoreError('conflict', 'Venue attachment no longer holds its lease');
     }
+    assertCompatibleAhpSchema(venue, `Venue ${existing.venueId}`);
+    assertMachineVenueReady(venue);
+    assertPendingVenuePolicy(venue, existing);
     if (providerTarget !== null && (!providerTarget?.registrationId || providerTarget.machineId !== venue.machineId
       || (providerTarget.providerVenueId && providerTarget.providerVenueId !== venue.venueId))) {
       throw new StateStoreError('conflict', 'Provider does not match the Venue attachment reservation');
@@ -1029,11 +1034,15 @@ export function createAhpControlOps({
     throw new StateStoreError('invalid-input', 'detachVenue requires attachmentId or (sessionId, venueId)');
   }
 
-  function detachVenue({ attachmentId = null, sessionId = null, venueId = null, reason = null, cleanupConfirmed = false, leaseId = null }) {
+  function detachVenue({ attachmentId = null, sessionId = null, venueId = null, reason = null, cleanupConfirmed = false, leaseId = null },
+    { cancelUnsent = false } = {}) {
     assertWritable();
     const target = findAttachmentForDetach({ attachmentId, sessionId, venueId });
     if (!target) throw new StateStoreError('not-found', 'Venue attachment not found');
     assertCompatibleAhpSchema(target, `Attachment ${target.attachmentId}`);
+    if (cancelUnsent && (target.status !== 'pending' || target.leaseId !== leaseId || target.providerTarget !== undefined)) {
+      throw new StateStoreError('conflict', 'Cannot cancel a reservation that may have reached a Venue provider');
+    }
     const historical = target.status === 'detached';
     if (historical && (isConfirmedDeliberateDetach(target) || cleanupConfirmed !== true || !leaseId || leaseId !== target.leaseId
       || !isConfirmedDeliberateDetach({ ...target, detachReason: reason, detachCleanupConfirmed: true }))) {
@@ -1053,6 +1062,7 @@ export function createAhpControlOps({
       detachedAt: historical ? target.detachedAt || nowIso : nowIso,
       detachReason: reason ? String(reason) : null,
       detachCleanupConfirmed: cleanupConfirmed === true,
+      ...(cancelUnsent ? { idempotencyKey: null } : {}),
       updatedAt: nowIso,
       revision: target.revision + 1,
     });

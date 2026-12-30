@@ -49,9 +49,9 @@ function scratch(t) {
 function agendaProviders(replyFor, isLive = () => true) {
   return {
     listLiveProviders: ({ service }) => isLive(service) ? [{ service, role: 'provider', machineId: 'host' }] : [],
-    openHubStream: async ({ service }) => {
+    openHubStream: async ({ service, machineId }) => {
       let onData;
-      return { ok: true, stream: {
+      return { ok: true, providerRegistrationId: service === 'venue' ? `${service}-${machineId}` : undefined, stream: {
         onData: handler => { onData = handler; },
         onClose() {},
         end() {},

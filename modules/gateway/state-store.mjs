@@ -172,7 +172,7 @@ function deepMergePreservingUnknown(base, patch) {
 }
 
 function mergeBlueprintVenuePolicy(existing, next) {
-  const updated = deepMergePreservingUnknown(existing, next ?? {});
+  const updated = deepMergePreservingUnknown(existing ? structuredClone(existing) : {}, next ?? {});
   for (const field of ['schemaVersion', 'desiredPolicyDigest', 'homeDir']) {
     if (!Object.hasOwn(next ?? {}, field)) delete updated[field];
   }

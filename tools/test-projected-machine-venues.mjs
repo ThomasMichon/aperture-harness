@@ -394,6 +394,28 @@ test('Venue listing paginates after hiding unauthorized entries', async t => {
   assert.deepEqual(await page({ offset: -1, limit: 0 }), ['b-visible', 'd-visible']);
 });
 
+test('Attachment and session listings omit hidden Venues before attachment pagination', async t => {
+  let now = 1_000_000;
+  const state = createGatewayStateStore({ nowMs: () => now++ });
+  t.after(() => state.close());
+  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [] });
+  state.upsertSession({ sessionId: 'session-a', machineId: 'worker-a', owner: user.principal });
+  for (const [venueId, machineId, owner] of [
+    ['public-mirror', 'worker-a', user.principal],
+    ['other-owner', 'worker-a', 'another-owner'],
+    ['other-machine', 'worker-b', user.principal],
+  ]) {
+    state.upsertVenue({ venueId, machineId, kind: 'knowledge-ro', prefix: venueId.replace('-', '_'), owner });
+    state.attachVenue({ sessionId: 'session-a', venueId, runtimeConfirmed: true });
+  }
+  const attachments = await control.dispatch({ op: 'attachments.list', params: { limit: 1 } }, user);
+  assert.deepEqual(attachments.result.map(a => a.venueId), ['public-mirror']);
+  const later = await control.dispatch({ op: 'attachments.list', params: { limit: 1, offset: 1 } }, user);
+  assert.deepEqual(later.result, []);
+  const sessions = await control.dispatch({ op: 'sessions.list' }, user);
+  assert.deepEqual(sessions.result[0].attachments.map(a => a.venueId), ['public-mirror']);
+});
+
 test('Refresh applies revoked data paths and provenance changes even when projection bytes are unchanged', async t => {
   const content = sha256('same mirror');
   let metadata = { authorizedPaths: ['/data/keep', '/data/revoked'], provenanceSummary: { layerIds: ['old'] } };
@@ -644,6 +666,67 @@ test('Detach retries retain the original registration after failed cleanup and c
   assert.deepEqual(seen, Array(4).fill({ selected: registrationId, providerVenueId: f.venueId }));
 });
 
+function attachTestTransport(onOpen = () => {}, onWrite = () => {}) {
+  return {
+    listLiveProviders: () => [{ registrationId: 'exact-runtime' }],
+    async openHubStream() {
+      onOpen();
+      let respond;
+      return { ok: true, providerRegistrationId: 'exact-runtime', stream: {
+        onData: handler => { respond = handler; }, onClose() {}, end() {},
+        write(bytes) {
+          onWrite(JSON.parse(String(bytes)));
+          respond(Buffer.from('{"ok":true}\n'));
+        },
+      } };
+    },
+  };
+}
+
+test('Provider bind rechecks Machine Venue and home approval after the stream opens', async t => {
+  for (const kind of ['machine-harness', 'home-escape-hatch', 'static']) {
+    const calls = [];
+    const transport = attachTestTransport(() => f.reconcile(null), req => calls.push(req));
+    const f = policyFixture(t, () => ({ projectionDigest: sha256('projected') }), transport);
+    const venueId = kind === 'machine-harness' ? f.venueId : 'home-a';
+    if (kind === 'machine-harness') {
+      f.reconcile({});
+      assert.equal((await f.refresh()).ok, true);
+    } else {
+      f.reconcile(null, { machines: [
+        { machineId: f.venueId, homeDir: '/home/example', homeEscapeHatch: { allowHomeEscapeHatch: true } },
+      ] });
+      f.state.upsertVenue({ venueId, machineId: f.venueId, kind, prefix: 'home_a', workspace: '/home/example' },
+        { authorizedHomeApproval: true });
+    }
+    const result = await f.dispatch('venues.attach', { venueId, sessionId: f.sessionId, operatorApproved: true });
+    assert.equal(result.code, kind === 'machine-harness' ? 'unavailable' : 'forbidden');
+    assert.deepEqual(calls, []);
+    assert.equal(f.state.getVenue(venueId).lease, null);
+  }
+});
+
+test('A provider binding write failure cancels an unsent reservation and permits the same idempotency key', async t => {
+  const operations = [];
+  const f = policyFixture(t, () => ({ projectionDigest: sha256('projected') }),
+    attachTestTransport(undefined, req => operations.push(req.op)));
+  f.reconcile({});
+  assert.equal((await f.refresh()).ok, true);
+  const bind = f.state.bindAttachmentProvider;
+  f.state.bindAttachmentProvider = () => { throw new Error('injected binding persistence failure'); };
+  const attach = () => f.dispatch('venues.attach', { venueId: f.venueId, sessionId: f.sessionId, idempotencyKey: 'same-request' });
+  const failed = await attach();
+  assert.equal(failed.code, 'write-failed');
+  assert.match(failed.message, /was not sent/u);
+  assert.deepEqual(operations, []);
+  assert.equal(f.state.getVenue(f.venueId).lease, null);
+  assert.equal(f.state.getVenue(f.venueId).state, 'available');
+  f.state.bindAttachmentProvider = bind;
+  const retried = await attach();
+  assert.equal(retried.result.status, 'attached');
+  assert.deepEqual(operations, ['venue.attach']);
+});
+
 test('Control and state machine read RPCs redact out-of-scope policies, including for scoped admins', async t => {
   const f = policyFixture(t);
   f.reconcile({ authorizedPaths: ['/data/private'], syncRoots: ['/data/sync'] });
@@ -723,6 +806,41 @@ test('Blueprint preflights every incompatible policy before removing or updating
     assert.deepEqual(state.listMachines(), before);
     assert.deepEqual(state.listVenues(), []);
   }
+});
+
+test('Blueprint rejects a future Machine Venue schema before changing any machine policy', t => {
+  const statePath = put(fixture(t), 'gateway-state.json', JSON.stringify({
+    schemaVersion: 1,
+    machines: { 'worker-old': { machineId: 'worker-old', status: 'offline', revision: 1,
+      blueprintVenuePolicy: { schemaVersion: 1, machineVenue: { enabled: true } } } },
+    venues: { 'worker-a': { venueId: 'worker-a', machineId: 'worker-a', kind: 'machine-harness', platform: 'linux',
+      prefix: 'machine_a', schemaVersion: 2, state: 'available', revision: 1 } },
+  }));
+  const state = createGatewayStateStore({ statePath });
+  t.after(() => state.close());
+  const before = state.listMachines();
+  const venue = state.getVenue('worker-a');
+  assert.throws(() => reconcileBlueprintToGateway({ stateStore: state, blueprint: {
+    machines: [{ machineId: 'worker-a', os: 'win32', machineVenue: { enabled: true } }],
+  } }), { code: 'incompatible-schema' });
+  assert.deepEqual(state.listMachines(), before);
+  assert.deepEqual(state.getVenue('worker-a'), venue);
+});
+
+test('A failed policy removal preserves the rollback snapshot and persisted machine policy', t => {
+  const statePath = put(fixture(t), 'gateway-state.json', JSON.stringify({
+    schemaVersion: 1,
+    machines: { 'worker-a': { machineId: 'worker-a', status: 'offline', revision: 1,
+      blueprintVenuePolicy: { schemaVersion: 1,
+        machineVenue: { enabled: true, authorizedPaths: ['/data/retained'], futureField: 'keep' },
+        homeEscapeHatch: { allowHomeEscapeHatch: true, requireOperatorApproval: true } } } },
+  }));
+  const state = createGatewayStateStore({ statePath, writeFileFn() { throw new Error('injected write failure'); } });
+  t.after(() => state.close());
+  const before = state.getMachine('worker-a');
+  assert.throws(() => reconcileBlueprintToGateway({ stateStore: state, blueprint: { machines: [] } }), /injected write failure/u);
+  assert.deepEqual(state.getMachine('worker-a'), before);
+  assert.deepEqual(JSON.parse(readFileSync(statePath, 'utf8')).machines['worker-a'].blueprintVenuePolicy, before.blueprintVenuePolicy);
 });
 
 test('Standalone custody takeover and release target the exact home Venue provider', async t => {

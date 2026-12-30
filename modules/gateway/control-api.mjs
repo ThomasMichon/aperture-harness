@@ -2575,6 +2575,17 @@ export function createControlPlane({
     }
   }
 
+  function visibleVenueAttachments(store, filter, actor, admin) {
+    const visibility = new Map();
+    return store.listAttachments(filter).filter(({ venueId }) => {
+      if (!visibility.has(venueId)) {
+        const venue = store.getVenue(venueId);
+        visibility.set(venueId, Boolean(venue && canReadVenue(venue, actor, admin)));
+      }
+      return visibility.get(venueId);
+    });
+  }
+
   function isHomeVenue(venue) {
     return venue.kind === 'home-escape-hatch'
       || (venue.workspace && isHomeWorkspace(venue.workspace, requireStore().getMachine(venue.machineId)));
@@ -2883,11 +2894,22 @@ export function createControlPlane({
     });
   }
 
-  function requestVenueAttachment(store, attachment, options) {
-    return requestProviderJsonRpc({
+  async function requestVenueAttachment(store, attachment, options) {
+    const ack = await requestProviderJsonRpc({
       ...options,
       beforeSend: provider => store.bindAttachmentProvider(attachment.attachmentId, attachment.leaseId, provider),
     });
+    if (ack.ok !== true && ack.notSent === true) {
+      if (attachment.providerTarget === undefined) {
+        store.detachVenue({
+          attachmentId: attachment.attachmentId, leaseId: attachment.leaseId,
+          reason: 'attach-not-sent', cleanupConfirmed: true,
+        }, { cancelUnsent: true });
+      }
+      throw new StateStoreError(ack.code ?? 'venue-attach-not-sent',
+        `Attachment request for Venue "${attachment.venueId}" was not sent: ${ack.message || 'provider unavailable'}`);
+    }
+    return ack;
   }
 
   function venueAttachmentRoute(venue, attachment) {
@@ -4216,7 +4238,7 @@ export function createControlPlane({
           break;
         }
         case 'sessions.list': {
-          const attachments = store.listAttachments({});
+          const attachments = visibleVenueAttachments(store, {}, actor, admin);
           result = store.listSessions(params).map(s => ({
             ...s,
             attachments: attachments.filter(a => a.sessionId === s.sessionId && (a.status === 'pending' || a.status === 'attached')),
@@ -6729,9 +6751,11 @@ export function createControlPlane({
           });
           break;
         }
-        case 'attachments.list':
-          result = store.listAttachments(params);
+        case 'attachments.list': {
+          const { limit, offset, ...filter } = params;
+          result = applyPagination(visibleVenueAttachments(store, filter, actor, admin), { limit, offset });
           break;
+        }
         case 'venues.provision': {
           if (store.readOnly || store.standby) {
             throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing Venue provisioning');
