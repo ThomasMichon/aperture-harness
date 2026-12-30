@@ -60,8 +60,12 @@ function incompatibleAhpSchemaError(record, label, StateStoreError) {
   );
 }
 
+export function hasSupportedAhpSchema(record) {
+  return record?.schemaVersion === undefined || record.schemaVersion === 1;
+}
+
 export function assertCurrentAhpSchema(record, label, StateStoreError) {
-  if (record?.schemaVersion !== undefined && record.schemaVersion !== 1) {
+  if (!hasSupportedAhpSchema(record)) {
     throw incompatibleAhpSchemaError(record, label, StateStoreError);
   }
 }

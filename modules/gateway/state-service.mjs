@@ -323,10 +323,8 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
         const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
         const existing = typeof params.sessionId === 'string' ? stateStore.getSession(params.sessionId) : null;
         const reusesSessionId = !terminal && (!existing || existing.status === 'closed');
-        if (terminal || reusesSessionId) {
-          if (existing) checkSessionMachineScope(existing.machineId);
-          checkSessionMachineScope(machineId);
-        }
+        if (existing) checkSessionMachineScope(existing.machineId);
+        checkSessionMachineScope(machineId);
         if (existing && !admin && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
           throw new StateStoreError('forbidden', `Refusing overwrite of session "${params.sessionId}" owned by another machine/principal`);
         }

@@ -3175,6 +3175,9 @@ export function createControlPlane({
   }
 
   async function runQueueOperation(op, store, params, actor, admin) {
+    if (op === 'agents.queue.list' && (store.standby || store.readOnly)) {
+      throw new StateStoreError('standby-writer', 'Agent queues can only be listed on the current Gateway writer');
+    }
     let queue;
     if (op !== 'agents.queue.list') {
       store.assertWritable();
@@ -3341,11 +3344,13 @@ export function createControlPlane({
             assertQueueSessionHasNoWork(store, successor.sessionId);
             const route = queueAdmissionRoute(store, successor, actor, admin);
             if (!hostClaimId) {
-              planned = { item: candidate, targetRevision: successor.revision, route };
+              planned = { item: candidate, targetRevision: successor.revision,
+                executionRevision: targetBinding.executionRevision, route };
               throw needsClaim;
             }
-            if (successor.revision !== planned.targetRevision || !isDeepStrictEqual(route, planned.route)) {
-              throw new StateStoreError('stale-revision', 'The successor Session or Host changed during admission');
+            if (successor.revision !== planned.targetRevision || targetBinding.executionRevision !== planned.executionRevision
+              || !isDeepStrictEqual(route, planned.route)) {
+              throw new StateStoreError('stale-revision', 'The successor Session, Task revision, or Host changed during admission');
             }
             return successor.machineId;
           },
@@ -3407,11 +3412,12 @@ export function createControlPlane({
         let replayed = false;
         const result = queue.handoffToSuccessor({ ...args, idempotencyKey: key, machineId: target.machineId ?? null,
           authorizeReplay: () => { replayed = true; }, verifyHandoff: items => {
+          assertQueueSessionLive(target);
           for (const item of items) assertQueueTargetOwner(item.owner, target);
           if (!items.length) return;
           const carriesActive = items.some(item => item.status === 'active');
           if (carriesActive) assertQueueCanExecute(target);
-          else if (['closed', 'failed', 'error'].includes(target.status) || canReclaimSessionQueue(target)) {
+          else if (canReclaimSessionQueue(target)) {
             throw new StateStoreError('invalid-state', 'Cannot transfer queue work to a terminated session');
           }
           const toBinding = queueTaskBinding(store, target);
@@ -7111,6 +7117,9 @@ export function createControlPlane({
               const noWorker = !requireHostAck && !targetsToClose.length
                 && (latest.provider !== 'ahp' || (!latest.metadata?.hostAcknowledged && !latest.metadata?.instantiationComplete));
               if (hostClosed || noWorker) {
+                // closeSessionHosts already fenced the execution. Agenda allows a concurrent provenance-only
+                // refresh, which must survive recording the acknowledgment for subsequent review verification.
+                latest = store.getSession(sid);
                 latest = store.updateSessionStatus(sid, { status: latest.status, expectedRevision: latest.revision },
                   { executionEndConfirmed: true, pendingHostCloseIds: [] });
                 reclaimSessionQueue(latest, actor.principal);

@@ -1,9 +1,10 @@
-import { readFileSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { openAgentQueueStore } from './agent-queues.mjs';
 import { createGatewayStateClient } from './state-client.mjs';
 import { assertPublicSessionMetadata } from './state-service.mjs';
-import { createGatewayStateStore, restoreGatewayStateBackup } from './state-store.mjs';
-import { resolveAgentQueueConfigPath } from './authority-store-paths.mjs';
+import { assertNoInterruptedRestore, canReclaimSessionQueue, createGatewayStateStore, restoreGatewayStateBackup, StateStoreError } from './state-store.mjs';
+import { resolveAgentQueueConfigPath, resolveAgentQueueStorePath } from './authority-store-paths.mjs';
 
 function parseOptionalJson(raw, flagName) {
   if (raw === undefined || raw === null) return undefined;
@@ -12,6 +13,37 @@ function parseOptionalJson(raw, flagName) {
   } catch (err) {
     throw new Error(`Invalid JSON for --${flagName}: ${err.message}`);
   }
+}
+
+export function upsertOfflineSession(store, params, configuredQueuePath) {
+  return store.withWriterLease(() => {
+    const previous = store.getSession(params.sessionId);
+    if (previous?.status === 'closed' && ['starting', 'active', 'idle', 'suspended', 'draining'].includes(params.status)) {
+      if (params.expectedRevision !== undefined && params.expectedRevision !== previous.revision) {
+        throw new StateStoreError('conflict', 'Session revision changed before reuse');
+      }
+      const path = resolveAgentQueueStorePath(store.statePath, configuredQueuePath);
+      let queue;
+      try {
+        if (path) {
+          assertNoInterruptedRestore(path);
+          if (lstatSync(path, { throwIfNoEntry: false })) {
+            queue = openAgentQueueStore(path, { withWriterLease: store.withWriterLease });
+          } else if (configuredQueuePath) {
+            throw new Error('Configured agent queue SQLite database not found');
+          }
+        }
+        if (queue?.hasNonterminalItems(previous.sessionId)) {
+          if (!canReclaimSessionQueue(previous)) throw new Error('Prior session execution end is not confirmed');
+          queue.reclaimOrphaned({ sessionId: previous.sessionId, machineId: previous.machineId,
+            actor: previous.owner || 'offline-state-cli', reason: 'session-reused-offline' });
+        }
+      } catch (err) {
+        throw new StateStoreError('queue-reclaim-pending', `Cannot verify or return the old queue offline; use the live Gateway. ${err.message}`);
+      } finally { queue?.close(); }
+    }
+    return store.upsertSession(params);
+  });
 }
 
 function parseOptionalInt(raw, flagName) {
@@ -67,6 +99,8 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
   let client = null;
   let localStore = null;
   let requiredAgentQueuePath;
+  const reuseQueuePath = flags['state-file'] && sub === 'session-upsert'
+    ? resolveAgentQueueConfigPath(flags['agent-queue-store-path']) : null;
 
   if (flags['state-file']) {
     if (sub === 'backup' && flags['agent-queue-store-path'] !== undefined) {
@@ -135,7 +169,7 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
       case 'session-upsert': {
         const metadata = flags['metadata-json'] ? parseOptionalJson(flags['metadata-json'], 'metadata-json') : undefined;
         assertPublicSessionMetadata(metadata);
-        output = await target.upsertSession({
+        const session = {
           sessionId: flags.id || subArgs[1],
           machineId: flags.machine,
           owner: flags.owner ?? null,
@@ -147,7 +181,8 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
           ...(flags['container-id'] !== undefined ? { containerId: flags['container-id'] } : {}),
           ...(metadata !== undefined ? { metadata } : {}),
           ...(flags['expected-revision'] !== undefined ? { expectedRevision: parseOptionalInt(flags['expected-revision'], 'expected-revision') } : {}),
-        });
+        };
+        output = localStore ? upsertOfflineSession(localStore, session, reuseQueuePath) : await target.upsertSession(session);
         break;
       }
 

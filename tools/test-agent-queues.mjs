@@ -21,7 +21,7 @@ import { createGatewayStateStore, encodeGatewayStateBackup, GATEWAY_STATE_SCHEMA
   restoreGatewayStateBackup, StateStoreError } from '../modules/gateway/state-store.mjs';
 import { openWriteBroker } from '../modules/gateway/write-broker.mjs';
 import { resolveAgentQueueConfigPath } from '../modules/gateway/authority-store-paths.mjs';
-import { runGatewayStateCli } from '../modules/gateway/state-cli.mjs';
+import { runGatewayStateCli, upsertOfflineSession } from '../modules/gateway/state-cli.mjs';
 
 const owner = 'operator@example.org';
 const operator = { principal: owner, machineId: 'node-a', allowedMachines: ['node-a'] };
@@ -264,6 +264,22 @@ test('handoff retry replays the original result and leaves newly queued work in 
   assert.throws(() => queue.handoffToSuccessor({ ...params, toSessionId: 'session-c' }), { code: 'idempotency-conflict' });
 });
 
+test('a same-Task handoff cannot merge two active items even at distinct positions', t => {
+  const queue = fixture(t);
+  const from = setStatus(queue, add(queue), 'active');
+  const filler = add(queue, { sessionId: 'session-b' });
+  const to = setStatus(queue, add(queue, { sessionId: 'session-b' }), 'active');
+  setStatus(queue, filler, 'done');
+  const request = { fromSessionId: from.sessionId, toSessionId: to.sessionId, actor: owner, idempotencyKey: 'handoff-a' };
+  assert.notEqual(from.position, to.position);
+  assert.throws(() => queue.handoffToSuccessor(request), { code: 'queue-handoff-conflict' });
+  assert.deepEqual(find(queue, from), from);
+  assert.deepEqual(find(queue, to), to);
+  assert.equal(queue.listEvents(from.queueItemId).some(event => event.eventType === 'successor-handoff'), false);
+  setStatus(queue, to, 'waiting', { blockerInfo });
+  assert.equal(queue.handoffToSuccessor(request).activeItemId, from.queueItemId);
+});
+
 test('handoff transfers active and waiting items before close; orphan recovery returns all three nonterminal states', t => {
   const queue = fixture(t);
   const a = setStatus(queue, add(queue), 'active');
@@ -471,6 +487,18 @@ test('list does not open a writable queue or initialize an absent database', asy
   assert.deepEqual(readdirSync(dir), []);
 });
 
+test('standby and read-only Gateways refuse to list against a different queue snapshot', async t => {
+  for (const options of [{ standby: true }, { readOnly: true }]) {
+    const state = createGatewayStateStore(options);
+    try {
+      const control = createControlPlane({
+        stateStore: state, readAgentQueueStore: () => assert.fail('Read current queue data against stale authorization'),
+      });
+      assert.equal((await control.dispatch({ op: 'agents.queue.list' }, operator)).code, 'standby-writer');
+    } finally { state.close(); }
+  }
+});
+
 test('enqueue and reassign validate an admitted Task even when the target queue is empty', async t => {
   const { queue, state, dispatch } = controlFixture(t);
   state.upsertThread({ threadId: 'task-a', activeSessionId: 'session-d' });
@@ -594,6 +622,39 @@ test('a machine-scoped admin cannot reclaim another machine’s closed session d
   assert.equal(find(queue, item).status, 'queued');
   assert.equal(call('sessions.updateStatus', 'closed-local').ok, true);
   assert.equal(reuseCalls, 1);
+});
+
+test('every session upsert checks the live source and destination machine for a scoped admin', t => {
+  const { state } = controlFixture(t);
+  const upsert = (sessionId, machineId) => dispatchStateRpc(state, {
+    op: 'sessions.upsert', params: { sessionId, machineId, owner, status: 'active' },
+  }, admin);
+  assert.equal(upsert('session-b', 'node-a').code, 'forbidden');
+  assert.equal(upsert('session-a', 'node-b').code, 'forbidden');
+  assert.equal(upsert('session-b', 'node-b').code, 'forbidden');
+  assert.equal(state.getSession('session-b').machineId, 'node-b');
+  assert.equal(upsert('session-a', 'node-a').ok, true);
+});
+
+test('orphan recovery does not return items for a newer Session schema', t => {
+  const { state, control, queue } = controlFixture(t, {
+    getAgentQueueStore: () => assert.fail('Queue recovery must not start for an incompatible Session'),
+  });
+  const item = add(queue);
+  const future = { ...state.getSession(item.sessionId), schemaVersion: 99, status: 'closed', executionEndConfirmed: true };
+  const getSession = state.getSession;
+  t.mock.method(state, 'getSession', id => id === future.sessionId ? future : getSession(id));
+  assert.equal(control.reclaimSessionQueue(future, owner), null);
+  assert.equal(find(queue, item).status, 'queued');
+});
+
+test('offline upsert fails closed if a reused session’s configured queue cannot be checked', t => {
+  const state = createGatewayStateStore();
+  t.after(() => state.close());
+  const previous = state.upsertSession({ sessionId: 'closed-session', machineId: 'node-a', owner, status: 'closed' });
+  const missing = join(directory(t), 'absent-queue.sqlite');
+  assert.throws(() => upsertOfflineSession(state, { ...previous, status: 'active' }, missing), { code: 'queue-reclaim-pending' });
+  assert.deepEqual(state.getSession(previous.sessionId), previous);
 });
 
 test('an admin cannot change the owner of a session with outstanding queue items', t => {
@@ -962,6 +1023,26 @@ test('an aborted reservation retains freshness and rejects the late claim ID aft
   assert.notEqual(claims[0], claims[1]);
 });
 
+test('a successor Task revision change during the Host claim rolls the switch back', async t => {
+  let changed = false;
+  const finished = [];
+  const { state, queue, dispatch } = controlFixture(t, {}, request => {
+    if (request.op === 'session.finishQueueAdmission') finished.push(request.committed);
+    else if (!changed) {
+      changed = true;
+      const binding = state.getThread('task-b');
+      state.upsertThread({ threadId: 'task-b', expectedRevision: binding.revision, incrementExecutionRevision: true });
+    }
+    return true;
+  });
+  const { item, params } = planSwitch(state, queue);
+  const result = await dispatch('agents.queue.next', params);
+  assert.equal(result.code, 'stale-revision', result.message);
+  assert.deepEqual(finished, [false]);
+  assert.deepEqual(find(queue, item), item);
+  assert.equal(queue.list({ sessionId: 'session-d' }).length, 0);
+});
+
 for (const committed of [false, true]) {
   test(`confirmed Host replacement settles the ${committed ? 'committed' : 'uncommitted'} reservation without contacting the replacement`, async t => {
     let time = Date.now();
@@ -1184,6 +1265,21 @@ test('explicit handoff preserves active work only after the same Task lease move
     activeItemId: active.queueItemId, idempotencyKey: 'handoff-a',
   });
   assert.equal(find(queue, active).sessionId, 'session-d');
+});
+
+test('a draining successor cannot receive queued or waiting work by explicit handoff', async t => {
+  const { state, dispatch, queue } = controlFixture(t);
+  const queued = add(queue);
+  const waiting = setStatus(queue, add(queue), 'waiting', { blockerInfo });
+  const claim = state.upsertThread({ threadId: queued.threadId, activeSessionId: queued.sessionId });
+  state.upsertThread({ threadId: claim.threadId, activeSessionId: 'session-d', expectedRevision: claim.revision });
+  state.updateSessionStatus('session-d', { status: 'draining', metadata: { hostClosePending: true } });
+  const reply = await dispatch('agents.queue.handoffToSuccessor', {
+    fromSessionId: queued.sessionId, toSessionId: 'session-d', idempotencyKey: 'draining-handoff',
+  });
+  assert.equal(reply.code, 'invalid-state');
+  assert.deepEqual(find(queue, queued), queued);
+  assert.deepEqual(find(queue, waiting), waiting);
 });
 
 test('an explicit return keeps the current machine scope after migration', async t => {

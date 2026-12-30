@@ -224,7 +224,7 @@ Agenda and Forum snapshots are staged in owner-only directories before publicati
 
 During Gateway handover, the standby defers opening Forum SQLite until it owns the writer lease. If the Forum database is unavailable after startup, Forum-bound workers stay fenced, but ordinary sessions remain available for repair.
 
-Agent follow-ups live in `<statePath>.agent-queues.sqlite`. Use `agents.queue.list` with `status: "returned"` to find work that needs reassignment. Listing does not initialize or repair the queue. Gateway returns unfinished work after it records that execution ended, even if a claim still needs settlement. A disconnect or a forced close with pending Host confirmations does not return work. Handoff, reorder, and reclaim return summaries; use the paginated queue list to inspect item details.
+Agent follow-ups live in `<statePath>.agent-queues.sqlite`. Use `agents.queue.list` on the current Gateway writer with `status: "returned"` to find work that needs reassignment. Listing does not initialize or repair the queue. Gateway returns unfinished work after it records that execution ended, even if a claim still needs settlement. A disconnect or a forced close with pending Host confirmations does not return work. Handoff, reorder, and reclaim return summaries; use the paginated queue list to inspect item details.
 
 Enqueue and reassign respect the target session's Task binding. Only an operator with Gateway admin authority can use `operatorOverride` to assign unrelated work or place dedicated work in a shared queue.
 
@@ -235,6 +235,8 @@ Supply a new `idempotencyKey` for each `agents.queue.next` or `agents.queue.hand
 Gateway state backups and encrypted whole-system backups include the queue database when present. Restore preserves waiting blockers and returned work, but discards live Host reservations from the archive and prevents their request keys from being used again. Backups with queues use format markers that make older restorers reject them instead of omitting the queue.
 
 Use `--agent-queue-store-path` with offline `aperture gateway state backup` to select the source, or with offline `aperture gateway state restore` to select the destination. `gantry gateway backup` accepts the flag as a source override; `gantry gateway restore` does not accept a queue destination override. After a whole-system restore, point Gateway's `agentQueueStorePath` setting at the returned `agentQueueStorePath`, or use the default companion path next to the restored Tier 1 state.
+
+Offline `aperture gateway state session-upsert --state-file` checks the queue before reusing a closed session ID. Pass `--agent-queue-store-path` if the queue uses a custom path. If offline verification or return fails, use the live Gateway to resolve the outstanding work before retrying.
 
 On Windows, keep Gateway state in an owner-only directory so SQLite can protect its sidecar files. A Gateway that encounters a newer queue schema leaves the database untouched and reports the mismatch under `agentQueues` in its health response.
 

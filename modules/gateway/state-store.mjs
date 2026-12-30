@@ -15,7 +15,7 @@ import {
   deriveAssetId as deriveAssetIdImpl,
   normalizeAssetPath as normalizeAssetPathImpl,
 } from './state-assets.mjs';
-import { assertCurrentAhpSchema, createAhpControlOps, guidanceFields } from './state-ahp.mjs';
+import { assertCurrentAhpSchema, createAhpControlOps, guidanceFields, hasSupportedAhpSchema } from './state-ahp.mjs';
 import { createWorkRoutingOps } from './state-work.mjs';
 import { assertSafeDatabasePaths, secureWindowsDatabasePaths, snapshotForumDatabase, snapshotSqliteDatabase } from './forum-store.mjs';
 import { snapshotComputeDatabase } from './compute-snapshot.mjs';
@@ -26,6 +26,7 @@ import { isGatewayStateId } from './gateway-state-id.mjs';
 export const GATEWAY_STATE_SCHEMA_VERSION = SUPPORTED_STATE_SCHEMA_VERSION;
 export function canReclaimSessionQueue(session) {
   if (!session) return true;
+  if (!hasSupportedAhpSchema(session)) return false;
   if (session.pendingHostCloseIds?.length) return false;
   if (session.executionEndConfirmed === true || session.hostLossConfirmed === true) return true;
   const terminal = ['closed', 'failed', 'error'].includes(session.status);

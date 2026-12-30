@@ -535,6 +535,9 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
     if (!rows.length) return;
     const destination = rowsForSession(toSessionId);
     if (fresh && destination.length) throw error('task-switch-isolation-required', 'The successor session must have an empty queue');
+    if (rows.filter(row => row.status === 'active').length + destination.filter(row => row.status === 'active').length > 1) {
+      throw error('queue-handoff-conflict', 'A successor queue cannot hold more than one active follow-up');
+    }
     const positions = new Set(destination.map(row => row.position));
     if (rows.some(row => positions.has(row.position) || destination.some(target => target.thread_id !== row.thread_id
       && (target.assignment_mode === 'dedicated' || row.assignment_mode === 'dedicated')))) {
