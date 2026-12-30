@@ -7581,6 +7581,7 @@ export function createControlPlane({
             authorizeClaim: authorizePrClaim,
           });
           emitChange('pr.merged', { prId: result.pr.prId, mergeSha: result.pr.mergeSha, claimSettled: Boolean(result.claim) });
+          break;
         }
         case 'fence.status': {
           const fence = typeof getResourceFence === 'function' ? getResourceFence() : null;

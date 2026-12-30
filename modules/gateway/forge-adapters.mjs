@@ -1236,7 +1236,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
         author: r.uniqueName || r.displayName || 'unknown',
         isBot: Boolean(r.isContainer),
         verdict: Number(r.vote) >= 5 ? 'approve' : (Number(r.vote) <= -5 ? 'request-changes' : 'comment'),
-        commitSha: raw.lastMergeSourceCommit?.commitId || null,
+        commitSha: null,
         body: '',
         submittedAt: raw.closedDate || raw.creationDate,
       }));

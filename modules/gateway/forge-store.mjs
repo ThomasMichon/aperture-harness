@@ -909,7 +909,7 @@ export function openForgeStore(dbPath = ':memory:', {
     });
   }
 
-  function savePrDoc(prDoc, { threadId = null } = {}) {
+  function savePrDoc(prDoc, { threadId = null, preserveAdoVoteCommits = false } = {}) {
     assertWritable();
     const existing = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(prDoc.prId);
     const prevDoc = existing ? JSON.parse(String(existing.doc_json)) : {};
@@ -923,7 +923,15 @@ export function openForgeStore(dbPath = ':memory:', {
       merged.checks = mergeSnapshotEntries(prevDoc.checks, prDoc.checks, check => check.checkId || check.name, checkFields);
     }
     if (Array.isArray(prDoc.reviews)) {
-      merged.reviews = mergeSnapshotEntries(prevDoc.reviews, prDoc.reviews, review => review.reviewId, reviewFields);
+      merged.reviews = mergeSnapshotEntries(prevDoc.reviews, prDoc.reviews, review => review.reviewId, reviewFields, (prior, review) => {
+        // Azure DevOps reports the vote, not the revision it was cast on.
+        if (preserveAdoVoteCommits && prDoc.forgeKind === 'ado' && typeof review.reviewId === 'string'
+            && review.reviewId.startsWith('ado-rev-') && review.commitSha == null && prior.commitSha
+            && prior.verdict === review.verdict && prior.author === review.author) {
+          return { ...review, commitSha: prior.commitSha };
+        }
+        return review;
+      });
     }
     if (Array.isArray(prDoc.threads)) {
       merged.threads = mergeSnapshotEntries(prevDoc.threads, prDoc.threads, thread => thread.threadId, threadFields, (prior, thread) => ({
@@ -1364,7 +1372,9 @@ export function openForgeStore(dbPath = ':memory:', {
     });
     assertPrSnapshotIdentity(remote, parsed);
     const { value: saved, events } = commitPrChange(record => {
-      const pr = savePrDoc({ ...remote, prProfile: effectiveProfile, prProfileOverride }, { threadId: localDoc?.threadId || null });
+      const pr = savePrDoc({ ...remote, prProfile: effectiveProfile, prProfileOverride }, {
+        threadId: localDoc?.threadId || null, preserveAdoVoteCommits: true,
+      });
       recordSnapshotDiffEvents(localDoc, pr, record);
       return pr;
     });

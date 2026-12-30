@@ -18,6 +18,7 @@ import { CONTROL_OPERATIONS, createControlPlane, createGatewayControlClient } fr
 import { createControlMcpHandler, listControlMcpTools } from '../modules/gateway/control-mcp.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { openForgeStore } from '../modules/gateway/forge-store.mjs';
+import { openResourceFence } from '../modules/gateway/resource-fence.mjs';
 import { normalizePrId } from '../modules/gateway/forge-normalize.mjs';
 import { createForgeAdapterRegistry } from '../modules/gateway/forge-adapters.mjs';
 import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
@@ -417,6 +418,40 @@ test('background PR reopening waits for Host teardown and cannot restore a claim
     finishHostClose();
     forge.close();
     state.close();
+  }
+});
+
+test('prs.merge returns the merged PR and settled claim with or without a resource fence', async () => {
+  for (const withFence of [false, true]) {
+    const state = createGatewayStateStore({ statePath: null });
+    const forge = openForgeStore(':memory:', { allowOfflineSimulation: true });
+    const fence = withFence ? openResourceFence(':memory:') : null;
+    forge.bindGatewayState(state);
+    const control = createControlPlane({
+      stateStore: state, listLiveProviders: () => [], getForgeStore: () => forge, getResourceFence: () => fence,
+    });
+    const dispatch = (op, params) => control.dispatch({ op, params }, { principal: 'writer' });
+    try {
+      state.upsertSession({ sessionId: 'thread-1', machineId: 'example-node', owner: 'writer' });
+      const { repoKey } = forge.upsertRepo({
+        repoKey: 'github:github.com/example/app', prProfile: { mergePolicy: 'self-merge', requiredApprovals: 0 },
+      });
+      const opened = await dispatch('prs.open', { repo: repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1' });
+      assert.equal(opened.ok, true, opened.message);
+      const { pr: { prId }, claim } = opened.result;
+      const merged = await dispatch('prs.merge', { prId });
+      assert.equal(merged.ok, true, merged.message);
+      assert.equal(merged.result.merged, true);
+      assert.equal(merged.result.pr.prId, prId);
+      assert.equal(merged.result.pr.state, 'merged');
+      assert.equal(merged.result.claim.claimId, claim.claimId);
+      assert.equal(merged.result.claim.status, 'settled');
+      assert.equal(merged.result.claim.settledReason, 'pr-merged');
+    } finally {
+      fence?.close();
+      forge.close();
+      state.close();
+    }
   }
 });
 

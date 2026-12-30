@@ -1197,6 +1197,43 @@ test('Azure DevOps review threads keep blocking decisions and normalized authors
   } finally { store.close(); }
 });
 
+test('Azure DevOps refresh preserves known commits for unchanged votes without inventing revisions', async () => {
+  let headSha = 'head-one';
+  const recorded = { id: 'reviewer-id', uniqueName: 'reviewer', vote: 0 };
+  const external = { id: 'external-id', uniqueName: 'external-reviewer', vote: 10 };
+  const adapterRegistry = registry(ado, async (url, { method, body }) => {
+    if (url.includes('/connectionData?')) return response({ authenticatedUser: { id: recorded.id, uniqueName: recorded.uniqueName } });
+    if (method === 'PUT') {
+      recorded.vote = JSON.parse(body).vote;
+      return response(recorded);
+    }
+    if (/\/(threads|statuses)\?/u.test(url)) return response({ value: [] });
+    return response({
+      ...adoRevision, lastMergeSourceCommit: { commitId: headSha }, pullRequestId: 1, title: 'Feature', status: 'active',
+      createdBy: { id: 'author-id', uniqueName: 'author' }, reviewers: [recorded, external],
+    });
+  });
+  const store = openForgeStore(':memory:', { adapterRegistry });
+  try {
+    store.upsertRepo(ado);
+    const { pr: { prId } } = await store.openPr({ repo: ado.repoKey, title: 'Feature', headRef: 'feature' });
+    const { review } = await store.submitPrReview({ prId, reviewer: 'worker', verdict: 'approve' });
+    assert.equal(review.commitSha, 'head-one');
+    headSha = 'head-two';
+    const { pr } = await store.getPr(prId, { refresh: true });
+    assert.equal(pr.headSha, 'head-two');
+    assert.deepEqual(Object.fromEntries(pr.reviews.map(vote => [vote.reviewId, vote.commitSha])), {
+      'ado-rev-reviewer-id': 'head-one', 'ado-rev-external-id': null,
+    });
+    assert.equal(pr.reviewDecision, 'APPROVED');
+
+    recorded.vote = -10;
+    const refreshed = (await store.getPr(prId, { refresh: true })).pr;
+    assert.equal(refreshed.reviews.find(vote => vote.reviewId === review.reviewId).commitSha, null);
+    assert.equal(refreshed.reviewDecision, 'CHANGES_REQUESTED');
+  } finally { store.close(); }
+});
+
 test('Azure DevOps comment reviews leave an existing changes-requested vote intact', async () => {
   let vote = -10;
   let votesWritten = 0;
