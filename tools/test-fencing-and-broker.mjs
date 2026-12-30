@@ -3290,6 +3290,14 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     assert.equal(containerPolicy.credentialBoundary, 'container');
     assert.equal(containerPolicy.shellToolsAllowed, false);
 
+    // Shell tools are enabled ONLY when BOTH container credential isolation AND dedicated OS worker UID are active.
+    const fullContainedPolicy = selectBoundarySafeNativeTools({ containerIsolated: true, dedicatedOsAccount: true, platform: 'linux' });
+    assert.equal(fullContainedPolicy.credentialBoundary, 'container');
+    assert.equal(fullContainedPolicy.shellToolsAllowed, true);
+    assert.ok(fullContainedPolicy.nativeCandidates.includes('bash'));
+    assert.ok(fullContainedPolicy.nativeCandidates.includes('read_bash'));
+    assert.equal(fullContainedPolicy.nativeCandidates.includes('grep'), false);
+
     assert.ok(assertWorkspacePathSafe('src/app.js', ws).includes('workspace'));
     assert.throws(() => assertWorkspacePathSafe('../outside-secret.txt', ws), /escapes workspace/iu);
     assert.throws(() => assertWorkspacePathSafe(join(ws, '.ssh', 'id_ed25519'), ws), /credential boundary/iu);

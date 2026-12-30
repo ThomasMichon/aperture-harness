@@ -99,10 +99,17 @@ export function assertWorkspacePathSafe(rawPath, workspaceRoot, { realHomeDir = 
 export function selectBoundarySafeNativeTools({
   containerIsolated = isRunningInContainerBoundary(),
   dedicatedOsAccount = false,
+  platform = process.platform,
 } = {}) {
-  // The SDK's recursive tools cannot apply our path policy to every traversed file.
+  // The SDK's recursive file tools cannot apply our path policy to every traversed file.
+  // Shell tools are enabled ONLY when BOTH a credential-isolated container boundary AND a
+  // dedicated non-root OS worker account (kernel cgroup v2 + setpriv UID isolation) are active.
   const fileTools = ['view', 'edit', 'create'];
+  const shellTools = platform === 'win32'
+    ? ['powershell', 'read_powershell']
+    : ['bash', 'read_bash'];
   const hasOsCredentialBoundary = Boolean(containerIsolated || dedicatedOsAccount);
+  const shellToolsAllowed = Boolean(containerIsolated && dedicatedOsAccount);
   const credentialBoundary = containerIsolated
     ? 'container'
     : (dedicatedOsAccount
@@ -111,8 +118,8 @@ export function selectBoundarySafeNativeTools({
   return {
     credentialBoundary,
     hasOsCredentialBoundary,
-    shellToolsAllowed: false,
-    nativeCandidates: fileTools,
+    shellToolsAllowed,
+    nativeCandidates: shellToolsAllowed ? [...fileTools, ...shellTools] : fileTools,
   };
 }
 
@@ -451,9 +458,14 @@ export async function startVenueRuntime({
 
   const { CopilotClient, RuntimeConnection, AhpClient, WebSocketTransport } = sdkPackages || await loadSdk({ sdkDir });
   const boundary = processBoundary || createLinuxVenueProcessBoundary(linuxVenueContainmentOptions());
+  const hasDedicatedWorkerUid = Boolean(
+    typeof process.geteuid === 'function'
+    && Number.isSafeInteger(boundary.workerIdentity?.uid)
+    && boundary.workerIdentity.uid !== process.geteuid(),
+  );
   const toolPolicy = selectBoundarySafeNativeTools({
     containerIsolated: containerIsolated ?? isRunningInContainerBoundary(),
-    dedicatedOsAccount: dedicatedOsAccount || Boolean(boundary.workerIdentity),
+    dedicatedOsAccount: Boolean(dedicatedOsAccount || hasDedicatedWorkerUid),
   });
 
   // Zero-inference proof server: any unexpected model call increments venueModelRequests and fails closed with 503.
@@ -465,6 +477,7 @@ export async function startVenueRuntime({
   });
   const approveAll = async () => ({ kind: 'approved' });
   let venueSdk = null;
+  let venueSession = null;
   let venueState = null;
   let workspaceFiles = null;
   const nativeMap = new Map();
@@ -496,21 +509,37 @@ export async function startVenueRuntime({
     workspaceFiles = openWorkspaceFiles(workspace, boundary);
 
     const listedTools = await venueSdk.rpc.tools.list({});
-    const available = new Set((listedTools.tools ?? []).map(tool => tool.name));
+    const listedByName = new Map((listedTools.tools ?? []).map(tool => [tool.name, tool]));
+    const repoTag = repo ? ` repo=${repo}` : '';
+    const branchTag = branch ? ` branch=${branch}` : '';
     for (const tool of WORKSPACE_FILE_TOOLS) {
-      if (!available.has(tool.name)) continue;
+      if (!listedByName.has(tool.name)) continue;
       const prefixed = `${prefix}_${tool.name}`;
-      nativeMap.set(prefixed, { nativeName: tool.name, tool });
-      const repoTag = repo ? ` repo=${repo}` : '';
-      const branchTag = branch ? ` branch=${branch}` : '';
+      nativeMap.set(prefixed, { nativeName: tool.name, kind: 'workspace-file', tool });
       projectedTools.push({
         name: prefixed,
         description: `[Venue ${prefix} on ${hostname()} (${process.platform}),${repoTag}${branchTag} cwd=${workspace}] ${tool.description || ''}`,
         inputSchema: tool.parameters || { type: 'object', properties: {} },
       });
     }
+    if (toolPolicy.shellToolsAllowed) {
+      const shellNames = process.platform === 'win32'
+        ? ['powershell', 'read_powershell']
+        : ['bash', 'read_bash'];
+      for (const shellName of shellNames) {
+        const sdkTool = listedByName.get(shellName);
+        if (!sdkTool) continue;
+        const prefixed = `${prefix}_${shellName}`;
+        nativeMap.set(prefixed, { nativeName: shellName, kind: 'sdk-shell', tool: sdkTool });
+        projectedTools.push({
+          name: prefixed,
+          description: `[Venue ${prefix} on ${hostname()} (${process.platform}),${repoTag}${branchTag} cwd=${workspace}] ${sdkTool.description || ''}`,
+          inputSchema: sdkTool.parameters || { type: 'object', properties: {} },
+        });
+      }
+    }
 
-    const venueSession = await venueSdk.createSession({
+    venueSession = await venueSdk.createSession({
       workingDirectory: workspace,
       filesystem: { workingDirectory: workspace },
       model: 'zero/dummy',
@@ -1206,13 +1235,32 @@ export async function startVenueRuntime({
           try {
             assertToolAuthorized();
             shellActivity.beforeToolCall(mapped.nativeName);
-            const text = await workspaceFiles.execute(mapped.nativeName, parsedArgs, { beforeExecute: assertToolAuthorized });
-            finalResult = {
-              success: true,
-              pastTenseMessage: `Executed ${toolName} on venue ${effectivePrefix} (${hostname()})`,
-              content: [{ type: 'text', text }],
-            };
-            log({ event: 'venue-tool-completed', venueId, toolName, success: true, venueModelRequests });
+            if (mapped.kind === 'sdk-shell') {
+              const execRes = await venueSession.rpc.tools.execute({
+                name: mapped.nativeName,
+                arguments: parsedArgs,
+                toolCallId: callId,
+              });
+              const text = typeof execRes?.textResultForLlm === 'string'
+                ? execRes.textResultForLlm
+                : JSON.stringify(execRes);
+              const isSuccess = execRes?.resultType !== 'failure' && execRes?.resultType !== 'rejected';
+              finalResult = {
+                success: isSuccess,
+                pastTenseMessage: `Executed ${toolName} on venue ${effectivePrefix} (${hostname()})`,
+                content: [{ type: 'text', text }],
+                ...(isSuccess ? {} : { error: { message: text } }),
+              };
+              log({ event: 'venue-tool-completed', venueId, toolName, success: isSuccess, venueModelRequests });
+            } else {
+              const text = await workspaceFiles.execute(mapped.nativeName, parsedArgs, { beforeExecute: assertToolAuthorized });
+              finalResult = {
+                success: true,
+                pastTenseMessage: `Executed ${toolName} on venue ${effectivePrefix} (${hostname()})`,
+                content: [{ type: 'text', text }],
+              };
+              log({ event: 'venue-tool-completed', venueId, toolName, success: true, venueModelRequests });
+            }
           } catch (err) {
             finalResult = revokedResult ?? {
               success: false,
