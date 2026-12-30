@@ -20,7 +20,7 @@ import {
   strengthenPrProfile,
 } from './forge-normalize.mjs';
 import {
-  classifyParticipantKind, computeReviewDecision, getForgeRequestContext, matchReviewThreadAnchors, runWithForgeRequestContext,
+  classifyParticipantKind, computeReviewDecision, getForgeRequestContext, gitHubCloudApiHost, matchReviewThreadAnchors, runWithForgeRequestContext,
 } from './forge-adapters.mjs';
 
 // Phase 8.2: Centralized Multi-Forge State Manager & PRs-as-Conversations Engine.
@@ -1192,12 +1192,24 @@ export function openForgeStore(dbPath = ':memory:', {
       /(?:(?:[a-z][a-z0-9+.-]*:)?\/\/|(?:github|ado|gitea):|[a-z0-9_.-]+\.[a-z]{2,}[:/])[^\s<>"'`()[\]]+/giu, ' ',
     ));
     for (const { doc_json: json } of db.prepare("SELECT doc_json FROM repos WHERE visibility <> 'public'").iterate()) {
-      const { forgeKind, host, port, basePath, org, project, repo, slug } = JSON.parse(json);
+      const { forgeKind, host, port, basePath, org, project, repo, slug, scheme: repoScheme } = JSON.parse(json);
       const hostPort = port ? `${host}:${port}` : host;
       const instance = foldPattern(hostPort) + escapePattern(basePath || '');
       const slugPattern = foldPattern(slug);
+      const apiRoots = [];
+      if (forgeKind === 'github') {
+        const cloudHost = gitHubCloudApiHost({ host, port });
+        if (cloudHost) apiRoots.push(foldPattern(cloudHost));
+        if (!gitHubCloudApiHost({ host, port, scheme: repoScheme })) {
+          apiRoots.push(`${instance}${foldPattern('/api/v3')}`);
+          if (basePath) apiRoots.push(foldPattern(`${hostPort}/api/v3`));
+        }
+      } else if (forgeKind === 'gitea') {
+        apiRoots.push(`${instance}${foldPattern('/api/v1')}`);
+      }
       const aliases = [
         `${foldPattern(forgeKind)}:${instance}[/:]${slugPattern}`,
+        ...apiRoots.map(root => `${scheme}${root}${foldPattern('/repos/')}${slugPattern}`),
         ...(forgeKind === 'ado'
           ? [
               `${scheme}${instance}/${slugPattern}`,
@@ -1208,7 +1220,8 @@ export function openForgeStore(dbPath = ':memory:', {
               ].map(alias => scheme + foldPattern(alias)),
               ...(host === 'dev.azure.com'
                 ? [
-                    `${scheme}${foldPattern(`${org}.visualstudio.com/`)}(?:[A-Za-z0-9_.~ -]+/)*${foldPattern(`${project}/_git/${repo}`)}`,
+                    ...['_git', '_apis/git/repositories'].map(path =>
+                      `${scheme}${foldPattern(`${org}.visualstudio.com/`)}(?:[A-Za-z0-9_.~ -]+/)*${foldPattern(`${project}/${path}/${repo}`)}`),
                     `(?:[A-Za-z0-9._-]+@)?${foldPattern('ssh.dev.azure.com:v3/')}${slugPattern}`,
                   ]
                 : []),

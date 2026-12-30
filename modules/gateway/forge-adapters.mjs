@@ -65,11 +65,16 @@ function applySubmittedBlockingFlags(threads, reviewId, anchors) {
   return threads.map(thread => flags.has(thread.threadId) ? { ...thread, blocking: flags.get(thread.threadId) } : thread);
 }
 
-function gitHubCloudApiOrigin(repo) {
-  if (repo.host.endsWith('.ghe.com') || (repo.host === 'github.com' && !repo.port && repo.scheme !== 'http')) {
-    return `https://api.${repo.host}`;
+export function gitHubCloudApiHost({ host, port, scheme }) {
+  if (host.endsWith('.ghe.com') || (host === 'github.com' && !port && scheme !== 'http')) {
+    return `api.${host}`;
   }
   return null;
+}
+
+function gitHubCloudApiOrigin(repo) {
+  const host = gitHubCloudApiHost(repo);
+  return host ? `https://${host}` : null;
 }
 
 function buildApiBaseUrl(repo) {

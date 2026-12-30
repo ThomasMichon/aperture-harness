@@ -343,7 +343,8 @@ const HTML_REFERENCE_TEXT = new Map(Object.entries({
 }));
 
 function decodeForgeHtmlReferences(value) {
-  return value.replace(/&(?:#([0-9]{1,7})|#[xX]([0-9a-fA-F]{1,6})|([A-Za-z][A-Za-z0-9]{1,31}));/gu,
+  // HTML consumes the entire numeric reference, including leading zeroes, even without a semicolon.
+  return value.replace(/&(?:#([0-9]+);?|#[xX]([0-9a-fA-F]+);?|([A-Za-z][A-Za-z0-9]{1,31});)/gu,
     (reference, decimal, hex, name) => {
       if (name) return HTML_REFERENCE_TEXT.get(name) ?? reference;
       const point = decimal ? Number(decimal) : Number.parseInt(hex, 16);

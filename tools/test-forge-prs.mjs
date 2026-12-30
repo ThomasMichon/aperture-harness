@@ -380,6 +380,42 @@ test('public PR publication rejects private references on the default SSH port',
   } finally { store.close(); }
 });
 
+test('public PR writes reject REST links to private repositories across forges', async () => {
+  const store = openForgeStore(':memory:', { allowOfflineSimulation: true });
+  try {
+    store.upsertRepo({ ...github, visibility: 'public', prProfile: { mergePolicy: 'self-merge', requiredApprovals: 0 } });
+    for (const repoKey of [
+      'github:github.com/example/private',
+      'github:ghe.example.org/example/private',
+      'github:tenant.ghe.com/example/private',
+      'gitea:code.example.org/Forge/example/private',
+      'ado:dev.azure.com/example/project/private',
+    ]) store.upsertRepo({ repoKey, visibility: 'private' });
+    const open = body => store.openPr({ repo: github.repoKey, title: 'Feature', headRef: 'feature', body });
+    const { pr: { prId } } = await open([
+      'https://api.github.com/repos/example/public/pulls/1',
+      'https://ghe.example.org:8443/api/v3/repos/example/private/pulls/1',
+      'https://code.example.org/forge/api/v1/repos/example/private/pulls/1',
+    ].join('\n'));
+    const denied = { code: 'visibility-violation' };
+    for (const body of [
+      'https://api.github.com/repos/example/private/pulls/1',
+      'https://ghe.example.org/api/v3/repos/example/private/pulls/1',
+      'https://api.tenant.ghe.com/repos/example/private/pulls/1',
+      'https://code.example.org/Forge/api/v1/repos/example/private/pulls/1',
+      'https://dev.azure.com/example/project/_apis/git/repositories/private/pullrequests/1',
+      'https://example.visualstudio.com/project/_apis/git/repositories/private/pullrequests/1',
+    ]) {
+      await assert.rejects(open(body), denied);
+      await assert.rejects(store.updatePr({ prId, body }), denied);
+      await assert.rejects(store.replyToPrThread({ prId, body }), denied);
+      await assert.rejects(store.submitPrReview({ prId, reviewer: 'other', verdict: 'comment', body }), denied);
+      await assert.rejects(store.mergePr({ prId, commitTitle: `Merge ${body}` }), denied);
+    }
+    assert.equal((await store.getPr(prId)).pr.state, 'open');
+  } finally { store.close(); }
+});
+
 test('signed object-storage URLs never reach forge writes', async () => {
   let writes = 0;
   const adapterRegistry = registry(github, async () => {
@@ -424,9 +460,14 @@ test('Markdown entities and punctuation escapes cannot hide credentials or priva
     const escapedPrivateLink = String.raw`[private](https://code.example.org/private\/service)`;
     const combinedParameter = '[report](https://objects.example.org/report?token&amp;#92;&equals;fixture)';
     const combinedPrivateLink = String.raw`[private](https://code.example.org/unused/..\/private&amp;#92;&sol;s&#x65;rvice)`;
+    const decimalUserInfo = '<a href="https://example:fixture-value&#64example.org/repo">link</a>';
+    const hexUserInfo = '<a href="https://example:fixture-value&#x40www.example.org/repo">link</a>';
+    const paddedUserInfo = '<a href="https://example:fixture-value&#000000064example.org/repo">link</a>';
+    const decimalPrivateLink = '<a href="https://code.example.org&#47private/service">link</a>';
+    const hexPrivateLink = '<a href="https://code.example.org&#x2fprivate/service">link</a>';
     for (const [body, code] of [
-      ...[signed, escapedParameter, escapedPrefix, combinedParameter].map(body => [body, 'credential-in-content']),
-      ...[privateLink, escapedPrivateLink, combinedPrivateLink].map(body => [body, 'visibility-violation']),
+      ...[signed, escapedParameter, escapedPrefix, combinedParameter, decimalUserInfo, hexUserInfo, paddedUserInfo].map(body => [body, 'credential-in-content']),
+      ...[privateLink, escapedPrivateLink, combinedPrivateLink, decimalPrivateLink, hexPrivateLink].map(body => [body, 'visibility-violation']),
     ]) {
       await assert.rejects(store.openPr({ ...args, body }), { code });
       await assert.rejects(store.updatePr({ prId, body }), { code });
