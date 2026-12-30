@@ -686,6 +686,9 @@ export async function main(argv) {
             if (req.op === 'status') return await runtime.status();
             if (req.op === 'venue.attach') return { ok: true, ...(await runtime.attach(req)) };
             if (req.op === 'venue.executeMuxed' && req.venueId === venueId) return { ok: true, result: await runtime.executeMuxed(req) };
+            if (req.op === 'venue.readCustomizationResource' && req.venueId === venueId) {
+              return { ok: true, result: await runtime.readCustomizationResource(req) };
+            }
             if (req.op === 'venue.detach') {
               await runtime.detach(req);
               return { ok: true, detached: true };

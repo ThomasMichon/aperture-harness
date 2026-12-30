@@ -44,6 +44,7 @@ export const CORE_MUXED_VENUE_TOOLS = freeze([
 export const CORE_VENUE_TOOL_SCHEMAS = Object.freeze(Object.fromEntries(
   CORE_MUXED_VENUE_TOOLS.map(tool => [tool.nativeName, tool.parameters]),
 ));
+export const CORE_VENUE_TOOL_NAMES = Object.freeze(Object.keys(CORE_VENUE_TOOL_SCHEMAS));
 
 const annotations = new Set(['$comment', 'title', 'description', 'default', 'examples', 'deprecated', 'readOnly', 'writeOnly']);
 const composites = ['oneOf', 'anyOf', 'allOf'];
