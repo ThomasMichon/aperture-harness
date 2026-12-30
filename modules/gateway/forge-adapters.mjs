@@ -542,12 +542,17 @@ function validateGitHubStylePrRead(forge, number, pr) {
   });
 }
 
+function readAdoReviewers(pr) {
+  return pr?.reviewers === undefined ? [] : requireForgeList(pr.reviewers, 'Azure DevOps reviewers');
+}
+
 function validateAdoPrRead(number, pr) {
   validatePrRead('Azure DevOps', number, {
     nativeNumber: pr?.pullRequestId, state: pr?.status, activeState: 'active', terminalStates: ['abandoned', 'completed'],
     headSha: pr?.lastMergeSourceCommit?.commitId,
     baseRef: typeof pr?.targetRefName === 'string' ? pr.targetRefName.replace(/^refs\/heads\//u, '') : null,
   });
+  readAdoReviewers(pr);
 }
 
 function computeNormalizedPr({
@@ -1230,7 +1235,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
           })),
         };
       });
-    const reviews = (Array.isArray(raw.reviewers) ? raw.reviewers : [])
+    const reviews = readAdoReviewers(raw)
       .filter(r => r.isContainer !== true && Number(r.vote || 0) !== 0)
       .map(r => ({
         reviewId: `ado-rev-${r.id}`,

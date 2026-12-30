@@ -1204,6 +1204,41 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
     } finally { store.close(); }
   });
 
+  test('malformed Azure DevOps reviewer collections cannot clear a cached changes-requested vote', async () => {
+    const repo = normalizeForgeRepo('ado:dev.azure.com/example/project/app');
+    const validReviewers = [{ id: 'reviewer-id', uniqueName: 'reviewer', vote: -10 }];
+    let reviewers = validReviewers;
+    let mergeWrites = 0;
+    const adapterRegistry = createForgeAdapterRegistry({
+      accountBindings: { [repo.repoKey]: 'example-ado' },
+      resolveVaultCredential: async () => ({ token: 'fixture-token' }),
+      async fetchFn(url, { method, body }) {
+        const path = new URL(url).pathname;
+        if (path.endsWith('/threads') || path.endsWith('/statuses')) return makeJsonResponse(200, { value: [] });
+        if (method === 'PATCH' && JSON.parse(body).status === 'completed') mergeWrites++;
+        return makeJsonResponse(200, { ...adoRevision, pullRequestId: 1, title: 'Feature', status: 'active', reviewers });
+      },
+    });
+    const store = openForgeStore(':memory:', { adapterRegistry });
+    try {
+      store.upsertRepo({ ...repo, prProfile: { mergePolicy: 'self-merge', requiredApprovals: 0 } });
+      const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: 'Feature', headRef: 'feature' });
+      const cached = await store.getPr(prId, { refresh: true });
+      assert.equal(cached.pr.reviewDecision, 'CHANGES_REQUESTED');
+      assert.equal(cached.pr.reviews.length, 1);
+      for (const invalid of [{}, null, 'invalid']) {
+        reviewers = invalid;
+        await assert.rejects(store.getPr(prId, { refresh: true }), { code: 'forge-invalid-response' });
+        await assert.rejects(store.updatePr({ prId, title: 'Renamed' }), { code: 'forge-invalid-response' });
+        await assert.rejects(store.mergePr({ prId }), { code: 'forge-invalid-response' });
+        assert.deepEqual(await store.getPr(prId), cached);
+      }
+      reviewers = validReviewers;
+      await assert.rejects(store.mergePr({ prId }), /CHANGES_REQUESTED/u);
+      assert.equal(mergeWrites, 0);
+    } finally { store.close(); }
+  });
+
   test('a malformed forge list leaves the last good review or blocking-thread snapshot intact', async () => {
     for (const forgeKind of ['github', 'gitea', 'ado']) {
       const spec = {
