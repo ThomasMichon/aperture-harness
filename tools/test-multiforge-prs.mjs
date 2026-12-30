@@ -992,6 +992,62 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
     } finally { store.close(); }
   });
 
+  test('GitHub required checks wait for the exact Apps declared by protection and rulesets', async () => {
+    const repo = normalizeForgeRepo('github:github.com/example/app');
+    const raw = { number: 1, title: 'Feature', state: 'open', ...gitStyleRevision };
+    const runs = [{ id: 1, name: 'ci', app: { id: 99 }, conclusion: 'success' }];
+    let mergePosts = 0;
+    const adapterRegistry = createForgeAdapterRegistry({
+      accountBindings: { [repo.repoKey]: 'example-github' },
+      resolveVaultCredential: async () => ({ token: 'fixture-token' }),
+      async fetchFn(url) {
+        const path = new URL(url).pathname;
+        if (path.includes('/protection/')) return makeJsonResponse(200, {
+          contexts: ['ci', 'legacy-ci'], checks: [{ context: 'ci', app_id: 42 }, { context: 'legacy-ci', app_id: -1 }],
+        });
+        if (path.includes('/rules/branches/')) return makeJsonResponse(200, [{
+          type: 'required_status_checks',
+          parameters: { required_status_checks: [{ context: 'ci', integration_id: 43 }, { context: 'ruleset-ci', integration_id: null }] },
+        }]);
+        if (path === '/graphql') {
+          return makeJsonResponse(200, { data: { repository: { pullRequest: { reviewThreads: { pageInfo: {}, nodes: [] } } } } });
+        }
+        if (path.endsWith('/check-runs')) {
+          return makeJsonResponse(200, { check_runs: runs.map(run => ({ status: 'completed', ...run })) });
+        }
+        if (path.endsWith('/status')) return makeJsonResponse(200, { statuses: ['ci', 'legacy-ci', 'ruleset-ci'].map(context => ({
+          context, state: 'success', creator: { id: 42 },
+        })) });
+        if (path.endsWith('/reviews') || path.endsWith('/comments')) return makeJsonResponse(200, []);
+        if (path.endsWith('/merge')) {
+          mergePosts++;
+          return makeJsonResponse(200, { merged: true });
+        }
+        return makeJsonResponse(200, raw);
+      },
+    });
+    const store = openForgeStore(':memory:', { adapterRegistry });
+    try {
+      store.upsertRepo({ ...repo, prProfile: { mergePolicy: 'self-merge', requiredApprovals: 0 } });
+      const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: raw.title, headRef: raw.head.ref });
+      const { pr } = await store.getPr(prId, { refresh: true });
+      assert.deepEqual(pr.checks.filter(c => c.requiredByForge && c.name === 'ci').map(c => [c.appId, c.status]), [
+        [42, 'pending'], [43, 'pending'],
+      ]);
+      assert.equal(pr.checks.find(c => c.checkId === 'gh-run:1').appId, 99);
+      await assert.rejects(store.mergePr({ prId }), /ci.*pending/u);
+      runs.push({ id: 2, name: 'ci', app: { id: 42 }, conclusion: 'success' });
+      await assert.rejects(store.mergePr({ prId }), /ci.*pending/u);
+      runs.push({ id: 3, name: 'ci', app: { id: 43 }, conclusion: 'failure' });
+      await assert.rejects(store.mergePr({ prId }), /ci.*failure/u);
+      assert.equal(mergePosts, 0);
+      runs[0].conclusion = 'failure';
+      runs[2].conclusion = 'success';
+      assert.equal((await store.mergePr({ prId })).merged, true);
+      assert.equal(mergePosts, 1);
+    } finally { store.close(); }
+  });
+
   test('Gitea dismissals and resolver identities are represented in snapshots and newly submitted reviews', async () => {
     const repo = normalizeForgeRepo('gitea:forge.example.org/team/app');
     const reviews = [

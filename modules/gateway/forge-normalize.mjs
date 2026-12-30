@@ -118,15 +118,24 @@ function normalizeTransportScheme(rawScheme, fallback = 'https') {
  * folded to lowercase while self-hosted `basePath` mount segments preserve exact case so distinct
  * case-sensitive instances never collide. Scheme-default ports (`:443` for https, `:80` for http,
  * `:22` for ssh) are omitted while all non-default ports are retained. Embedded URL credentials
- * are always stripped from `cloneUrl` and `repoKey`.
+ * are always stripped from `cloneUrl` and `repoKey`. Strip a trailing `.git` only from
+ * remote inputs; a canonical key or descriptor can name a repository that ends in `.git`.
  */
-export function normalizeForgeRepo(input, {
+export function normalizeForgeRepo(input, options) {
+  return normalizeRepo(input, options);
+}
+
+function normalizeRemoteRepo(input, options) {
+  return normalizeRepo(input, options, true);
+}
+
+function normalizeRepo(input, {
   defaultForgeKind = 'github',
   defaultHost = 'github.com',
   cloneScheme = 'https',
   transportScheme = null,
   preservePort = false,
-} = {}) {
+} = {}, stripCloneSuffix = false) {
   if (!input) {
     throw new Error('normalizeForgeRepo requires a canonical repoKey, repository URL, owner/repo slug, or structured object');
   }
@@ -155,7 +164,7 @@ export function normalizeForgeRepo(input, {
     if (forgeKind === 'ado') {
       const org = assertSafeSegment(safeDecodeSegment(String(input.org || input.owner || '').trim(), 'ado org'), 'ado org').toLowerCase();
       const project = assertSafeAdoSegment(String(input.project || '').trim(), 'ado project').toLowerCase();
-      const repo = assertSafeAdoSegment(String(input.repo || '').trim(), 'ado repo', { stripGit: true }).toLowerCase();
+      const repo = assertSafeAdoSegment(String(input.repo || '').trim(), 'ado repo', { stripGit: stripCloneSuffix }).toLowerCase();
       const instance = hostPort;
       const slug = `${encodeURIComponent(org)}/${encodeURIComponent(project)}/${encodeURIComponent(repo)}`;
       const repoKey = `ado:${instance}/${slug}`;
@@ -181,7 +190,8 @@ export function normalizeForgeRepo(input, {
       ? input.basePath.trim().replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean).map(s => assertSafeSegment(safeDecodeSegment(s, 'basePath'), 'basePath'))
       : [];
     const owner = assertSafeSegment(safeDecodeSegment(String(input.owner || input.org || '').trim(), 'owner'), 'owner').toLowerCase();
-    const repo = assertSafeRepoSegment(safeDecodeSegment(String(input.repo || '').trim(), 'repo').replace(/\.git$/iu, ''), 'repo').toLowerCase();
+    const repoName = safeDecodeSegment(String(input.repo || '').trim(), 'repo');
+    const repo = assertSafeRepoSegment(stripCloneSuffix ? repoName.replace(/\.git$/iu, '') : repoName, 'repo').toLowerCase();
     const basePath = baseSegs.length > 0 ? `/${baseSegs.join('/')}` : null;
     const alias = !basePath && githubSshEndpoint;
     const host = alias ? alias.host : rawHost;
@@ -244,19 +254,19 @@ export function normalizeForgeRepo(input, {
     const host = scpMatch[1].toLowerCase();
     const pathParts = scpMatch[2].replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean);
     if (host === 'ssh.dev.azure.com' && pathParts[0] === 'v3' && pathParts.length === 4) {
-      return normalizeForgeRepo({ forgeKind: 'ado', host: 'dev.azure.com', org: pathParts[1], project: pathParts[2], repo: pathParts[3] }, { cloneScheme, transportScheme: 'ssh' });
+      return normalizeRemoteRepo({ forgeKind: 'ado', host: 'dev.azure.com', org: pathParts[1], project: pathParts[2], repo: pathParts[3] }, { cloneScheme, transportScheme: 'ssh' });
     }
     const inferredForge = isGitHubHosted(host)
       ? 'github'
       : (host === 'dev.azure.com' || host === 'ssh.dev.azure.com' || host.endsWith('.visualstudio.com') ? 'ado' : defaultForgeKind);
     if (inferredForge === 'ado' && pathParts.length >= 3) {
-      return normalizeForgeRepo({ forgeKind: 'ado', host, org: pathParts[0], project: pathParts[1], repo: pathParts[2] }, { cloneScheme, transportScheme: 'ssh' });
+      return normalizeRemoteRepo({ forgeKind: 'ado', host, org: pathParts[0], project: pathParts[1], repo: pathParts[2] }, { cloneScheme, transportScheme: 'ssh' });
     }
     if (pathParts.length < 2) throw new Error('Cannot parse SSH repository remote');
     const repo = pathParts[pathParts.length - 1];
     const owner = pathParts[pathParts.length - 2];
     const basePath = pathParts.length > 2 ? pathParts.slice(0, -2).join('/') : null;
-    return normalizeForgeRepo({ forgeKind: inferredForge, host, basePath, owner, repo }, { cloneScheme, transportScheme: 'ssh' });
+    return normalizeRemoteRepo({ forgeKind: inferredForge, host, basePath, owner, repo }, { cloneScheme, transportScheme: 'ssh' });
   }
 
   // 3. Full URL (`https://`, `http://`, `ssh://`) — strip userinfo & omit only scheme default ports!
@@ -274,20 +284,20 @@ export function normalizeForgeRepo(input, {
     const segs = parsed.pathname.replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean);
     const githubSshEndpoint = segs.length === 2 && canonicalGitHubSshEndpoint({ host, port: rawPort, transport: origTransport });
     if (githubSshEndpoint) {
-      return normalizeForgeRepo({ forgeKind: 'github', ...githubSshEndpoint, owner: segs[0], repo: segs[1] },
+      return normalizeRemoteRepo({ forgeKind: 'github', ...githubSshEndpoint, owner: segs[0], repo: segs[1] },
         { cloneScheme: 'https', transportScheme: 'ssh' });
     }
     if (host === 'ssh.dev.azure.com' && segs[0] === 'v3' && segs.length === 4) {
-      return normalizeForgeRepo({ forgeKind: 'ado', host: 'dev.azure.com', port, org: segs[1], project: segs[2], repo: segs[3] }, { cloneScheme: 'https', transportScheme: origTransport });
+      return normalizeRemoteRepo({ forgeKind: 'ado', host: 'dev.azure.com', port, org: segs[1], project: segs[2], repo: segs[3] }, { cloneScheme: 'https', transportScheme: origTransport });
     }
     if (host === 'dev.azure.com' || host.endsWith('.visualstudio.com')) {
       const gitIdx = segs.indexOf('_git');
       if (host === 'dev.azure.com' && gitIdx >= 2 && segs[gitIdx + 1]) {
-        return normalizeForgeRepo({ forgeKind: 'ado', host: 'dev.azure.com', port, org: segs[0], project: segs[1], repo: segs[gitIdx + 1] }, { cloneScheme: scheme, transportScheme: origTransport });
+        return normalizeRemoteRepo({ forgeKind: 'ado', host: 'dev.azure.com', port, org: segs[0], project: segs[1], repo: segs[gitIdx + 1] }, { cloneScheme: scheme, transportScheme: origTransport });
       }
       if (host.endsWith('.visualstudio.com') && gitIdx >= 1 && segs[gitIdx + 1]) {
         const org = host.slice(0, -'.visualstudio.com'.length);
-        return normalizeForgeRepo({ forgeKind: 'ado', host: 'dev.azure.com', port, org, project: segs[gitIdx - 1], repo: segs[gitIdx + 1] }, { cloneScheme: scheme, transportScheme: origTransport });
+        return normalizeRemoteRepo({ forgeKind: 'ado', host: 'dev.azure.com', port, org, project: segs[gitIdx - 1], repo: segs[gitIdx + 1] }, { cloneScheme: scheme, transportScheme: origTransport });
       }
       throw new Error('Unsupported Azure DevOps repository URL shape');
     }
@@ -296,7 +306,7 @@ export function normalizeForgeRepo(input, {
     const repo = segs[segs.length - 1];
     const owner = segs[segs.length - 2];
     const basePath = segs.length > 2 ? segs.slice(0, -2).join('/') : null;
-    return normalizeForgeRepo({ forgeKind: inferredForge, host, port, basePath, owner, repo }, { cloneScheme: scheme, transportScheme: origTransport });
+    return normalizeRemoteRepo({ forgeKind: inferredForge, host, port, basePath, owner, repo }, { cloneScheme: scheme, transportScheme: origTransport });
   }
 
   // 4. Shorthand `owner/repo` (or ADO `org/project/repo`)

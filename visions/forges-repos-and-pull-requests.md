@@ -88,9 +88,11 @@ Every agent, MCP tool, CLI command, and Web Workbench view speaks one forge-agno
 ## 4. Operational Invariants & Security Boundaries
 
 1. **Forge adapters stay stateless & replaceable:** GitHub, ADO, and Gitea normalizers run as stateless container modules/satellites against Gateway; authoritative normalized PR state, cursors, and claims live strictly in `gateway-state`.
-2. **Public vs. private isolation:** Cross-links between repositories are bidirectional only when both destinations share the same visibility/trust boundary; private links, internal IDs, or enterprise context never leak into public forge artifacts.
+2. **Public vs. private isolation:** Cross-links between repositories are bidirectional only when both destinations share the same visibility/trust boundary. Equivalent remote spellings carry the same visibility, so private links, internal IDs, and enterprise context never leak into public forge artifacts.
 3. **Read-only inspection never mutates forge or ownership state:** Viewing a repo in the Working Set or inspecting a PR conversation in the Web Workbench never triggers writes, approvals, check reruns, or claim mutations.
 4. **Honest partial availability:** If a Vault binding for one forge (for example an EMU/SAML org or private Gitea host) is unconfigured or expired, only operations targeting that binding fail with an explicit actionable auth error—all other forges and repos keep working uninterrupted.
+5. **Required checks respect their source:** If a forge requires a check from a specific integration, a result from another source cannot satisfy it. The check remains pending until the required integration reports.
+6. **Create retries preserve later PR changes:** Retrying an acknowledged create does not replace a more recent PR snapshot or reactivate a settled ownership claim.
 
 ---
 

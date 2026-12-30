@@ -559,6 +559,7 @@ function computeNormalizedPr({
   const normChecks = (Array.isArray(checks) ? checks : []).map(c => ({
     ...(c.checkId ? { checkId: String(c.checkId) } : {}),
     name: String(c.name || 'check'),
+    ...(c.appId !== undefined ? { appId: c.appId } : {}),
     status: normalizeCheckState(c.status || c.conclusion || c.state),
     required: Boolean(c.required),
     ...(typeof c.requiredByForge === 'boolean' ? { requiredByForge: c.requiredByForge } : {}),
@@ -655,29 +656,37 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
     return reviews;
   }
 
+  const validCheckContext = value => typeof value === 'string' && value.trim() !== '';
+  const isAppId = value => Number.isSafeInteger(value) && value > 0;
+  const validRequiredApp = value => value == null || value === -1 || isAppId(value);
+
   function extractClassicRequiredChecks(policy) {
-    const validContext = value => typeof value === 'string' && value.trim() !== '';
     const invalid = () => Object.assign(new Error('GitHub returned invalid required status checks for branch protection'), { code: 'forge-invalid-response' });
     if (!policy || typeof policy !== 'object' || Array.isArray(policy)
         || (!Object.hasOwn(policy, 'contexts') && !Object.hasOwn(policy, 'checks'))) {
       throw invalid();
     }
     const { contexts = [], checks = [] } = policy;
-    if (!Array.isArray(contexts) || !contexts.every(validContext)
-        || !Array.isArray(checks) || !checks.every(check => validContext(check?.context))) {
+    if (!Array.isArray(contexts) || !contexts.every(validCheckContext)
+        || !Array.isArray(checks) || !checks.every(check => validCheckContext(check?.context) && validRequiredApp(check.app_id))) {
       throw invalid();
     }
-    return [...contexts, ...checks.map(check => check.context)];
+    // The legacy contexts list also includes names specified with an App in checks.
+    const modernContexts = new Set(checks.map(check => check.context));
+    return [
+      ...contexts.filter(name => !modernContexts.has(name)).map(name => ({ name, appId: null })),
+      ...checks.map(check => ({ name: check.context, appId: isAppId(check.app_id) ? check.app_id : null })),
+    ];
   }
 
   function extractRulesetRequiredChecks(rules) {
     return (rules || []).flatMap(rule => {
       if (rule?.type !== 'required_status_checks') return [];
       const checks = rule.parameters?.required_status_checks;
-      if (!Array.isArray(checks) || !checks.every(check => typeof check?.context === 'string' && check.context.trim())) {
+      if (!Array.isArray(checks) || !checks.every(check => validCheckContext(check?.context) && validRequiredApp(check.integration_id))) {
         throw Object.assign(new Error('GitHub returned invalid required status checks for a branch ruleset'), { code: 'forge-invalid-response' });
       }
-      return checks.map(check => check.context);
+      return checks.map(check => ({ name: check.context, appId: isAppId(check.integration_id) ? check.integration_id : null }));
     });
   }
 
@@ -897,8 +906,8 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
       const root = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}`;
       const prData = await requestJson(fetchFn, `${root}/pulls/${number}`, { headers });
       validateGitHubStylePrRead('GitHub', number, prData);
-      const requiredByForge = new Set(await requiredChecksForBranch(root, prData.base?.ref, headers));
-      const required = new Set([...requiredByForge, ...normalizePrProfile(prProfile).requiredChecks]);
+      const requiredByForge = await requiredChecksForBranch(root, prData.base?.ref, headers);
+      const localRequired = new Set(normalizePrProfile(prProfile).requiredChecks);
       const reviewsRaw = await requestPaginatedItems(fetchFn, `${root}/pulls/${number}/reviews?per_page=100`, {
         headers, extractItems: extractReviews,
       });
@@ -918,28 +927,40 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
         : [];
 
       // GitHub's combined-status endpoint returns the current status for each context.
-      const checks = [
+      const reportedChecks = [
         ...checkRunsRaw.map(c => ({
           ...(hasNativeId(c) ? { checkId: `gh-run:${c.id}` } : {}),
           name: c.name,
           status: c.status === 'completed' && c.conclusion ? c.conclusion : 'pending',
-          required: required.has(c.name),
-          requiredByForge: requiredByForge.has(c.name),
+          appId: isAppId(c.app?.id) ? c.app.id : null,
           url: c.html_url || null,
         })),
+        // A commit status does not identify a GitHub App. Its creator ID is not an App ID.
         ...latestGitHubStatuses(commitStatusesRaw).map(s => ({
           checkId: `gh-status:${s.context || s.name || 'commit-status'}`,
           name: s.context || s.name || 'commit-status',
           status: s.state || s.status || 'pending',
-          required: required.has(s.context || s.name || 'commit-status'),
-          requiredByForge: requiredByForge.has(s.context || s.name || 'commit-status'),
           url: s.target_url || s.url || null,
         })),
       ];
-      const reported = new Set(checks.map(check => check.name));
-      for (const name of required) {
-        if (!reported.has(name)) checks.push({ checkId: `gh-missing:${name}`, name, status: 'pending', required: true, requiredByForge: requiredByForge.has(name), url: null });
-      }
+      const requirementId = (name, appId) => appId === null ? `gh-missing:${name}` : `gh-missing-app:${appId}:${name}`;
+      const requirements = new Map();
+      const requireCheck = (name, appId, requiredByForge) => {
+        const checkId = requirementId(name, appId);
+        requirements.set(checkId, { checkId, name, appId, status: 'pending', required: true, requiredByForge, url: null });
+      };
+      for (const name of localRequired) requireCheck(name, null, false);
+      for (const { name, appId } of requiredByForge) requireCheck(name, appId, true);
+      const missing = new Map(requirements);
+      const checks = reportedChecks.map(check => {
+        const anySource = requirementId(check.name, null);
+        const exactSource = requirementId(check.name, check.appId ?? null);
+        const requiredByForge = requirements.get(anySource)?.requiredByForge === true || requirements.get(exactSource)?.requiredByForge === true;
+        missing.delete(anySource);
+        missing.delete(exactSource);
+        return { ...check, required: requiredByForge || localRequired.has(check.name), requiredByForge };
+      });
+      checks.push(...missing.values());
       const reviews = reviewsRaw.map(r => ({
         reviewId: String(r.id),
         author: r.user?.login || 'unknown',

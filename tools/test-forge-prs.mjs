@@ -65,9 +65,29 @@ test('encoded clone suffixes normalize before binding and repository identity ar
     const expected = normalizeForgeRepo(url);
     assert.equal(normalizeForgeRepo(`${url}.git`).repoKey, expected.repoKey);
     assert.equal(normalizeForgeRepo(`${url}%2Egit/`).cloneUrl, expected.cloneUrl);
-    assert.equal(normalizeForgeRepo(`${expected.repoKey}%2egit`).repoKey, expected.repoKey);
     assert.throws(() => normalizeForgeRepo(`${url}%2Fother%2Egit`), /path segment/u);
   }
+});
+
+test('repository names ending in .git round-trip through registry keys and descriptors', () => {
+  const store = openForgeStore(':memory:');
+  try {
+    for (const [forgeKind, url, key] of [
+      ['ado', 'https://dev.azure.com/example/project/_git/app', 'ado:dev.azure.com/example/project/app.git'],
+      ['github', 'https://github.com/example/app', 'github:github.com/example/app.git'],
+      ['gitea', 'https://code.example.org/Forge/example/app', 'gitea:code.example.org/Forge/example/app.git'],
+    ]) {
+      const { repoKey: plainKey } = store.upsertRepo({ cloneUrl: `${url}.git`, forgeKind });
+      const remote = `${url}.git.git`;
+      const entry = store.upsertRepo({ cloneUrl: remote, forgeKind, visibility: 'public' });
+      assert.equal(entry?.repoKey, key);
+      assert.equal(entry.repo, 'app.git');
+      assert.equal(normalizeForgeRepo(entry).repoKey, key);
+      assert.equal(normalizeForgeRepo(key.replace(/\.git$/u, '%2Egit')).repoKey, key);
+      for (const spec of [key, remote, entry]) assert.equal(store.getRepo(spec, { defaultForgeKind: forgeKind })?.repoKey, key);
+      assert.equal(store.getRepo(plainKey).visibility, 'private');
+    }
+  } finally { store.close(); }
 });
 
 test('structured repository host errors omit credentials directly and over RPC', async () => {
@@ -339,6 +359,24 @@ test('public PRs cannot publish a private GitHub repository through its SSH alia
         path: 'x.mjs', line: 1, body: `ssh://${sshHost}:443/unused/../example/private.git`,
       }],
     }), denied);
+  } finally { store.close(); }
+});
+
+test('public PR publication rejects private references on the default SSH port', async () => {
+  const store = openForgeStore(':memory:', { allowOfflineSimulation: true });
+  try {
+    store.upsertRepo({ ...github, visibility: 'public', prProfile: { mergePolicy: 'self-merge', requiredApprovals: 0 } });
+    store.upsertRepo({ repoKey: 'github:github.com/example/private', visibility: 'private' });
+    const open = body => store.openPr({ repo: github.repoKey, title: 'Feature', headRef: 'feature', body });
+    const link = 'ssh://github.com:22/example/private.git';
+    const denied = { code: 'visibility-violation' };
+    await assert.rejects(open(`[repository](${link})`), denied);
+    const { pr: { prId } } = await open('ssh://github.com:2222/example/private.git');
+    await assert.rejects(store.updatePr({ prId, body: link }), denied);
+    await assert.rejects(store.replyToPrThread({ prId, body: link }), denied);
+    await assert.rejects(store.submitPrReview({ prId, reviewer: 'other', verdict: 'comment', body: link }), denied);
+    await assert.rejects(store.mergePr({ prId, commitTitle: `Merge ${link}` }), denied);
+    assert.equal((await store.getPr(prId)).pr.state, 'open');
   } finally { store.close(); }
 });
 
@@ -1066,6 +1104,81 @@ test('forge writes roll back if the Gateway lease fails at commit and never hold
       { code: 'concurrent-writer' });
     assert.equal(calls, 1);
   } finally { store.close(); }
+});
+
+test('an unfinished PR create retry preserves a newer snapshot and settled claim', { timeout: 5000 }, async () => {
+  let posts = 0;
+  const { prId, ...identity } = normalizePrId(github, 1);
+  const original = { ...identity, prId, state: 'open', title: 'Feature' };
+  const refreshStarted = Promise.withResolvers();
+  const resumeRefresh = Promise.withResolvers();
+  const adapter = {
+    async openPr() {
+      posts++;
+      return original;
+    },
+    async getPr() {
+      refreshStarted.resolve();
+      await resumeRefresh.promise;
+      return original;
+    },
+    async updatePr(_repo, _number, { state, title }) { return { ...original, state, title }; },
+  };
+  let refuseCompletion = false;
+  let interrupted = false;
+  const state = createGatewayStateStore({ statePath: null });
+  const store = openForgeStore(':memory:', {
+    adapterRegistry: { getAdapter: () => adapter },
+    onEvent(event) {
+      if (event.eventType === 'pr.opened' && !interrupted) {
+        interrupted = true;
+        refuseCompletion = true;
+      }
+    },
+  });
+  store.bindGatewayState({
+    ...state,
+    withWriterLease(fn) {
+      return state.withWriterLease(assertLease => fn(() => {
+        assertLease();
+        if (refuseCompletion) {
+          refuseCompletion = false;
+          throw Object.assign(new Error('Writer lease expired before completing create'), { code: 'concurrent-writer' });
+        }
+      }));
+    },
+  });
+  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], getForgeStore: () => store });
+  const dispatch = (op, params) => control.dispatch({ op, params }, { principal: 'writer' });
+  try {
+    state.upsertSession({ sessionId: 'thread-1', machineId: 'example-machine', owner: 'writer' });
+    store.upsertRepo(github);
+    const args = { repo: github.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1', idempotencyKey: 'same-open' };
+    assert.equal((await dispatch('prs.open', args)).code, 'concurrent-writer');
+    assert.equal(store.hasPendingThreadCreate('thread-1'), true);
+    assert.equal((await store.getPr(prId)).claim.status, 'active');
+    const refreshing = store.getPr(prId, { refresh: true });
+    await refreshStarted.promise;
+    const closing = dispatch('prs.update', { prId, state: 'closed', title: 'Updated before closing' });
+    await new Promise(resolve => setImmediate(resolve));
+    const retrying = dispatch('prs.open', args);
+    await new Promise(resolve => setImmediate(resolve));
+    resumeRefresh.resolve();
+    await refreshing;
+    const closed = (await closing).result;
+    assert.equal(closed.claim.status, 'settled');
+    const retried = (await retrying).result;
+    assert.deepEqual(retried, closed);
+    assert.deepEqual((await dispatch('prs.open', args)).result, retried);
+    assert.equal(store.hasPendingThreadCreate('thread-1'), false);
+    assert.deepEqual(await store.getPr(prId), { pr: closed.pr, claim: closed.claim });
+    assert.deepEqual((await store.waitForPrEvents({ prId, timeoutMs: 1 })).events.map(e => e.eventType), ['pr.opened', 'pr.closed']);
+    assert.equal(posts, 1);
+  } finally {
+    resumeRefresh.resolve();
+    store.close();
+    state.close();
+  }
 });
 
 test('[os-boundary] a Gateway backup restores the configured forge database and completed PR retry checkpoints', async () => {

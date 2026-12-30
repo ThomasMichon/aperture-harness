@@ -336,7 +336,7 @@ export function openForgeStore(dbPath = ':memory:', {
   async function withIdempotency({ principal = 'default', op, idempotencyKey = null, requestPayload = {} }, fn) {
     assertWritable();
     if (idempotencyKey === undefined || idempotencyKey === null || idempotencyKey === '') {
-      return await runWithWriter(() => fn((_, write) => write()));
+      return await runWithWriter(() => fn((_, write) => write(), result => result));
     }
     if (typeof idempotencyKey !== 'string' || !idempotencyKey.trim() || idempotencyKey.length > 128) {
       throw makeError('invalid-input', 'idempotencyKey must be a non-empty string up to 128 characters');
@@ -404,9 +404,14 @@ export function openForgeStore(dbPath = ':memory:', {
       return result;
     };
     const promise = runWithWriter(async () => {
-      const res = await fn(checkpoint);
-      save(res);
-      return res;
+      let completed = false;
+      const complete = result => {
+        save(result);
+        completed = true;
+        return result;
+      };
+      const result = await fn(checkpoint, complete);
+      return completed ? result : complete(result);
     }).finally(() => {
       inFlightIdempotency.delete(memKey);
     });
@@ -873,7 +878,7 @@ export function openForgeStore(dbPath = ':memory:', {
     return [...nativeThreads, ...pendingThreads];
   }
 
-  const checkFields = new Set(['checkId', 'name', 'status', 'required', 'requiredByForge', 'url']);
+  const checkFields = new Set(['checkId', 'name', 'appId', 'status', 'required', 'requiredByForge', 'url']);
   const reviewFields = new Set(['reviewId', 'author', 'authorKind', 'verdict', 'commitSha', 'body', 'submittedAt']);
   const threadFields = new Set([
     'threadId', 'replyTargetId', 'sourceReviewId', 'originalLine', 'kind', 'resolved', 'rawStatus',
@@ -1164,7 +1169,8 @@ export function openForgeStore(dbPath = ':memory:', {
       reference => {
         try {
           const url = new URL(reference.startsWith('//') ? `${source.scheme === 'http' ? 'http' : 'https'}:${reference}` : reference);
-          return `${url.protocol}//${url.host}${url.pathname}${url.search}${url.hash}`;
+          const host = url.protocol === 'ssh:' && url.port === '22' ? url.hostname : url.host;
+          return `${url.protocol}//${host}${url.pathname}${url.search}${url.hash}`;
         } catch { return reference; }
       },
     );
@@ -1253,8 +1259,8 @@ export function openForgeStore(dbPath = ':memory:', {
 
     const normChecksKey = (doc) => canonicalJson(
       (doc.checks || [])
-        .map(c => ({ name: c.name, status: c.status, required: Boolean(c.required) }))
-        .sort((a, b) => a.name.localeCompare(b.name)),
+        .map(c => ({ name: c.name, appId: c.appId ?? null, status: c.status, required: Boolean(c.required) }))
+        .sort((a, b) => a.name.localeCompare(b.name) || (a.appId ?? 0) - (b.appId ?? 0)),
     );
     if (normChecksKey(prevDoc) !== normChecksKey(nextDoc)) {
       emitPrEvent(nextDoc.prId, 'checks_changed', { headSha: nextDoc.headSha, checks: nextDoc.checks });
@@ -1373,6 +1379,7 @@ export function openForgeStore(dbPath = ':memory:', {
     number = null,
     headSha = null,
     idempotencyKey = null,
+    withOwningThreadLock = null,
   } = {}) {
     const requestPayload = { repo, title, body, headRef, baseRef, draft, threadId, prProfile, linkedRepoKeys };
     const key = adapterRegistry && threadId && (idempotencyKey == null || idempotencyKey === '')
@@ -1383,7 +1390,7 @@ export function openForgeStore(dbPath = ':memory:', {
       op: 'prs.open',
       idempotencyKey: key,
       requestPayload,
-    }, async checkpoint => {
+    }, async (checkpoint, complete) => {
       assertRemoteOrOfflineAllowed('prs.open');
       if (typeof title !== 'string' || !title.trim()) throw makeError('invalid-input', 'prs.open requires a non-empty title');
       const safeHead = assertValidBranchName(headRef, 'headRef');
@@ -1393,35 +1400,46 @@ export function openForgeStore(dbPath = ':memory:', {
       }
       const desc = resolved.descriptor;
       const safeBase = assertValidBranchName(baseRef || desc.defaultBranch || 'main', 'baseRef');
-      assertOutgoingVisibility(desc, [title, body, safeHead, safeBase], linkedRepoKeys);
       if (threadId != null && (typeof threadId !== 'string' || !/^[a-z0-9][a-z0-9._:-]{0,127}$/iu.test(threadId))) {
         throw makeError('invalid-input', 'Invalid owning Thread ID');
       }
-      if (gatewayState && threadId) requireEligibleThread(threadId);
+      const publicationFields = [title, body, safeHead, safeBase];
+      const assertCreateAllowed = () => {
+        assertOutgoingVisibility(desc, publicationFields, linkedRepoKeys);
+        if (gatewayState && threadId) requireEligibleThread(threadId);
+      };
+      const withThread = run => threadId && withOwningThreadLock ? withOwningThreadLock(threadId, run) : run();
 
       // Per-PR options may ONLY strengthen the repository's mandatory merge gates.
       const effectiveProfile = strengthenPrProfile(desc.prProfile || {}, prProfile);
-      let prDoc;
       if (adapterRegistry) {
         const adapter = adapterRegistry.getAdapter(desc);
-        prDoc = await checkpoint('open', () => withPublicationGuard(desc.repoKey, [title, body, safeHead, safeBase], linkedRepoKeys, () => adapter.openPr(desc, {
-          title: title.trim(),
-          body: String(body || ''),
-          headRef: safeHead,
-          baseRef: safeBase,
-          draft: Boolean(draft),
-          explicitBinding: explicitBinding || desc.accountBinding || null,
-          prProfile: effectiveProfile,
-        })));
+        const prDoc = await withThread(() => checkpoint('open', () => {
+          assertCreateAllowed();
+          return withPublicationGuard(desc.repoKey, publicationFields, linkedRepoKeys, () => adapter.openPr(desc, {
+            title: title.trim(),
+            body: String(body || ''),
+            headRef: safeHead,
+            baseRef: safeBase,
+            draft: Boolean(draft),
+            explicitBinding: explicitBinding || desc.accountBinding || null,
+            prProfile: effectiveProfile,
+          }));
+        }));
         const expected = Number.isSafeInteger(prDoc?.number) && prDoc.number > 0 ? normalizePrId(desc, prDoc.number) : null;
         assertPrSnapshotIdentity(prDoc, expected);
-      } else {
-        // Explicit test-only offline simulation mode.
+        // Match update and reconciliation lock order: PR first, then its owning Thread.
+        return await withPrLock(prDoc.prId, () => withThread(() => finalize(prDoc)));
+      }
+
+      // Explicit test-only offline simulation mode.
+      return await withThread(() => {
+        assertCreateAllowed();
         const nextNum = Number.isInteger(number) && number >= 1
           ? number
           : ((db.prepare('SELECT COALESCE(MAX(number), 0) AS m FROM prs WHERE repo_key = ?').get(desc.repoKey)?.m || 0) + 1);
         const idInfo = normalizePrId(desc, nextNum);
-        prDoc = {
+        return finalize({
           schemaVersion: FORGE_SCHEMA_VERSION,
           prId: idInfo.prId,
           repoKey: desc.repoKey,
@@ -1448,19 +1466,34 @@ export function openForgeStore(dbPath = ':memory:', {
           unresolvedBlockingCount: 0,
           prProfile: effectiveProfile,
           updatedAt: currentIso(),
-        };
-      }
+        });
+      });
 
-      const terminal = prDoc.state === 'merged' || prDoc.state === 'closed';
-      const eventType = terminal ? `pr.${prDoc.state}` : 'pr.opened';
-      const { saved, event } = commitPrSnapshot({ ...prDoc, prProfile: effectiveProfile, prProfileOverride: prProfile }, { threadId }, eventType,
-        pr => ({ number: pr.number, headSha: pr.headSha, threadId, state: pr.state }));
-      try {
-        const claim = terminal ? reconcilePrClaim(saved) : ensureThreadPrClaim(saved.prId, saved.repoKey, threadId);
-        touchRepoActivity(desc.repoKey, { weight: 2 });
-        return { pr: saved, claim, cursor: event.cursor };
-      } finally {
-        notifyPrEvent(event);
+      function finalize(prDoc) {
+        const row = adapterRegistry && db.prepare('SELECT doc_json FROM prs WHERE pr_id = ?').get(prDoc.prId);
+        if (row) {
+          // A saved create response must not roll back a later refresh, close, merge or ownership change.
+          const current = JSON.parse(String(row.doc_json));
+          const claim = getPrClaim(current.prId);
+          if (!claim && current.state === 'open' && threadId && current.threadId === threadId) {
+            // The initial snapshot may have committed just before the initial claim failed to commit.
+            ensureThreadPrClaim(current.prId, current.repoKey, threadId);
+          }
+          const cursor = Number(db.prepare('SELECT COALESCE(MAX(cursor), 0) AS c FROM pr_events WHERE pr_id = ?').get(current.prId).c);
+          return complete({ ...withPrClaim(current), cursor });
+        }
+        const terminal = prDoc.state === 'merged' || prDoc.state === 'closed';
+        const eventType = terminal ? `pr.${prDoc.state}` : 'pr.opened';
+        const { saved, event } = commitPrSnapshot({ ...prDoc, prProfile: effectiveProfile, prProfileOverride: prProfile }, { threadId }, eventType,
+          pr => ({ number: pr.number, headSha: pr.headSha, threadId, state: pr.state }));
+        let claim;
+        try {
+          claim = terminal ? reconcilePrClaim(saved) : ensureThreadPrClaim(saved.prId, saved.repoKey, threadId);
+          touchRepoActivity(desc.repoKey, { weight: 2 });
+        } finally {
+          notifyPrEvent(event);
+        }
+        return complete({ pr: saved, claim, cursor: event.cursor });
       }
     });
   }
