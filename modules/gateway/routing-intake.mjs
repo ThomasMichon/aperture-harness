@@ -44,12 +44,7 @@ const redactPaths = text => text
   .replace(/(^|[\s"'`(=\[{,;]|(?<!\bhttps?):)(?:\\+[^\\/\s"']+\\+|\/+[^/\s"']+\/)(?:(?![ \t]https?:\/\/)[^\r\n"'`{}[\],;])+/giu, '$1[REDACTED_PATH]')
   .replace(/\b[a-z]:[\\/](?:(?![ \t]https?:\/\/)[^\r\n"'`{}[\],;])+/giu, '[REDACTED_PATH]');
 function scrub(value, limit) {
-  const redactSecrets = text => scrubSessionExcerpt(text, 65_536, { redactEmail: true }).text;
-  const pathSafe = typeof value === 'string' && value.length <= 65_536 ? redactPaths(value) : value;
-  const clean = redactSecrets(pathSafe);
-  // Path removal must not suppress the canonical scrubber's fail-closed credential checks.
-  const original = pathSafe !== value ? redactSecrets(value) : null;
-  if (original === '[OMITTED:AMBIGUOUS_CREDENTIAL_STRUCTURE]') return original.slice(0, limit);
+  const clean = scrubSessionExcerpt(value, 65_536, { redactEmail: true }).text;
   return clean == null ? null : redactPaths(clean).replace(/\p{Cc}/gu, ' ').slice(0, limit);
 }
 const datasetId = value => isSafeMetadataIdentifier(value) && !/[\/@]/u.test(value) ? value : null;

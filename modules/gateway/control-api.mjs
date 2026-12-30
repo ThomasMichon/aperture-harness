@@ -8933,17 +8933,20 @@ export function createControlPlane({
           if (forum) {
             const explicitId = referencedIntakeThreadId(params.message);
             const explicitThread = explicitId ? forum.getThread(explicitId) : null;
-            if (explicitThread) assertIntakeThreadAccess(explicitThread, scope, store, actor, admin);
-            for (const thread of [...forum.listThreads({ owner: admin ? null : actor.principal, limit: 500 }),
-              ...(explicitThread ? [explicitThread] : [])]) {
-              if (!thread || candidateScopes.has(thread.threadId)) continue;
+            if (explicitThread) candidateScopes.set(explicitId, assertIntakeThreadAccess(explicitThread, scope, store, actor, admin));
+            const authorizeCandidate = thread => {
+              if (['resolved', 'archived'].includes(thread.conversationStatus)) return false;
+              if (candidateScopes.has(thread.threadId)) return true;
               try {
                 candidateScopes.set(thread.threadId, assertIntakeThreadAccess(thread, scope, store, actor, admin));
-                openThreads.push(thread);
+                return true;
               } catch (error) {
                 if (error.code !== 'forbidden') throw error;
+                return false;
               }
-            }
+            };
+            openThreads.push(...forum.listThreads({ owner: scope.owner, limit: 500 }, authorizeCandidate));
+            if (explicitThread && !openThreads.some(thread => thread.threadId === explicitId)) openThreads.push(explicitThread);
           }
           const router = getStatelessRouter?.();
           const route = router?.routeIntake ?? router?.route;

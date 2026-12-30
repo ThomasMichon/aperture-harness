@@ -3,7 +3,7 @@ import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { test } from 'node:test';
+import { after, before, describe, test } from 'node:test';
 import { askHostDecision } from '../modules/ahp/host-decisions.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { createControlMcpHandler } from '../modules/gateway/control-mcp.mjs';
@@ -85,6 +85,35 @@ test('Optional stateless routing can select candidates but cannot invent targets
     assert.equal(result.engineVersion, 'deterministic-v1');
     assert.notEqual(result.targetThreadId, decision.targetThreadId);
   }
+});
+
+describe('Intake candidate authorization', () => {
+  const accessible = { ...thread, owner: owner.principal, metadata: { machineId: 'machine-a' } };
+  const offMachine = { ...accessible, threadId: 'other-machine', metadata: { machineId: 'machine-b' } };
+  const otherOwner = { ...accessible, threadId: 'other-owner', owner: other.principal };
+  const newestFirst = [otherOwner, offMachine, accessible];
+  // One candidate slot is enough to distinguish filtering before and after the limit.
+  const forum = {
+    getThread: threadId => newestFirst.find(candidate => candidate.threadId === threadId),
+    listThreads: ({ owner: filter }, authorize = () => true) =>
+      newestFirst.filter(candidate => (!filter || filter === candidate.owner) && authorize(candidate)).slice(0, 1),
+  };
+  let stateStore, intake, control;
+  before(() => {
+    stateStore = createGatewayStateStore();
+    intake = openRoutingIntakeStore();
+    control = createControlPlane({ stateStore, routingIntakeStore: intake, getForumStore: () => forum, listLiveProviders: () => [] });
+  });
+  after(() => { intake.close(); stateStore.close(); });
+  test('Inaccessible Threads do not exhaust the intake candidate limit', async () => {
+    const reply = await control.dispatch({ op: 'intake.submit', params: { message: `${thread.title} looks good` } },
+      { ...admin, allowedMachines: ['machine-a'] });
+    assert.equal(reply.ok, true, reply.message);
+    const { proposedRoute } = reply.result;
+    assert.equal(proposedRoute.routeKind, 'continue_task');
+    assert.equal(proposedRoute.targetThreadId, accessible.threadId);
+    assert.deepEqual(proposedRoute.candidates.map(candidate => candidate.threadId), [accessible.threadId]);
+  });
 });
 
 test('New-task confidence cannot exceed the confidence of any required choice', async () => {
@@ -393,6 +422,31 @@ test('Colon-adjacent UNC and decoded rooted paths are scrubbed without removing 
     assert.match(text, /\[REDACTED_PATH\]/u);
     assert.doesNotMatch(text, /example\.invalid|private-note|decoded-note|forward-note/u);
     assert.ok(text.includes(links));
+  }
+});
+
+test('A file path cannot hide the start of a PEM block from intake scrubbing', async t => {
+  const intake = openRoutingIntakeStore();
+  t.after(() => intake.close());
+  const keyType = ['PRIVATE', 'KEY'].join(' ');
+  const fixtureBody = 'synthetic-key-block-body';
+  const url = 'https://docs.example.org/calendar/guide';
+  const message = [
+    `file /tmp/key.pem: -----BEGIN ${keyType}-----`,
+    fixtureBody,
+    `-----END ${keyType}-----`,
+    String.raw`workspace:\\example.invalid\team\private-note.txt` + ` ${url}`,
+  ].join('\n');
+  let prompt;
+  const item = await intake.submitIntake({ owner: owner.principal, message, router: {
+    route(input) { prompt = input.message; return null; },
+  } });
+  intake.decideIntake({ intakeId: item.intakeId, actorPrincipal: item.owner, expectedRevision: 1, verdict: 'dismissed', feedback: message });
+  const [record] = intake.exportTuningDataset().decisions;
+  for (const text of [prompt, record.messageExcerpt, record.feedback]) {
+    assert.doesNotMatch(text, /synthetic-key-block-body|example\.invalid|private-note|key\.pem/u);
+    assert.match(text, /\[REDACTED\]/u);
+    assert.ok(text.includes(url));
   }
 });
 
