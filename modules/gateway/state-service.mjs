@@ -74,7 +74,7 @@ export function isAdminActor(actor, policy = {}) {
 }
 
 export function assertPublicSessionMetadata(metadata) {
-  for (const key of ['hostClosePending', 'hostCloseAcknowledged', 'terminalLoggingHostId', 'hostCloseForumLease', 'idleRetirement']) {
+  for (const key of ['hostClosePending', 'hostCloseAcknowledged', 'terminalLoggingHostId', 'hostCloseForumLease', 'idleRetirement', 'bridgeTermination']) {
     if (isPlainObject(metadata) && Object.hasOwn(metadata, key)) {
       throw new StateStoreError('invalid-input', `${key} is reserved for Gateway session teardown`);
     }

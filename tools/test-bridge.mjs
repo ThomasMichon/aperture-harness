@@ -28,10 +28,17 @@ function statusFixture(t, close, beforeReport = () => {}, onDeregister = () => {
   const actor = { principal: 'operator@example.org', machineId: 'node-a' };
   const stateClient = {
     ...state,
+    renewTaskLease(id, params) {
+      worker.onRenew?.(id);
+      return state.renewTaskLease(id, params);
+    },
     updateSessionStatus(id, params) {
       beforeReport(params, id, state);
-      return state.updateSessionStatus(id, params, {
+      const patch = ['failed', 'error'].includes(params.status)
+        ? { ...params, status: 'closed', metadata: { ...params.metadata, terminalStatus: params.status } } : params;
+      return state.updateSessionStatus(id, patch, {
         bridgeExecutionEndConfirmed: params.bridgeExecutionEnded === true,
+        executionEndConfirmed: params.bridgeExecutionEnded === true || undefined,
       });
     },
   };
@@ -40,11 +47,14 @@ function statusFixture(t, close, beforeReport = () => {}, onDeregister = () => {
       principal: actor.principal,
       async registerProvider() { return { registrationId: 'bridge-provider', deregister: onDeregister }; },
     }, stateClient,
-    backendFactories: { test: ({ sessionId }) => ({
-      async send() { return worker.send?.(sessionId) ?? { output: 'finished' }; },
-      async cancel() { worker.cancel?.(sessionId); },
-      close: () => close(sessionId),
-    }) },
+    backendFactories: { test: ({ sessionId, onUnexpectedExit }) => {
+      worker.onCreate?.(sessionId, onUnexpectedExit);
+      return {
+        async send() { return worker.send?.(sessionId) ?? { output: 'finished' }; },
+        async cancel() { worker.cancel?.(sessionId); },
+        close: () => close(sessionId),
+      };
+    } },
     defaultBackend: 'test',
   });
   const call = (op, sessionId, extra) => satellite.dispatchRpc({ op, params: { sessionId, ...extra } }, actor);
@@ -136,11 +146,37 @@ test('permanent Bridge drain reports a terminal stop before deregistering', asyn
   assert.equal(state.getSession('drain-worker').bridgeExecutionEndConfirmed, true);
 });
 
+test('unexpected backend exit records verified failure instead of reporting idle', async t => {
+  const prompt = Promise.withResolvers();
+  const sent = Promise.withResolvers();
+  const reports = [];
+  let notifyExit;
+  const { state, satellite, call } = statusFixture(t, () => assert.fail('The backend already exited'), patch => reports.push(patch),
+    undefined, {
+      onCreate(_id, onUnexpectedExit) { notifyExit = onUnexpectedExit; },
+      send() { sent.resolve(); return prompt.promise; },
+    });
+  const sessionId = 'crashed-worker';
+  assert.equal((await call('sessions.create', sessionId)).ok, true);
+  const sending = call('sessions.send', sessionId, { prompt: 'Review the task', wait: true });
+  await sent.promise;
+  const reported = notifyExit({ code: 1, signal: null });
+  prompt.reject(new BridgeError('backend-exited', 'Worker exited'));
+  assert.equal((await sending).code, 'backend-exited');
+  await reported;
+  assert.deepEqual(reports.map(patch => patch.status), ['active', 'failed']);
+  assert.equal(state.getSession(sessionId).metadata.terminalStatus, 'failed');
+  assert.equal(state.getSession(sessionId).bridgeExecutionEndConfirmed, true);
+  assert.equal(satellite.hostedSessionCount, 0);
+});
+
 test('the Bridge CLI retries incomplete drain without blocking the other sessions', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
   let canExit = false;
   let canReport = false;
   const closes = [];
   const results = [];
+  const renewals = [];
   const turn = Promise.withResolvers();
   const started = Promise.withResolvers();
   const sessionId = 'retry-stop';
@@ -150,6 +186,7 @@ test('the Bridge CLI retries incomplete drain without blocking the other session
   }, (patch, id) => {
     if (patch.bridgeExecutionEnded && id === sessionId && !canReport) throw new BridgeError('unreachable', 'Gateway is unavailable');
   }, () => closes.push('deregister'), {
+    onRenew(id) { renewals.push(id); },
     send() { started.resolve(); return turn.promise; },
     cancel() { turn.reject(new BridgeError('turn-cancelled', 'Drain requested cancellation')); },
   });
@@ -166,11 +203,15 @@ test('the Bridge CLI retries incomplete drain without blocking the other session
       assert.equal(state.getSession('healthy').status, 'closed');
       assert.notEqual(state.getSession(sessionId).status, 'closed');
       assert.equal(closes.includes('deregister'), false);
+      const offset = renewals.length;
+      t.mock.timers.tick(40_000);
       if (!canExit) {
         assert.ok(state.getTask(taskId).claim);
+        assert.deepEqual(renewals.slice(offset), [taskId]);
         canExit = true;
       } else {
         assert.equal(state.getTask(taskId).claim, null);
+        assert.deepEqual(renewals.slice(offset), []);
         canReport = true;
       }
     },
@@ -181,6 +222,38 @@ test('the Bridge CLI retries incomplete drain without blocking the other session
   assert.equal(satellite.hostedSessionCount, 0);
   assert.equal(state.getTask(taskId).claim, null);
   await polling;
+});
+
+test('drain releases a confirmed worker lease without waiting for another backend', async t => {
+  const slowExit = Promise.withResolvers();
+  const fastReport = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const turn = Promise.withResolvers();
+  const { state, actor, satellite, call } = statusFixture(t, async id => {
+    if (id === 'slow-worker') await slowExit.promise;
+  }, (patch, id) => {
+    if (patch.bridgeExecutionEnded && id === 'fast-worker') fastReport.resolve();
+  }, undefined, {
+    send() { started.resolve(); return turn.promise; },
+    cancel() { turn.reject(new BridgeError('turn-cancelled', 'Drain requested cancellation')); },
+  });
+  await satellite.start();
+  for (const id of ['fast-worker', 'slow-worker']) {
+    assert.equal((await call('sessions.create', id)).ok, true);
+  }
+  const { taskId } = state.createTask({ title: 'Run the task', targetMachineId: actor.machineId,
+    createdBy: actor.principal, payload: { sessionId: 'fast-worker' } });
+  const polling = satellite.pollDispatchOnce({ actor });
+  await Promise.race([started.promise, polling.then(() => assert.fail('A task turn did not start'))]);
+  const draining = satellite.drain({ graceMs: 0 });
+  await fastReport.promise;
+  const fastLease = state.getTask(taskId).claim;
+  const slowStatus = state.getSession('slow-worker').status;
+  slowExit.resolve();
+  assert.equal((await draining).drained, true);
+  await polling;
+  assert.equal(fastLease, null);
+  assert.equal(slowStatus, 'idle');
 });
 
 function createMockBackendFactory({ delayMs = 0, failOn = null, onPrompt = null } = {}) {
@@ -1098,6 +1171,7 @@ describe('bridge backends: real subprocess adapters & credential-free environmen
       '  if (!line.trim()) return;',
       '  const msg = JSON.parse(line);',
       '  if (msg.op === "prompt") {',
+      '    if (msg.prompt === "exit-now") process.exit(1);',
       '    const leaked = Boolean(process.env.APERTURE_TEST_SECRET_TOKEN);',
       '    const allowed = process.env.APERTURE_TEST_ALLOWED || "";',
       '    process.stdout.write(JSON.stringify({ id: msg.id, ok: true, output: `worker:${msg.prompt}`, metadata: { leaked, allowed, sid: process.env.APERTURE_BRIDGE_SESSION_ID } }) + "\\n");',
@@ -1128,18 +1202,21 @@ describe('bridge backends: real subprocess adapters & credential-free environmen
     process.env.APERTURE_TEST_SECRET_TOKEN = 'must-not-leak';
     process.env.APERTURE_TEST_ALLOWED = 'ok-val';
     try {
+      const exited = Promise.withResolvers();
       const backend = createStdioNdjsonBackend({
         kind: 'stdio-ndjson',
         command: process.execPath,
         args: [ndjsonWorkerPath],
         envAllowlist: ['APERTURE_TEST_ALLOWED'],
-      }, { sessionId: 'sess-ndjson-1' });
+      }, { sessionId: 'sess-ndjson-1', onUnexpectedExit: exited.resolve });
       try {
         const r1 = await backend.send({ prompt: 'ping-1', timeoutMs: 4000 });
         assert.equal(r1.output, 'worker:ping-1');
         assert.equal(r1.metadata.leaked, false, 'Ambient secret env must never leak to Bridge worker');
         assert.equal(r1.metadata.allowed, 'ok-val');
         assert.equal(r1.metadata.sid, 'sess-ndjson-1');
+        await assert.rejects(backend.send({ prompt: 'exit-now', timeoutMs: 4000 }), { code: 'backend-exited' });
+        assert.deepEqual(await exited.promise, { code: 1, signal: null });
       } finally {
         await backend.close();
       }

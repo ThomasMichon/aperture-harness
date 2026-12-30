@@ -1622,6 +1622,10 @@ export function createGatewayStateStore({
         record.admittedThreadId = null;
         record.taskAdmissionAmbiguous = false;
         record.bridgeExecutionEndConfirmed = false;
+        if (record.metadata?.bridgeTermination) {
+          const { bridgeTermination, ...metadata } = record.metadata;
+          record.metadata = metadata;
+        }
         if (hasBridgeSatelliteBinding(previous) && record.metadata?.bridgeInstanceId === previous.metadata?.bridgeInstanceId) {
           const { bridgeInstanceId, backend, callerPrincipal, ...metadata } = record.metadata ?? {};
           record.metadata = metadata;

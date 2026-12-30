@@ -71,7 +71,9 @@ async function waitForProcessExit(exited) {
  *   `{"id":"<turnId>","ok":true,"output":"...","metadata":{...}}\n`
  *   `{"id":"<turnId>","ok":false,"code":"...","error":"..."}\n`
  */
-export function createStdioNdjsonBackend(spec, { sessionId, metadata = {}, maxOutputChars = DEFAULT_MAX_OUTPUT_CHARS } = {}) {
+export function createStdioNdjsonBackend(spec, {
+  sessionId, metadata = {}, maxOutputChars = DEFAULT_MAX_OUTPUT_CHARS, onUnexpectedExit,
+} = {}) {
   const env = buildBackendEnv(spec.envAllowlist, {
     APERTURE_BRIDGE_SESSION_ID: sessionId,
   });
@@ -83,6 +85,7 @@ export function createStdioNdjsonBackend(spec, { sessionId, metadata = {}, maxOu
     windowsHide: true,
   });
   let closed = false;
+  let stopping = false;
   let stderrTail = '';
   const pending = new Map(); // turnId -> { resolve, reject, timer }
 
@@ -150,6 +153,9 @@ export function createStdioNdjsonBackend(spec, { sessionId, metadata = {}, maxOu
     parser.halt();
     const detail = stderrTail.trim() ? `: ${stderrTail.trim().slice(-400)}` : '';
     failAll(new BridgeError('backend-exited', `Backend worker exited (code=${code}, signal=${signal})${detail}`));
+    if (!stopping && onUnexpectedExit) {
+      Promise.resolve().then(() => onUnexpectedExit({ code, signal })).catch(() => {});
+    }
   });
 
   // Optional session init notification (workers may ignore unknown ops or initialize state).
@@ -194,6 +200,7 @@ export function createStdioNdjsonBackend(spec, { sessionId, metadata = {}, maxOu
     },
 
     async close() {
+      stopping = true;
       if (!closed) {
         closed = true;
         failAll(new BridgeError('backend-closed', 'Session backend closed'));

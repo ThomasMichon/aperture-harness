@@ -611,6 +611,35 @@ test('approved dedicated placement survives enqueue and reassign through either 
   }
 });
 
+test('specialty display names accept punctuation but still reject unsafe metadata', t => {
+  const queue = fixture(t);
+  const requiredSpecialty = ['C++', 'Data analysis'];
+  assert.deepEqual(add(queue, { requirements: { requiredSpecialty } }).requirements.requiredSpecialty, requiredSpecialty);
+  for (const name of ['', 'password handbook']) {
+    assert.throws(() => add(queue, { requirements: { requiredSpecialty: [name] } }), { code: 'invalid-input' });
+  }
+});
+
+test('activation history distinguishes a fresh replacement from its prior incarnation', t => {
+  const queue = fixture(t);
+  const sessionId = 'reusable-worker';
+  const priorBirth = '2026-01-01T00:00:00.000Z';
+  const nextBirth = '2026-01-02T00:00:00.000Z';
+  const original = add(queue, { sessionId, sessionCreatedAt: priorBirth });
+  const active = queue.next({ sessionId, sessionCreatedAt: priorBirth, currentThreadId: original.threadId, actor: owner });
+  setStatus(queue, active, 'done');
+  const queued = add(queue, { threadId: 'target-task' });
+  const next = sessionCreatedAt => queue.next({
+    sessionId: queued.sessionId, currentThreadId: 'outgoing-task', successorSessionId: sessionId,
+    taskSwitchVerified: proof, actor: owner, authorizeSuccessor: () => ({ sessionCreatedAt, executionRevision: 1 }),
+  });
+  assert.throws(() => next(priorBirth), { code: 'task-switch-isolation-required', message: /already activated/ });
+  const replacement = next(nextBirth);
+  assert.equal(replacement.status, 'active');
+  assert.equal(replacement.sessionCreatedAt, nextBirth);
+  assert.equal(replacement.queueItemId, queued.queueItemId);
+});
+
 test('enqueue inherits linked specialties, exit criteria, and bounded priority unless supplied by the caller', async t => {
   const inherited = { requiredSpecialty: ['Database review'], exitCriteria: [{ check: 'Verified migration' }], priority: 124.3 };
   const linked = { owner, machineId: 'node-a', requirements: inherited };
@@ -794,6 +823,52 @@ test('a state-only session with the default Bridge label can close and return it
   const closed = await dispatch('sessions.close', { sessionId: stateOnly.sessionId });
   assert.equal(closed.ok, true, closed.message);
   assert.equal(find(queue, stateOnly).status, 'returned');
+});
+
+test('new assignments reject old Bridge satellites but not the default state-only provider', async t => {
+  const { state, queue, dispatch } = controlFixture(t);
+  const hosted = 'legacy-worker';
+  const stateOnly = 'state-only';
+  state.upsertSession({ sessionId: hosted, machineId: 'node-a', owner, status: 'idle',
+    metadata: { backend: 'command', callerPrincipal: owner } });
+  state.upsertSession({ sessionId: stateOnly, machineId: 'node-a', owner, status: 'idle' });
+  const enqueue = sessionId => dispatch('agents.queue.enqueue', { sessionId, threadId: 'task-a', title: 'Follow-up' });
+  assert.equal((await enqueue(hosted)).code, 'bridge-upgrade-required');
+  const assigned = await enqueue(stateOnly);
+  assert.equal(assigned.ok, true, assigned.message);
+  const item = add(queue);
+  assert.equal((await dispatch('agents.queue.reassign', {
+    queueItemId: item.queueItemId, expectedRevision: item.revision, toSessionId: hosted,
+  })).code, 'bridge-upgrade-required');
+  assert.equal(find(queue, item).sessionId, item.sessionId);
+});
+
+test('a fleet operator can verify termination of a specific crashed Bridge instance, but disconnect alone does not return work', async t => {
+  const bridgeInstanceId = 'crashed-satellite';
+  let registered = true;
+  const { state, queue, dispatch, control } = controlFixture(t, {
+    listLiveProviders: () => registered ? [{ service: 'bridge', role: 'provider', machineId: 'node-a', metadata: { bridgeInstanceId } }] : [],
+  });
+  const session = state.upsertSession({ sessionId: 'bridge-worker', machineId: 'node-a', owner, status: 'idle', metadata: { bridgeInstanceId } });
+  const item = setStatus(queue, add(queue, { sessionId: session.sessionId }), 'waiting', { blockerInfo });
+  const params = { sessionId: session.sessionId, bridgeInstanceId, reason: 'bridge-instance-terminated',
+    expectedRevision: session.revision, terminationConfirmed: true, terminationEvidence: 'supervisor-stop-record-1' };
+  const fleet = { ...admin, allowedMachines: ['*'] };
+  const report = (extra, actor = fleet) => dispatch('sessions.reportUnrecoverable', { ...params, ...extra }, actor);
+  assert.equal((await report({}, operator)).code, 'forbidden');
+  assert.equal((await report({}, admin)).code, 'forbidden');
+  assert.equal((await report({})).code, 'conflict');
+  registered = false;
+  assert.equal(control.reclaimSessionQueue(session, fleet.principal), null);
+  assert.equal(find(queue, item).status, 'waiting');
+  assert.equal((await report({ terminationConfirmed: false })).code, 'invalid-input');
+  assert.equal((await report({ bridgeInstanceId: 'other-satellite' })).code, 'conflict');
+  const stopped = await report({});
+  assert.equal(stopped.ok, true, stopped.message);
+  assert.equal(stopped.result.executionEndConfirmed, true);
+  assert.equal(stopped.result.metadata.bridgeTermination.evidence, params.terminationEvidence);
+  assert.equal(find(queue, item).status, 'returned');
+  assert.deepEqual(find(queue, item).blockerInfo, blockerInfo);
 });
 
 test('close retry uses persisted execution confirmation to release the Forum lease', async t => {

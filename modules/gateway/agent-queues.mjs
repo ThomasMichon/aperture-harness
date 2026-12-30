@@ -3,7 +3,7 @@ import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, m
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { isSafeMetadataIdentifier } from '../excerpt-scrubber.mjs';
+import { isSafeMetadataDisplayName } from '../excerpt-scrubber.mjs';
 import { assertSafeDatabasePaths, makeSnapshotStagingPrivate, secureWindowsDatabasePaths, writeDatabaseSnapshot } from './forum-store.mjs';
 import { isGatewayStateId } from './gateway-state-id.mjs';
 import { NAME_RE } from './protocol.mjs';
@@ -72,9 +72,8 @@ function queueRequirements(requirements) {
     throw invalid('requirements.dedicatedAgent must be a boolean');
   }
   if (requirements.requiredSpecialty !== undefined && (!Array.isArray(requirements.requiredSpecialty)
-    || requirements.requiredSpecialty.some(value => typeof value !== 'string'
-      || !isSafeMetadataIdentifier(value.replaceAll(' ', '-'))))) {
-    throw invalid('requirements.requiredSpecialty must be an array of safe specialty names');
+    || requirements.requiredSpecialty.length > 32 || requirements.requiredSpecialty.some(value => !isSafeMetadataDisplayName(value)))) {
+    throw invalid('requirements.requiredSpecialty must be an array of up to 32 safe specialty names');
   }
   if (requirements.exitCriteria !== undefined && !Array.isArray(requirements.exitCriteria)) {
     throw invalid('requirements.exitCriteria must be an array');
@@ -309,6 +308,8 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       assertWriterFence();
       opened.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
       fencedTransaction(opened, assertWriterFence, () => {
+        const hasIncarnationStarts = opened.prepare(`SELECT 1 FROM sqlite_schema
+          WHERE type = 'table' AND name = 'agent_queue_session_incarnation_starts'`).get();
         opened.exec(`
         CREATE TABLE IF NOT EXISTS agent_queue_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS agent_queue_items (
@@ -348,6 +349,10 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
           PRIMARY KEY (session_id, actor, idempotency_key)
         );
         CREATE TABLE IF NOT EXISTS agent_queue_session_starts (session_id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS agent_queue_session_incarnation_starts (
+          session_id TEXT NOT NULL, session_created_at TEXT NOT NULL,
+          PRIMARY KEY (session_id, session_created_at)
+        );
         CREATE TABLE IF NOT EXISTS agent_queue_host_claims (
           claim_id TEXT PRIMARY KEY, source_session_id TEXT NOT NULL, actor TEXT NOT NULL, idempotency_key TEXT NOT NULL,
           successor_session_id TEXT NOT NULL, route_json TEXT NOT NULL, committed INTEGER NOT NULL DEFAULT 0,
@@ -369,6 +374,16 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
         }
         if (!itemColumns.has('session_created_at')) {
           opened.exec('ALTER TABLE agent_queue_items ADD COLUMN session_created_at TEXT');
+        }
+        if (!hasIncarnationStarts) {
+          // Backfill only receipts and items that still identify the exact incarnation.
+          opened.exec(`INSERT OR IGNORE INTO agent_queue_session_incarnation_starts
+            SELECT session_id, session_created_at FROM agent_queue_items
+            WHERE status = 'active' AND session_id IS NOT NULL AND session_created_at IS NOT NULL
+            UNION ALL
+            SELECT json_extract(receipt, '$.sessionId'), json_extract(receipt, '$.sessionCreatedAt')
+            FROM (SELECT CASE WHEN json_valid(result_json) THEN result_json END AS receipt FROM agent_queue_next_requests)
+            WHERE json_type(receipt, '$.sessionId') = 'text' AND json_type(receipt, '$.sessionCreatedAt') = 'text'`);
         }
         opened.exec(`CREATE INDEX IF NOT EXISTS agent_queue_host_claim_receipt
           ON agent_queue_next_requests(host_claim_id) WHERE host_claim_id IS NOT NULL`);
@@ -558,6 +573,7 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
         .run(status, sessionId, machineId, blocker, reason ?? row.reason,
           sessionId === null ? null : row.session_created_at,
           status === 'active' && row.status === 'active' ? row.active_execution_revision : null, time, queueItemId);
+      if (status === 'active' && row.status !== 'active') recordSessionStart(sessionId, row.session_created_at);
       audit(row, 'status-updated', actor, time, sessionId, { fromStatus: row.status, status, reason });
       return get(queueItemId);
     });
@@ -652,9 +668,24 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       db.prepare('DELETE FROM agent_queue_host_claims WHERE claim_id = ?').run(claimId);
     });
   }
+  const incarnationStarted = db.prepare('SELECT 1 FROM agent_queue_session_incarnation_starts WHERE session_id = ? AND session_created_at = ?');
+  const legacyStarted = db.prepare('SELECT 1 FROM agent_queue_session_starts WHERE session_id = ?');
+  const recordIncarnationStart = db.prepare('INSERT OR IGNORE INTO agent_queue_session_incarnation_starts VALUES (?, ?)');
+  const recordLegacyStart = db.prepare('INSERT OR IGNORE INTO agent_queue_session_starts VALUES (?)');
+  function recordSessionStart(sessionId, createdAt) {
+    recordIncarnationStart.run(sessionId, createdAt ?? '');
+    // Older writers still use the ID-only history. Keep their conservative freshness check intact.
+    recordLegacyStart.run(sessionId);
+  }
+  function assertUnusedSuccessor(sessionId, createdAt) {
+    if (createdAt ? incarnationStarted.get(sessionId, createdAt) : legacyStarted.get(sessionId)) {
+      throw error('task-switch-isolation-required', 'The successor has already activated queue work');
+    }
+  }
+
   function next({ sessionId, currentThreadId, taskSwitchVerified, successorSessionId, machineId, actor, authorize,
     authorizeSuccessor, authorizeTransfer, verifyCurrent, authorizeReplay, idempotencyKey = null, hostClaimId = null,
-    sessionCreatedAt = null }) {
+    sessionCreatedAt = null, readSuccessorIncarnation }) {
     id(sessionId, 'sessionId');
     id(currentThreadId, 'currentThreadId');
     actor = text(actor, 'actor', 1024);
@@ -672,7 +703,7 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
         return replay;
       }
       const remember = item => {
-        db.prepare('INSERT OR IGNORE INTO agent_queue_session_starts VALUES (?)').run(item.sessionId);
+        recordSessionStart(item.sessionId, item.sessionCreatedAt);
         return replayReceipt.remember(item);
       };
       const row = db.prepare(`SELECT * FROM agent_queue_items WHERE session_id = ? AND status = 'queued' AND removed = 0
@@ -704,15 +735,18 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       if (rows.some(item => item.status === 'active')) {
         throw error('task-switch-isolation-required', 'Finish, park, or return active work before switching Tasks');
       }
-      if (db.prepare('SELECT 1 FROM agent_queue_session_starts WHERE session_id = ?').get(successorSessionId)) {
-        throw error('task-switch-isolation-required', 'The successor has already activated queue work');
-      }
+      const successorCreatedAt = readSuccessorIncarnation?.(successorSessionId);
+      if (readSuccessorIncarnation) assertUnusedSuccessor(successorSessionId, successorCreatedAt);
       for (const item of rows) authorize?.(project(item));
       const successor = authorizeSuccessor?.(successorSessionId, project(row));
+      const targetCreatedAt = successor?.sessionCreatedAt ?? successorCreatedAt ?? null;
+      if (!readSuccessorIncarnation || targetCreatedAt !== (successorCreatedAt ?? null)) {
+        assertUnusedSuccessor(successorSessionId, targetCreatedAt);
+      }
       const activeExecutionRevision = successor == null ? null : integer(successor.executionRevision, 'activeExecutionRevision', 1);
       for (const item of rows) authorizeTransfer?.(project(item));
       transfer(rows, successorSessionId, {
-        machineId: successor?.machineId ?? machineId, sessionCreatedAt: successor?.sessionCreatedAt,
+        machineId: successor?.machineId ?? machineId, sessionCreatedAt: targetCreatedAt,
         actor, reason: 'task-switch', activeId: row.queue_item_id, activeExecutionRevision, fresh: true,
       });
       const activation = remember(get(row.queue_item_id));
@@ -757,7 +791,7 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       transfer(rows, toSessionId, { machineId, sessionCreatedAt, actor, reason });
       const activeId = rows.find(row => row.status === 'active')?.queue_item_id;
       if (activeId) {
-        db.prepare('INSERT OR IGNORE INTO agent_queue_session_starts VALUES (?)').run(toSessionId);
+        recordSessionStart(toSessionId, sessionCreatedAt);
       }
       return replayReceipt.remember(summarize(rows.length, activeId));
     });

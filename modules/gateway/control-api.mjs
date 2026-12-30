@@ -101,7 +101,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
     intakeId: queueId, title: { type: 'string', minLength: 1, maxLength: 300 }, priority: queuePriority,
     assignmentMode: queueAssignment, operatorOverride: queueOverride, reason: queueReason,
     requirements: { type: 'object', properties: {
-      dedicatedAgent: { type: 'boolean' }, requiredSpecialty: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 128 } },
+      dedicatedAgent: { type: 'boolean' }, requiredSpecialty: { type: 'array', maxItems: 32, items: { type: 'string', minLength: 1, maxLength: 128 } },
       exitCriteria: { type: 'array' }, priority: queuePriority,
     } },
     idempotencyKey: { type: 'string', maxLength: 256 }, extra: { type: 'object' },
@@ -253,11 +253,17 @@ export const CONTROL_OPERATIONS = Object.freeze([
   {
     op: 'sessions.reportUnrecoverable',
     mutating: true,
-    description: 'Record a current Host’s confirmation that a previously active Session has no recoverable state.',
+    description: 'Record an authenticated Host’s missing Session or a fleet operator’s verified Bridge termination.',
     inputSchema: {
-      type: 'object', required: ['sessionId', 'hostId', 'hostGeneration', 'expectedRevision', 'reason'],
+      type: 'object', required: ['sessionId', 'expectedRevision', 'reason'],
       properties: { sessionId: queueId, hostId: queueId, hostGeneration: queueRevision, expectedRevision: queueRevision,
-        reason: { const: 'durable-session-missing' } },
+        reason: { enum: ['durable-session-missing', 'bridge-instance-terminated'] }, bridgeInstanceId: queueId,
+        terminationConfirmed: { const: true }, terminationEvidence: queueReason },
+      oneOf: [
+        { required: ['hostId', 'hostGeneration'], properties: { reason: { const: 'durable-session-missing' } } },
+        { required: ['bridgeInstanceId', 'terminationConfirmed', 'terminationEvidence'],
+          properties: { reason: { const: 'bridge-instance-terminated' } } },
+      ],
     },
   },
   {
@@ -2935,13 +2941,20 @@ export function createControlPlane({
     assertQueueMachine(session.machineId, actor, admin);
     assertQueueOwner(session.owner, actor, admin);
     if (write) assertCurrentAhpSchema(session, `Session "${session.sessionId}"`, StateStoreError);
-    if (assign) assertQueueSessionLive(session);
+    if (assign) assertQueueAssignable(session);
     return session;
   }
 
   function assertQueueSessionLive(session) {
     if (['draining', 'closed', 'failed', 'error'].includes(session.status)) {
       throw new StateStoreError('invalid-state', 'Cannot assign work to a terminating or terminated session');
+    }
+  }
+
+  function assertQueueAssignable(session) {
+    assertQueueSessionLive(session);
+    if (hasBridgeSatelliteBinding(session) && !isGatewayStateId(session.metadata?.bridgeInstanceId)) {
+      throw new StateStoreError('bridge-upgrade-required', 'Upgrade the hosting Bridge satellite before assigning queue work');
     }
   }
 
@@ -3336,7 +3349,7 @@ export function createControlPlane({
           requestMachineId: params.machineId ?? null,
           resolveRequirements: requirements => resolveQueueRequirements(store, target, actor, admin, { ...params, requirements }, true),
           verifyNew: requirements => {
-            assertQueueSessionLive(target);
+            assertQueueAssignable(target);
             assertQueueAssignmentTask(store, target, actor, admin, { ...params, requirements });
             if (params.machineId != null && params.machineId !== target.machineId) {
               throw new StateStoreError('invalid-input', 'The queue machine must match the session machine');
@@ -3407,6 +3420,7 @@ export function createControlPlane({
         let successor;
         let replayed = false;
         const run = () => queue.next({ ...args, idempotencyKey: key, machineId: null, hostClaimId, sessionCreatedAt: initial.createdAt,
+          readSuccessorIncarnation: id => session(id, { assign: true }).createdAt,
           authorizeReplay: (replay, claimId) => {
             replayed = true;
             replayClaimId = claimId;
@@ -3532,7 +3546,7 @@ export function createControlPlane({
         let replayed = false;
         const result = queue.handoffToSuccessor({ ...args, idempotencyKey: key, machineId: target.machineId ?? null, sessionCreatedAt: target.createdAt,
           authorizeReplay: () => { replayed = true; }, verifyHandoff: items => {
-          assertQueueSessionLive(target);
+          assertQueueAssignable(target);
           for (const item of items) assertQueueTargetOwner(item.owner, target);
           if (!items.length) return;
           const carriesActive = items.some(item => item.status === 'active');
@@ -5365,6 +5379,42 @@ export function createControlPlane({
           break;
         }
         case 'sessions.reportUnrecoverable': {
+          if (params.reason === 'bridge-instance-terminated') {
+            assertFleetAdmin(actor, admin, op);
+            if (!isGatewayStateId(params.sessionId) || !isGatewayStateId(params.bridgeInstanceId)
+              || !Number.isSafeInteger(params.expectedRevision) || params.expectedRevision < 1
+              || params.terminationConfirmed !== true || typeof params.terminationEvidence !== 'string'
+              || !params.terminationEvidence.trim() || params.terminationEvidence.length > 500) {
+              throw new StateStoreError('invalid-input', 'Supply the current Session revision, Bridge instance, and evidence of verified permanent termination');
+            }
+            result = await withSessionLifecycleLock(params.sessionId, () => {
+              const sess = store.getSession(params.sessionId);
+              if (!sess) throw new StateStoreError('not-found', 'Session not found');
+              assertCurrentAhpSchema(sess, `Session "${sess.sessionId}"`, StateStoreError);
+              if (!hasBridgeSatelliteBinding(sess) || sess.metadata?.bridgeInstanceId !== params.bridgeInstanceId
+                || sess.revision !== params.expectedRevision || sess.pendingHostCloseIds?.length
+                || sess.metadata?.pendingMigrationTargetHostId || sessionProvisionLocks.has(sess.sessionId)) {
+                throw new StateStoreError('conflict', 'The Session or Bridge instance changed before termination was recorded');
+              }
+              if (listLiveProviders({ service: 'bridge', role: 'provider' }).some(provider =>
+                provider.service === 'bridge' && provider.role === 'provider' && provider.metadata?.bridgeInstanceId === params.bridgeInstanceId)) {
+                throw new StateStoreError('conflict', 'The Bridge instance is still registered; stop the Session through the satellite');
+              }
+              if (sess.bridgeExecutionEndConfirmed === true) {
+                reclaimSessionQueue(sess, actor.principal, params.reason);
+                return sess;
+              }
+              const lost = store.updateSessionStatus(sess.sessionId, {
+                status: sess.status === 'closed' ? 'closed' : 'draining', expectedRevision: sess.revision,
+                metadata: { bridgeTermination: { instanceId: params.bridgeInstanceId, actor: actor.principal,
+                  evidence: params.terminationEvidence.trim(), confirmedAt: new Date().toISOString() } },
+              }, { bridgeExecutionEndConfirmed: true, executionEndConfirmed: true });
+              reclaimSessionQueue(lost, actor.principal, params.reason);
+              emitChange('session.host_lost', { sessionId: lost.sessionId, reason: params.reason }, [lost]);
+              return lost;
+            });
+            break;
+          }
           if (!isGatewayStateId(params.sessionId) || !isGatewayStateId(params.hostId)
             || params.reason !== 'durable-session-missing' || !Number.isSafeInteger(params.expectedRevision)
             || !Number.isSafeInteger(params.hostGeneration) || params.hostGeneration < 1) {
