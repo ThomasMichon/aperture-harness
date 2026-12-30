@@ -476,6 +476,9 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
           || !hasBridgeAuthority(existing.machineId, existing.generation, existing.metadata?.bridgeInstanceId))) {
           throw new StateStoreError('forbidden', 'Only the hosting Bridge satellite can confirm its worker stopped');
         }
+        if (boundStopCapability === false && (bridgeExecutionEndConfirmed || bridgeSuspensionConfirmed)) {
+          throw new StateStoreError('bridge-boundary-unverifiable', 'This Bridge backend can only report root process exit');
+        }
         if (bridgeWorkerExited && (bridgeExecutionEndConfirmed || bridgeSuspensionConfirmed
           || (!terminal && params.status !== 'suspended') || boundStopCapability !== false
           || sessionHasQueuedWork?.(existing.sessionId))) {

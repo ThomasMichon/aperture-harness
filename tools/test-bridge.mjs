@@ -75,6 +75,7 @@ function statusFixture(t, close, beforeReport = () => {}, onDeregister = () => {
   const satellite = createBridgeSatellite({
     machineId: actor.machineId, connector: {
       principal: actor.principal,
+      supportsCapability: worker.supportsCapability,
       get connected() { return worker.isConnected?.() ?? true; },
       async registerProvider({ onRegistered }) {
         worker.onRegistration?.(onRegistered);
@@ -320,6 +321,23 @@ test('dispatch leaves incompatible backends and session targets queued before cl
   }
 });
 
+test('dispatch leaves built-in work queued when the Gateway lacks Bridge stop reporting', async t => {
+  const claims = [];
+  const { state, actor, satellite } = statusFixture(t, () => {}, undefined, undefined, {
+    backends: { command: { kind: 'command', command: 'fixture' } },
+    supportsCapability: name => name !== 'bridge-boundary-v1',
+    onClaim: id => claims.push(id),
+  });
+  const task = backend => state.createTask({ title: 'Run the task', targetMachineId: actor.machineId,
+    createdBy: actor.principal, payload: { backend } });
+  const builtIn = task('command');
+  const custom = task('test');
+  assert.equal((await satellite.pollDispatchOnce({ actor })).claimed, 1);
+  assert.deepEqual(claims, [custom.taskId]);
+  assert.equal(state.getTask(builtIn.taskId).status, 'queued');
+  assert.equal(state.getTask(custom.taskId).status, 'completed');
+});
+
 test('ordinary dispatch accepts both new and existing sessions without verified containment', async t => {
   const { state, actor, satellite, call } = statusFixture(t, () => {}, undefined, undefined, { verifiableStopBoundary: false });
   assert.equal((await call('sessions.create', 'ordinary-dispatch')).ok, true);
@@ -346,13 +364,53 @@ test('command cancellation does not admit a different turn before the first chil
     },
   });
   const cancelled = assert.rejects(backend.send({ turnId: 'first', prompt: 'Review' }), { code: 'turn-cancelled' });
-  await backend.cancel('first');
-  await cancelled;
+  const stopping = backend.cancel('first');
   await assert.rejects(backend.send({ turnId: 'second', prompt: 'Continue' }), { code: 'turn-in-progress' });
-  const stopped = backend.close();
   children[0].emit('close', null, 'SIGTERM');
-  assert.equal((await stopped).boundaryConfirmed, true);
+  await stopping;
+  await cancelled;
+  assert.equal((await backend.close()).boundaryConfirmed, true);
   assert.equal(children.length, 1);
+});
+
+test('interrupted commands settle only after root exit and required process-group cleanup', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const [trigger, code] of [
+    ['timeout', 'backend-cleanup-unconfirmed'],
+    ['stdin', 'backend-write-error'],
+    ['cancel', 'turn-cancelled'],
+  ]) {
+    const cleanup = Promise.withResolvers();
+    let child;
+    let finished = false;
+    const backend = createCommandBackend({ command: 'fixture' }, {
+      sessionId: 'interrupt-worker', platform: 'linux',
+      createBoundary: () => ({ registerPid() {}, terminateAll: () => cleanup.promise }),
+      spawnFn() {
+        child = Object.assign(new EventEmitter(), { pid: 42, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+        return child;
+      },
+    });
+    const result = backend.send({ turnId: 'interrupted', prompt: 'Review', timeoutMs: 1 })
+      .then(() => assert.fail('Unexpected command success'), err => { finished = true; return err.code; });
+    let cancelled;
+    if (trigger === 'timeout') t.mock.timers.tick(1);
+    if (trigger === 'stdin') child.stdin.emit('error', new Error('Prompt pipe closed'));
+    if (trigger === 'cancel') cancelled = backend.cancel('interrupted');
+    if (trigger === 'stdin') cleanup.resolve();
+    await assert.rejects(backend.send({ prompt: 'Next task' }), { code: 'turn-in-progress' });
+    assert.equal(finished, false);
+    child.emit('exit', 0, null);
+    child.emit('close', 0, null);
+    if (trigger !== 'stdin') {
+      await assert.rejects(backend.send({ prompt: 'Next task' }), { code: 'turn-in-progress' });
+      assert.equal(finished, false);
+      if (trigger === 'timeout') cleanup.reject(new Error('Process group is still populated'));
+      else cleanup.resolve();
+    }
+    assert.equal(await result, code);
+    if (cancelled) await cancelled;
+  }
 });
 
 test('Bridge reconciles a committed creation after the upsert and first stop replies are lost', async t => {

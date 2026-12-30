@@ -276,6 +276,10 @@ export function createBridgeSatellite({
     };
   }
 
+  function gatewaySupportsBackend(backendName) {
+    return registry.isCustom(backendName) || connector.supportsCapability?.('bridge-boundary-v1') !== false;
+  }
+
   async function createHostedSession(params, actor, taskTracker = null) {
     return trackInflight((async () => {
       if (draining || closed) {
@@ -288,7 +292,7 @@ export function createBridgeSatellite({
       if (!backendName) {
         throw new BridgeError('no-backend', 'No Bridge session backend is configured on this satellite');
       }
-      if (!registry.isCustom(backendName) && connector.supportsCapability?.('bridge-boundary-v1') === false) {
+      if (!gatewaySupportsBackend(backendName)) {
         throw new BridgeError('bridge-boundary-unverifiable', 'Upgrade Gateway before starting this backend without a verified stop boundary');
       }
       const sessionId = params.sessionId
@@ -1016,12 +1020,12 @@ export function createBridgeSatellite({
     try {
       if (payload.sessionId != null) {
         const entry = hostedSessions.get(assertValidBridgeId(payload.sessionId, 'payload.sessionId'));
-        if (!entry || entry.stopRequested || entry.activeTurn || entry.backend.closed
+        if (!entry || entry.stopRequested || entry.activeTurn || entry.backend.closed || !gatewaySupportsBackend(entry.backendName)
           || (payload.backend && registry.resolveName(payload.backend) !== entry.backendName)) return null;
         return { entry, backendName: entry.backendName };
       }
       const backendName = registry.resolveName(payload.backend, dispatchCfg.defaultBackend || defaultBackend);
-      return backendName ? { backendName } : null;
+      return backendName && gatewaySupportsBackend(backendName) ? { backendName } : null;
     } catch { return null; }
   }
 

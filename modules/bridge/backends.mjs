@@ -303,6 +303,11 @@ export function createCommandBackend(spec, {
   let exitNotified = false;
   const activeChildren = new Map();
 
+  function cleanupError({ rootExited, cleanupPending }) {
+    return rootExited && !cleanupPending ? null
+      : new BridgeError('backend-cleanup-unconfirmed', 'Command root exit or required process-group cleanup was not confirmed');
+  }
+
   async function settleWorker(turnId, entry) {
     const proof = await entry.worker.stop();
     if (activeChildren.get(turnId) === entry && proof.rootExited && !proof.cleanupPending) {
@@ -340,6 +345,7 @@ export function createCommandBackend(spec, {
         }, spawnFn, createBoundary, platform);
         const { child } = worker;
         let settled = false;
+        let interruption;
         let outText = '';
         let outTruncated = false;
         let errText = '';
@@ -351,21 +357,23 @@ export function createCommandBackend(spec, {
           if (ok) resolve(val); else reject(val);
         };
 
-        // Handle async EPIPE/EOF on stdin without crashing the satellite process.
-        child.stdin.on('error', err => {
-          void worker.stop();
-          finish(false, new BridgeError('backend-write-error', `Backend command stdin error: ${err.message}`));
-        });
+        const interrupt = err => {
+          if (settled) return;
+          clearTimeout(timer);
+          interruption ??= settleWorker(turnId, entry)
+            .then(proof => finish(false, cleanupError(proof) ?? err), failure => finish(false, failure));
+          return interruption;
+        };
 
-        const timer = setTimeout(() => {
-          void worker.stop();
-          finish(false, new BridgeError('turn-timeout', `Command turn ${turnId} timed out after ${timeoutMs}ms`));
-        }, timeoutMs);
+        const timer = setTimeout(() => void interrupt(
+          new BridgeError('turn-timeout', `Command turn ${turnId} timed out after ${timeoutMs}ms`)), timeoutMs);
         timer.unref();
 
-        const entry = { worker, finish };
+        const entry = { worker, interrupt };
         activeChildren.set(turnId, entry);
 
+        child.stdin.on('error', err => void interrupt(
+          new BridgeError('backend-write-error', `Backend command stdin error: ${err.message}`)));
         child.stdout.on('data', chunk => {
           const next = appendBoundedText(outText, chunk.toString('utf8'), maxOutputChars);
           outText = next.text;
@@ -375,11 +383,15 @@ export function createCommandBackend(spec, {
           errText += chunk.toString('utf8');
           if (errText.length > MAX_STDERR_BYTES) errText = errText.slice(errText.length - MAX_STDERR_BYTES);
         });
-        child.on('error', err => finish(false, new BridgeError('backend-spawn-error', err.message)));
+        child.on('error', err => {
+          if (!interruption) finish(false, new BridgeError('backend-spawn-error', err.message));
+        });
         void worker.exited.then(async ({ code, signal }) => {
           const proof = await settleWorker(turnId, entry);
-          if (proof.cleanupPending) {
-            finish(false, new BridgeError('backend-cleanup-unconfirmed', 'The previous command process group is not confirmed empty'));
+          if (interruption) return;
+          const error = cleanupError(proof);
+          if (error) {
+            finish(false, error);
           } else if (code === 0) {
             finish(true, {
               output: outText,
@@ -400,18 +412,15 @@ export function createCommandBackend(spec, {
     async cancel(turnId) {
       const entry = activeChildren.get(turnId);
       if (!entry) return;
-      void entry.worker.stop();
-      entry.finish(false, new BridgeError('turn-cancelled', `Turn ${turnId} was cancelled`));
+      await entry.interrupt(new BridgeError('turn-cancelled', `Turn ${turnId} was cancelled`));
     },
 
     async close() {
       closed = true;
       const processes = [...activeChildren.entries()];
-      for (const [turnId, entry] of processes) {
-        entry.finish(false, new BridgeError('backend-closed', `Backend closed during turn ${turnId}`));
-      }
       await Promise.all(processes.map(async ([turnId, entry]) => {
-        await settleWorker(turnId, entry);
+        await (entry.interrupt(new BridgeError('backend-closed', `Backend closed during turn ${turnId}`))
+          ?? settleWorker(turnId, entry));
         entry.worker.disconnectExitedRoot();
       }));
       return { boundaryConfirmed: !unconfirmedBoundary && activeChildren.size === 0,

@@ -1052,6 +1052,27 @@ test('Bridge queue placement requires both a verified principal and a verifiable
   assert.notEqual(closed.result?.bridgeExecutionEndConfirmed, true);
 });
 
+test('an authenticated Bridge worker without containment cannot report a verified stop or suspension', t => {
+  const { state } = controlFixture(t);
+  const sessionId = 'uncontained-worker';
+  const bridgeInstanceId = 'uncontained-provider';
+  const session = state.upsertSession({ sessionId, machineId: 'node-a', owner, provider: 'bridge', status: 'idle',
+    metadata: { bridgeInstanceId } }, { bridgePrincipal: owner, bridgeQueueStopVerifiable: false });
+  const report = (status, proof) => dispatchStateRpc(state, {
+    op: 'sessions.updateStatus', params: { sessionId, status, expectedRevision: session.revision,
+      bridgeInstanceId, bridgeSessionCreatedAt: session.createdAt, ...proof },
+  }, { ...operator, connectionId: 'uncontained-connection' }, {}, {
+    isAuthenticatedProviderPrincipal: identity => identity.connectionId === 'uncontained-connection',
+    sessionHasQueuedWork: () => false,
+  });
+  assert.equal(report('closed', { bridgeExecutionEnded: true }).code, 'bridge-boundary-unverifiable');
+  assert.equal(report('suspended', { bridgeExecutionSuspended: true }).code, 'bridge-boundary-unverifiable');
+  assert.deepEqual(state.getSession(sessionId), session);
+  const closed = report('closed', { bridgeWorkerExited: true });
+  assert.equal(closed.result?.status, 'closed', closed.message);
+  assert.notEqual(closed.result.bridgeExecutionEndConfirmed, true);
+});
+
 test('a reconnect during Host session loss reconciliation schedules a serialized retry', async () => {
   const interrupted = Promise.withResolvers();
   const errors = [];
@@ -1193,6 +1214,24 @@ test('reopening a terminal session as suspended does not inherit execution-end c
   }).executionEndConfirmed, false);
   assert.equal(state.updateSessionStatus('fresh-confirmation', { status: 'suspended' },
     { executionEndConfirmed: true }).executionEndConfirmed, true);
+});
+
+test('reopening via status update or upsert discards the prior Host close acknowledgement', t => {
+  const { state } = controlFixture(t);
+  const createClosed = sessionId => state.upsertSession({
+    sessionId, machineId: 'node-a', owner, provider: 'ahp', status: 'closed',
+    metadata: { hostCloseAcknowledged: true, hostId: 'node-a-host' },
+  });
+  const initial = createClosed('status-reopen-host');
+  const replacement = createClosed('upsert-reopen-host');
+  const reopened = [
+    state.updateSessionStatus(initial.sessionId, { status: 'suspended' }),
+    state.upsertSession({ sessionId: replacement.sessionId, machineId: 'node-a', status: 'idle' }),
+  ];
+  for (const session of reopened) {
+    assert.equal(session.metadata.hostCloseAcknowledged, undefined);
+    assert.equal(session.metadata.hostId, 'node-a-host');
+  }
 });
 
 for (const force of [false, true]) {
