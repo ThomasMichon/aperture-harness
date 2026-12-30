@@ -731,6 +731,15 @@ export function createArtifactApiHandler(store, {
     // Drain oversized requests completely instead of throwing inside `for await` so HTTP clients
     // receive a clean 413/503 response rather than an abrupt TCP connection reset.
     return new Promise((resolveBody, rejectBody) => {
+      const disconnected = () => new Error('Client disconnected before the request body was read');
+      if (req.aborted || req.destroyed || (req.readableEnded && !req.complete)) {
+        rejectBody(disconnected());
+        return;
+      }
+      if (req.readableEnded) {
+        rejectBody(new Error('Request body has already been read'));
+        return;
+      }
       const chunks = [];
       let total = 0;
       let reserved = 0;
@@ -741,7 +750,20 @@ export function createArtifactApiHandler(store, {
           reserved = 0;
         }
       };
-      req.on('data', (chunk) => {
+      const cleanup = () => {
+        req.off('data', onData);
+        req.off('end', onEnd);
+        req.off('error', onError);
+        req.off('aborted', onAborted);
+        req.off('close', onAborted);
+        releaseReserved();
+      };
+      const onError = err => {
+        cleanup();
+        rejectBody(err);
+      };
+      const onAborted = () => onError(disconnected());
+      const onData = chunk => {
         total += chunk.length;
         if (rejectedErr) return;
         if (total > limit) {
@@ -759,20 +781,22 @@ export function createArtifactApiHandler(store, {
         inFlightUploadBytes += chunk.length;
         reserved += chunk.length;
         chunks.push(chunk);
-      });
-      req.on('end', () => {
-        releaseReserved();
-        if (rejectedErr) {
+      };
+      const onEnd = () => {
+        cleanup();
+        if (!req.complete) {
+          rejectBody(disconnected());
+        } else if (rejectedErr) {
           rejectBody(rejectedErr);
         } else {
           resolveBody(Buffer.concat(chunks));
         }
-      });
-      req.on('close', releaseReserved);
-      req.on('error', (err) => {
-        releaseReserved();
-        rejectBody(err);
-      });
+      };
+      req.once('end', onEnd);
+      req.once('error', onError);
+      req.once('aborted', onAborted);
+      req.once('close', onAborted);
+      req.on('data', onData);
     });
   }
 

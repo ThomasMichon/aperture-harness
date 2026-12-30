@@ -1,11 +1,120 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, fchownSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir, hostname, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openPipeStream } from '../gateway/ssh-bridge.mjs';
+import { buildWorkerCredentialEnv } from '../gateway/write-broker.mjs';
+import { createLinuxVenueProcessBoundary, linuxVenueContainmentOptions } from './process-boundary.mjs';
+import { createWorkspaceFileTools, WORKSPACE_FILE_TOOLS } from './workspace-file-tools.mjs';
+
+const CREDENTIAL_SENSITIVE_SEGMENTS = new Set([
+  '.git', '.ssh', '.gnupg', '.aws', '.azure', '.kube',
+  '.git-credentials', '.netrc', '.npmrc', '.pypirc',
+]);
+
+/**
+ * Returns true ONLY when the runtime is explicitly attested to run inside a credential-isolated
+ * container mount namespace (container existence markers like `/.dockerenv` alone do NOT prove
+ * host credential mounts were excluded).
+ */
+export function isRunningInContainerBoundary({
+  env = process.env,
+} = {}) {
+  return env.APERTURE_CREDENTIAL_ISOLATED_CONTAINER === '1';
+}
+
+function resolveNearestRealPath(absTarget, depth = 0) {
+  if (depth > 32) {
+    throw new Error(`Too many symlink indirections while validating workspace path: "${absTarget}"`);
+  }
+  // Walk path components with lstatSync so dangling symlinks inside the workspace are resolved
+  // through readlinkSync (never treated as missing ordinary files!).
+  let cursor = absTarget;
+  const tail = [];
+  while (true) {
+    let st = null;
+    try { st = lstatSync(cursor); } catch { st = null; }
+    if (st) {
+      if (st.isSymbolicLink()) {
+        const linkTarget = readlinkSync(cursor);
+        const resolvedLink = isAbsolute(linkTarget) ? resolve(linkTarget) : resolve(dirname(cursor), linkTarget);
+        const nextFull = tail.length > 0 ? join(resolvedLink, ...tail) : resolvedLink;
+        return resolveNearestRealPath(nextFull, depth + 1);
+      }
+      const baseReal = realpathSync(cursor);
+      return tail.length > 0 ? join(baseReal, ...tail) : baseReal;
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    tail.unshift(basename(cursor));
+    cursor = parent;
+  }
+  return tail.length > 0 ? join(cursor, ...tail) : cursor;
+}
+
+/**
+ * Checks a path for diagnostics. The worker opens actual files through descriptor-bound traversal;
+ * a path returned here is not proof that a later pathname lookup is safe.
+ */
+export function assertWorkspacePathSafe(rawPath, workspaceRoot, { realHomeDir = homedir() } = {}) {
+  if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
+    throw new Error('Tool path argument must be a non-empty string');
+  }
+  const realWorkspace = existsSync(workspaceRoot) ? realpathSync(workspaceRoot) : resolve(workspaceRoot);
+  const candidate = isAbsolute(rawPath) ? resolve(rawPath) : resolve(realWorkspace, rawPath);
+  const resolvedCandidate = resolveNearestRealPath(candidate);
+  const rel = relative(realWorkspace, resolvedCandidate);
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error(`Venue filesystem boundary violation: path "${rawPath}" escapes workspace "${realWorkspace}"`);
+  }
+  const displaySeparators = p => process.platform === 'win32' ? p.replaceAll('\\', '/') : p;
+  const normalized = displaySeparators(resolvedCandidate).toLowerCase();
+  const segments = [candidate, resolvedCandidate].flatMap(p => displaySeparators(p).toLowerCase().split('/').filter(Boolean));
+  for (const seg of segments) {
+    if (CREDENTIAL_SENSITIVE_SEGMENTS.has(seg)) {
+      throw new Error(`Venue credential boundary violation: refusing access to sensitive segment "${seg}"`);
+    }
+  }
+  if (normalized.includes('/.config/gh') || normalized.includes('/appdata/roaming/github cli')) {
+    throw new Error('Venue credential boundary violation: refusing access to forge CLI credential store');
+  }
+  if (realHomeDir) {
+    const normHome = displaySeparators(resolve(realHomeDir)).toLowerCase();
+    for (const sensitive of ['/.ssh', '/.git-credentials', '/.netrc', '/.config/gh', '/.gnupg']) {
+      if (normalized === `${normHome}${sensitive}` || normalized.startsWith(`${normHome}${sensitive}/`)) {
+        throw new Error(`Venue credential boundary violation: refusing access to host credential path under "${sensitive}"`);
+      }
+    }
+  }
+  return resolvedCandidate;
+}
+
+/**
+ * The worker account and cgroup protect the supervisor, not one Venue from another.
+ * Project only individually checked file operations until workers have separate filesystem and process access.
+ */
+export function selectBoundarySafeNativeTools({
+  containerIsolated = isRunningInContainerBoundary(),
+  dedicatedOsAccount = false,
+} = {}) {
+  // The SDK's recursive tools cannot apply our path policy to every traversed file.
+  const fileTools = ['view', 'edit', 'create'];
+  const hasOsCredentialBoundary = Boolean(containerIsolated || dedicatedOsAccount);
+  const credentialBoundary = containerIsolated
+    ? 'container'
+    : (dedicatedOsAccount
+      ? 'dedicated-account'
+      : 'workspace-jailed-native');
+  return {
+    credentialBoundary,
+    hasOsCredentialBoundary,
+    shellToolsAllowed: false,
+    nativeCandidates: fileTools,
+  };
+}
 
 /**
  * Restores standard developer CLI directories (`git`, `gh`, `node`, user `.local/bin`) onto `PATH`
@@ -60,6 +169,37 @@ export function buildEnrichedVenuePath({
     if (dir && fileExists(dir)) addDir(dir);
   }
   return out.join(sep);
+}
+
+/**
+ * Builds the allowlisted, read-only runtime environment for worker-callable Venue shells,
+ * combining `buildWorkerCredentialEnv` (stripping write tokens, SSH agents, `GIT_ASKPASS`, and
+ * `GIT_CONFIG_*` overrides) with `buildEnrichedVenuePath` so standard developer tools stay usable.
+ */
+export function buildVenueWorkerEnv({
+  env = process.env,
+  platform = process.platform,
+  homeDir = homedir(),
+  execPath = process.execPath,
+  fileExists = existsSync,
+  readOnlyToken = null,
+  readOnlyCredentialHelper = null,
+  isolatedHomeDir = null,
+  workspaceDir = null,
+} = {}) {
+  const sanitized = buildWorkerCredentialEnv(env, {
+    readOnlyToken,
+    readOnlyCredentialHelper,
+    isolatedHomeDir,
+    workspaceDir,
+    platform,
+  });
+  const enrichedPath = buildEnrichedVenuePath({ env: sanitized, platform, homeDir, execPath, fileExists });
+  if (enrichedPath) {
+    sanitized.PATH = enrichedPath;
+    delete sanitized.Path;
+  }
+  return sanitized;
 }
 
 export function resolveEsmSpecifierInDir(baseDir, specifier) {
@@ -135,6 +275,10 @@ export async function drainVenueAttachments(attachments, waitIdleMs = 30_000) {
     attachment.admitting = false;
     for (const execution of attachment.inFlightExecutions) pending.push(execution);
   }
+  return drainVenueExecutions(pending, waitIdleMs);
+}
+
+async function drainVenueExecutions(pending, waitIdleMs) {
   const inFlightAtStart = pending.length;
   if (!inFlightAtStart) return { drained: true, inFlightAtStart, timedOut: false };
   const requestedMs = Number(waitIdleMs);
@@ -212,9 +356,60 @@ export function createVenueShellActivityFence(workspace, { stateDir = defaultVen
 /**
  * Starts a zero-inference tools-only `@microsoft/copilot-sdk` Venue adapter bound to `workspace`.
  * - Enforces `venueModelRequests === 0` via a counting loopback 503 dummy provider (zero Copilot auth!).
- * - Exposes `<prefix>_{view,grep,glob,edit,create,bash|powershell}` over AHP 1.0 `session/activeClientSet`.
+ * - Exposes individually confined file tools over AHP.
  * - Supports dynamic `attach(...)` and `detach(...)` driven by Gateway Control Plane `venues.provision` / `venues.attach`.
  */
+export function createVenueStateDirectories({ baseDir = null, tempRoot = tmpdir(), workerIdentity = null } = {}) {
+  const parent = baseDir ? dirname(resolve(baseDir)) : realpathSync(tempRoot);
+  if (realpathSync(parent) !== parent || !statSync(parent).isDirectory()) throw new Error('Venue state parent must be a canonical directory');
+  if (process.geteuid) {
+    for (let path = parent; ; path = dirname(path)) {
+      const st = statSync(path);
+      if ((st.uid !== 0 && st.uid !== process.geteuid()) || ((st.mode & 0o022) && !(st.mode & 0o1000))) {
+        throw new Error('Venue state parent is not trusted');
+      }
+      if (dirname(path) === path) break;
+    }
+  }
+  const root = baseDir ? resolve(baseDir) : mkdtempSync(join(parent, 'aperture-venue-'));
+  if (baseDir) mkdirSync(root, { mode: 0o700 });
+  const identity = lstatSync(root, { bigint: true });
+  let removed = false;
+  function remove() {
+    if (removed) return;
+    const actual = lstatSync(root, { bigint: true, throwIfNoEntry: false });
+    if (actual && (!actual.isDirectory() || actual.dev !== identity.dev || actual.ino !== identity.ino)) {
+      throw new Error('Refusing to remove a replaced Venue state directory');
+    }
+    if (actual) rmSync(root, { recursive: true });
+    removed = true;
+  }
+  const stateDir = join(root, 'state');
+  const workerHomeDir = join(root, 'worker-home');
+  try {
+    mkdirSync(stateDir, { mode: 0o700 });
+    mkdirSync(workerHomeDir, { mode: 0o700 });
+    if (workerIdentity && process.geteuid) {
+      for (const path of [workerHomeDir, stateDir]) {
+        const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
+        try {
+          const st = fstatSync(fd);
+          if (!st.isDirectory() || st.uid !== process.geteuid() || (st.mode & 0o077)) {
+            throw new Error('Refusing untrusted Venue state directory');
+          }
+          fchownSync(fd, workerIdentity.uid, workerIdentity.gid);
+        } finally { closeSync(fd); }
+      }
+      // Let the worker traverse the root, but keep it supervisor-owned so the worker cannot replace it.
+      chmodSync(root, 0o711);
+    }
+  } catch (err) {
+    remove();
+    throw err;
+  }
+  return { stateDir, workerHomeDir, remove };
+}
+
 export async function startVenueRuntime({
   venueId,
   prefix,
@@ -227,28 +422,39 @@ export async function startVenueRuntime({
   connector = null,
   controlClient = null,
   pipePath = null,
+  readOnlyToken = null,
+  readOnlyCredentialHelper = null,
+  isCustodyValid = null,
+  processBoundary = null,
+  containerIsolated = null,
+  dedicatedOsAccount = false,
+  runtimeExecutable = process.env.COPILOT_CLI_PATH,
+  loadSdk = loadAhpSdkPackages,
+  openWorkspaceFiles = createWorkspaceFileTools,
   onLog = null,
   maxRevokedLeases = 1024,
 } = {}) {
   if (!venueId || !prefix || !workspace) {
     throw new Error('startVenueRuntime requires venueId, prefix, and workspace');
   }
+  if (typeof isCustodyValid !== 'function' || !isCustodyValid()) {
+    throw new Error('Venue startup requires active workspace custody');
+  }
   if (!Number.isSafeInteger(maxRevokedLeases) || maxRevokedLeases < 1) throw new Error('maxRevokedLeases must be a positive integer');
   const log = ev => { if (typeof onLog === 'function') onLog(ev); };
-  const stateDir = resolve(baseDir || join(tmpdir(), `aperture-venue-state-${venueId}-${process.pid}`));
   mkdirSync(workspace, { recursive: true });
-  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const shellActivity = createVenueShellActivityFence(workspace);
+  const workerBaseEnv = { env: process.env, readOnlyToken, readOnlyCredentialHelper, workspaceDir: workspace };
+  // Build an allowlisted, Git-isolated read-only worker environment with an isolated HOME so Venue shells
+  // never read ambient ~/.git-credentials, ~/.ssh, or repository-local credential helpers.
+  const workerEnv = buildVenueWorkerEnv(workerBaseEnv);
 
-  // Restore standard developer tool dirs (`git`, `gh`, `node`) onto PATH before spawning the Venue SDK
-  // so `*_powershell` / `*_bash` inherit them even when launched under Switchframe's sanitized `suite-cmd` PATH.
-  // Note: On Windows, `process.env` is case-insensitive (`PATH` and `Path` alias the same key), so assign without deleting.
-  const enrichedPath = buildEnrichedVenuePath({ env: process.env });
-  if (enrichedPath) {
-    process.env.PATH = enrichedPath;
-  }
-
-  const { CopilotClient, RuntimeConnection, AhpClient, WebSocketTransport } = sdkPackages || await loadAhpSdkPackages({ sdkDir });
+  const { CopilotClient, RuntimeConnection, AhpClient, WebSocketTransport } = sdkPackages || await loadSdk({ sdkDir });
+  const boundary = processBoundary || createLinuxVenueProcessBoundary(linuxVenueContainmentOptions());
+  const toolPolicy = selectBoundarySafeNativeTools({
+    containerIsolated: containerIsolated ?? isRunningInContainerBoundary(),
+    dedicatedOsAccount: dedicatedOsAccount || Boolean(boundary.workerIdentity),
+  });
 
   // Zero-inference proof server: any unexpected model call increments venueModelRequests and fails closed with 503.
   let venueModelRequests = 0;
@@ -257,29 +463,42 @@ export async function startVenueRuntime({
     res.writeHead(503, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ error: 'Venue runtime must never make model requests' }));
   });
-  await new Promise(resolveListen => dummyServer.listen(0, '127.0.0.1', resolveListen));
-  const dummyPort = dummyServer.address().port;
-
   const approveAll = async () => ({ kind: 'approved' });
   let venueSdk = null;
-  let venueSession = null;
+  let venueState = null;
+  let workspaceFiles = null;
   const nativeMap = new Map();
   const projectedTools = [];
   try {
+    venueState = createVenueStateDirectories({ baseDir, workerIdentity: boundary.workerIdentity });
+    const { stateDir, workerHomeDir } = venueState;
+    Object.assign(workerEnv, { HOME: workerHomeDir, USERPROFILE: workerHomeDir, XDG_CONFIG_HOME: workerHomeDir });
+    delete workerEnv.APPDATA;
+    delete workerEnv.LOCALAPPDATA;
+    await new Promise((resolveListen, rejectListen) => {
+      dummyServer.once('error', rejectListen);
+      dummyServer.listen(0, '127.0.0.1', () => {
+        dummyServer.removeListener('error', rejectListen);
+        resolveListen();
+      });
+    });
+    const dummyPort = dummyServer.address().port;
     venueSdk = new CopilotClient({
       mode: 'coding-agent',
-      runtime: RuntimeConnection.forDefault({ baseDirectory: stateDir }),
+      runtime: boundary.createSdkConnection(RuntimeConnection, {
+        runtimePath: runtimeExecutable, baseDirectory: stateDir, env: workerEnv,
+      }),
       github: { useLoggedInUser: false },
     });
     await venueSdk.start();
+    boundary.assertSdkEnrolled();
+    if (!isCustodyValid()) throw new Error('Workspace custody was lost during SDK startup');
+    workspaceFiles = openWorkspaceFiles(workspace, boundary);
 
     const listedTools = await venueSdk.rpc.tools.list({});
-    const nativeCandidates = process.platform === 'win32'
-      ? ['view', 'grep', 'glob', 'edit', 'create', 'powershell', 'read_powershell']
-      : ['view', 'grep', 'glob', 'edit', 'create', 'bash', 'read_bash'];
-
-    for (const tool of listedTools.tools || []) {
-      if (!nativeCandidates.includes(tool.name)) continue;
+    const available = new Set((listedTools.tools ?? []).map(tool => tool.name));
+    for (const tool of WORKSPACE_FILE_TOOLS) {
+      if (!available.has(tool.name)) continue;
       const prefixed = `${prefix}_${tool.name}`;
       nativeMap.set(prefixed, { nativeName: tool.name, tool });
       const repoTag = repo ? ` repo=${repo}` : '';
@@ -291,7 +510,7 @@ export async function startVenueRuntime({
       });
     }
 
-    venueSession = await venueSdk.createSession({
+    const venueSession = await venueSdk.createSession({
       workingDirectory: workspace,
       filesystem: { workingDirectory: workspace },
       model: 'zero/dummy',
@@ -310,8 +529,18 @@ export async function startVenueRuntime({
     });
     await venueSession.rpc.tools.initializeAndValidate();
   } catch (initErr) {
+    try { workspaceFiles?.close(); } catch {}
+    let stopped = false;
+    try {
+      await boundary.terminateAll();
+      stopped = boundary.verifyStopped().stopped === true;
+    } catch {}
     if (venueSdk) { try { await venueSdk.stop(); } catch {} }
     try { await new Promise(r => dummyServer.close(() => r())); } catch {}
+    if (stopped) {
+      try { venueState?.remove(); }
+      catch (err) { log({ event: 'venue-state-cleanup-error', venueId, error: err.message }); }
+    }
     throw initErr;
   }
 
@@ -611,6 +840,7 @@ export async function startVenueRuntime({
     return Object.assign(new Error('Attachment superseded or detached'), { code: 'venue-attach-revoked' });
   }
 
+  let runtimeDisposing = false;
   async function attach(req, options) {
     inFlightAttachments += 1;
     try {
@@ -621,6 +851,9 @@ export async function startVenueRuntime({
   }
 
   async function attachInternal(req, { isReconnect = false } = {}) {
+    if (runtimeDisposing || boundary.closed || !isCustodyValid()) {
+      throw new Error(`Venue "${venueId}" is disposing/shutting down; refusing new attachment`);
+    }
     const sessionId = String(req.sessionId || '').trim();
     if (!sessionId) throw new Error('venue.attach requires sessionId');
     const leaseId = typeof req.leaseId === 'string' && req.leaseId.trim() ? req.leaseId.trim() : null;
@@ -679,11 +912,13 @@ export async function startVenueRuntime({
     const controller = new AbortController();
     const { promise: finished, resolve: finish } = Promise.withResolvers();
     attachingLeases.set(sessionId, { leaseId, generation: myGen, controller, finished });
-    const isCurrent = () => sessionAttachGen.get(sessionId) === myGen && !controller.signal.aborted;
+    const isAttachmentCurrent = () => !runtimeDisposing && !boundary.closed
+      && sessionAttachGen.get(sessionId) === myGen && !controller.signal.aborted;
+    const isCurrent = () => isAttachmentCurrent() && isCustodyValid();
     try {
       return await connectAttachment({
         sessionId, leaseId, expiresAtMs, hostService, hostRole, hostMachineId,
-        requestedSessionUri, effectivePrefix, existing, isCurrent, isReconnect, req, signal: controller.signal,
+        requestedSessionUri, effectivePrefix, existing, isAttachmentCurrent, isCurrent, isReconnect, req, signal: controller.signal,
       });
     } catch (err) {
       if (!isCurrent()) throw revokedAttachError();
@@ -697,7 +932,7 @@ export async function startVenueRuntime({
 
   async function connectAttachment({
     sessionId, leaseId, expiresAtMs, hostService, hostRole, hostMachineId,
-    requestedSessionUri, effectivePrefix, existing, isCurrent, isReconnect, req, signal,
+    requestedSessionUri, effectivePrefix, existing, isAttachmentCurrent, isCurrent, isReconnect, req, signal,
   }) {
     if (existing) {
       // Tear down previous socket/relay before re-attaching while keeping desired state intact on reconnect.
@@ -867,12 +1102,37 @@ export async function startVenueRuntime({
         inFlightExecutions: new Set(),
       };
 
+      const leaseExpiredMessage = `Venue "${venueId}" attachment lease "${leaseId || ''}" expired`;
+      function stopForRevokedCustody() {
+        boundary.terminateAll().catch(() => {});
+        return {
+          success: false,
+          pastTenseMessage: `Venue ${effectivePrefix} custody revoked`,
+          error: { message: `Venue "${venueId}" write custody or authority incarnation has been revoked` },
+        };
+      }
+
       async function handleExecutionRequest(execReq) {
         const callId = execReq.toolCall?.toolCallId;
         if (!callId) return;
         const toolName = execReq.toolCall?.toolName;
         const mapped = activeNativeMap.get(toolName);
         if (!mapped) return;
+
+        if (!attRecord.admitting || !isAttachmentCurrent()) return;
+        if (!isCustodyValid()) {
+          try {
+            ahp.dispatch(execReq.chat, {
+              type: 'chat/toolCallComplete',
+              turnId: execReq.turnId,
+              toolCallId: callId,
+              result: stopForRevokedCustody(),
+            });
+          } finally {
+            detach({ sessionId, leaseId }).catch(() => {});
+          }
+          return;
+        }
 
         const cacheKey = JSON.stringify([sessionId, leaseId, callId]);
         if (completedToolCalls.has(cacheKey)) {
@@ -888,6 +1148,7 @@ export async function startVenueRuntime({
         }
         if (inFlightToolCalls.has(cacheKey)) {
           const replayResult = await inFlightToolCalls.get(cacheKey).promise;
+          if (!attRecord.admitting || !isAttachmentCurrent()) return;
           try {
             ahp.dispatch(execReq.chat, {
               type: 'chat/toolCallComplete',
@@ -899,8 +1160,6 @@ export async function startVenueRuntime({
           return;
         }
 
-        // Refuse new tool admissions if detaching/superseded or lease expired.
-        if (!attRecord.admitting || !isCurrent()) return;
         const currentExpMs = attRecord.expiresAtMs;
         if (currentExpMs !== null && Date.now() >= currentExpMs) {
           ahp.dispatch(execReq.chat, {
@@ -910,7 +1169,7 @@ export async function startVenueRuntime({
             result: {
               success: false,
               pastTenseMessage: `Venue ${effectivePrefix} lease expired`,
-              error: { message: `Venue "${venueId}" attachment lease "${leaseId || ''}" expired` },
+              error: { message: leaseExpiredMessage },
             },
           });
           expireLocalLease(sessionId, leaseId).catch(() => {});
@@ -931,28 +1190,31 @@ export async function startVenueRuntime({
           }
         }
 
-        const execPromise = (async () => {
+        let revokedResult;
+        const assertToolAuthorized = () => {
+          if (!attRecord.admitting || !isAttachmentCurrent()) throw new Error('Venue tool admissions are closed');
+          if (!isCustodyValid()) {
+            revokedResult = stopForRevokedCustody();
+            throw new Error(revokedResult.error.message);
+          }
+          const expiry = attRecord.expiresAtMs;
+          if (expiry !== null && Date.now() >= expiry) throw new Error(leaseExpiredMessage);
+        };
+        const execPromise = Promise.resolve().then(async () => {
           log({ event: 'venue-tool-executing', venueId, toolName, nativeName: mapped.nativeName, venueModelRequests });
           let finalResult;
           try {
+            assertToolAuthorized();
             shellActivity.beforeToolCall(mapped.nativeName);
-            const execRes = await venueSession.rpc.tools.execute({
-              name: mapped.nativeName,
-              arguments: parsedArgs,
-              toolCallId: callId,
-            });
-            const text = typeof execRes?.textResultForLlm === 'string'
-              ? execRes.textResultForLlm
-              : JSON.stringify(execRes);
-            const isSuccess = execRes?.resultType !== 'failure' && execRes?.resultType !== 'rejected';
+            const text = await workspaceFiles.execute(mapped.nativeName, parsedArgs, { beforeExecute: assertToolAuthorized });
             finalResult = {
-              success: isSuccess,
+              success: true,
               pastTenseMessage: `Executed ${toolName} on venue ${effectivePrefix} (${hostname()})`,
               content: [{ type: 'text', text }],
             };
-            log({ event: 'venue-tool-completed', venueId, toolName, success: isSuccess, venueModelRequests });
+            log({ event: 'venue-tool-completed', venueId, toolName, success: true, venueModelRequests });
           } catch (err) {
-            finalResult = {
+            finalResult = revokedResult ?? {
               success: false,
               pastTenseMessage: `Failed ${toolName} on venue ${effectivePrefix}`,
               error: { message: err.message },
@@ -961,7 +1223,7 @@ export async function startVenueRuntime({
           }
           recordCompletedToolCall(cacheKey, finalResult);
           return finalResult;
-        })();
+        });
 
         inFlightToolCalls.set(cacheKey, { sessionId, leaseId, promise: execPromise });
         attRecord.inFlightExecutions.add(execPromise);
@@ -979,7 +1241,11 @@ export async function startVenueRuntime({
             toolCallId: callId,
             result: finalResult,
           });
-        } catch {}
+        } catch {
+          // A detached Host may no longer accept completions.
+        } finally {
+          if (revokedResult) detach({ sessionId, leaseId }).catch(() => {});
+        }
       }
 
       let confirmResolve;
@@ -1148,15 +1414,35 @@ export async function startVenueRuntime({
   }
 
   function resumeAdmission() {
+    if (runtimeDisposing || boundary.closed) return;
     for (const att of activeAttachments.values()) {
       if (!att.explicitlyDetached && !att.disconnected) att.admitting = true;
     }
+  }
+
+  // Background custody watchdog: if Gateway advances authority incarnation or revokes custody
+  // while an asynchronous shell/process is running, immediately terminate the entire process boundary.
+  let custodyWatchdog = null;
+  if (typeof isCustodyValid === 'function') {
+    custodyWatchdog = setInterval(() => {
+      if (!isCustodyValid()) {
+        clearInterval(custodyWatchdog);
+        custodyWatchdog = null;
+        runtimeDisposing = true;
+        for (const att of activeAttachments.values()) att.admitting = false;
+        boundary.terminateAll().catch(() => {});
+        detach({ force: true }).catch(() => {});
+      }
+    }, 1000);
+    custodyWatchdog.unref();
   }
 
   return {
     venueId,
     prefix,
     workspace,
+    processBoundary: boundary,
+    credentialBoundary: toolPolicy.credentialBoundary,
     tools: projectedTools.map(t => t.name),
     attach,
     reconcileAttachment,
@@ -1184,17 +1470,65 @@ export async function startVenueRuntime({
         workspace,
         repo,
         branch,
+        credentialBoundary: toolPolicy.credentialBoundary,
+        boundaryId: boundary.boundaryId,
+        livePids: boundary.getLivePids(),
         tools: projectedTools.map(t => t.name),
         venueModelRequests,
         attachedSessions: [...activeAttachments.keys()],
         connectivity,
       };
     },
-    async dispose({ requireWriterStop = false } = {}) {
-      await detach({ force: true });
-      try { await venueSdk.stop(); }
-      catch (err) { if (requireWriterStop) throw err; }
-      finally { try { await new Promise(r => dummyServer.close(() => r())); } catch {} }
+    async dispose({ drainTimeoutMs = 3000, requireWriterStop = false } = {}) {
+      // Close all admissions synchronously BEFORE the first await so no concurrent tool call or
+      // attach() can enter while the SDK and process boundary are shutting down!
+      runtimeDisposing = true;
+      for (const att of activeAttachments.values()) {
+        att.admitting = false;
+      }
+      const requestedMs = Number(drainTimeoutMs);
+      const drainMs = Number.isFinite(requestedMs) && requestedMs >= 0 ? requestedMs : 3000;
+      if (!boundary.closed && isCustodyValid()) {
+        // The global registry also holds executions whose attachments are already detaching.
+        const pending = [...inFlightToolCalls.values()].map(call => call.promise);
+        const result = await drainVenueExecutions(pending, drainMs);
+        if (result.timedOut) log({ event: 'venue-tool-drain-timeout', venueId, drainTimeoutMs: drainMs });
+      }
+      workspaceFiles.close();
+      if (custodyWatchdog) {
+        clearInterval(custodyWatchdog);
+        custodyWatchdog = null;
+      }
+      const errors = [];
+      try {
+        await boundary.terminateAll();
+        if (boundary.verifyStopped().stopped !== true) throw new Error('Venue boundary has not been verified stopped');
+      } catch (err) { errors.push(`processBoundary shutdown: ${err?.message || err}`); }
+      try { await venueSdk.stop(); } catch (err) {
+        log({ event: 'venue-sdk-close-error', venueId, error: err?.message || String(err) });
+        if (requireWriterStop) errors.push(`Venue SDK shutdown: ${err?.message || err}`);
+      }
+      try {
+        let timer = null;
+        await Promise.race([
+          detach({ force: true }),
+          new Promise((_, rejectTimeout) => {
+            timer = setTimeout(() => rejectTimeout(new Error(`detach drain timed out after ${drainMs}ms`)), Math.max(100, drainMs));
+            timer.unref();
+          }),
+        ]).finally(() => { if (timer) clearTimeout(timer); });
+      } catch (err) {
+        log({ event: 'venue-detach-close-error', venueId, error: err?.message || String(err) });
+        if (requireWriterStop) errors.push(`Venue detach: ${err?.message || err}`);
+      }
+      try { await new Promise(r => dummyServer.close(() => r())); } catch {}
+      if (errors.length === 0) {
+        try { venueState.remove(); }
+        catch (err) { errors.push(`Venue state cleanup: ${err?.message || err}`); }
+      }
+      if (errors.length > 0) {
+        throw new Error(`Venue "${venueId}" shutdown failed (custody must remain held): ${errors.join('; ')}`);
+      }
     },
   };
 }

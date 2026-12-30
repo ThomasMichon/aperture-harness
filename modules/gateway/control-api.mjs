@@ -2,10 +2,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { AgendaSchedulerError } from './agenda-scheduler.mjs';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
+import { assertCustodyOperatorId, normalizeResourceKey } from './resource-fence.mjs';
 import { evaluateRoutineEvidence, MAX_ROUTINE_EXIT_CRITERIA, queryEmptyInbox } from './routines-and-inbox.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
 import { assertValidVenuePrefix } from './state-ahp.mjs';
-import { assertPublicSessionMetadata, isAdminActor } from './state-service.mjs';
+import { assertPublicSessionMetadata, configuredMachineOwnerAllows, isAdminActor } from './state-service.mjs';
 import { StateStoreError, createNdjsonLineParser } from './state-store.mjs';
 import {
   evaluateHostStateReclamation,
@@ -1478,6 +1479,133 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'fence.status',
+    mcpName: 'aperture_fence_status',
+    mutating: false,
+    description: 'Inspect Gateway resource-boundary authority incarnation and active/held custody entries.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        state: { type: 'string' },
+        machineId: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'fence.sync',
+    mcpName: 'aperture_fence_sync',
+    mutating: true,
+    description: 'Synchronize host-side resource custody entries and verified stop releases with Gateway Hub authority fencing.',
+    inputSchema: {
+      type: 'object',
+      required: ['machineId'],
+      properties: {
+        machineId: { type: 'string' },
+        custodyEntries: { type: 'array', items: { type: 'object' } },
+        releasedKeys: { type: 'array', items: { type: 'object' } },
+      },
+    },
+  },
+  {
+    op: 'custody.release',
+    mcpName: 'aperture_custody_release',
+    mutating: true,
+    description: 'Release operator custody after confirming manual writers stopped and verifying the workspace boundary.',
+    inputSchema: {
+      type: 'object',
+      required: ['resourceKey', 'confirmStopped'],
+      properties: {
+        resourceKey: { type: 'string' },
+        venueId: { type: 'string' },
+        confirmStopped: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    op: 'custody.takeover',
+    mcpName: 'aperture_custody_takeover',
+    mutating: true,
+    description: 'Stop the current Venue writer and take operator custody through its allocator (admin only).',
+    inputSchema: {
+      type: 'object',
+      required: ['resourceKey'],
+      properties: {
+        resourceKey: { type: 'string', description: 'Canonical workspace key from fence.status.' },
+        venueId: { type: 'string', description: 'Optional registered Venue used to resolve the allocator.' },
+        ttlMs: { type: 'integer' },
+      },
+    },
+  },
+  {
+    op: 'broker.grant',
+    mcpName: 'aperture_broker_grant',
+    mutating: true,
+    description: 'Issue a scoped external/forge write grant under the current Gateway authority incarnation (admin only).',
+    inputSchema: {
+      type: 'object',
+      required: ['actor', 'repo', 'idempotencyKey'],
+      properties: {
+        actor: { type: 'string' },
+        provider: { type: 'string' },
+        repo: { type: 'string' },
+        allowedOperations: { type: 'array', items: { type: 'string' } },
+        ttlSec: { type: 'integer' },
+        idempotencyKey: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'broker.write',
+    mcpName: 'aperture_broker_write',
+    mutating: true,
+    description: 'Execute a brokered external/forge write through Gateway-owned provider execution with durable write intent and revision precondition checks.',
+    inputSchema: {
+      type: 'object',
+      required: ['grantId', 'idempotencyKey', 'target', 'operation'],
+      properties: {
+        grantId: { type: 'string' },
+        idempotencyKey: { type: 'string' },
+        target: { type: 'object' },
+        operation: { type: 'string' },
+        payload: { type: 'object' },
+      },
+    },
+  },
+  {
+    op: 'broker.recover',
+    mcpName: 'aperture_broker_recover',
+    mutating: true,
+    description: 'Mark pending writes from verified stopped executors outcome-unknown without sending them again (admin only).',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    op: 'broker.reconcile',
+    mcpName: 'aperture_broker_reconcile',
+    mutating: true,
+    description: 'Reconcile an outcome-unknown external write intent after inspecting provider state (admin only).',
+    inputSchema: {
+      type: 'object',
+      required: ['intentId', 'resolvedStatus'],
+      properties: {
+        intentId: { type: 'string' },
+        resolvedStatus: { type: 'string', enum: ['committed', 'not-applied'] },
+        evidence: { type: 'object' },
+      },
+    },
+  },
+  {
+    op: 'broker.intents',
+    mcpName: 'aperture_broker_intents',
+    mutating: false,
+    description: 'List durable external/forge write broker intents.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string' },
+      },
+    },
+  },
+  {
     op: 'recovery.resume',
     mcpName: 'aperture_recovery_resume',
     mutating: true,
@@ -1668,6 +1796,13 @@ export function createControlPlane({
   onRecoveryResume = null,
   statePolicy = {},
   onEvent = null,
+  getResourceFence = null,
+  getWriteBroker = null,
+  isAuthorityRestricted = null,
+  hasBrokerExecutor = null,
+  executeBrokerWrite = null,
+  verifyHostRelease = null,
+  canRecoverWriteBroker = null,
   getComputePoolStore = null,
   getComputeDriver = null,
   assertComputeWritable = () => stateStore.assertWritable(),
@@ -2068,27 +2203,24 @@ export function createControlPlane({
 
   function assertMachineAuthorized(machineId, actor, admin, { assignedReview = false } = {}) {
     if (!machineId) return;
+    const mLower = String(machineId).trim().toLowerCase();
     if (Array.isArray(actor?.allowedMachines) && actor.allowedMachines.length > 0 && !actor.allowedMachines.includes('*')) {
-      if (!actor.allowedMachines.includes(machineId)) {
+      const allowedLower = new Set(actor.allowedMachines.map(m => String(m).trim().toLowerCase()));
+      if (!allowedLower.has(mLower)) {
         throw new StateStoreError('forbidden', `Principal "${actor.principal}" is not authorized for machine "${machineId}"`);
       }
     }
     if (admin) return;
-    const configuredOwner = statePolicy?.machineOwners && Object.hasOwn(statePolicy.machineOwners, machineId)
-      ? statePolicy.machineOwners[machineId]
-      : null;
-    if (configuredOwner) {
-      const owners = Array.isArray(configuredOwner) ? configuredOwner : [configuredOwner];
-      if (!owners.includes(actor.principal)) {
-        throw new StateStoreError('forbidden', `Principal "${actor.principal}" is not authorized for machine "${machineId}"`);
-      }
-      return;
-    }
+    const configured = configuredMachineOwnerAllows(statePolicy?.machineOwners, mLower, actor.principal);
+    if (configured === false) throw new StateStoreError('forbidden', `Principal "${actor.principal}" is not authorized for machine "${machineId}"`);
+    if (configured === true) return;
     if (assignedReview && Array.isArray(actor.allowedMachines)
-      && (actor.allowedMachines.includes(machineId) || actor.allowedMachines.includes('*'))) return;
-    const existingMachine = requireStore().getMachine(machineId);
-    if (existingMachine?.principal && existingMachine.principal !== actor.principal) {
-      throw new StateStoreError('forbidden', `Machine "${machineId}" is bound to principal "${existingMachine.principal}"`);
+      && actor.allowedMachines.some(id => id === '*' || String(id).trim().toLowerCase() === mLower)) return;
+    const storeRef = requireStore();
+    for (const machine of storeRef.listMachines?.() ?? [storeRef.getMachine?.(machineId)].filter(Boolean)) {
+      if (machine.machineId?.trim().toLowerCase() === mLower && machine.principal && machine.principal !== actor.principal) {
+        throw new StateStoreError('forbidden', `Machine "${machineId}" is bound to principal "${machine.principal}"`);
+      }
     }
   }
 
@@ -2229,12 +2361,12 @@ export function createControlPlane({
   // Application-level JSON-RPC exchange over a Hub-initiated provider stream.
   // Used for Vault (`{ op: "status" }`), Host session creation (`{ op: "session.create", ... }`),
   // Host readiness (`{ op: "ping" }`), and Venue readiness/attachment (`{ op: "status" | "venue.attach" }`).
-  async function requestProviderJsonRpc({ service, role = null, machineId = null, registrationId = null, actor, request, timeoutMs = 3000, maxReplyBytes = 128 * 1024, sendUnderLock = null }) {
+  async function requestProviderJsonRpc({ service, role = null, machineId = null, registrationId = null, providerVenueId = null, actor, request, timeoutMs = 3000, maxReplyBytes = 128 * 1024, sendUnderLock = null }) {
     if (typeof openHubStream !== 'function') {
       return { ok: false, code: 'probe-unavailable', message: 'Hub stream probing is unavailable', notSent: true };
     }
     let opened;
-    try { opened = await openHubStream({ service, role, machineId, registrationId, actor, timeoutMs }); }
+    try { opened = await openHubStream({ service, role, machineId, registrationId, providerVenueId, actor, timeoutMs }); }
     catch (err) { return { ok: false, code: err.code || 'stream-rejected', message: err.message, notSent: true }; }
     if (!opened?.ok) {
       return { ok: false, code: opened?.code || 'stream-rejected', message: opened?.message || 'Provider rejected stream', notSent: true };
@@ -2331,6 +2463,61 @@ export function createControlPlane({
       ? hostRec.metadata.controlService.trim()
       : hostRec.service;
     return { sess, hostRec, hostControlService };
+  }
+
+  const activeDispatches = new Set();
+  const shutdownController = new AbortController();
+  let controlDraining = false;
+
+  async function dispatch(request, actor, authority = null, assertAgendaWriter = null, heldSessionOverride = null) {
+    if (controlDraining) {
+      return {
+        ok: false,
+        id: request?.id ?? null,
+        op: request?.op ?? null,
+        code: 'server-closing',
+        message: 'Gateway control plane is shutting down',
+      };
+    }
+    const op = request?.op;
+    const heldSessionId = heldSessionOverride ?? (typeof authority === 'string' ? authority : null);
+    const routineRequest = typeof op === 'string' && (op.startsWith('routines.') || op.startsWith('inbox.'));
+    if (routineRequest && routinesDraining) {
+      return { ok: false, id: request.id ?? null, op, code: 'hub-shutdown', message: 'Gateway is shutting down' };
+    }
+    const runDispatch = () => dispatchRequest(request, actor, null, heldSessionId, authority, assertAgendaWriter);
+    const run = routineRequest ? trackRoutineOperation(runDispatch) : runDispatch();
+    activeDispatches.add(run);
+    try {
+      return await run;
+    } finally {
+      activeDispatches.delete(run);
+    }
+  }
+
+  async function drain({ timeoutMs = 5000 } = {}) {
+    controlDraining = true;
+    const deadline = Date.now() + Math.max(50, Number(timeoutMs || 5000));
+    while (activeDispatches.size > 0) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        try { shutdownController.abort(new Error('Gateway control plane drain timed out')); } catch {}
+        break;
+      }
+      let timer;
+      const timeoutPromise = new Promise(resolve => {
+        timer = setTimeout(resolve, remaining);
+        timer.unref();
+      });
+      await Promise.race([Promise.allSettled([...activeDispatches]), timeoutPromise]);
+      clearTimeout(timer);
+    }
+    // Cancellation is not settlement. Keep writer ownership until outstanding dispatches exit.
+    await Promise.allSettled([...activeDispatches]);
+  }
+
+  function dispatchInternal(request, actor, heldSessionId = null) {
+    return dispatchRequest(request, actor, null, heldSessionId);
   }
 
   async function closeHostSession(session, actor, { required = false, idleOnly = false, admin = false, targetHostId = null, retirementId = null } = {}) {
@@ -2795,16 +2982,6 @@ export function createControlPlane({
     return sched;
   }
 
-  function dispatch(request, actor, authority = null, assertAgendaWriter = null, heldSessionOverride = null) {
-    const heldSessionId = heldSessionOverride ?? (typeof authority === 'string' ? authority : null);
-    const op = request?.op;
-    if (typeof op === 'string' && (op.startsWith('routines.') || op.startsWith('inbox.'))) {
-      if (routinesDraining) return Promise.resolve({ ok: false, id: request.id ?? null, op, code: 'hub-shutdown', message: 'Gateway is shutting down' });
-      return trackRoutineOperation(() => dispatchRequest(request, actor, null, heldSessionId, authority, assertAgendaWriter));
-    }
-    return dispatchRequest(request, actor, null, heldSessionId, authority, assertAgendaWriter);
-  }
-
   function requireForumStore() {
     const forum = getForumStore?.();
     const error = !forum && getForumStoreError();
@@ -2830,7 +3007,7 @@ export function createControlPlane({
         return { stopped: false, suspensionBinding: null, detail: response?.message || error.message };
       }
     } else {
-      response = await dispatch(req, actor, heldSessionId);
+      response = await dispatchInternal(req, actor, heldSessionId);
     }
     const stopped = response.ok === true && (response.result?.hostSuspended === true || (!cardId && response.result?.hostClosed === true));
     return {
@@ -5252,7 +5429,7 @@ export function createControlPlane({
                 await requireAgendaScheduler(store, true).resumeWorker(s.sessionId,
                   agendaDispatchOptions(store, actor, admin, { availableWorkerIds: [s.sessionId], ttlSec: params.ttlSec }), { rollout: true });
               } else {
-                const out = await dispatch({
+                const out = await dispatchInternal({
                   op: 'sessions.resume',
                   params: { sessionId: s.sessionId, reattachVenues: true, ...(params.ttlSec ? { ttlSec: params.ttlSec } : {}) },
                 }, actor);
@@ -5293,7 +5470,7 @@ export function createControlPlane({
           }
           const requestedWorker = typeof params.sessionId === 'string' ? params.sessionId.trim() : '';
           if (requestedWorker && requestedWorker !== heldSessionId) {
-            return await withSessionLifecycleLock(requestedWorker, () => dispatch(request, actor, requestedWorker));
+            return await withSessionLifecycleLock(requestedWorker, () => dispatchInternal(request, actor, requestedWorker));
           }
           if (requestedWorker) assertForumWorkerAuthority(requestedWorker);
           const reqSourceId = typeof params.sourceId === 'string' && params.sourceId.trim() ? params.sourceId.trim() : null;
@@ -5814,7 +5991,7 @@ export function createControlPlane({
         case 'venues.attach': {
           const requestedWorker = typeof params.sessionId === 'string' ? params.sessionId.trim() : '';
           if (requestedWorker && requestedWorker !== heldSessionId) {
-            return await withSessionLifecycleLock(requestedWorker, () => dispatch(request, actor, requestedWorker));
+            return await withSessionLifecycleLock(requestedWorker, () => dispatchInternal(request, actor, requestedWorker));
           }
           result = await withVenueLock(params.venueId, async () => {
             const session = typeof params.sessionId === 'string' ? store.getSession(params.sessionId) : null;
@@ -6863,6 +7040,213 @@ export function createControlPlane({
           emitChange('connection.validated', { ok: allOk, hops: checks.length });
           break;
         }
+        case 'fence.status': {
+          const fence = typeof getResourceFence === 'function' ? getResourceFence() : null;
+          if (!fence) throw new StateStoreError('not-found', 'Gateway resource fence is not configured on this Hub');
+          const mId = typeof params.machineId === 'string' && params.machineId.trim() ? params.machineId.trim().toLowerCase() : null;
+          if (mId) assertMachineAuthorized(mId, actor, admin);
+          const entries = fence.listCustody({ state: params.state || null, machineId: mId }).filter(e => {
+            try {
+              assertMachineAuthorized(e.machineId, actor, admin);
+              return true;
+            } catch {
+              return false;
+            }
+          });
+          result = {
+            authorityIncarnation: fence.authorityIncarnation,
+            custody: entries,
+          };
+          break;
+        }
+        case 'fence.sync': {
+          const fence = typeof getResourceFence === 'function' ? getResourceFence() : null;
+          if (!fence) throw new StateStoreError('not-found', 'Gateway resource fence is not configured on this Hub');
+          if (store.readOnly || store.standby || (typeof isAuthorityRestricted === 'function' && isAuthorityRestricted())) {
+            throw new StateStoreError('standby-writer', 'Gateway Hub authority admissions are closed; refusing fence sync');
+          }
+          const mId = typeof params.machineId === 'string' ? params.machineId.trim().toLowerCase() : '';
+          if (!mId) throw new StateStoreError('invalid-input', 'fence.sync requires machineId');
+          assertMachineAuthorized(mId, actor, admin);
+          result = fence.reconcileHostCustody({
+            machineId: mId,
+            custodyEntries: Array.isArray(params.custodyEntries) ? params.custodyEntries : [],
+            releasedKeys: Array.isArray(params.releasedKeys) ? params.releasedKeys : [],
+          }, verifyHostRelease);
+          emitChange('fence.synced', { machineId: mId, authorityIncarnation: result.authorityIncarnation });
+          break;
+        }
+        case 'custody.release':
+        case 'custody.takeover': {
+          const releasing = op === 'custody.release';
+          if (!admin) throw new StateStoreError('forbidden', 'Managing operator custody requires admin role');
+          let operatorId;
+          try { operatorId = assertCustodyOperatorId(actor.principal); }
+          catch (err) { throw new StateStoreError('invalid-input', err.message); }
+          if (store.readOnly || store.standby || isAuthorityRestricted?.()) {
+            throw new StateStoreError('standby-writer', `Gateway authority admissions are closed; refusing ${op}`);
+          }
+          if (typeof params.resourceKey !== 'string' || !params.resourceKey.trim()) {
+            throw new StateStoreError('invalid-input', `${op} requires a canonical resourceKey`);
+          }
+          if (releasing && params.confirmStopped !== true) {
+            throw new StateStoreError('invalid-input', 'Confirm all operator workspace writers have stopped');
+          }
+          if (!releasing && params.ttlMs !== undefined && (!Number.isSafeInteger(params.ttlMs) || params.ttlMs < 1000)) {
+            throw new StateStoreError('invalid-input', 'custody.takeover ttlMs must be an integer of at least 1000');
+          }
+          const custody = getResourceFence?.()?.getCustody(params.resourceKey);
+          if (!custody || (!releasing && custody.state === 'released')) throw new StateStoreError('not-found', 'No held custody for the requested resource');
+          assertMachineAuthorized(custody.machineId, actor, admin);
+          if (releasing && (custody.ownerKind !== 'operator' || custody.ownerId !== operatorId)) {
+            throw new StateStoreError('forbidden', 'Only the current operator can settle this workspace');
+          }
+          if (releasing && custody.state === 'released') {
+            result = { ok: true, released: true, deduplicated: true };
+            break;
+          }
+          function matchesWorkspace(venue) {
+            if (!venue?.workspace || venue.machineId?.trim().toLowerCase() !== custody.machineId) return false;
+            try {
+              return normalizeResourceKey({
+                kind: 'worktree', machineId: venue.machineId, resolvedPath: venue.workspace,
+              }) === custody.resourceKey;
+            } catch { return false; }
+          }
+          const requestedVenue = params.venueId ? store.getVenue?.(params.venueId) : null;
+          if (params.venueId && (!matchesWorkspace(requestedVenue)
+              || (custody.ownerKind === 'worker' && params.venueId !== custody.ownerId))) {
+            throw new StateStoreError('conflict', 'Venue does not own the requested workspace');
+          }
+          const ownerVenue = custody.ownerKind === 'worker' ? store.getVenue?.(custody.ownerId) : null;
+          const venues = requestedVenue ? [requestedVenue] : (matchesWorkspace(ownerVenue) ? [ownerVenue]
+            : (store.listVenues?.() ?? []).filter(matchesWorkspace));
+          const routes = new Map();
+          for (const venue of venues) {
+            const source = venue.sourceId ? store.getVenueSource?.(venue.sourceId) : null;
+            const metadata = source?.machineId?.trim().toLowerCase() === custody.machineId ? source.metadata : null;
+            const standalone = venue.kind === 'static' && !venue.sourceId && venue.metadata?.service;
+            const route = standalone
+              ? [venue.metadata.service, venue.metadata.role || 'provider', venue.venueId]
+              : [metadata?.allocatorService || 'venue-allocator', metadata?.allocatorRole || 'provider', null];
+            routes.set(JSON.stringify(route), route);
+          }
+          if (routes.size > 1) throw new StateStoreError('conflict', 'Multiple allocators are registered for this workspace; specify venueId');
+          const [service, role, standaloneVenueId] = routes.values().next().value ?? ['venue-allocator', 'provider', null];
+          const liveAllocator = listLiveProviders({ service, role }).find(p =>
+            p.machineId?.trim().toLowerCase() === custody.machineId && (!standaloneVenueId || p.metadata?.venueId === standaloneVenueId));
+          if (!liveAllocator) throw new StateStoreError('allocator-unreachable', `No live allocator on machine "${custody.machineId}"`);
+          const reply = await requestProviderJsonRpc({
+            service, role, machineId: liveAllocator.machineId, actor, timeoutMs: 15_000,
+            ...(standaloneVenueId ? { providerVenueId: standaloneVenueId } : {}),
+            request: {
+              op, resource: custody.resourceKey, operatorId,
+              expectedContainmentToken: custody.containmentToken,
+              ...(releasing ? { confirmStopped: true } : (params.ttlMs === undefined ? {} : { ttlMs: params.ttlMs })),
+            },
+          });
+          if (reply?.ok !== true) {
+            throw new StateStoreError(reply?.code || 'custody-operation-failed', reply?.message || `Allocator could not complete ${op}`);
+          }
+          if (!releasing) {
+            const fence = getResourceFence?.();
+            const current = fence?.getCustody(custody.resourceKey);
+            if (store.readOnly || store.standby || isAuthorityRestricted?.()
+                || current?.ownerKind !== 'operator' || current.ownerId !== operatorId
+                || current.containmentToken !== reply.custody?.containmentToken || current.state !== 'active'
+                || current.authorityIncarnation !== fence.authorityIncarnation) {
+              throw new StateStoreError('custody-sync-pending', 'Gateway has not accepted the operator custody transfer');
+            }
+            reply.custody = current;
+          }
+          result = reply;
+          if (!reply.deduplicated) emitChange(releasing ? 'custody.released' : 'custody.taken-over', { resourceKey: custody.resourceKey, operatorId });
+          break;
+        }
+        case 'broker.grant': {
+          const broker = typeof getWriteBroker === 'function' ? getWriteBroker() : null;
+          if (!broker) throw new StateStoreError('not-found', 'Gateway write broker is not configured on this Hub');
+          if (store.readOnly || store.standby || (typeof isAuthorityRestricted === 'function' && isAuthorityRestricted())) {
+            throw new StateStoreError('standby-writer', 'Gateway Hub authority admissions are closed; refusing broker grant');
+          }
+          if (!admin) throw new StateStoreError('forbidden', 'Issuing external write broker grants requires admin role');
+          if (typeof params.idempotencyKey !== 'string' || !params.idempotencyKey.trim()) {
+            throw new StateStoreError('invalid-input', 'broker.grant requires idempotencyKey');
+          }
+          result = broker.issueGrant({
+            actor: params.actor,
+            provider: params.provider || 'github',
+            repo: params.repo,
+            allowedOperations: params.allowedOperations,
+            ttlSec: params.ttlSec,
+            idempotencyKey: params.idempotencyKey,
+            issuer: actor.principal,
+          });
+          if (!result.deduplicated) emitChange('broker.grant.issued', { grantId: result.grantId, actor: result.actor, repo: result.repo });
+          break;
+        }
+        case 'broker.recover': {
+          if (!admin) throw new StateStoreError('forbidden', 'Recovering pending broker intents requires admin role');
+          if (store.readOnly || store.standby || canRecoverWriteBroker?.() === false) {
+            throw new StateStoreError('standby-writer', 'Gateway does not own the writer lease for broker recovery');
+          }
+          const broker = getWriteBroker?.();
+          if (!broker) throw new StateStoreError('not-found', 'Gateway write broker is not configured on this Hub');
+          result = broker.recoverStoppedExecutors();
+          break;
+        }
+        case 'broker.write': {
+          const broker = typeof getWriteBroker === 'function' ? getWriteBroker() : null;
+          if (!broker) throw new StateStoreError('not-found', 'Gateway write broker is not configured on this Hub');
+          if (store.readOnly || store.standby || (typeof isAuthorityRestricted === 'function' && isAuthorityRestricted())) {
+            throw new StateStoreError('standby-writer', 'Gateway Hub authority admissions are closed; refusing broker write');
+          }
+          const executorAvailable = typeof hasBrokerExecutor === 'function'
+            ? hasBrokerExecutor(params.operation)
+            : typeof executeBrokerWrite === 'function';
+          if (!executorAvailable || typeof executeBrokerWrite !== 'function') {
+            throw new StateStoreError('unavailable', `Gateway Hub has no configured provider write executor for operation "${String(params.operation || '')}"`);
+          }
+          result = await broker.submitExternalWrite({
+            grantId: params.grantId,
+            actor: actor.principal,
+            idempotencyKey: params.idempotencyKey,
+            target: params.target,
+            operation: params.operation,
+            payload: params.payload || {},
+            executeFn: (writeReq) => {
+              const signals = [writeReq?.signal, shutdownController.signal].filter(Boolean);
+              const combinedSignal = signals.length > 1 && typeof AbortSignal?.any === 'function'
+                ? AbortSignal.any(signals)
+                : (signals[0] || shutdownController.signal);
+              return executeBrokerWrite({ ...writeReq, signal: combinedSignal }, actor);
+            },
+          });
+          emitChange('broker.write.processed', { intentId: result.intent?.intentId, status: result.intent?.status });
+          break;
+        }
+        case 'broker.reconcile': {
+          const broker = typeof getWriteBroker === 'function' ? getWriteBroker() : null;
+          if (!broker) throw new StateStoreError('not-found', 'Gateway write broker is not configured on this Hub');
+          if (store.readOnly || store.standby || (typeof isAuthorityRestricted === 'function' && isAuthorityRestricted())) {
+            throw new StateStoreError('standby-writer', 'Gateway Hub authority admissions are closed; refusing broker reconcile');
+          }
+          if (!admin) throw new StateStoreError('forbidden', 'Reconciling unknown external write outcomes requires admin role');
+          result = broker.reconcileUnknownOutcome(params.intentId, {
+            resolvedStatus: params.resolvedStatus,
+            evidence: params.evidence || {},
+          });
+          emitChange('broker.write.reconciled', { intentId: result.intentId, status: result.status });
+          break;
+        }
+        case 'broker.intents': {
+          const broker = typeof getWriteBroker === 'function' ? getWriteBroker() : null;
+          if (!broker) throw new StateStoreError('not-found', 'Gateway write broker is not configured on this Hub');
+          let intents = broker.listIntents({ status: params.status || null });
+          if (!admin) intents = intents.filter(i => i.actor === actor.principal);
+          result = { authorityIncarnation: broker.authorityIncarnation, intents };
+          break;
+        }
         // --- Phase 8.3: Tiered Compute Provisioning & Managed Container/Codespace Reuse Pools ---
         case 'compute.profiles.upsert': {
           assertFleetAdmin(actor, admin, op);
@@ -7169,7 +7553,7 @@ export function createControlPlane({
                   `Commissioning operation "${opRecord.operationId}" repoKey ("${opRecord.repoKey || ''}") no longer matches current source declaration ("${currentSource.metadata?.repoKey || ''}")`,
                 );
               }
-              const resumedResp = await dispatch({
+              const resumedResp = await dispatchInternal({
                 id: `${request.id ?? 'comm'}:resume`,
                 op: 'venues.provision',
                 params: {
@@ -7233,7 +7617,7 @@ export function createControlPlane({
             venueSources: declaredSources,
             request: params,
             provisionFn: async ({ request: resolvedReq }) => {
-              const provResp = await dispatch({
+              const provResp = await dispatchInternal({
                 id: `${request.id ?? 'comm'}:provision`,
                 op: 'venues.provision',
                 params: {
@@ -7356,6 +7740,7 @@ export function createControlPlane({
   return {
     operations: CONTROL_OPERATIONS,
     dispatch,
+    drain,
     bindAgendaWorker,
     suspendOrphanedAgendaWorker: worker =>
       stopAgendaWorker(requireStore(), { principal: 'gateway-agenda' }, worker, agendaLifecycleAuthority),
