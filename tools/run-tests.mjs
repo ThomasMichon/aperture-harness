@@ -18,15 +18,12 @@ import { fileURLToPath } from 'node:url';
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const HYGIENE_SCRIPT = join(REPO_ROOT, 'tools', 'hygiene-lint.mjs');
 const CLI_ENTRY = join(REPO_ROOT, 'modules', 'gateway', 'cli.mjs');
+// Start test-whole-system-backups.mjs alongside lightweight pure-JS suites so heavy I/O suites
+// (backups, fencing-and-broker, agenda, compute-pools) do not contend for Windows disk/ACL time at t=0.
 const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-whole-system-backups.mjs'),
-  join(REPO_ROOT, 'tools', 'test-fencing-and-broker.mjs'),
-  join(REPO_ROOT, 'tools', 'test-gateway.mjs'),
-  join(REPO_ROOT, 'tools', 'test-gateway-state.mjs'),
   join(REPO_ROOT, 'tools', 'test-postgres-store.mjs'),
-  join(REPO_ROOT, 'tools', 'test-tier2-tier3-storage.mjs'),
   join(REPO_ROOT, 'tools', 'test-artifact-store.mjs'),
-  join(REPO_ROOT, 'tools', 'test-control-plane.mjs'),
   join(REPO_ROOT, 'tools', 'test-ahp.mjs'),
   join(REPO_ROOT, 'tools', 'test-venue-tool-muxing.mjs'),
   join(REPO_ROOT, 'tools', 'test-ahp-noncore-muxer.mjs'),
@@ -37,10 +34,6 @@ const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-blueprint.mjs'),
   join(REPO_ROOT, 'tools', 'test-projected-machine-venues.mjs'),
   join(REPO_ROOT, 'tools', 'test-thread-custody-disposal.mjs'),
-  join(REPO_ROOT, 'tools', 'test-agenda-scheduler.mjs'),
-  join(REPO_ROOT, 'tools', 'test-routines-and-inbox.mjs'),
-  join(REPO_ROOT, 'tools', 'test-forum-and-steering-cards.mjs'),
-  join(REPO_ROOT, 'tools', 'test-router-moderator-distiller.mjs'),
   join(REPO_ROOT, 'tools', 'test-maintenance.mjs'),
   join(REPO_ROOT, 'tools', 'test-vault.mjs'),
   join(REPO_ROOT, 'tools', 'test-bridge.mjs'),
@@ -48,12 +41,21 @@ const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-search.mjs'),
   join(REPO_ROOT, 'tools', 'test-chronicle.mjs'),
   join(REPO_ROOT, 'tools', 'test-telemetry.mjs'),
-  join(REPO_ROOT, 'tools', 'test-session-logging.mjs'),
   join(REPO_ROOT, 'tools', 'test-telemetry-pod.mjs'),
   join(REPO_ROOT, 'tools', 'test-multiforge-prs.mjs'),
-  join(REPO_ROOT, 'tools', 'test-forge-prs.mjs'),
   join(REPO_ROOT, 'tools', 'test-gateway-web-ui.mjs'),
+  join(REPO_ROOT, 'tools', 'test-router-moderator-distiller.mjs'),
+  join(REPO_ROOT, 'tools', 'test-routines-and-inbox.mjs'),
+  join(REPO_ROOT, 'tools', 'test-gateway-state.mjs'),
+  join(REPO_ROOT, 'tools', 'test-gateway.mjs'),
+  join(REPO_ROOT, 'tools', 'test-tier2-tier3-storage.mjs'),
+  join(REPO_ROOT, 'tools', 'test-forum-and-steering-cards.mjs'),
+  join(REPO_ROOT, 'tools', 'test-forge-prs.mjs'),
   join(REPO_ROOT, 'tools', 'test-compute-pools.mjs'),
+  join(REPO_ROOT, 'tools', 'test-agenda-scheduler.mjs'),
+  join(REPO_ROOT, 'tools', 'test-control-plane.mjs'),
+  join(REPO_ROOT, 'tools', 'test-session-logging.mjs'),
+  join(REPO_ROOT, 'tools', 'test-fencing-and-broker.mjs'),
 ];
 const CONTAINER_FILES = [join(REPO_ROOT, 'tools', 'test-venue-process-boundary-container.mjs')];
 
