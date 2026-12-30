@@ -22,9 +22,9 @@ The Control Plane API exposes a complete, uniform model of the fleet so operator
 |---|---|---|
 | **Machines** | Live Gateway connections + `gateway-state` `machines` | `machineId`, online/offline/draining status, OS/arch, generation, principal, live connection age, registered roles. |
 | **Roles / Providers** | Live Gateway provider registry | `(service, role, machineId, generation, capabilities, metadata, registeredAt)` across `ssh`, `vault`, `bridge`, `chamber`, `search`, `chronicle`, `ahp-host`, `venue`, and custom providers. |
-| **AHP Hosts** | Live `ahp-host` providers + `gateway-state` `hosts` | `hostId`, `machineId`, `computeId`, container/runtime metadata, durable state volume, baseline harness mode (`:ro` slot / resident sidecar / checkout-free), active session count, health. |
-| **Venue Sources** | `gateway-state` `venueSources` + Chamber roots | Declared static host directories, singleton checkouts, repository roots, and dynamic container/worktree templates eligible for allocation. |
-| **Venues** | Live `venue` providers + `gateway-state` `venues` | `venueId`, `sourceId`, `machineId`, static vs. dynamic kind, fixed tool prefix (`<venue>_*`), platform, offered tools, lifecycle state (`available` → `assigned` → `claimed` → `proved-usable` → `draining`), exclusive lease, `venueModelRequests === 0` invariant. |
+| **AHP Hosts** | Live `ahp-host` providers + `gateway-state` `hosts` | `hostId`, `machineId`, `computeId`, container/runtime metadata, durable state volume, baseline harness mode (`:ro` slot / resident sidecar / checkout-free), loaded vs. available `guidanceFingerprint` / `guidanceStatus`, active session count, health. |
+| **Venue Sources** | `gateway-state` `venueSources` + Chamber roots | Declared minimal Machine Harness repos (default per-machine Venue), explicit operator-approved `$HOME` escape hatches, singleton checkouts, repository roots, and dynamic container/worktree templates eligible for allocation. |
+| **Venues** | Live `venue` providers + `gateway-state` `venues` | `venueId`, `sourceId`, `machineId`, kind (`machine-harness`, `home-escape-hatch`, `static`, `worktree`, `container`, `codespace`), validated handle/prefix, tool projection mode (`muxed` `venue_*` vs. `<prefix>_<tool>` fallback + `schemaDrift` diagnostics), projected AHP `customizations`, platform, offered tools, lifecycle state (`available` → `assigned` → `claimed` → `proved-usable` → `draining`), exclusive lease, `venueModelRequests === 0` invariant. |
 | **Repos & Worktrees** | `gateway-state` `assets` (reconciled from disk) | Durable machine-resident repositories, managed Git worktrees, branch, dirty status, owner, and active leases. Disk remains source of truth for Git/files. |
 | **Sessions & Attachments** | `gateway-state` `sessions` + `attachments` + live Host catalog | Active/idle/dormant AHP sessions (`sessionId`, `sessionUri`, `hostId`, model, status) and explicit 1-to-N `Host session ↔ Venue` attachments. |
 | **Connection Validation** | On-demand `connections.validate` probes | Live end-to-end checks verifying Gateway carrier, `gateway-state` authority, Vault reachability, Host AHP listener handshake, and Venue tool-projection readiness—returning structured pass/fail diagnostics per hop. |
@@ -34,8 +34,8 @@ The Control Plane API exposes a complete, uniform model of the fleet so operator
 Every client surface triggers the same Control Plane mutations:
 
 - **Observe & filter:** Full fleet snapshot (`observatory.snapshot`) plus targeted list/get queries for every entity above and live SSE change notifications.
-- **Instantiate & manage sessions:** Create, resume, list, or stop an agent session on any available AHP Host (specifying Host, model/profile, optional initial Venues, and policy).
-- **Connect & manage Venues:** Register Venue sources, provision dynamic Venues (via Chamber + Gantry), attach/detach Venues (1-to-N) to a Host session, and release ephemeral Venue containers while preserving durable worktrees.
+- **Instantiate & manage sessions:** Create, resume, list, stop, or reload an agent session on any available AHP Host (specifying Host, model/profile, optional initial Venues, and policy; triggering quiet-boundary `hosts.reload` when core Host guidance advances).
+- **Connect & manage Venues:** Register Venue sources, provision dynamic Venues (via Chamber + Gantry), single- or batch-attach/detach Venues (1-to-N) to a Host session (with muxed `venue_*` routing and schema-drift diagnostics), and release ephemeral Venue containers while preserving durable worktrees.
 - **Validate connections:** Run on-demand or pre-flight validation across any `(machine, host, venue, vault)` path before handing a session to an operator or agent.
 
 ## Symmetric Client Surfaces
