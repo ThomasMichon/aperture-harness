@@ -4,14 +4,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { openAgentQueueStore, snapshotAgentQueueDatabase } from '../modules/gateway/agent-queues.mjs';
+import { createQueueTurnAdmission, fenceQueueSessionSends } from '../modules/ahp/queue-turn-admission.mjs';
+import { randomBytes } from 'node:crypto';
+import { checkAgentQueueSchema, openAgentQueueStore, snapshotAgentQueueDatabase } from '../modules/gateway/agent-queues.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
-import { createControlPlane } from '../modules/gateway/control-api.mjs';
+import { applySafeStartToSqliteConnection, createWholeSystemBackup } from '../modules/gateway/backup-archive.mjs';
+import { createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { createControlMcpHandler } from '../modules/gateway/control-mcp.mjs';
 import { openForumStore } from '../modules/gateway/forum-store.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
+import { resolveAgentQueueConfigPath } from '../modules/gateway/authority-store-paths.mjs';
+import { runGatewayStateCli } from '../modules/gateway/state-cli.mjs';
 
 const owner = 'operator@example.org';
 const operator = { principal: owner, machineId: 'node-a', allowedMachines: ['node-a'] };
@@ -39,7 +44,7 @@ function directory(t) {
   return dir;
 }
 
-function controlFixture(t, options) {
+function controlFixture(t, options, hostRequest = () => true) {
   const queue = fixture(t);
   const state = createGatewayStateStore({ statePath: null });
   t.after(() => state.close());
@@ -52,12 +57,39 @@ function controlFixture(t, options) {
   ]) {
     state.upsertSession({ sessionId, machineId, owner: sessionOwner, status: 'idle', provider: 'ahp' });
   }
+  state.upsertHost({ hostId: 'queue-host', machineId: 'node-a', service: 'ahp-host', role: 'provider', status: 'online' });
+  const provider = { machineId: 'node-a', service: 'ahp-host', role: 'provider', generation: 1,
+    registrationId: 'queue-provider', capabilities: ['ahp-host-queue-admission/1'] };
   const events = [];
   const control = createControlPlane({
-    stateStore: state, agentQueueStore: queue, listLiveProviders: () => [], onEvent: event => events.push(event), ...options,
+    stateStore: state, agentQueueStore: queue, listLiveProviders: () => [provider], onEvent: event => events.push(event),
+    openHubStream: async () => {
+      let receive;
+      return {
+        ok: true, providerRegistrationId: provider.registrationId, providerMachineId: provider.machineId,
+        providerRole: provider.role, providerGeneration: provider.generation,
+        stream: {
+          onData: fn => { receive = fn; }, onClose() {}, end() {},
+          write(data) {
+            const request = JSON.parse(data.toString('utf8'));
+            const reply = { ok: hostRequest(request), sessionId: request.sessionId, claimId: request.claimId };
+            queueMicrotask(() => receive(Buffer.from(`${JSON.stringify(reply)}\n`)));
+          },
+        },
+      };
+    },
+    ...options,
   });
   const dispatch = (op, params, actor = operator) => control.dispatch({ op, params }, actor);
   return { queue, state, events, dispatch, control };
+}
+
+function bindFreshSuccessor(state, sessionId) {
+  state.updateSessionStatus(sessionId, { status: 'idle', metadata: { hostId: 'queue-host' } }, { freshQueueAdmission: true });
+}
+
+function releaseThread(state, lease) {
+  state.upsertThread({ threadId: lease.threadId, activeSessionId: null, expectedRevision: lease.revision });
 }
 
 test('orders by priority then position, pages stably, and rejects a stale reorder atomically', t => {
@@ -139,7 +171,10 @@ test('activates a same-Task continuation directly and switches Tasks only with p
   assert.throws(() => queue.next({ ...args, taskSwitchVerified: proof, successorSessionId: 'session-b' }),
     { code: 'task-switch-isolation-required', message: /Finish, park, or return/ });
   setStatus(queue, active, 'done');
-  const b = add(queue, { threadId: 'task-b', agentKey: 'review-slot', priority: 90 });
+  const blocked = setStatus(queue, add(queue, { threadId: 'task-b', agentKey: 'review-slot', priority: 90 }), 'waiting', { blockerInfo });
+  const returned = setStatus(queue, blocked, 'returned');
+  const b = queue.reassign({ queueItemId: returned.queueItemId, toSessionId: args.sessionId, toAgentKey: 'review-slot',
+    machineId: 'node-a', expectedRevision: returned.revision, actor: owner });
   const waiting = setStatus(queue, add(queue, { threadId: 'task-d', agentKey: 'review-slot' }), 'waiting', { blockerInfo });
   const refused = { code: 'task-switch-isolation-required' };
   assert.throws(() => queue.next(args), refused);
@@ -153,7 +188,7 @@ test('activates a same-Task continuation directly and switches Tasks only with p
   assert.equal(switched.status, 'active');
   assert.deepEqual(queue.list({ sessionId: 'session-b' }), [b, pending, waiting].map(item => ({
     ...item, sessionId: 'session-b', machineId: 'node-b', revision: item.revision + 1,
-    status: item === b ? 'active' : item.status,
+    status: item === b ? 'active' : item.status, blockerInfo: item === b ? null : item.blockerInfo,
   })));
   assert.deepEqual(queue.listEvents(b.queueItemId)[0].fromSessionId, same.sessionId);
   assert.equal(queue.listEvents(b.queueItemId)[0].eventType, 'successor-handoff');
@@ -170,6 +205,34 @@ test('a same-Task next retry does not consume a second queued item', t => {
   assert.deepEqual(queue.next(args), activated);
   assert.equal(find(queue, second).status, 'queued');
   assert.equal(queue.next({ ...args, idempotencyKey: 'next-b' }).queueItemId, second.queueItemId);
+});
+
+test('empty polls leave no receipt and expired activation keys cannot consume more work', t => {
+  let time = Date.now();
+  const queue = openAgentQueueStore(':memory:', { now: () => time });
+  t.after(() => queue.close());
+  const args = { sessionId: 'session-a', currentThreadId: 'task-a', idempotencyKey: 'poll-a', actor: owner };
+  assert.equal(queue.next(args), null);
+  const first = add(queue);
+  const second = add(queue);
+  assert.equal(queue.next(args).queueItemId, first.queueItemId);
+  time += 25 * 60 * 60 * 1000;
+  assert.throws(() => queue.next(args), { code: 'idempotency-expired' });
+  assert.equal(find(queue, second).status, 'queued');
+  assert.equal(queue.next({ ...args, idempotencyKey: 'poll-b' }).queueItemId, second.queueItemId);
+  time -= 25 * 60 * 60 * 1000;
+  assert.throws(() => queue.next(args), { code: 'idempotency-expired' });
+});
+
+test('handoff retry replays the original result and leaves newly queued work in the old session', t => {
+  const queue = fixture(t);
+  const first = add(queue);
+  const params = { fromSessionId: first.sessionId, toSessionId: 'session-b', idempotencyKey: 'handoff-a', actor: owner };
+  const moved = queue.handoffToSuccessor(params);
+  const later = add(queue);
+  assert.deepEqual(queue.handoffToSuccessor(params), moved);
+  assert.equal(find(queue, later).sessionId, first.sessionId);
+  assert.throws(() => queue.handoffToSuccessor({ ...params, toSessionId: 'session-c' }), { code: 'idempotency-conflict' });
 });
 
 test('handoff transfers active and waiting items before close; orphan recovery returns all three nonterminal states', t => {
@@ -236,6 +299,14 @@ test('compensated Host instantiation returns work queued before attachment faile
   state.upsertHost({ hostId: 'host-a', machineId: 'node-a', service: 'ahp-host', role: 'provider', status: 'online' });
   state.upsertVenue({ venueId: 'venue-a', machineId: 'node-a', kind: 'dynamic', prefix: 'workspace' });
   let waiting;
+  let canReturn = false;
+  let pending = false;
+  let hostCreates = 0;
+  const reclaim = queue.reclaimOrphaned;
+  t.mock.method(queue, 'reclaimOrphaned', params => {
+    if (!canReturn) throw new Error('Queue writer is unavailable');
+    return reclaim(params);
+  });
   t.mock.method(state, 'attachVenue', ({ sessionId }) => {
     assert.equal(state.getSession(sessionId).status, 'starting');
     waiting = setStatus(queue, add(queue, { sessionId }), 'waiting', { blockerInfo });
@@ -243,6 +314,8 @@ test('compensated Host instantiation returns work queued before attachment faile
   });
   const control = createControlPlane({
     stateStore: state, agentQueueStore: queue,
+    deferQueueReclaim: () => { pending = true; }, hasPendingQueueReclaim: () => pending,
+    queueReclaimComplete: () => { pending = false; },
     listLiveProviders: () => [{ machineId: 'node-a', service: 'ahp-host', role: 'provider', generation: 1 }],
     openHubStream: async () => {
       let receive;
@@ -254,6 +327,7 @@ test('compensated Host instantiation returns work queued before attachment faile
           end() {},
           write(data) {
             const request = JSON.parse(data.toString('utf8'));
+            if (request.op === 'session.create') hostCreates += 1;
             const result = request.op === 'session.create' ? { sessionId: request.sessionId ?? 'session-new', deduplicated: false }
               : { sessionId: request.sessionId, closed: true };
             queueMicrotask(() => receive(Buffer.from(`${JSON.stringify({ ok: true, ...result })}\n`)));
@@ -267,11 +341,69 @@ test('compensated Host instantiation returns work queued before attachment faile
   assert.equal(reply.ok, false);
   assert.match(reply.message, /Fixture attachment refusal/u);
   assert.equal(state.getSession('session-starting').status, 'closed');
-  assert.equal(find(queue, waiting).status, 'returned');
-  assert.deepEqual(find(queue, waiting).blockerInfo, blockerInfo);
+  assert.equal(find(queue, waiting).status, 'waiting');
+  const held = await call({ sessionId: 'session-starting' });
+  assert.equal(held.code, 'queue-reclaim-pending');
+  assert.equal(hostCreates, 1);
+  assert.equal(pending, true);
+  canReturn = true;
   const retry = await call({ sessionId: 'session-starting' });
   assert.equal(retry.ok, true, retry.message);
+  assert.equal(pending, false);
+  assert.equal(find(queue, waiting).status, 'returned');
+  assert.deepEqual(find(queue, waiting).blockerInfo, blockerInfo);
   assert.equal(state.getSession('session-starting').freshQueueAdmission, true);
+});
+
+test('a stale revision refuses a live close but replays an already-completed terminal close', async t => {
+  const { state, dispatch } = controlFixture(t);
+  const sessionId = 'session-a';
+  const revision = state.getSession(sessionId).revision;
+  const close = expectedRevision => dispatch('sessions.updateStatus', { sessionId, status: 'closed', expectedRevision });
+  assert.equal((await close(revision + 1)).code, 'stale-revision');
+  const first = await close(revision);
+  assert.equal(first.ok, true, first.message);
+  const replay = await close(revision);
+  assert.equal(replay.ok, true, replay.message);
+  assert.deepEqual(replay.result, first.result);
+});
+
+test('a terminal status RPC can outlast the default control timeout and still return success', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let onData;
+  const sent = Promise.withResolvers();
+  const client = createGatewayControlClient({ timeoutMs: 5, connector: {
+    async openStream() {
+      return { stream: { onData: fn => { onData = fn; }, onClose() {}, end() {},
+        write(bytes) { sent.resolve(JSON.parse(bytes.toString('utf8'))); } } };
+    },
+  } });
+  t.after(() => client.close());
+  const reply = client.call('sessions.updateStatus', { sessionId: 'session-a', status: 'closed' });
+  const request = await sent.promise;
+  t.mock.timers.tick(100);
+  const result = { sessionId: 'session-a', status: 'closed' };
+  onData(Buffer.from(`${JSON.stringify({ id: request.id, ok: true, result })}\n`));
+  assert.deepEqual(await reply, result);
+});
+
+test('native SDK sends consume freshness and cannot start while Gateway holds a claim', async () => {
+  const used = createQueueTurnAdmission();
+  const previouslyUsed = { send: async () => 'turn started' };
+  assert.equal(fenceQueueSessionSends(previouslyUsed, used), true);
+  assert.equal(await previouslyUsed.send(), 'turn started');
+  assert.equal(used.claim('request-a', () => true), false);
+  const fresh = createQueueTurnAdmission();
+  const successor = { send: async () => 'turn started' };
+  fenceQueueSessionSends(successor, fresh);
+  assert.equal(fresh.claim('request-b', () => true), true);
+  assert.equal(fresh.claim('request-c', () => true), false);
+  await assert.rejects(successor.send(), { code: 'queue-admission-pending' });
+  fresh.finish('request-c');
+  await assert.rejects(successor.send(), { code: 'queue-admission-pending' });
+  fresh.finish('request-b');
+  assert.equal(await successor.send(), 'turn started');
+  assert.equal(fresh.claim('request-b', () => true), false);
 });
 
 test('scopes every queue mutation and list page to owners and allowed machines, including admins', async t => {
@@ -279,7 +411,8 @@ test('scopes every queue mutation and list page to owners and allowed machines, 
   const own = add(queue);
   const remote = add(queue, { sessionId: 'session-b', priority: 90 }); // Session location takes precedence over the stored location.
   const other = add(queue, { sessionId: 'session-c', owner: 'other@example.org' });
-  state.upsertThread({ threadId: 'task-previous', activeSessionId: own.sessionId, owner });
+  const prior = state.upsertThread({ threadId: 'task-previous', activeSessionId: own.sessionId, owner });
+  releaseThread(state, prior);
   const request = (name, params, actor) => dispatch(`agents.queue.${name}`, params, actor);
   const forbidden = async (name, params, actor) => assert.equal((await request(name, params, actor)).code, 'forbidden', name);
   assert.deepEqual(keys((await request('list', { limit: 1 })).result.items), keys([own]));
@@ -293,18 +426,18 @@ test('scopes every queue mutation and list page to owners and allowed machines, 
   await forbidden('remove', { queueItemId: other.queueItemId, expectedRevision: other.revision }, operator);
   await forbidden('reassign', { queueItemId: own.queueItemId, expectedRevision: own.revision, toSessionId: remote.sessionId }, admin);
   await forbidden('reclaimOrphaned', { sessionId: remote.sessionId }, admin);
-  await forbidden('handoffToSuccessor', { fromSessionId: own.sessionId, toSessionId: remote.sessionId }, admin);
+  await forbidden('handoffToSuccessor', { fromSessionId: own.sessionId, toSessionId: remote.sessionId, idempotencyKey: 'handoff-a' }, admin);
   await forbidden('next', { sessionId: own.sessionId, successorSessionId: remote.sessionId, currentThreadId: 'task-previous',
-    taskSwitchVerified: proof }, admin);
+    taskSwitchVerified: proof, idempotencyKey: 'next-a' }, admin);
   assert.equal((await request('updateStatus', {
     queueItemId: own.queueItemId, expectedRevision: own.revision, status: 'active',
   })).code, 'task-switch-isolation-required');
   const observed = [];
   t.after(control.subscribeEvents(event => observed.push(event.type), { ...admin, allowedMachines: ['node-b'] }));
   state.upsertThread({ threadId: 'task-a', owner, activeSessionId: 'session-e' });
-  state.updateSessionStatus('session-e', { status: 'idle' }, { freshQueueAdmission: true });
+  bindFreshSuccessor(state, 'session-e');
   const next = await request('next', { sessionId: own.sessionId, successorSessionId: 'session-e',
-    currentThreadId: 'task-previous', taskSwitchVerified: proof });
+    currentThreadId: 'task-previous', taskSwitchVerified: proof, idempotencyKey: 'next-b' });
   assert.equal(next.result.sessionId, 'session-e', next.message);
   assert.equal((await dispatch('sessions.close', { sessionId: own.sessionId })).ok, true);
   assert.equal(next.result.status, 'active');
@@ -326,11 +459,13 @@ test('ordinary owners cannot override dedicated work, and admins cannot move it 
   const reassignment = { queueItemId: item.queueItemId, expectedRevision: item.revision, toSessionId: 'session-d', operatorOverride: true };
   assert.equal((await call('reassign', reassignment)).code, 'forbidden');
   assert.equal((await call('reassign', { ...reassignment, toSessionId: 'session-c' }, admin)).code, 'forbidden');
-  assert.equal((await call('handoffToSuccessor', { fromSessionId: 'session-a', toSessionId: 'session-c' }, admin)).code, 'forbidden');
-  state.upsertThread({ threadId: 'task-previous', activeSessionId: 'session-a' });
+  assert.equal((await call('handoffToSuccessor', {
+    fromSessionId: 'session-a', toSessionId: 'session-c', idempotencyKey: 'handoff-a',
+  }, admin)).code, 'forbidden');
+  releaseThread(state, state.upsertThread({ threadId: 'task-previous', activeSessionId: 'session-a' }));
   state.upsertThread({ threadId: 'task-a', activeSessionId: 'session-c' });
   assert.equal((await call('next', { sessionId: 'session-a', currentThreadId: 'task-previous',
-    successorSessionId: 'session-c', taskSwitchVerified: proof }, admin)).code, 'forbidden');
+    successorSessionId: 'session-c', taskSwitchVerified: proof, idempotencyKey: 'next-a' }, admin)).code, 'forbidden');
 });
 
 for (const missing of ['store', 'binding']) {
@@ -341,14 +476,16 @@ for (const missing of ['store', 'binding']) {
     add(queue);
     state.markForumBound('session-a');
     state.upsertThread({ threadId: 'task-a', activeSessionId: 'session-a' });
-    assert.equal((await dispatch('agents.queue.next', { sessionId: 'session-a', currentThreadId: 'task-a' })).code, 'forum-unavailable');
+    assert.equal((await dispatch('agents.queue.next', {
+      sessionId: 'session-a', currentThreadId: 'task-a', idempotencyKey: 'next-a',
+    })).code, 'forum-unavailable');
   });
 }
 
 test('requires a current Thread lease for same-session activation and rejects ambiguous leases', async t => {
   const { state, dispatch, queue } = controlFixture(t);
   const item = add(queue, { threadId: 'secrets-audit', intakeId: 'password-audit', agentKey: 'secret-reviewer' });
-  const next = threadId => dispatch('agents.queue.next', { sessionId: item.sessionId, currentThreadId: threadId });
+  const next = threadId => dispatch('agents.queue.next', { sessionId: item.sessionId, currentThreadId: threadId, idempotencyKey: 'next-a' });
   assert.equal((await next(item.threadId)).code, 'task-switch-isolation-required');
   state.upsertThread({ threadId: 'task-previous', activeSessionId: item.sessionId });
   assert.equal((await next(item.threadId)).code, 'task-switch-isolation-required');
@@ -359,20 +496,35 @@ test('requires a current Thread lease for same-session activation and rejects am
   assert.equal((await next(lease.threadId)).result.status, 'active');
 });
 
-test('verifies successor admission and predecessor custody, and replays both request types after close', async t => {
-  const { state, dispatch, queue, events } = controlFixture(t);
+test('verifies Host admission and cleared predecessor custody, then replays after close', async t => {
+  const hostOps = [];
+  let allowHostClaim = false;
+  let allowHostFinish = true;
+  let restrictAuthority = false;
+  const { state, dispatch, queue, events } = controlFixture(t, { isAuthorityRestricted: () => restrictAuthority }, request => {
+    hostOps.push(request.op);
+    return request.op === 'session.finishQueueAdmission' ? allowHostFinish : allowHostClaim;
+  });
   const enqueue = { sessionId: 'session-a', threadId: 'task-b', title: 'Continue on a fresh successor', idempotencyKey: 'enqueue-b' };
   const item = (await dispatch('agents.queue.enqueue', enqueue)).result;
   const next = { sessionId: 'session-a', currentThreadId: 'task-a', successorSessionId: 'session-d',
     idempotencyKey: 'next-b', taskSwitchVerified: proof };
   const callNext = (overrides = {}) => dispatch('agents.queue.next', { ...next, ...overrides });
-  state.upsertThread({ threadId: 'task-a', activeSessionId: 'session-a' });
-  state.updateSessionStatus('session-d', { status: 'idle' }, { freshQueueAdmission: true });
-  assert.equal((await callNext()).code, 'task-switch-isolation-required');
+  const prior = state.upsertThread({ threadId: 'task-a', activeSessionId: 'session-a' });
+  bindFreshSuccessor(state, 'session-d');
   state.upsertThread({ threadId: 'task-b', activeSessionId: 'session-d' });
+  assert.match((await callNext()).message, /Release the predecessor Task execution lease/u);
+  releaseThread(state, prior);
+  restrictAuthority = true;
+  assert.match((await callNext()).message, /custody authority/u);
+  restrictAuthority = false;
+  assert.equal(hostOps.length, 0);
+  assert.equal((await callNext()).code, 'task-switch-isolation-required');
+  assert.deepEqual(hostOps, ['session.claimQueueAdmission']);
+  allowHostClaim = true;
   state.updateSessionStatus('session-d', { status: 'idle' }, { freshQueueAdmission: false });
   assert.equal((await callNext()).code, 'task-switch-isolation-required');
-  state.updateSessionStatus('session-d', { status: 'idle' }, { freshQueueAdmission: true });
+  bindFreshSuccessor(state, 'session-d');
   const claim = state.upsertClaim({
     sessionId: 'session-a', machineId: 'node-a', owner, resourceId: 'worktree-a', dirtyState: 'clean',
   });
@@ -383,8 +535,13 @@ test('verifies successor admission and predecessor custody, and replays both req
   const leased = state.acquireAssetLease(asset.assetId, { holder: owner, sessionId: 'session-a' });
   assert.equal((await callNext()).code, 'task-switch-isolation-required');
   state.releaseAssetLease(asset.assetId, { leaseId: leased.lease.leaseId });
+  allowHostFinish = false;
+  assert.equal((await callNext()).code, 'queue-admission-pending');
+  assert.equal(find(queue, item).status, 'active');
+  allowHostFinish = true;
   const activation = await callNext();
   assert.equal(activation.ok, true, activation.message);
+  assert.deepEqual(hostOps.slice(-3), ['session.claimQueueAdmission', 'session.finishQueueAdmission', 'session.finishQueueAdmission']);
   assert.equal((await dispatch('sessions.close', { sessionId: 'session-a' })).ok, true);
   assert.equal((await dispatch('agents.queue.enqueue', enqueue)).result.queueItemId, item.queueItemId);
   setStatus(queue, activation.result, 'done');
@@ -399,7 +556,9 @@ test('explicit handoff preserves active work only after the same Task lease move
   const active = setStatus(queue, add(queue), 'active');
   const claim = state.upsertThread({ threadId: active.threadId, activeSessionId: active.sessionId });
   state.upsertThread({ threadId: 'task-b', activeSessionId: 'session-e' });
-  const handoff = toSessionId => dispatch('agents.queue.handoffToSuccessor', { fromSessionId: active.sessionId, toSessionId });
+  const handoff = toSessionId => dispatch('agents.queue.handoffToSuccessor', {
+    fromSessionId: active.sessionId, toSessionId, idempotencyKey: 'handoff-a',
+  });
   assert.equal((await handoff('session-e')).code, 'task-switch-isolation-required');
   assert.equal((await handoff('session-d')).code, 'task-switch-isolation-required');
   state.upsertThread({ threadId: claim.threadId, activeSessionId: 'session-d', expectedRevision: claim.revision });
@@ -436,10 +595,74 @@ test('projects all queue operations as MCP tools and dispatches to the same hand
   assert.deepEqual(tools.map(tool => tool.name.slice('aperture_agents_queue_'.length)).sort(), [
     'enqueue', 'handoff_to_successor', 'list', 'next', 'reassign', 'reclaim_orphaned', 'remove', 'reorder', 'update_status',
   ]);
+  for (const name of ['next', 'handoff_to_successor']) {
+    assert.ok(tools.find(tool => tool.name === `aperture_agents_queue_${name}`).inputSchema.required.includes('idempotencyKey'));
+  }
+  const missing = await mcp({ id: 3, method: 'tools/call', params: {
+    name: 'aperture_agents_queue_next', arguments: { sessionId: 'session-a', currentThreadId: 'task-a' },
+  } });
+  assert.equal(missing.result.isError, true);
+  assert.match(missing.result.content[0].text, /idempotencyKey/u);
   const created = await mcp({ id: 2, method: 'tools/call', params: {
     name: 'aperture_agents_queue_enqueue', arguments: { sessionId: 'session-a', threadId: 'task-a', title: 'Follow up' },
   } });
   assert.equal(created.result.structuredContent.status, 'queued');
+});
+
+test('the queue schema probe admits empty initialization but rejects a database owned by another store', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    assert.doesNotThrow(() => checkAgentQueueSchema(db));
+    db.exec("CREATE TABLE inventory (name TEXT); INSERT INTO inventory VALUES ('apples')");
+    assert.throws(() => checkAgentQueueSchema(db), { code: 'unsupported-schema' });
+    assert.throws(() => checkAgentQueueSchema(db, { required: true }), { code: 'unsupported-schema' });
+    assert.equal(db.prepare('SELECT name FROM inventory').get().name, 'apples');
+  } finally { db.close(); }
+});
+
+test('SQLite safe start clears fresh admission only on supported session records', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE gateway_records (
+    collection TEXT, record_id TEXT, schema_version INTEGER, status TEXT, payload TEXT, updated_at TEXT
+  ); INSERT INTO gateway_records VALUES
+    ('sessions', 'supported', 1, 'idle', '{"freshQueueAdmission":true,"status":"idle"}', 'one'),
+    ('sessions', 'future', 99, 'idle', '{"freshQueueAdmission":true,"status":"idle"}', 'two')`);
+  try {
+    applySafeStartToSqliteConnection(db, {
+      freshAuthorityIncarnation: 2, recoveryEpochId: 'restore-test', authorityIdentity: 'test', nowMs: Date.now(),
+    });
+    const records = db.prepare('SELECT record_id, payload FROM gateway_records ORDER BY record_id').all();
+    assert.deepEqual(records.map(record => [record.record_id, JSON.parse(record.payload).freshQueueAdmission]),
+      [['future', true], ['supported', false]]);
+  } finally { db.close(); }
+});
+
+test('without a Forum store, whole-system backup refuses an agent queue change during the cut', {
+  skip: process.platform === 'win32' && 'Owner-only snapshot publication uses the Windows ACL helper process',
+}, async t => {
+  const path = join(directory(t), 'queue.sqlite');
+  const queue = openAgentQueueStore(path);
+  try {
+    add(queue);
+    await assert.rejects(createWholeSystemBackup({
+      agentQueueStorePath: path, backupKey: randomBytes(32),
+      tier1: { backendKind: 'postgres', quiesced: true, pgDumpFn: () => {
+        add(queue, { title: 'Added during backup' });
+        return Buffer.from('fixture-dump');
+      } },
+    }), /agent queue SQLite changed during snapshot/u);
+  } finally { queue.close(); }
+});
+
+test('malformed queue config is refused and an explicitly missing offline snapshot fails before writing', async t => {
+  const dir = directory(t);
+  const path = join(dir, 'missing-queues.sqlite');
+  assert.throws(() => resolveAgentQueueConfigPath(undefined, { path }), /non-empty file path/u);
+  assert.equal(resolveAgentQueueConfigPath(path, 'ignored'), path);
+  await assert.rejects(runGatewayStateCli(['backup'], {
+    'state-file': join(dir, 'state.json'), 'agent-queue-store-path': path,
+  }, {}), /Configured agent queue SQLite database not found/u);
+  assert.deepEqual(readdirSync(dir), []);
 });
 
 test('refuses a future WAL-mode schema without changing bytes or creating sidecars, including at Hub startup', async t => {

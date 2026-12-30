@@ -1266,7 +1266,7 @@ export function createGatewayStateStore({
     computePoolStorePath = resolvedPath ? `${resolvedPath}.compute-pools.sqlite` : null,
     agendaStorePath = resolvedPath && `${resolvedPath}.agenda.sqlite`, snapshotAgenda,
     forumStore = null, forumStorePath = resolvedPath && `${resolvedPath}.forum.sqlite`,
-    agentQueueStore = null, agentQueueStorePath = resolveAgentQueueStorePath(resolvedPath),
+    agentQueueStore = null, agentQueueStorePath = resolveAgentQueueStorePath(resolvedPath), requireAgentQueueSnapshot = false,
     routinesStore = null, routinesStorePath = resolvedPath && `${resolvedPath}.routines.sqlite`,
     forgeStorePath = resolvedPath && `${resolvedPath}.forges.sqlite`,
   } = {}) {
@@ -1308,6 +1308,9 @@ export function createGatewayStateStore({
           if (agentQueueStore) agentQueueStore.snapshot(agentQueueBackupPath);
           else snapshotAgentQueueDatabase(agentQueueStorePath, agentQueueBackupPath);
           hasQueues = true;
+        }
+        if (requireAgentQueueSnapshot && !hasQueues) {
+          throw new StateStoreError('incomplete-backup', 'Configured agent queue SQLite database not found');
         }
         if (routinesStore) hasRoutines = routinesStore.snapshot(routinesBackupPath) !== false;
         else if (routinesStorePath) hasRoutines = snapshotRoutinesDatabase(routinesStorePath, routinesBackupPath);

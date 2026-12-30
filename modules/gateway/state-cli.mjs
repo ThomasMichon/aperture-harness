@@ -1,8 +1,9 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createGatewayStateClient } from './state-client.mjs';
 import { assertPublicSessionMetadata } from './state-service.mjs';
 import { createGatewayStateStore, restoreGatewayStateBackup } from './state-store.mjs';
+import { resolveAgentQueueConfigPath } from './authority-store-paths.mjs';
 
 function parseOptionalJson(raw, flagName) {
   if (raw === undefined || raw === null) return undefined;
@@ -64,8 +65,15 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
 
   let client = null;
   let localStore = null;
+  let requiredAgentQueuePath;
 
   if (flags['state-file']) {
+    if (sub === 'backup' && flags['agent-queue-store-path'] !== undefined) {
+      requiredAgentQueuePath = resolveAgentQueueConfigPath(flags['agent-queue-store-path']);
+      if (!statSync(requiredAgentQueuePath, { throwIfNoEntry: false })?.isFile()) {
+        throw new Error('Configured agent queue SQLite database not found');
+      }
+    }
     localStore = createGatewayStateStore({
       statePath: resolve(flags['state-file']),
       backupDir: flags['backup-dir'] ? resolve(flags['backup-dir']) : null,
@@ -94,7 +102,7 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
         output = localStore
           ? localStore.createBackup(flags.reason || 'cli', {
             agendaStorePath: agendaStorePath ? resolve(agendaStorePath) : undefined, forumStorePath: flags['forum-store-path'],
-            agentQueueStorePath: flags['agent-queue-store-path'],
+            agentQueueStorePath: requiredAgentQueuePath, requireAgentQueueSnapshot: Boolean(requiredAgentQueuePath),
             routinesStorePath: flags['routines-store-path'] ? resolve(flags['routines-store-path']) : undefined,
             forgeStorePath: flags['forge-store-path'],
             computePoolStorePath: flags['compute-pool-db'] ? resolve(flags['compute-pool-db']) : undefined,

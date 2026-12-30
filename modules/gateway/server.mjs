@@ -495,7 +495,6 @@ export function createGatewayHub({
         if (sessionId === excludeSessionId || retry.after > Date.now()) continue;
         const session = activeStateStore?.getSession(sessionId);
         if (session && !['closed', 'failed', 'error'].includes(session.status)) {
-          pendingQueueReclaims.delete(sessionId);
           continue;
         }
         try {
@@ -1417,6 +1416,7 @@ export function createGatewayHub({
       return forge;
     },
     getResourceFence: () => activeResourceFence,
+    requireQueueResourceFence: Boolean(resourceFence || resourceFencePath),
     getWriteBroker: () => activeWriteBroker,
     isAuthorityRestricted,
     hasBrokerExecutor,
@@ -1444,6 +1444,8 @@ export function createGatewayHub({
     getAgentQueueStore,
     getAgentQueueStoreError: () => agentQueueStoreError,
     deferQueueReclaim,
+    hasPendingQueueReclaim: sessionId => pendingQueueReclaims.has(sessionId),
+    queueReclaimComplete: sessionId => pendingQueueReclaims.delete(sessionId),
     getArtifactStore: () => activeArtifactStore,
     steeringDecisionHandlers,
     getStatelessRouter: () => activeStatelessRouter,
@@ -2036,6 +2038,7 @@ export function createGatewayHub({
                   isAuthenticatedProviderPrincipal,
                   isAutonomyPaused: () => Boolean(readLiveRecoveryState()?.unattendedAutonomyPaused),
                   onSessionTerminal: (session, actor) => controlPlane.reclaimSessionQueue(session, actor.principal),
+                  onSessionReuse: (session, actor) => controlPlane.assertSessionQueueReusable(session, actor.principal),
                   sendData: sendStreamData,
                   closeStream: closeBuiltInStream,
                 });

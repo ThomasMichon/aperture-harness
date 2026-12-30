@@ -253,7 +253,7 @@ function assertPublicSessionLifecycle(existing, params, machineId = existing?.ma
 
 export function dispatchStateRpc(stateStore, request, actor, policy = {}, options = {}) {
   try {
-    const { isAutonomyPaused = null, isAuthenticatedProviderPrincipal = null, onSessionTerminal = null, ...backupOptions } =
+    const { isAutonomyPaused = null, isAuthenticatedProviderPrincipal = null, onSessionTerminal = null, onSessionReuse = null, ...backupOptions } =
       typeof options === 'function' ? {} : options;
     if (!isPlainObject(request)) {
       throw new StateStoreError('invalid-input', 'Request must be a JSON object');
@@ -332,6 +332,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
         if (!admin && params.metadata?.hostId !== undefined && params.metadata.hostId !== existing?.metadata?.hostId) {
           throw new StateStoreError('forbidden', 'Session Host binding is controlled by Gateway');
         }
+        if (existing?.status === 'closed' && !terminal) onSessionReuse?.(existing, actor);
         const updated = stateStore.upsertSession({
           ...params,
           ...(existing?.agendaAssignmentId && { status: existing.status }),
@@ -366,6 +367,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
           );
         }
         assertPublicSessionLifecycle(existing, params);
+        if (existing?.status === 'closed' && !terminal) onSessionReuse?.(existing, actor);
         const updated = stateStore.updateSessionStatus(params.sessionId, {
           ...params, hostCloseConfirmed: false, retirementNeedsSettlement: undefined,
           lifecycleGeneration: undefined, agendaAssignmentId: undefined, settlementRecoveryActive: undefined,
@@ -623,7 +625,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
  */
 export function createGatewayStateStreamSession({
   stateStore, actor, policy = {}, isAutonomyPaused = null, isAuthenticatedProviderPrincipal = null,
-  onSessionTerminal = null, backupOptions = {}, sendData, closeStream,
+  onSessionTerminal = null, onSessionReuse = null, backupOptions = {}, sendData, closeStream,
 }) {
   let closed = false;
   const parser = createNdjsonLineParser({
@@ -646,7 +648,9 @@ export function createGatewayStateStreamSession({
         return;
       }
       const options = typeof backupOptions === 'function' ? backupOptions() : backupOptions;
-      const reply = dispatchStateRpc(stateStore, req, actor, policy, { ...options, isAutonomyPaused, isAuthenticatedProviderPrincipal, onSessionTerminal });
+      const reply = dispatchStateRpc(stateStore, req, actor, policy, {
+        ...options, isAutonomyPaused, isAuthenticatedProviderPrincipal, onSessionTerminal, onSessionReuse,
+      });
       const payload = { id: req?.id ?? null, ...reply };
       const encoded = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');
       if (encoded.length > MAX_STATE_REPLY_BYTES) {

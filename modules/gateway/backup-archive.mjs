@@ -1506,12 +1506,12 @@ export async function createWholeSystemBackup({
         || forumProbe.prepare('PRAGMA data_version').get().data_version !== forumVersion) {
         throw new Error('Consistent cross-tier backup cut aborted: Forum SQLite changed during snapshot');
       }
-      if (queueProbe) {
-        const latest = statSync(queueSource, { bigint: true });
-        if (latest.dev !== queueIdentity.dev || latest.ino !== queueIdentity.ino
-          || queueProbe.prepare('PRAGMA data_version').get().data_version !== queueVersion) {
-          throw new Error('Consistent cross-tier backup cut aborted: agent queue SQLite changed during snapshot');
-        }
+    }
+    if (queueProbe) {
+      const latest = statSync(queueSource, { bigint: true });
+      if (latest.dev !== queueIdentity.dev || latest.ino !== queueIdentity.ino
+        || queueProbe.prepare('PRAGMA data_version').get().data_version !== queueVersion) {
+        throw new Error('Consistent cross-tier backup cut aborted: agent queue SQLite changed during snapshot');
       }
     }
     if (forgeProbe) {
@@ -2371,7 +2371,14 @@ function isSupportedRecordVersion(version, supported) {
   return Number.isInteger(version) && version >= 1 && version <= supported;
 }
 
-async function applySafeStartToSqliteTier1(sqlitePath, {
+async function applySafeStartToSqliteTier1(sqlitePath, options) {
+  const DatabaseSync = await getDatabaseSync();
+  const db = new DatabaseSync(sqlitePath);
+  try { return applySafeStartToSqliteConnection(db, options); }
+  finally { db.close(); }
+}
+
+export function applySafeStartToSqliteConnection(db, {
   freshAuthorityIncarnation,
   recoveryEpochId,
   authorityIdentity,
@@ -2379,11 +2386,8 @@ async function applySafeStartToSqliteTier1(sqlitePath, {
   maxCoalescedTicks = 1,
   nowMs,
 }) {
-  const DatabaseSync = await getDatabaseSync();
-  const db = new DatabaseSync(sqlitePath);
   const hasTable = (name) => Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
   if (!hasTable('gateway_meta') && !hasTable('gateway_records') && !hasTable('gateway_writer_lease')) {
-    db.close();
     throw new Error('Refusing SQLite Tier 1 restore: unrecognized schema (missing Aperture Gateway tables)');
   }
   const nowIso = new Date(nowMs).toISOString();
@@ -2461,7 +2465,10 @@ async function applySafeStartToSqliteTier1(sqlitePath, {
           continue;
         }
         let changed = false;
-        if (r.collection === 'attachments' && (payload.status === 'attached' || payload.status === 'pending')) {
+        if (r.collection === 'sessions' && payload?.freshQueueAdmission === true) {
+          payload.freshQueueAdmission = false;
+          changed = true;
+        } else if (r.collection === 'attachments' && (payload.status === 'attached' || payload.status === 'pending')) {
           payload.status = 'detached';
           payload.detachedReason = 'restored-fresh-incarnation';
           changed = true;
@@ -2527,8 +2534,6 @@ async function applySafeStartToSqliteTier1(sqlitePath, {
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
-  } finally {
-    db.close();
   }
   return { pausedRoutines, pausedAutopilotItems, openExternalRefs, trackedDiskAssets, incompatibleRecords };
 }

@@ -18,6 +18,8 @@ const LIVE_SQL = "removed = 0 AND status IN ('queued', 'active', 'waiting')";
 const QUEUE_ORDER = 'priority DESC, position, queue_item_id';
 const AUDIT_LIMIT = 100;
 const MAX_LIMIT = 1000;
+const RECEIPT_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_REPLAY_RESULTS = 256;
 const TRANSITIONS = {
   queued: ['active', 'waiting', 'done', 'returned'],
   active: ['waiting', 'done', 'returned'],
@@ -79,8 +81,11 @@ function queueRequirements(requirements) {
   return json;
 }
 
-function checkSchema(db, { required = false } = {}) {
+export function checkAgentQueueSchema(db, { required = false } = {}) {
   const hasMeta = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'agent_queue_meta'").get();
+  if (!hasMeta && db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' LIMIT 1").get()) {
+    throw error('unsupported-schema', 'Existing SQLite database is not an agent queue store');
+  }
   const version = hasMeta && db.prepare("SELECT value FROM agent_queue_meta WHERE key = 'schemaVersion'").get();
   if (version ? version.value !== String(AGENT_QUEUE_SCHEMA_VERSION) : required || hasMeta) {
     const label = /^\d{1,16}$/u.test(version?.value || '') ? version.value : '(invalid)';
@@ -128,9 +133,10 @@ export function snapshotAgentQueueDatabase(source, destination) {
   const { DatabaseSync } = require('node:sqlite');
   const path = resolve(source);
   assertStorageFiles(path);
+  withProbe(DatabaseSync, path, db => checkAgentQueueSchema(db, { required: true }));
   const db = new DatabaseSync(path, { readOnly: true });
   try {
-    checkSchema(db, { required: true });
+    checkAgentQueueSchema(db, { required: true });
     return snapshot(db, destination);
   } finally { db.close(); }
 }
@@ -160,7 +166,7 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
   const db = withWriterLease(() => {
     if (!memory) {
       assertStorageFiles(dbPath);
-      if (existsSync(dbPath)) withProbe(DatabaseSync, dbPath, checkSchema);
+      if (existsSync(dbPath)) withProbe(DatabaseSync, dbPath, checkAgentQueueSchema);
       mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
       assertStorageFiles(dbPath);
       if (process.platform === 'win32') {
@@ -174,7 +180,7 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
     }
     const opened = new DatabaseSync(dbPath);
     try {
-      checkSchema(opened);
+      checkAgentQueueSchema(opened);
       opened.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
       opened.exec(`
         BEGIN IMMEDIATE;
@@ -206,12 +212,26 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
         CREATE TABLE IF NOT EXISTS agent_queue_next_requests (
           session_id TEXT NOT NULL, actor TEXT NOT NULL, idempotency_key TEXT NOT NULL,
           fingerprint TEXT NOT NULL, result_json TEXT NOT NULL,
+          expires_at TEXT,
+          PRIMARY KEY (session_id, actor, idempotency_key)
+        );
+        CREATE TABLE IF NOT EXISTS agent_queue_handoff_requests (
+          session_id TEXT NOT NULL, actor TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+          fingerprint TEXT NOT NULL, result_json TEXT NOT NULL, expires_at TEXT NOT NULL,
           PRIMARY KEY (session_id, actor, idempotency_key)
         );
         CREATE TABLE IF NOT EXISTS agent_queue_session_starts (session_id TEXT PRIMARY KEY);
         INSERT OR IGNORE INTO agent_queue_meta VALUES ('schemaVersion', '${AGENT_QUEUE_SCHEMA_VERSION}');
         COMMIT;
       `);
+      if (!opened.prepare('PRAGMA table_info(agent_queue_next_requests)').all().some(column => column.name === 'expires_at')) {
+        opened.exec('ALTER TABLE agent_queue_next_requests ADD COLUMN expires_at TEXT');
+      }
+      for (const table of ['agent_queue_next_requests', 'agent_queue_handoff_requests']) {
+        opened.exec(`CREATE INDEX IF NOT EXISTS ${table}_expiry ON ${table}(expires_at) WHERE result_json != ''`);
+      }
+      opened.prepare(`UPDATE agent_queue_next_requests SET expires_at = ? WHERE expires_at IS NULL`)
+        .run(new Date(new Date(now()).getTime() + RECEIPT_TTL_MS).toISOString());
       return opened;
     } catch (err) {
       opened.close();
@@ -438,10 +458,43 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
     return rows.map(row => {
       const activate = row.queue_item_id === activeId;
       write.run(toSessionId, machineId ?? null, activate ? 'active' : row.status,
-        row.blocker_json, time, row.queue_item_id);
+        activate ? null : row.blocker_json, time, row.queue_item_id);
       audit(row, 'successor-handoff', actor, time, toSessionId, { reason, activated: activate });
       return get(row.queue_item_id);
     });
+  }
+  function receipt(kind, sessionId, actor, key, payload) {
+    if (key === null) return { lookup: () => null, remember: result => result };
+    const table = kind === 'next' ? 'agent_queue_next_requests' : 'agent_queue_handoff_requests';
+    const keyArgs = [sessionId, actor, text(key, 'idempotencyKey', 256)];
+    const digest = fingerprint(payload);
+    return {
+      lookup() {
+        const prior = db.prepare(`SELECT fingerprint, result_json, expires_at FROM ${table}
+          WHERE session_id = ? AND actor = ? AND idempotency_key = ?`).get(...keyArgs);
+        if (!prior) return null;
+        if (!prior.result_json || prior.expires_at <= at()) {
+          throw error('idempotency-expired', 'This queue request receipt has expired; the key cannot be reused');
+        }
+        if (prior.fingerprint !== digest) {
+          throw error('idempotency-conflict', 'This key was already used with a different queue request');
+        }
+        return { result: JSON.parse(prior.result_json) };
+      },
+      remember(result) {
+        // Keep only a compact key tombstone after the replay window; an old retry must never run again.
+        const time = at();
+        db.prepare(`UPDATE ${table} SET result_json = '' WHERE expires_at <= ? AND result_json != ''`).run(time);
+        db.prepare(`INSERT INTO ${table} (session_id, actor, idempotency_key, fingerprint, result_json, expires_at)
+          VALUES (?, ?, ?, ?, ?, ?)`).run(...keyArgs, digest, JSON.stringify(result),
+          new Date(Date.parse(time) + RECEIPT_TTL_MS).toISOString());
+        db.prepare(`UPDATE ${table} SET result_json = '' WHERE rowid IN (
+          SELECT rowid FROM ${table} WHERE session_id = ? AND actor = ? AND result_json != ''
+          ORDER BY rowid DESC LIMIT -1 OFFSET ?
+        )`).run(sessionId, actor, MAX_REPLAY_RESULTS);
+        return result;
+      },
+    };
   }
   function next({ sessionId, currentThreadId, taskSwitchVerified, successorSessionId, machineId, actor, authorize,
     authorizeSuccessor, authorizeTransfer, verifyCurrent, authorizeReplay, idempotencyKey = null }) {
@@ -449,18 +502,11 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
     id(currentThreadId, 'currentThreadId');
     actor = text(actor, 'actor', 1024);
     if (machineId != null) id(machineId, 'machineId');
-    let keyArgs;
-    let digest;
-    if (idempotencyKey !== null) {
-      keyArgs = [sessionId, actor, text(idempotencyKey, 'idempotencyKey', 256)];
-      digest = fingerprint({ currentThreadId, taskSwitchVerified, successorSessionId, machineId });
-    }
+    const replayReceipt = receipt('next', sessionId, actor, idempotencyKey, { currentThreadId, taskSwitchVerified, successorSessionId, machineId });
     return transaction(() => {
-      const prior = keyArgs && db.prepare(`SELECT fingerprint, result_json FROM agent_queue_next_requests
-        WHERE session_id = ? AND actor = ? AND idempotency_key = ?`).get(...keyArgs);
+      const prior = replayReceipt.lookup();
       if (prior) {
-        if (prior.fingerprint !== digest) throw error('idempotency-conflict', 'This key was already used with a different activation request');
-        const replay = JSON.parse(prior.result_json);
+        const replay = prior.result;
         if (replay) {
           authorizeReplay?.(replay);
           const current = get(replay.queueItemId);
@@ -469,16 +515,14 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
         return replay;
       }
       const remember = item => {
-        if (keyArgs) db.prepare('INSERT INTO agent_queue_next_requests VALUES (?, ?, ?, ?, ?)')
-          .run(...keyArgs, digest, JSON.stringify(item));
-        if (item) db.prepare('INSERT OR IGNORE INTO agent_queue_session_starts VALUES (?)').run(item.sessionId);
-        return item;
+        db.prepare('INSERT OR IGNORE INTO agent_queue_session_starts VALUES (?)').run(item.sessionId);
+        return replayReceipt.remember(item);
       };
       const row = db.prepare(`SELECT * FROM agent_queue_items WHERE session_id = ? AND status = 'queued' AND removed = 0
         ORDER BY ${QUEUE_ORDER} LIMIT 1`).get(sessionId);
       if (row) authorize?.(project(row));
       verifyCurrent?.(row && project(row));
-      if (!row) return remember(null);
+      if (!row) return null;
       const rows = rowsForSession(sessionId);
       if (rows.some(item => item.status === 'active' && item.thread_id !== currentThreadId)) {
         throw error('task-switch-isolation-required', 'The reported current Task does not match active queue work');
@@ -509,14 +553,26 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       }).find(item => item.queueItemId === row.queue_item_id));
     });
   }
-  function handoffToSuccessor({ fromSessionId, toSessionId, machineId, actor, reason = null, authorize, verifyHandoff }) {
+  function handoffToSuccessor({ fromSessionId, toSessionId, machineId, actor, reason = null, authorize, verifyHandoff,
+    authorizeReplay, idempotencyKey = null }) {
     id(fromSessionId, 'fromSessionId');
     id(toSessionId, 'toSessionId');
     if (fromSessionId === toSessionId) throw invalid('A handoff requires a distinct successor session');
     if (machineId != null) id(machineId, 'machineId');
     actor = text(actor, 'actor', 1024);
     if (reason !== null) reason = text(reason, 'reason', 500);
+    const replayReceipt = receipt('handoff', fromSessionId, actor, idempotencyKey, { toSessionId, reason });
     return transaction(() => {
+      const prior = replayReceipt.lookup();
+      if (prior) {
+        authorizeReplay?.(prior.result);
+        for (const item of prior.result.items) {
+          authorize?.(item);
+          const current = get(item.queueItemId);
+          if (current) authorize?.(current);
+        }
+        return prior.result;
+      }
       const rows = rowsForSession(fromSessionId);
       for (const row of rows) authorize?.(project(row));
       verifyHandoff?.(rows.map(project));
@@ -524,7 +580,7 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       if (items.some(item => item.status === 'active')) {
         db.prepare('INSERT OR IGNORE INTO agent_queue_session_starts VALUES (?)').run(toSessionId);
       }
-      return { transferredCount: items.length, items };
+      return replayReceipt.remember({ transferredCount: items.length, items });
     });
   }
   function reclaimOrphaned({ sessionId, actor, reason = null, machineId, authorize }) {

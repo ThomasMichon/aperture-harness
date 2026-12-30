@@ -17,6 +17,7 @@ import { mergeVersionedState, readVersionedState, SUPPORTED_STATE_SCHEMA_VERSION
 import { requestVaultOverGatewayStream } from '../vault/client.mjs';
 import { askHostDecision } from './host-decisions.mjs';
 import { loadAhpSdkPackages } from './venue-runtime.mjs';
+import { createQueueTurnAdmission, fenceQueueSessionSends } from './queue-turn-admission.mjs';
 
 const SAFE_SESSION_DIR_RE = /^[A-Za-z0-9._-]{1,128}$/u;
 const MAX_STATE_BUNDLE_BYTES = 16 * 1024 * 1024;
@@ -2079,8 +2080,14 @@ export async function startProductionAhpHost({
       pendingContinuationsMap: hostPendingContinuations,
       onContinuationSettled: notifyIdleWaiters,
     });
+    const admission = createQueueTurnAdmission();
+    const configured = withGuidanceNotice(config, () => boundSessionId);
     const session = await client.createSession({
-      ...withGuidanceNotice(config, () => boundSessionId),
+      ...configured,
+      hooks: { ...configured.hooks, onUserPromptSubmitted(input, invocation) {
+        admission.admitTurn();
+        return configured.hooks?.onUserPromptSubmitted?.(input, invocation);
+      } },
       ...(sessionId ? { sessionId } : {}),
       ...(title ? { name: title.slice(0, 96) } : {}),
       model: modelOverride || config.model || model,
@@ -2101,9 +2108,11 @@ export async function startProductionAhpHost({
     }
     boundSession = session;
     boundSessionId = session.sessionId;
+    const guarded = fenceQueueSessionSends(session, admission);
     activities.set(session, trackHostSessionActivity(session, hostPendingContinuations, { initiallyIdle: true }));
     if (!sessionCache.has(session.sessionId)) {
-      sessionCache.set(session.sessionId, { sessionId: session.sessionId, sessionUri: `ahp-session:/${session.sessionId}`, session, published: false });
+      sessionCache.set(session.sessionId, { sessionId: session.sessionId, sessionUri: `ahp-session:/${session.sessionId}`,
+        session, published: false, ...(guarded && { queueAdmission: admission }) });
       attachSessionActivity(session.sessionId, session);
     }
     return session;
@@ -2447,6 +2456,23 @@ export async function startProductionAhpHost({
         // The notification carries no authority: the Gateway roster authenticates every refresh.
         refreshVenueProjection(req.sessionId)?.catch(() => {});
         return { ok: true };
+      }
+      if (req.op === 'session.claimQueueAdmission' || req.op === 'session.finishQueueAdmission') {
+        if (typeof req.sessionId !== 'string' || typeof req.claimId !== 'string' || !/^[a-f0-9]{64}$/u.test(req.claimId)) {
+          return { ok: false, code: 'invalid-input', message: 'Queue admission requires a Session and claim ID' };
+        }
+        const rec = sessionCache.get(req.sessionId);
+        if (req.op === 'session.finishQueueAdmission') {
+          rec?.queueAdmission?.finish(req.claimId);
+          return { ok: true, sessionId: req.sessionId, claimId: req.claimId };
+        }
+        const claimed = !hostDraining && !hostDisposing && !closingSessions.has(req.sessionId)
+          && rec?.queueAdmission?.claim(req.claimId, () => {
+            const quiet = sessionQuietBoundary(req.sessionId, rec);
+            return quiet?.ahpIdle === true && quiet.queuedTurns === 0;
+          });
+        return claimed ? { ok: true, sessionId: req.sessionId, claimId: req.claimId }
+          : { ok: false, code: 'task-switch-isolation-required', message: 'Host cannot verify a fresh, unused successor Session' };
       }
       if (req.op === 'ping') {
         if (!host) {
@@ -3011,7 +3037,7 @@ export async function startProductionAhpHost({
     service: controlService,
     role,
     generation,
-    capabilities: ['ahp-host-control/1', 'ahp-host-decision/1'],
+    capabilities: ['ahp-host-control/1', 'ahp-host-decision/1', 'ahp-host-queue-admission/1'],
     metadata: { hostId, ahpService: service },
     async onStream(gwStream, streamMeta) {
       if (streamMeta?.metadata?.via !== 'hub-control') {
