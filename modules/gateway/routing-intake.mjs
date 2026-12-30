@@ -49,6 +49,15 @@ const parse = value => value == null ? null : JSON.parse(value);
 const fingerprint = value => createHash('sha256').update(JSON.stringify(value, (_key, item) => isObject(item)
   ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item)).digest('hex');
 
+export function isIntakeRouterDecision(decision, candidates) {
+  return isObject(decision) && ROUTE_KINDS.has(decision.routeKind) && probability(decision.confidence)
+    && typeof decision.rationale === 'string' && Boolean(decision.rationale.trim()) && decision.rationale.length <= 1000
+    && (decision.proposedMode == null || FORUM_MODES.has(decision.proposedMode))
+    && (decision.proposedAssignmentMode == null || ASSIGNMENT_MODES.has(decision.proposedAssignmentMode))
+    && (decision.routeKind === 'continue_task' ? candidates.some(candidate => candidate.threadId === decision.targetThreadId)
+      : decision.targetThreadId == null);
+}
+
 function boundedText(value, label, max, optional = false) {
   if (value == null && optional) return null;
   if (typeof value !== 'string' || value.length > max || (!value.trim() && !optional) || value.includes('\0')) {
@@ -150,12 +159,11 @@ export function proposeRoute({ message, title = null, sourceKind = 'operator', r
     };
   }
   const automated = sourceKind !== 'operator';
-  if (automated && requirements.targetThreadId) {
+  if (requirements.targetThreadId) {
     return route('continue_task', 0.98, 'The source specified a target thread.', { targetThreadId: requirements.targetThreadId });
   }
   if (automated && (requirements.exitCriteria?.length || requirements.dedicatedAgent)) {
-    const proposal = route('new_task', 0.95, 'The source specified work requirements.', { assignmentMode: 'dedicated' });
-    return { ...proposal, proposedMode: 'Autopilot' };
+    return route('new_task', 0.95, 'The source specified work requirements.', { mode: 'Autopilot', assignmentMode: 'dedicated' });
   }
   if (explicit || namedThreadId(message)) {
     return route('continue_task', 0.95, 'The message names a target thread.', { targetThreadId: explicitId });
@@ -173,12 +181,7 @@ export function proposeRoute({ message, title = null, sourceKind = 'operator', r
   }
 
   function fromRouter(decision) {
-    if (!isObject(decision) || !ROUTE_KINDS.has(decision.routeKind) || !probability(decision.confidence)
-      || typeof decision.rationale !== 'string' || !decision.rationale.trim() || decision.rationale.length > 1000
-      || (decision.proposedMode != null && !FORUM_MODES.has(decision.proposedMode))
-      || (decision.proposedAssignmentMode != null && !ASSIGNMENT_MODES.has(decision.proposedAssignmentMode))
-      || (decision.routeKind === 'continue_task' ? !candidates.some(candidate => candidate.threadId === decision.targetThreadId)
-        : decision.targetThreadId != null)
+    if (!isIntakeRouterDecision(decision, candidates)
       || (decision.routeKind === 'instant_answer' && (requirements.dedicatedAgent || requirements.exitCriteria?.length))) return fallback();
     return route(decision.routeKind, decision.confidence, scrub(decision.rationale, 1000), {
       targetThreadId: decision.targetThreadId, mode: decision.proposedMode, assignmentMode: decision.proposedAssignmentMode,
@@ -207,17 +210,18 @@ export function snapshotRoutingIntakeDatabase(source, destination) {
   assertSafeDatabasePaths(path, makeError);
   const db = new DatabaseSync(path, { readOnly: true });
   try {
+    checkSchema(db, { required: true });
     return snapshot(db, destination);
   } finally {
     db.close();
   }
 }
 
-function checkSchema(db) {
+function checkSchema(db, { required = false } = {}) {
   const hasMeta = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'intake_meta'").get();
   const version = hasMeta && db.prepare("SELECT value FROM intake_meta WHERE key = 'schemaVersion'").get();
-  if (version && version.value !== String(ROUTING_INTAKE_SCHEMA_VERSION)) {
-    const label = /^\d{1,16}$/u.test(version.value) ? version.value : '(invalid)';
+  if ((required || version) && version?.value !== String(ROUTING_INTAKE_SCHEMA_VERSION)) {
+    const label = /^\d{1,16}$/u.test(version?.value) ? version.value : '(invalid)';
     throw makeError('unsupported-schema', `Unsupported routing intake schemaVersion ${label}`);
   }
 }
@@ -365,6 +369,9 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
         replay_key TEXT, request_hash TEXT
       );
       CREATE UNIQUE INDEX IF NOT EXISTS intake_decision_key ON routing_decisions (intake_id, replay_key) WHERE replay_key IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS intake_answer_replays (
+        intake_id TEXT PRIMARY KEY REFERENCES intake_items(intake_id), replay_key TEXT NOT NULL, request_hash TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS routing_policy (
         route_kind TEXT PRIMARY KEY, approval_mode TEXT NOT NULL, min_confidence REAL NOT NULL DEFAULT 0.9,
         updated_by TEXT, updated_at TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1
@@ -534,6 +541,33 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
     });
   }
 
+  function completeInstantAnswer({ intakeId, expectedRevision, answerText, actorPrincipal, idempotencyKey } = {}) {
+    actorPrincipal = boundedText(actorPrincipal, 'actorPrincipal', 256);
+    answerText = boundedText(answerText, 'answerText', MAX_MESSAGE);
+    idempotencyKey = idempotencyKey == null ? null : boundedText(idempotencyKey, 'idempotencyKey', 256);
+    const replayKey = idempotencyKey && fingerprint([actorPrincipal, idempotencyKey]);
+    const requestHash = replayKey && fingerprint({ expectedRevision, answerText });
+    return transaction(() => {
+      const item = requireItem(intakeId);
+      if (replayKey) {
+        const prior = db.prepare('SELECT request_hash FROM intake_answer_replays WHERE intake_id = ? AND replay_key = ?')
+          .get(item.intakeId, replayKey);
+        if (prior) {
+          if (prior.request_hash !== requestHash) throw makeError('idempotency-conflict', 'This answer key already belongs to a different request');
+          return item;
+        }
+      }
+      checkRevision(item, expectedRevision);
+      if (!READY.has(item.status) || item.finalRoute?.routeKind !== 'instant_answer') {
+        throw makeError('invalid-status', 'Only a committed instant answer can be completed');
+      }
+      db.prepare(`UPDATE intake_items SET status = 'answered', result_ref_json = ?, revision = revision + 1,
+        updated_at = ? WHERE intake_id = ?`).run(json({ staysOutsideTasks: true, answerText }), nowIso(), item.intakeId);
+      if (replayKey) db.prepare('INSERT INTO intake_answer_replays VALUES (?, ?, ?)').run(item.intakeId, replayKey, requestHash);
+      return getIntake(item.intakeId);
+    });
+  }
+
   function listRoutingDecisions(options = {}) {
     const { conditions, args } = decisionFilters(options);
     const cursor = cursorRow(options.cursor);
@@ -595,7 +629,7 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
     });
   }
 
-  return { dbPath, submitIntake, getIntake, listIntake, decideIntake, markDispatched, listRoutingDecisions,
+  return { dbPath, submitIntake, getIntake, listIntake, decideIntake, markDispatched, completeInstantAnswer, listRoutingDecisions,
     getTuningSummary, exportTuningDataset, getPolicy, setPolicy, snapshot: destination => snapshot(db, destination),
     close: () => db.close() };
 }

@@ -1970,6 +1970,7 @@ export function createGatewayHub({
                     computePoolStorePath,
                     forumStore: activeForumStore, forumStorePath: resolvedForumPath,
                     routinesStore: activeRoutinesStore, routinesStorePath: resolvedRoutinesPath,
+                    routingIntakeStore: activeRoutingIntakeStore, routingIntakeStorePath: resolvedIntakePath,
                     forgeStorePath: activeForgeStore?.dbPath ?? forgeStorePath,
                   }),
                   actor,

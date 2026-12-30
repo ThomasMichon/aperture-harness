@@ -574,13 +574,13 @@ For backups created before the recovery hold was added, do not start the Hub on 
 
 Submit a message with `intake.submit`. Gateway proposes a direct answer, a new Forum Thread, or input to an existing Thread. Use `intake.get` or `intake.list` to inspect the proposal. Use `intake.decide` with the item's `expectedRevision` to approve, override, or dismiss it. Include an `idempotencyKey` on each submission and decision. To retry after a lost response or a dispatch failure, send the same request with the same key.
 
-A direct answer does not create a Thread. Include `answerText` when approving or overriding to a direct answer if the answer is already available. For an existing Thread, a reply does not supersede its execution; a steer can supersede an active execution revision. A new task creates a Thread, not a running worker.
+A direct answer does not create a Thread. Include `answerText` when approving or overriding to a direct answer if the answer is already available. Otherwise, use `intake.completeAnswer` with the committed item's current `expectedRevision` and an `idempotencyKey`. For an existing Thread, a reply does not supersede its execution; a steer can supersede an active execution revision. A new task creates a Thread, not a running worker.
 
-All three routes require approval by default. A Gateway admin or the configured sole operator can use `intake.policy.get` and `intake.policy.set` to enable `auto_route` for one category at a time. Set its `minConfidence` in the range from 0 to 1. Set `requirements.requireApproval` on a submission to keep the approval gate regardless of policy.
+All three routes require approval by default. A Gateway admin or the configured sole operator can use `intake.policy.set` to enable `auto_route` for one category at a time, but only with fleet-wide access. Use `intake.policy.get` to find the current policy revision. Set `minConfidence` in the range from 0 to 1. Set `requirements.requireApproval` on a submission to keep the approval gate regardless of policy.
 
 Use `intake.tuning.list`, `intake.tuning.summary`, or `intake.tuning.export` to inspect decisions without exporting full messages, answers, or requirement text. Automatic decisions count as approvals and are also labeled `autoRouted`. A dismissal has no chosen route and does not add a confusion-matrix entry.
 
-Gateway stores intake beside its state file as `<state-file>.intake.sqlite`. On Windows, use an owner-only directory for these files. Back up the intake database with a SQLite snapshot; `intake.tuning.export` exports tuning records only and cannot restore intake items or routing policy.
+Gateway stores intake beside its state file as `<state-file>.intake.sqlite`. State backups copy it beside the JSON backup, and whole-system backups include it in the encrypted archive. Keep the matching SQLite snapshot with the JSON backup to restore intake items, decisions, policy, and retry keys together. If you use a custom path, set `routingIntakeStorePath` in the Hub config or pass `--intake-store-path` to `gateway serve`, offline state backup and restore, and `gantry gateway backup`. On Windows, keep these files in an owner-only directory. `intake.tuning.export` cannot restore intake state.
 
 ### 8.6 Detach or resume a worktree Venue
 

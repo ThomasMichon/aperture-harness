@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
 import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { createControlMcpHandler } from '../modules/gateway/control-mcp.mjs';
+import { createWholeSystemBackup, restoreWholeSystemBackup } from '../modules/gateway/backup-archive.mjs';
 import { openForumStore } from '../modules/gateway/forum-store.mjs';
 import { openRoutingIntakeStore, proposeRoute, snapshotRoutingIntakeDatabase } from '../modules/gateway/routing-intake.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
-import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
+import { createStatelessRouter } from '../modules/gateway/router-moderator-distiller.mjs';
+import { createGatewayStateStore, restoreGatewayStateBackup } from '../modules/gateway/state-store.mjs';
 
 const owner = { principal: 'operator' };
 const admin = { ...owner, roles: ['admin'] };
@@ -19,7 +22,7 @@ const question = { message: 'What time is it?' };
 const thread = { threadId: 'cache-thread', title: 'Search result cache invalidation', conversationStatus: 'open' };
 
 function fixtureDir(t) {
-  const dir = mkdtempSync(join(process.env.APERTURE_CONTAINER_FIXTURE_ROOT ?? '.', 'routing-intake-fixture-'));
+  const dir = mkdtempSync(join(tmpdir(), 'routing-intake-test-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -81,6 +84,37 @@ test('Optional stateless routing can select candidates but cannot invent targets
     assert.equal(result.engineVersion, 'deterministic-v1');
     assert.notEqual(result.targetThreadId, decision.targetThreadId);
   }
+});
+
+test('Explicit operator targets and automated read-only modes survive Forum dispatch', async t => {
+  const { call, forum } = fixture(t);
+  const approve = item => call('intake.decide', { intakeId: item.intakeId, expectedRevision: item.revision, verdict: 'approved' });
+  const target = forum.createThread({ owner: owner.principal, title: 'Calendar maintenance' });
+  const followup = await call('intake.submit', { message: 'A separate observation', requirements: { targetThreadId: target.threadId } });
+  assert.equal((await approve(followup)).resultRef.threadId, target.threadId);
+  assert.equal(forum.listThreads().length, 1);
+  for (const mode of ['Plan', 'Discuss']) {
+    const item = await call('intake.submit', { ...work, sourceKind: 'monitor', requirements: { mode, dedicatedAgent: true } });
+    const task = await approve(item);
+    assert.equal(task.proposedRoute.proposedAssignmentMode, 'dedicated');
+    assert.equal(forum.getThread(task.resultRef.threadId).mode, mode);
+  }
+});
+
+test('Control intake calls the real stateless router for ambiguous submissions only', async t => {
+  const calls = [];
+  const router = createStatelessRouter({ askHostFn: async request => {
+    calls.push(request);
+    return { routeKind: 'instant_answer', confidence: 0.88, rationale: 'No task is needed.' };
+  } });
+  const { call } = fixture(t, { getStatelessRouter: () => router });
+  const result = await call('intake.submit', work);
+  assert.equal(result.proposedRoute.engineVersion, 'router-v1');
+  assert.equal(result.proposedRoute.routeKind, 'instant_answer');
+  assert.equal(calls[0].task, 'intake-routing');
+  assert.equal(calls[0].actor, owner);
+  await call('intake.submit', { ...work, sourceKind: 'routine', requirements: { dedicatedAgent: true } });
+  assert.equal(calls.length, 1);
 });
 
 test('Submission and decisions are revision-checked, idempotent and preserve requirements', async t => {
@@ -160,6 +194,42 @@ test('Retry recovers a Forum write if the intake result was not recorded', async
   assert.equal((await call('intake.decide', decision)).status, 'dispatched');
   assert.equal(forum.listThreads().length, 1);
   assert.equal(store.getTuningSummary().totalDecisions, 1);
+});
+
+test('Approved, overridden, and automatic direct answers can be completed without Forum writes', async t => {
+  const { call, send, forum, events } = fixture(t);
+  const manual = await call('intake.submit', { ...question, machineId: 'machine-a' });
+  const approved = await call('intake.decide', { intakeId: manual.intakeId, expectedRevision: 1, verdict: 'approved' });
+  const workItem = await call('intake.submit', work);
+  const overridden = await call('intake.decide', {
+    intakeId: workItem.intakeId, expectedRevision: 1, verdict: 'overridden', overrideRoute: { routeKind: 'instant_answer' },
+  });
+  await call('intake.policy.set', { routeKind: 'instant_answer', approvalMode: 'auto_route', minConfidence: 0.75, expectedRevision: 1 }, admin);
+  const automatic = await call('intake.submit', question);
+  const request = item => ({ intakeId: item.intakeId, expectedRevision: item.revision, answerText: 'A direct answer.', idempotencyKey: 'answer' });
+  assert.equal((await send('intake.completeAnswer', request(approved), other)).code, 'forbidden');
+  assert.equal((await send('intake.completeAnswer', request(approved), { ...admin, allowedMachines: ['machine-b'] })).code, 'forbidden');
+  assert.equal((await send('intake.completeAnswer', { ...request(approved), expectedRevision: 1 })).code, 'revision-conflict');
+  for (const item of [approved, overridden, automatic]) {
+    const answer = await call('intake.completeAnswer', request(item));
+    assert.equal(answer.status, 'answered');
+    assert.equal(answer.revision, item.revision + 1);
+    assert.deepEqual(answer.resultRef, { staysOutsideTasks: true, answerText: 'A direct answer.' });
+    assert.deepEqual(await call('intake.completeAnswer', request(item)), answer);
+    assert.equal((await send('intake.completeAnswer', { ...request(item), answerText: 'Different answer.' })).code, 'idempotency-conflict');
+  }
+  assert.equal(events.filter(event => event.type === 'intake.answered').length, 3);
+  assert.equal((await call('intake.tuning.summary')).totalDecisions, 3);
+  assert.equal(forum.listThreads().length, 0);
+});
+
+test('Global routing policy requires fleet scope even for the configured sole operator', async t => {
+  const { send, call } = fixture(t, { statePolicy: { allowedPrincipals: [owner.principal] } });
+  const change = { routeKind: 'instant_answer', approvalMode: 'auto_route', expectedRevision: 1 };
+  for (const actor of [owner, admin]) {
+    assert.equal((await send('intake.policy.set', change, { ...actor, allowedMachines: ['machine-a'] })).code, 'forbidden');
+  }
+  assert.equal((await call('intake.policy.set', change, { ...owner, allowedMachines: ['*'] })).approvalMode, 'auto_route');
 });
 
 test('Tuning retains sanitized decisions, rates and a paginated confusion dataset', async t => {
@@ -256,7 +326,7 @@ test('MCP lists and invokes intake operations from the same control schemas', as
   const listed = await mcp({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
   const tools = listed.result.tools.filter(tool => tool.name.startsWith('intake_'));
   assert.deepEqual(tools.map(tool => tool.name).sort(), [
-    'intake_decide', 'intake_get', 'intake_list', 'intake_policy_get', 'intake_policy_set', 'intake_submit',
+    'intake_complete_answer', 'intake_decide', 'intake_get', 'intake_list', 'intake_policy_get', 'intake_policy_set', 'intake_submit',
     'intake_tuning_export', 'intake_tuning_list', 'intake_tuning_summary',
   ]);
   const result = await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'intake_submit', arguments: question } });
@@ -329,4 +399,70 @@ test('Future schema committed only to WAL does not create missing sidecars', {
   assert.throws(() => openRoutingIntakeStore(path), { code: 'unsupported-schema' });
   assert.deepEqual([readFileSync(path), readFileSync(`${path}-wal`)], before);
   assert.deepEqual(readdirSync(dir).filter(name => name.startsWith('intake') || name.startsWith('.intake')), ['intake.sqlite', 'intake.sqlite-wal']);
+});
+
+async function createBackupIntake(statePath) {
+  const store = openRoutingIntakeStore(`${statePath}.intake.sqlite`, { now: clock });
+  const submission = { ...question, owner: 'operator', idempotencyKey: 'source-key' };
+  try {
+    const item = await store.submitIntake(submission);
+    const decision = { intakeId: item.intakeId, expectedRevision: 1, verdict: 'approved', actorPrincipal: item.owner, idempotencyKey: 'decision-key' };
+    const approved = store.decideIntake(decision);
+    const complete = { intakeId: item.intakeId, expectedRevision: approved.revision, actorPrincipal: item.owner,
+      answerText: 'The answer', idempotencyKey: 'answer-key' };
+    const answered = store.completeInstantAnswer(complete);
+    const policy = store.setPolicy({ routeKind: 'instant_answer', approvalMode: 'auto_route', minConfidence: 0.7,
+      expectedRevision: 1, actorPrincipal: item.owner });
+    return { submission, decision, complete, answered, policy };
+  } finally { store.close(); }
+}
+
+async function assertBackupIntake(path, { submission, decision, complete, answered, policy }) {
+  const store = openRoutingIntakeStore(path);
+  try {
+    assert.deepEqual(store.getIntake(answered.intakeId), answered);
+    assert.deepEqual(await store.submitIntake(submission), answered);
+    assert.deepEqual(store.decideIntake(decision), answered);
+    assert.deepEqual(store.completeInstantAnswer(complete), answered);
+    assert.deepEqual(store.getPolicy().find(row => row.routeKind === policy.routeKind), policy);
+    assert.equal(store.getTuningSummary().approved, 1);
+    assert.equal(store.listIntake().items.length, 1);
+  } finally { store.close(); }
+}
+
+test('State backup publishes matching intake state and replay keys, and refuses a missing companion', {
+  skip: process.platform === 'win32' && 'Windows private SQLite snapshots use the platform helper process',
+}, async t => {
+  const dir = fixtureDir(t);
+  const statePath = join(dir, 'state.json');
+  const state = createGatewayStateStore({ statePath });
+  let original;
+  let backup;
+  try {
+    original = await createBackupIntake(statePath);
+    backup = state.createBackup();
+  } finally { state.close(); }
+  assert.equal(backup.intakeBackupPath, `${backup.backupPath}.intake.sqlite`);
+  const restored = restoreGatewayStateBackup({ backupPath: backup.backupPath, statePath: join(dir, 'restored', 'state.json') });
+  await assertBackupIntake(restored.routingIntakeStorePath, original);
+  rmSync(backup.intakeBackupPath);
+  assert.throws(() => restoreGatewayStateBackup({ backupPath: backup.backupPath, statePath: join(dir, 'missing', 'state.json') }),
+    { code: 'incomplete-backup' });
+});
+
+test('Whole-system restore preserves intake decisions, policy, and retry keys beside Gateway state', {
+  skip: process.platform === 'win32' && 'Windows private SQLite snapshots use the platform helper process',
+}, async t => {
+  const dir = fixtureDir(t);
+  const statePath = join(dir, 'state.json');
+  const state = createGatewayStateStore({ statePath });
+  state.upsertMachine({ machineId: 'worker' });
+  state.close();
+  const original = await createBackupIntake(statePath);
+  const backupKey = Buffer.alloc(32, 7);
+  const { envelope, manifest } = await createWholeSystemBackup({ tier1: { statePath }, backupKey });
+  assert.ok(manifest.intake.sizeBytes > 0);
+  const restored = await restoreWholeSystemBackup({ archiveBuffer: envelope, targetDir: join(dir, 'restored'), backupKey });
+  assert.equal(restored.paths.routingIntakeStorePath, `${restored.paths.tier1Path}.intake.sqlite`);
+  await assertBackupIntake(restored.paths.routingIntakeStorePath, original);
 });

@@ -119,6 +119,15 @@ export const CONTROL_OPERATIONS = Object.freeze([
     } },
   },
   {
+    op: 'intake.completeAnswer',
+    mcpName: 'intake_complete_answer',
+    mutating: true,
+    description: 'Deliver the answer for a committed instant-answer route without creating a Forum Thread.',
+    inputSchema: { type: 'object', required: ['intakeId', 'expectedRevision', 'answerText'], properties: {
+      intakeId: { type: 'string' }, expectedRevision: intakeRevisionSchema, answerText: intakeTextSchema, idempotencyKey: intakeKeySchema,
+    } },
+  },
+  {
     op: 'intake.tuning.list',
     mcpName: 'intake_tuning_list',
     description: 'List sanitized routing decisions visible to the caller.',
@@ -8838,10 +8847,11 @@ export function createControlPlane({
             }
           }
           const router = getStatelessRouter?.();
+          const route = router?.routeIntake ?? router?.route;
           result = await intake.submitIntake({
             owner: actor.principal, message: params.message, sourceKind: params.sourceKind, title: params.title, machineId: params.machineId,
             requirements: params.requirements, idempotencyKey: params.idempotencyKey, extra: params.extra, answerText: params.answerText,
-            openThreads, router: typeof router?.route === 'function' ? { route: input => router.route({ ...input, actor }) } : undefined,
+            openThreads, router: typeof route === 'function' ? { route: input => route.call(router, { ...input, actor }) } : undefined,
             beforeCommit: (route, item) => {
               assertIntakeWritable(store);
               if (item.machineId) assertMachineAuthorized(item.machineId, actor, admin);
@@ -8898,14 +8908,25 @@ export function createControlPlane({
           }
           break;
         }
+        case 'intake.completeAnswer': {
+          assertIntakeWritable(store);
+          const intake = requireIntakeStore();
+          const item = intake.getIntake(params.intakeId);
+          assertIntakeAccess(item, actor, admin);
+          result = intake.completeInstantAnswer({
+            intakeId: item.intakeId, expectedRevision: params.expectedRevision, answerText: params.answerText,
+            actorPrincipal: actor.principal, idempotencyKey: params.idempotencyKey,
+          });
+          if (result.revision !== item.revision) emitIntakeChange('intake.answered', result);
+          break;
+        }
         case 'intake.policy.get':
           result = requireIntakeStore().getPolicy();
           break;
         case 'intake.policy.set': {
-          if (!admin && !(Array.isArray(statePolicy.allowedPrincipals)
-            && statePolicy.allowedPrincipals.length === 1 && statePolicy.allowedPrincipals[0] === actor.principal)) {
-            throw new StateStoreError('forbidden', 'Routing policy changes require a Gateway admin or the configured sole operator');
-          }
+          const soleOperator = Array.isArray(statePolicy.allowedPrincipals)
+            && statePolicy.allowedPrincipals.length === 1 && statePolicy.allowedPrincipals[0] === actor.principal;
+          assertFleetAdmin(actor, admin || soleOperator, op);
           assertIntakeWritable(store);
           result = requireIntakeStore().setPolicy({
             routeKind: params.routeKind, approvalMode: params.approvalMode, minConfidence: params.minConfidence,
