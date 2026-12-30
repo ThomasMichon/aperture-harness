@@ -68,13 +68,13 @@ function parseUri(uri) {
   const root = decode(match[2]);
   const parts = match[3] ? match[3].slice(1).split('/').map(decodeURIComponent) : [];
   if (parts.some(part => !childName(part))) throw new Error('Malformed Venue customization URI');
-  return { venueId, root, parts };
+  return { venueId, root, parts, directory: uri.endsWith('/') };
 }
 
-function childUri(root, parts) {
+function childUri(root, parts, directory = false) {
   const url = localRoot(root);
   if (!parts.length) return root;
-  url.pathname = `${url.pathname.replace(/\/$/u, '')}/${parts.map(encodeURIComponent).join('/')}`;
+  url.pathname = `${url.pathname.replace(/\/$/u, '')}/${parts.map(encodeURIComponent).join('/')}${directory ? '/' : ''}`;
   return url.href;
 }
 
@@ -108,7 +108,7 @@ export function resolveVenueResourceUri(venueId, customizations, uri) {
   if (parsed.venueId !== venueId || !customizations.some(plugin => plugin.uri === parsed.root)) {
     throw new Error('Resource URI was not published by this Venue');
   }
-  return childUri(parsed.root, parsed.parts);
+  return childUri(parsed.root, parsed.parts, parsed.directory);
 }
 
 const admitted = venue => venue?.admitting !== false && (!venue?.isAdmitting || venue.isAdmitting());
@@ -133,14 +133,15 @@ export function createCustomizationUriRouter({ getVenue } = {}) {
     const namespaceEntry = entry => {
       if (!record(entry) || !childName(entry.name)) throw new Error('Invalid Venue resource list entry');
       const childParts = [...parts, entry.name];
+      const directory = entry.type === 'directory' || (typeof entry.uri === 'string' && entry.uri.endsWith('/'));
       if (entry.uri !== undefined) {
         const href = localRoot(entry.uri).href;
         const expected = new URL(childUri(root, childParts)).href;
-        if (href !== expected && !(entry.type === 'directory' && href === `${expected}/`)) {
+        if (href !== expected && !(directory && href === `${expected}/`)) {
           throw new Error('Venue returned a resource URI outside the requested directory');
         }
       }
-      return { ...entry, uri: `${rootUri(venueId, root)}/${childParts.map(encodeURIComponent).join('/')}` };
+      return { ...entry, uri: `${rootUri(venueId, root)}/${childParts.map(encodeURIComponent).join('/')}${directory ? '/' : ''}` };
     };
     if (Array.isArray(result)) return result.map(namespaceEntry);
     if (!Array.isArray(result?.entries)) throw new Error('Invalid Venue resource list result');
@@ -254,12 +255,13 @@ export function projectAhpNonCoreCatalog(venues, reservedToolNames = []) {
 }
 
 export async function connectAhpVenueProjection({
-  hostUrl, sessionUri, clientId, AhpClient, WebSocketTransport, reservedToolNames = [], onError = () => {},
+  hostUrl, sessionUri, clientId, AhpClient, WebSocketTransport, reservedToolNames = [],
+  onError = () => {}, onUnexpectedClose = () => {},
 }) {
   const transport = await WebSocketTransport.connect(hostUrl);
   const ahp = new AhpClient(transport);
   const liveClients = new Set();
-  let subscription, roster = [], confirmation, closed = false;
+  let subscription, roster = [], confirmation, closing, deliberatelyClosed = false;
   const muxer = createAhpNonCoreToolMuxer({
     clientId, onError,
     async onSnapshot(action) {
@@ -293,17 +295,31 @@ export async function connectAhpVenueProjection({
     } catch (err) {
       result = { success: false, error: { message: err.message }, pastTenseMessage: 'Venue tool call failed' };
     }
-    if (!closed) ahp.dispatch(request.chat, { type: 'chat/toolCallComplete', turnId: request.turnId, toolCallId, result });
+    if (!closing) ahp.dispatch(request.chat, { type: 'chat/toolCallComplete', turnId: request.turnId, toolCallId, result });
   }
-  async function close() {
-    if (closed) return;
-    closed = true;
-    confirmation?.reject(new Error('Venue projection connection closed'));
-    await muxer.close();
-    try { await subscription?.close?.(); } catch {}
-    try { await (ahp.shutdown?.() ?? ahp.close?.()); } catch {}
-    try { await transport.close?.(); } catch {}
+  function shutdown() {
+    closing ??= Promise.resolve().then(async () => {
+      confirmation?.reject(new Error('Venue projection connection closed'));
+      await muxer.close();
+      try { await subscription?.close?.(); } catch {}
+      try { await (ahp.shutdown?.() ?? ahp.close?.()); } catch {}
+      try { await transport.close?.(); } catch {}
+    });
+    return closing;
   }
+  const projection = {
+    update(next, { flush = false } = {}) {
+      if (closing) throw new Error('Venue projection connection is closed');
+      roster = next;
+      applyRoster();
+      if (flush) return muxer.flush();
+    },
+    get closed() { return Boolean(closing); },
+    close() {
+      deliberatelyClosed = true;
+      return shutdown();
+    },
+  };
   try {
     const handlers = { resourceList: muxer.resourceList, resourceRead: muxer.resourceRead };
     if (ahp.setResourceRequestHandlers) ahp.setResourceRequestHandlers(handlers);
@@ -333,19 +349,14 @@ export async function connectAhpVenueProjection({
           void handleExecution(action.request).catch(onError);
         }
       }
-    })().catch(onError).finally(close);
-    return {
-      update(next, { flush = false } = {}) {
-        if (closed) throw new Error('Venue projection connection is closed');
-        roster = next;
-        applyRoster();
-        if (flush) return muxer.flush();
-      },
-      get closed() { return closed; },
-      close,
-    };
+    })().catch(onError).finally(async () => {
+      const done = shutdown();
+      if (!deliberatelyClosed) onUnexpectedClose(projection);
+      await done;
+    }).catch(onError);
+    return projection;
   } catch (err) {
-    await close();
+    await projection.close();
     throw err;
   }
 }

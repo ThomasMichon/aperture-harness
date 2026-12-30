@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter, on } from 'node:events';
 import test from 'node:test';
 import { connectAhpVenueProjection, createAhpNonCoreToolMuxer, selectRoutingProperty } from '../modules/ahp/ahp-muxer.mjs';
+import { createHostVenueProjectionLifecycle, runHostVenueContinuation } from '../modules/ahp/host-runtime.mjs';
 import { CORE_VENUE_TOOL_SCHEMAS, VENUE_MUX_CAPABILITY } from '../modules/ahp/venue-tool-muxer.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
@@ -249,6 +250,155 @@ test('classifies just one boundary for a shared tool or new customization and no
   assert.equal((await mux.flush()).requiresTurnBoundary, true);
   assert.equal((await mux.flush()).requiresTurnBoundary, false);
   assert.equal(snapshots.length, 2);
+});
+
+test('a namespaced directory URI is the base for its own list and relative child reads', async t => {
+  const { mux } = fixture(t);
+  const reads = [];
+  mux.registerVenue(venue('alpha', [], {
+    customizations: [plugin],
+    resourceList({ uri }) {
+      if (uri === plugin.uri) return { entries: [
+        { name: 'skills', type: 'directory' },
+        { name: 'guides', uri: `${plugin.uri}/guides/` },
+      ] };
+      assert.equal(uri, `${plugin.uri}/skills/`);
+      return { entries: [{ name: 'SKILL.md', type: 'file', uri: `${uri}SKILL.md` }] };
+    },
+    resourceRead({ uri }) { reads.push(uri); return { data: 'instructions' }; },
+  }));
+  const root = mux.getCustomizationState('id-alpha').customizations[0].uri;
+  const { entries: [skills, guides] } = await mux.resourceList({ uri: root });
+  assert.ok(skills.uri.endsWith('/skills/'));
+  assert.ok(guides.uri.endsWith('/guides/'));
+  const { entries: [skill] } = await mux.resourceList({ uri: skills.uri });
+  const relative = new URL('SKILL.md', skills.uri).href;
+  assert.equal(skill.uri, relative);
+  await mux.resourceRead({ uri: relative });
+  assert.deepEqual(reads, [`${plugin.uri}/skills/SKILL.md`]);
+});
+
+test('the Host republishes after a dropped projection, backs off on failure, and cancels recovery on close', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const clients = [], snapshots = [], errors = [];
+  const nextTick = () => new Promise(resolve => setImmediate(resolve));
+  const roster = [venue('alpha', [tool()], {
+    projectionClientId: 'live-alpha', admitting: true, customizations: [plugin],
+    resourceRead: ({ uri }) => ({ data: uri, encoding: 'utf-8' }),
+  })];
+  let attempts = 0, drops = 0;
+  class Client {
+    events = new EventEmitter();
+    constructor() { clients.push(this); }
+    connect() {}
+    initialize() {}
+    setResourceRequestHandlers(handlers) { this.handlers = handlers; }
+    subscribe() {
+      const incoming = on(this.events, 'action', { close: ['end'] });
+      return {
+        subscription: { async *[Symbol.asyncIterator]() { for await (const [event] of incoming) yield event; }, close: () => incoming.return() },
+        result: { snapshot: { state: { activeClients: [{ clientId: 'live-alpha' }] } } },
+      };
+    }
+    dispatch(_uri, action) {
+      snapshots.push(action);
+      this.events.emit('action', { type: 'action', params: { action } });
+    }
+    shutdown() {}
+  }
+  const lifecycle = createHostVenueProjectionLifecycle({
+    canRefresh: () => true,
+    readRoster: () => roster,
+    onError: (_id, err) => errors.push(err.message),
+    connectProjection: (id, onUnexpectedClose) => connectAhpVenueProjection({
+      hostUrl: 'in-process', sessionUri: `ahp-session:/${id}`, clientId: `aggregate-${attempts + 1}`, AhpClient: Client,
+      WebSocketTransport: { connect() {
+        if (++attempts === 2) throw new Error('transport not ready');
+        return { close() {} };
+      } },
+      onUnexpectedClose(projection) { drops++; onUnexpectedClose(projection); },
+    }),
+  });
+  try {
+    await lifecycle.refresh('unit', { flush: true });
+    clients[0].events.emit('end');
+    await nextTick();
+    assert.equal(drops, 1);
+    t.mock.timers.tick(249);
+    await nextTick();
+    assert.equal(attempts, 1);
+    t.mock.timers.tick(1);
+    await nextTick();
+    assert.deepEqual(errors, ['transport not ready']);
+    t.mock.timers.tick(499);
+    await nextTick();
+    assert.equal(attempts, 2);
+    t.mock.timers.tick(1);
+    await nextTick();
+    assert.equal(snapshots.length, 2);
+    assert.deepEqual(sortedNames(snapshots[1]), ['alpha_query']);
+    const [{ uri }] = snapshots[1].activeClient.customizations;
+    assert.equal((await clients[1].handlers.resourceRead({ uri })).data, plugin.uri);
+
+    await lifecycle.close('unit');
+    await nextTick();
+    assert.equal(drops, 1);
+    await lifecycle.refresh('pending', { flush: true });
+    clients[2].events.emit('error', new Error('subscription lost'));
+    await nextTick();
+    assert.equal(drops, 2);
+    await lifecycle.close('pending');
+    t.mock.timers.tick(8000);
+    await nextTick();
+    assert.equal(attempts, 4);
+  } finally { await lifecycle.closeAll(); }
+});
+
+test('a continuation tracks refresh as in-flight without marking the session busy until AHP dispatch', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const activity = { idle: true, inFlight: 0 };
+  const activeContinuations = new Set();
+  const deferred = Promise.withResolvers();
+  const dispatched = Promise.withResolvers();
+  let settled = 0, connects = 0;
+  class Client {
+    connect() {}
+    initialize() {}
+    subscribe() { return {}; }
+    dispatch(_uri, action) { dispatched.resolve({ action, idleDuringDispatch: activity.idle }); }
+    close() {}
+  }
+  const run = (refreshProjection, failConnect = false) => runHostVenueContinuation({
+    activity, activeContinuations, refreshProjection, onSettled: () => settled++,
+    getDispatchOptions: () => ({
+      hostUrl: 'in-process', sessionId: 'unit', prompt: 'Continue', AhpClient: Client,
+      WebSocketTransport: { connect() {
+        connects++;
+        if (failConnect) throw new Error('host not ready');
+        return { close() {} };
+      } },
+    }),
+  });
+  const refreshFailure = assert.rejects(run(() => deferred.promise), /roster refresh failed/u);
+  assert.deepEqual(activity, { idle: true, inFlight: 1 });
+  assert.equal(activeContinuations.size, 1);
+  deferred.reject(new Error('roster refresh failed'));
+  await refreshFailure;
+  assert.deepEqual(activity, { idle: true, inFlight: 0 });
+  assert.equal(connects, 0);
+
+  await assert.rejects(run(() => {}, true), /host not ready/u);
+  assert.deepEqual(activity, { idle: true, inFlight: 0 });
+  const success = run(() => {});
+  const { action, idleDuringDispatch } = await dispatched.promise;
+  assert.equal(action.type, 'chat/turnStarted');
+  assert.equal(idleDuringDispatch, true);
+  assert.deepEqual(activity, { idle: false, inFlight: 1 });
+  t.mock.timers.tick(3000);
+  assert.equal((await success).ok, true);
+  assert.deepEqual(activity, { idle: false, inFlight: 0 });
+  assert.equal(activeContinuations.size, 0);
+  assert.equal(settled, 3);
 });
 
 test('the Host AHP projection reads resources and dispatches calls only for its active client', async () => {

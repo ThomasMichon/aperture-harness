@@ -432,6 +432,7 @@ export async function dispatchAhpContinuationTurn({
   WebSocketTransport,
   clientId = null,
   onLog = null,
+  onDispatched = null,
 } = {}) {
   if (!hostUrl || !sessionId || !prompt || !AhpClient || !WebSocketTransport) {
     throw new Error('dispatchAhpContinuationTurn requires hostUrl, sessionId, prompt, AhpClient, and WebSocketTransport');
@@ -479,6 +480,7 @@ export async function dispatchAhpContinuationTurn({
       },
       _meta: { 'aperture.hostContinuation': true },
     });
+    onDispatched?.();
 
     await Promise.race([
       confirmed,
@@ -493,6 +495,22 @@ export async function dispatchAhpContinuationTurn({
     try { await sessSub?.close?.(); } catch {}
     try { await ahp?.close?.(); } catch {}
     try { await transport?.close?.(); } catch {}
+  }
+}
+
+export async function runHostVenueContinuation({ activity, activeContinuations, refreshProjection, getDispatchOptions, onSettled }) {
+  activity.inFlight += 1;
+  const run = Promise.resolve().then(refreshProjection).then(() => dispatchAhpContinuationTurn({
+    ...getDispatchOptions(),
+    onDispatched: () => { activity.idle = false; },
+  }));
+  activeContinuations.add(run);
+  try {
+    return await run;
+  } finally {
+    activity.inFlight -= 1;
+    activeContinuations.delete(run);
+    onSettled();
   }
 }
 
@@ -1395,6 +1413,81 @@ export function createHostSessionLifecycle({
   };
 }
 
+export function createHostVenueProjectionLifecycle({ canRefresh, readRoster, connectProjection, onError }) {
+  const entries = new Map();
+  const current = (sessionId, entry) => entries.get(sessionId) === entry && canRefresh(sessionId);
+
+  function resetRetry(entry) {
+    clearTimeout(entry.retryTimer);
+    entry.retryTimer = undefined;
+    entry.attempts = 0;
+  }
+
+  function retry(sessionId, entry) {
+    if (!current(sessionId, entry) || entry.retryTimer || entry.attempts >= 6) return;
+    // Retry at 250 ms, doubling to 8 s. A successful publication starts a new retry budget.
+    entry.retryTimer = setTimeout(() => {
+      entry.retryTimer = undefined;
+      if (current(sessionId, entry)) {
+        refresh(sessionId, { flush: true }).catch(() => retry(sessionId, entry));
+      }
+    }, 250 * 2 ** entry.attempts++);
+    entry.retryTimer.unref?.();
+  }
+
+  function refresh(sessionId, { flush = false } = {}) {
+    if (!canRefresh(sessionId)) return;
+    let entry = entries.get(sessionId);
+    if (!entry) {
+      entry = { tail: Promise.resolve(), projection: null, attempts: 0 };
+      entries.set(sessionId, entry);
+    }
+    const update = entry.tail.then(async () => {
+      if (!current(sessionId, entry)) return;
+      const roster = await readRoster(sessionId);
+      if (!current(sessionId, entry)) return;
+      if (!entry.projection || entry.projection.closed) {
+        if (!roster.some(venue => venue.projectionClientId && (venue.tools.length || venue.customizations.length))) {
+          resetRetry(entry);
+          return;
+        }
+        const projection = await connectProjection(sessionId, lost => {
+          if (current(sessionId, entry) && entry.projection === lost) {
+            entry.projection = null;
+            retry(sessionId, entry);
+          }
+        });
+        if (!current(sessionId, entry)) {
+          await projection.close();
+          return;
+        }
+        if (projection.closed) {
+          retry(sessionId, entry);
+          throw new Error('Venue projection subscription ended during connect');
+        }
+        entry.projection = projection;
+      }
+      const projection = entry.projection;
+      const boundary = await projection.update(roster, { flush: flush || entry.attempts > 0 });
+      if (entry.projection === projection && !projection.closed) resetRetry(entry);
+      return boundary;
+    });
+    entry.tail = update.catch(err => onError(sessionId, err));
+    return update;
+  }
+
+  async function close(sessionId) {
+    const entry = entries.get(sessionId);
+    if (!entry) return;
+    entries.delete(sessionId);
+    resetRetry(entry);
+    await entry.projection?.close();
+    await entry.tail;
+  }
+
+  return { refresh, close, closeAll: () => Promise.all([...entries.keys()].map(close)) };
+}
+
 /**
  * Starts a production Aperture AHP Host:
  * - Acquires Copilot inference credentials on demand via Aperture Vault over Gateway (or explicit env var).
@@ -1470,37 +1563,13 @@ export async function startProductionAhpHost({
   const effectiveHarnessMode = harnessMode || (pluginDir ? 'ro-slot' : 'checkout-free');
   const approveAll = async () => ({ kind: 'approved' });
   const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session, published }
-  const venueProjections = new Map();
-  function closeVenueProjection(sessionId) {
-    const entry = venueProjections.get(sessionId);
-    if (!entry) return;
-    venueProjections.delete(sessionId);
-    return entry.tail.catch(() => {}).then(() => entry.projection?.close());
-  }
-  function refreshVenueProjection(sessionId, { flush = false } = {}) {
-    if (!host?.url || !sessionCache.has(sessionId) || closingSessions.has(sessionId)) return;
-    let entry = venueProjections.get(sessionId);
-    if (!entry) {
-      entry = { tail: Promise.resolve(), projection: null };
-      venueProjections.set(sessionId, entry);
-    }
-    const onError = err => log({ event: 'host-venue-projection-error', hostId, sessionId, error: err.message });
-    const update = entry.tail.then(async () => {
-      if (venueProjections.get(sessionId) !== entry) return;
+  let hostDisposing = false;
+  const { refresh: refreshVenueProjection, close: closeVenueProjection, closeAll: closeVenueProjections } = createHostVenueProjectionLifecycle({
+    canRefresh: sessionId => !hostDisposing && Boolean(host?.url) && sessionCache.has(sessionId) && !closingSessions.has(sessionId),
+    onError: (sessionId, err) => log({ event: 'host-venue-projection-error', hostId, sessionId, error: err.message }),
+    async readRoster(sessionId) {
       const roster = await controlClient.call('venues.muxRoster', { sessionId, hostId, includeProjection: true });
-      if (venueProjections.get(sessionId) !== entry) return;
-      if (!entry.projection || entry.projection.closed) {
-        if (!roster.some(venue => venue.projectionClientId && (venue.tools.length || venue.customizations.length))) return;
-        const rec = sessionCache.get(sessionId);
-        if (!rec || closingSessions.has(sessionId)) return;
-        entry.projection = await connectAhpVenueProjection({
-          hostUrl: host.url, sessionUri: rec.sessionUri, clientId: `aperture-venue-mux-${randomUUID()}`,
-          AhpClient: sdkPackages.AhpClient, WebSocketTransport: sdkPackages.WebSocketTransport, onError,
-          reservedToolNames: AGENT_TOOL_OPS.map(spec => spec.name),
-        });
-      }
-      if (venueProjections.get(sessionId) !== entry) return;
-      return entry.projection.update(roster.map(venue => {
+      return roster.map(venue => {
         const route = { sessionId, hostId, attachmentId: venue.attachmentId, leaseId: venue.leaseId,
           projectionClientId: venue.projectionClientId };
         const resource = (method, params) => controlClient.call('venues.readCustomizationResource', { ...route, method, params });
@@ -1511,11 +1580,17 @@ export async function startProductionAhpHost({
           resourceList: params => resource('resourceList', params),
           resourceRead: params => resource('resourceRead', params),
         };
-      }), { flush });
-    });
-    entry.tail = update.catch(onError);
-    return update;
-  }
+      });
+    },
+    connectProjection(sessionId, onUnexpectedClose) {
+      return connectAhpVenueProjection({
+        hostUrl: host.url, sessionUri: sessionCache.get(sessionId).sessionUri, clientId: `aperture-venue-mux-${randomUUID()}`,
+        AhpClient: sdkPackages.AhpClient, WebSocketTransport: sdkPackages.WebSocketTransport, onUnexpectedClose,
+        onError: err => log({ event: 'host-venue-projection-error', hostId, sessionId, error: err.message }),
+        reservedToolNames: AGENT_TOOL_OPS.map(spec => spec.name),
+      });
+    },
+  });
   const activities = new WeakMap();
   const closingSessions = new Set();
   const closedReplies = new Map();
@@ -1725,28 +1800,27 @@ export async function startProductionAhpHost({
     }
     const rec = sessionCache.get(targetSessionId);
     if (!rec || closingSessions.has(targetSessionId)) throw new Error('Session is no longer available for continuation');
-    const activity = activities.get(rec.session);
-    activity.idle = false;
-    activity.inFlight += 1;
-    const sessionUri = rec?.sessionUri || `ahp-session:/${targetSessionId}`;
-    const runPromise = Promise.resolve(refreshVenueProjection(targetSessionId, { flush: true })).then(() => dispatchAhpContinuationTurn({
-      hostUrl: host.url,
-      sessionId: targetSessionId,
-      sessionUri,
-      prompt: promptText,
-      AhpClient: sdkPackages.AhpClient,
-      WebSocketTransport: sdkPackages.WebSocketTransport,
-      clientId: `aperture-host-cont-${hostId}`,
-      onLog: log,
-    }));
-    activeContinuations.add(runPromise);
-    try {
-      return await runPromise;
-    } finally {
-      activity.inFlight -= 1;
-      activeContinuations.delete(runPromise);
-      notifyIdleWaiters();
-    }
+    return runHostVenueContinuation({
+      activity: activities.get(rec.session),
+      activeContinuations,
+      refreshProjection: () => refreshVenueProjection(targetSessionId, { flush: true }),
+      getDispatchOptions() {
+        if (hostDisposing || !host?.url || sessionCache.get(targetSessionId) !== rec || closingSessions.has(targetSessionId)) {
+          throw new Error('Session is no longer available for continuation');
+        }
+        return {
+          hostUrl: host.url,
+          sessionId: targetSessionId,
+          sessionUri: rec.sessionUri,
+          prompt: promptText,
+          AhpClient: sdkPackages.AhpClient,
+          WebSocketTransport: sdkPackages.WebSocketTransport,
+          clientId: `aperture-host-cont-${hostId}`,
+          onLog: log,
+        };
+      },
+      onSettled: notifyIdleWaiters,
+    });
   }
 
   async function createManagedSession({ sessionId = null, title = null, modelOverride = null, config = {} } = {}) {
@@ -1990,14 +2064,15 @@ export async function startProductionAhpHost({
 
       // Recycle idle client cleanly and clear stale session/idempotency caches.
       if (host || client) {
-        try { await host?.dispose?.(); } catch {}
-        try { await client?.stop?.(); } catch {}
+        const previousHost = host, previousClient = client;
         host = null;
         client = null;
         ahpHost = null;
         ahpPort = null;
         for (const sid of [...sessionActivity.keys()]) detachSessionActivity(sid);
-        await Promise.all([...venueProjections.keys()].map(closeVenueProjection));
+        await closeVenueProjections();
+        try { await previousHost?.dispose?.(); } catch {}
+        try { await previousClient?.stop?.(); } catch {}
         sessionCache.clear();
       }
 
@@ -2468,7 +2543,10 @@ export async function startProductionAhpHost({
           if (sessionClose.isClosing(sid)) return { ok: false, code: 'session-closing', message: `Session "${sid}" is closing` };
           if (req.op === 'session.suspend') {
             const suspended = await sessionLifecycle.suspend(sid, options);
-            if (suspended?.ok && !sessionCache.has(sid)) detachSessionActivity(sid);
+            if (suspended?.ok && !sessionCache.has(sid)) {
+              detachSessionActivity(sid);
+              await closeVenueProjection(sid);
+            }
             return suspended;
           }
           return await sessionLifecycle.resume(sid, options);
@@ -2731,8 +2809,9 @@ export async function startProductionAhpHost({
     ahpReg,
     controlReg,
     async dispose() {
+      hostDisposing = true;
       for (const sid of [...sessionActivity.keys()]) detachSessionActivity(sid);
-      await Promise.all([...venueProjections.keys()].map(closeVenueProjection));
+      await closeVenueProjections();
       sessionLifecycle.dispose();
       try { await upsertHostRecord('offline'); } catch {}
       controlClient.close();
