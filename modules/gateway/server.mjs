@@ -71,6 +71,7 @@ export function createGatewayHub({
   computePoolStorePath = null,
   getComputeDriver = null,
   refreshProjectedVenue = null,
+  reloadHostProvider = null,
   createOciDriver = createLocalOciDriver,
   agendaScheduler = null,
   agendaStorePath = null,
@@ -1285,6 +1286,7 @@ export function createGatewayHub({
   const controlPlane = activeStateStore ? createControlPlane({
     stateStore: activeStateStore,
     refreshProjectedVenue,
+    reloadHostProvider,
     listLiveProviders: filter => listProviders(filter),
     isAuthenticatedProviderPrincipal: ({ service, role, machineId, principal }) => {
       for (const reg of registrations.values()) {
@@ -1533,17 +1535,18 @@ export function createGatewayHub({
     return true;
   }
 
-  function findProvider({ service, role = null, machineId = null, providerVenueId = null, predicate = () => true }) {
+  function findProvider({ service, role = null, machineId = null, providerVenueId = null, providerHostId = null, predicate = () => true }) {
     const matches = [];
-    if (!providerVenueId && builtinStateProvider && matchesFilter(builtinStateProvider, { service, role, machineId }) && predicate(builtinStateProvider)) {
+    if (!providerVenueId && !providerHostId && builtinStateProvider && matchesFilter(builtinStateProvider, { service, role, machineId }) && predicate(builtinStateProvider)) {
       matches.push(builtinStateProvider);
     }
-    if (!providerVenueId && builtinControlProvider && matchesFilter(builtinControlProvider, { service, role, machineId }) && predicate(builtinControlProvider)) {
+    if (!providerVenueId && !providerHostId && builtinControlProvider && matchesFilter(builtinControlProvider, { service, role, machineId }) && predicate(builtinControlProvider)) {
       matches.push(builtinControlProvider);
     }
     for (const reg of registrations.values()) {
       if (!matchesFilter(reg, { service, role, machineId })) continue;
       if (providerVenueId && reg.metadata?.venueId !== providerVenueId) continue;
+      if (providerHostId && reg.metadata?.hostId !== providerHostId) continue;
       if (!connections.has(reg.connId) || !predicate(reg)) continue;
       matches.push(reg);
     }
@@ -1819,6 +1822,7 @@ export function createGatewayHub({
             service,
             role: msg.role || null,
             machineId: msg.machineId || null,
+            providerHostId: msg.providerHostId || null,
           });
           if (!providerReg) {
             conn.sendFrame(encodeControl({
@@ -2852,10 +2856,19 @@ export function createGatewayHub({
           entry.close();
           return;
         }
+        const providers = listProviders({ service: host.service, role: host.role, machineId: host.machineId });
+        const registration = providers.filter(provider => provider.metadata?.hostId === host.hostId)
+          .sort((a, b) => b.generation - a.generation || String(b.registeredAt).localeCompare(String(a.registeredAt)))[0];
+        if (!registration && (host.guidanceFingerprint || providers.some(provider => provider.metadata?.hostId))) {
+          socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+          entry.close();
+          return;
+        }
         const opened = await openHubStream({
           service: host.service,
           role: host.role,
           machineId: host.machineId,
+          registrationId: registration?.registrationId,
           actor: authRes.actor,
           timeoutMs: 10_000,
         });

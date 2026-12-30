@@ -118,6 +118,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     button:disabled { opacity: 0.5; cursor: not-allowed; }
     input, select, textarea { background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; font-size: 13px; font-family: inherit; max-width: 100%; min-width: 0; }
     .pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 11px; border: 1px solid var(--border); color: var(--muted); max-width: 100%; }
+    #chat-guidance-pill[hidden], #btn-reload-guidance[hidden] { display: none; }
     .pill.ok { color: var(--ok); border-color: rgba(63,185,80,0.5); background: rgba(63,185,80,0.08); }
     .pill.bad { color: var(--bad); border-color: rgba(248,81,73,0.5); background: rgba(248,81,73,0.08); }
     .pill.warn { color: var(--warn); border-color: rgba(210,153,34,0.5); background: rgba(210,153,34,0.08); }
@@ -386,10 +387,12 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
               <span id="chat-lifecycle-pill" class="pill">active</span>
               <span id="chat-ws-status" class="pill">Disconnected</span>
               <span id="chat-host-pill" class="pill"></span>
+              <span id="chat-guidance-pill" class="pill warn" hidden>Stale guidance</span>
             </div>
             <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
               <button type="button" class="small" id="btn-copy-debug" title="Copy session, host, venue, and claim IDs as JSON for bug reports">Copy Debug JSON</button>
               <button type="button" class="small" id="btn-copy-cli">Copy CLI</button>
+              <button type="button" class="small warn-btn" id="btn-reload-guidance" hidden>Reload guidance</button>
               <button type="button" class="small primary" id="btn-resume-session" style="display:none;">Resume Session</button>
               <button type="button" class="small warn-btn" id="btn-stop-session" style="display:none;" title="Suspend session (detaches live Venues, preserves transcripts & claims, 100% resumable)">Stop (Suspend)</button>
               <button type="button" class="small danger" id="btn-close-session" style="display:none;" title="Finalize and archive session (gated on settled claims)">Close Session</button>
@@ -1052,6 +1055,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     const copyDebugBtn = document.getElementById('btn-copy-debug');
     const stopSessionBtn = document.getElementById('btn-stop-session');
     const resumeSessionBtn = document.getElementById('btn-resume-session');
+    const reloadGuidanceBtn = document.getElementById('btn-reload-guidance');
+    const guidancePillEl = document.getElementById('chat-guidance-pill');
     const closeSessionBtn = document.getElementById('btn-close-session');
 
     // Live-cache prompt drafts per session so F5 refreshes never lose unsent text.
@@ -1098,6 +1103,11 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       const isUpgradePaused = sess.status === 'suspended' && sess.metadata?.pauseKind === 'upgrade';
       const isSuspended = sess.status === 'suspended' && !isUpgradePaused;
       const isClosed = sess.status === 'closed';
+      const staleGuidance = !isClosed && sess.guidanceStatus === 'stale';
+      guidancePillEl.hidden = !staleGuidance;
+      guidancePillEl.textContent = sess.guidanceSeverity === 'required' ? 'Guidance reload required' : 'Stale guidance';
+      guidancePillEl.title = (sess.guidanceChangedSources || []).join(', ');
+      reloadGuidanceBtn.hidden = !staleGuidance || !(isActive || isSuspended);
       stopSessionBtn.style.display = isActive ? 'inline-block' : 'none';
       resumeSessionBtn.style.display = isSuspended ? 'inline-block' : 'none';
       closeSessionBtn.style.display = (isActive || isSuspended) ? 'inline-block' : 'none';
@@ -1114,7 +1124,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           isUpgradePaused ? 'Upgrading · Paused' : (isSuspended ? 'Stopped (Resumable)' : 'Closed (Archived)'),
           isUpgradePaused ? 'accent' : (isSuspended ? 'warn' : ''),
         );
-      } else if (wasUpgradePaused && !chatWs) {
+      } else if (chatHostId !== hostId || (wasUpgradePaused && !chatWs)) {
         wasUpgradePaused = false;
         connectChatSession(sess);
         return;
@@ -1289,6 +1299,25 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         showAlert('chat-error', 'Resume failed: ' + err.message);
       } finally {
         resumeSessionBtn.disabled = false;
+      }
+    });
+
+    reloadGuidanceBtn.addEventListener('click', async () => {
+      const sessionId = chatSessionId;
+      if (!sessionId) return;
+      reloadGuidanceBtn.disabled = true;
+      showAlert('chat-error', '');
+      try {
+        const result = await rpc('hosts.reload', { sessionId, reason: 'workbench-request' });
+        await refresh();
+        if (chatSessionId !== sessionId) return;
+        const updated = activeSnap?.sessions?.find(s => s.sessionId === sessionId) || result.session;
+        if (updated && chatHostId !== (updated.metadata?.hostId || updated.machineId)) await connectChatSession(updated);
+        if (result.reattachErrors?.length) showAlert('chat-error', 'Guidance reloaded. Some Venues need to be attached again.');
+      } catch (error) {
+        if (chatSessionId === sessionId) showAlert('chat-error', 'Guidance reload failed: ' + error.message);
+      } finally {
+        reloadGuidanceBtn.disabled = false;
       }
     });
 
@@ -1652,6 +1681,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
 
         const activeAtts = (s.attachments || []).filter(a => a.status === 'attached' || a.status === 'pending');
         const reposRow = el('div', '', 'repos');
+        if (s.guidanceStatus === 'stale' && s.status !== 'closed') reposRow.append(el('span', 'Stale guidance', 'pill warn'));
         if (codename) reposRow.append(makeCopyPill(codename, codename, 'Copy Aperture codename'));
         if (activeAtts.length > 0) {
           for (const a of activeAtts) {
@@ -2313,6 +2343,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
             const cBox = el('div', '', 'container-box');
             const cHdr = el('div', '', 'container-hdr');
             cHdr.append(el('span', '📦 Container: ' + h.hostId), el('span', h.runtime || 'podman', 'pill ok'));
+            if (h.guidanceStatus === 'stale') cHdr.append(el('span', 'Stale guidance', 'pill warn'));
             cBox.append(cHdr);
             const hSessions = grp.sessions.filter(s => (s.metadata?.hostId || s.machineId) === h.hostId);
             if (hSessions.length === 0) cBox.append(el('div', 'No active sessions', 'ep-sub'));
@@ -2761,7 +2792,8 @@ export async function startLocalUiProxy({
       );
       const upgradeLine = `GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: ${req.headers['sec-websocket-version'] || '13'}\r\nSec-WebSocket-Key: ${req.headers['sec-websocket-key'] || ''}\r\n\r\n`;
       if (connector) {
-        const { stream } = await connector.openStream({ service: host.service, role: host.role, machineId: host.machineId });
+        const { stream } = await connector.openStream({ service: host.service, role: host.role, machineId: host.machineId,
+          ...(host.guidanceFingerprint ? { providerHostId: host.hostId } : {}) });
         if (cleaned || socket.destroyed) { stream.end(0, 'client-closed-early'); return; }
         upstreamCleanup = () => stream.end(0, 'proxy-closed');
         stream.onData(forwardUpstreamToClient);
@@ -2774,6 +2806,7 @@ export async function startLocalUiProxy({
           service: host.service,
           role: host.role,
           machineId: host.machineId,
+          ...(host.guidanceFingerprint ? { providerHostId: host.hostId } : {}),
         });
         if (cleaned || socket.destroyed) { gwSock.destroy(); return; }
         upstreamCleanup = () => { if (!gwSock.destroyed) gwSock.destroy(); };

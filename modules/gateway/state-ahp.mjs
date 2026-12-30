@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isHomeWorkspace, validateProjectionPathList } from './projection-policy.mjs';
 import { assertValidName } from './protocol.mjs';
+import { diffGuidanceFingerprints } from '../ahp/guidance-reload.mjs';
 import { CLAIM_OWNER_KINDS, isConfirmedDeliberateDetach, normalizeThreadHandback, THREAD_STATUSES } from './thread-custody.mjs';
 import { isReservedMuxedVenuePrefix, normalizeVenueProjection, supportsVenueMuxing } from './venue-projection.mjs';
 
@@ -65,6 +66,23 @@ export function assertCurrentAhpSchema(record, label, StateStoreError) {
   }
 }
 
+export function guidanceFields(host, prior = null) {
+  const loaded = host?.guidanceFingerprint;
+  const available = host?.availableGuidanceFingerprint ?? loaded;
+  if (!available && !prior?.loadedGuidanceFingerprint) return {};
+  const sameLoaded = loaded?.digest === prior?.loadedGuidanceFingerprint?.digest;
+  const diff = diffGuidanceFingerprints(loaded, available, { severity: host?.guidanceSeverity });
+  return {
+    loadedGuidanceFingerprint: loaded ?? null,
+    availableGuidanceFingerprint: available ?? null,
+    guidanceStatus: diff.status,
+    guidanceChangedSources: diff.changedSources,
+    guidanceSeverity: diff.severity,
+    lastGuidanceNotifiedDigest: sameLoaded ? prior?.lastGuidanceNotifiedDigest ?? null : null,
+    lastGuidanceNotifiedSeverity: sameLoaded ? prior?.lastGuidanceNotifiedSeverity ?? null : null,
+  };
+}
+
 /**
  * Additive Control Plane & AHP Host/Venue collections inside `gateway-state` (schemaVersion 1):
  * - `hosts`: containerized AHP Hosts (`computeId`, `harnessMode`, `stateVolume`, health)
@@ -104,6 +122,89 @@ export function createAhpControlOps({
 
   // --- AHP Hosts ---
 
+  function validateFingerprint(value) {
+    const fingerprint = assertBoundedJson(value, 'guidance fingerprint');
+    const field = text => typeof text === 'string' && text.length > 0 && text.length <= 256 && !/[\u0000-\u001f\u007f]/u.test(text);
+    if (!/^[0-9a-f]{64}$/u.test(fingerprint?.digest ?? '') || !Array.isArray(fingerprint.layers)
+      || fingerprint.layers.some(l => !l || !['base-suite', 'consuming-suite', 'knowledge-overlay'].includes(l.layerKind)
+        || !field(l.id) || !field(l.digest) || (l.sourceRepoKey != null && !field(l.sourceRepoKey))
+        || (l.slotOrRef != null && !field(l.slotOrRef)))) {
+      throw new StateStoreError('invalid-input', 'Invalid guidance fingerprint');
+    }
+    return fingerprint;
+  }
+
+  function guidanceProjection(loaded, available, severity) {
+    const diff = diffGuidanceFingerprints(loaded, available, { severity });
+    return {
+      availableGuidanceFingerprint: available, guidanceStatus: diff.status,
+      guidanceChangedSources: diff.changedSources, guidanceSeverity: diff.severity,
+    };
+  }
+
+  function reportAvailableGuidance(hostId, { availableGuidanceFingerprint, severity = 'routine' }) {
+    assertWritable();
+    assertValidId(hostId, 'hostId');
+    assertValidEnum(severity, new Set(['routine', 'required']), 'guidance severity');
+    const doc = getDoc();
+    const host = doc.hosts?.[hostId];
+    if (!host) throw new StateStoreError('not-found', `AHP Host not found: ${hostId}`);
+    assertCurrentAhpSchema(host, `Host "${hostId}"`, StateStoreError);
+    const available = validateFingerprint(availableGuidanceFingerprint);
+    if (available.digest === host.availableGuidanceFingerprint?.digest && host.guidanceSeverity === 'required') severity = 'required';
+    const fields = guidanceProjection(host.guidanceFingerprint, available, severity);
+    const changed = host.availableGuidanceFingerprint?.digest !== available.digest || host.guidanceSeverity !== fields.guidanceSeverity;
+    const now = currentIso();
+    const updated = changed ? { ...host, ...fields, updatedAt: now, revision: host.revision + 1 } : host;
+    const previous = [];
+    for (const [id, session] of Object.entries(doc.sessions)) {
+      if (session.metadata?.hostId !== hostId || !['active', 'idle', 'starting', 'suspended'].includes(session.status)
+        || (session.schemaVersion !== undefined && session.schemaVersion !== 1)) continue;
+      const loaded = session.loadedGuidanceFingerprint ?? host.guidanceFingerprint;
+      if (session.availableGuidanceFingerprint?.digest === available.digest && session.guidanceSeverity === fields.guidanceSeverity) continue;
+      previous.push([id, session]);
+      doc.sessions[id] = {
+        ...session, ...guidanceProjection(loaded, available, severity), loadedGuidanceFingerprint: loaded ?? null,
+        updatedAt: now, revision: session.revision + 1,
+      };
+    }
+    if (changed || previous.length) {
+      doc.hosts[hostId] = updated;
+      commitMutation(() => {
+        doc.hosts[hostId] = host;
+        for (const [id, session] of previous) doc.sessions[id] = session;
+      });
+    }
+    return structuredClone(updated);
+  }
+
+  function acknowledgeGuidanceNotice(hostId, sessionId, digest, severity) {
+    assertWritable();
+    const sessions = getDoc().sessions;
+    const session = sessions[sessionId];
+    if (!session || session.metadata?.hostId !== hostId || session.guidanceStatus !== 'stale'
+      || session.availableGuidanceFingerprint?.digest !== digest || session.guidanceSeverity !== severity) return false;
+    assertCurrentAhpSchema(session, `Session "${sessionId}"`, StateStoreError);
+    if (session.lastGuidanceNotifiedDigest === digest && session.lastGuidanceNotifiedSeverity === severity) return false;
+    // Notification metadata must not invalidate an in-flight lifecycle command.
+    sessions[sessionId] = { ...session, lastGuidanceNotifiedDigest: digest, lastGuidanceNotifiedSeverity: severity };
+    commitMutation(() => { sessions[sessionId] = session; });
+    return true;
+  }
+
+  function drainHostGuidance(hostId) {
+    assertWritable();
+    const host = getHost(hostId);
+    if (!host) throw new StateStoreError('not-found', `AHP Host not found: ${hostId}`);
+    assertCurrentAhpSchema(host, `Host "${hostId}"`, StateStoreError);
+    if (host.guidanceDraining || host.status === 'offline') return host;
+    const hosts = ensureCollection('hosts');
+    const previous = hosts[hostId];
+    hosts[hostId] = { ...host, status: 'draining', guidanceDraining: true, updatedAt: currentIso(), revision: host.revision + 1 };
+    commitMutation(() => { hosts[hostId] = previous; });
+    return structuredClone(hosts[hostId]);
+  }
+
   function upsertHost({
     hostId,
     machineId,
@@ -119,6 +220,7 @@ export function createAhpControlOps({
     owner = null,
     metadata = undefined,
     expectedRevision = undefined,
+    guidanceFingerprint = undefined,
   }) {
     assertWritable();
     assertValidId(hostId, 'hostId');
@@ -129,6 +231,11 @@ export function createAhpControlOps({
 
     const hosts = ensureCollection('hosts');
     const existing = hosts[hostId] || null;
+    assertCurrentAhpSchema(existing, `Host "${hostId}"`, StateStoreError);
+    const loaded = guidanceFingerprint === undefined ? existing?.guidanceFingerprint : validateFingerprint(guidanceFingerprint);
+    if (existing?.guidanceFingerprint && loaded.digest !== existing.guidanceFingerprint.digest) {
+      throw new StateStoreError('conflict', 'A Host generation cannot change its loaded guidance; register a new Host');
+    }
     if (existing) checkExpectedRevision(existing, expectedRevision, `hosts/${hostId}`);
     else if (expectedRevision !== undefined && expectedRevision !== 0) {
       checkExpectedRevision(null, expectedRevision, `hosts/${hostId}`);
@@ -140,7 +247,7 @@ export function createAhpControlOps({
       machineId,
       service,
       role: String(role || 'provider'),
-      status,
+      status: existing?.guidanceDraining && status !== 'offline' ? 'draining' : status,
       runtime: String(runtime || 'podman'),
       harnessMode,
       ...(computeId !== null ? { computeId: String(computeId) } : {}),
@@ -149,11 +256,15 @@ export function createAhpControlOps({
       ...(capabilities !== undefined ? { capabilities: normalizeStringList(capabilities) } : {}),
       ...(owner !== null ? { owner: String(owner) } : {}),
       ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
+      ...(loaded && !existing?.guidanceFingerprint ? {
+        guidanceFingerprint: loaded, ...guidanceProjection(loaded, existing?.availableGuidanceFingerprint ?? loaded, existing?.guidanceSeverity),
+      } : {}),
       updatedAt: nowIso,
       revision: (existing?.revision ?? 0) + 1,
     };
 
     const base = existing || {
+      schemaVersion: 1,
       hostId,
       machineId,
       computeId: computeId ? String(computeId) : hostId,
@@ -1828,6 +1939,9 @@ export function createAhpControlOps({
 
   return {
     upsertHost,
+    reportAvailableGuidance,
+    acknowledgeGuidanceNotice,
+    drainHostGuidance,
     getHost,
     listHosts,
     upsertVenueSource,

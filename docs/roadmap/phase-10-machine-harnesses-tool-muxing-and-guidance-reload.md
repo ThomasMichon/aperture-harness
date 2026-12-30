@@ -106,7 +106,7 @@ Configure the Gateway with a `refreshProjectedVenue(venue, options)` adapter to 
 - **Quiet-boundary `hosts.reload` handover:**
   - Inside a live session, `aperture_host_reload` is a terminal turn-boundary tool (`isTerminal: true`) that waits for in-flight Venue calls to settle, checkpoints session state durably to `/state`, re-binds or migrates the session onto the Host generation mounting the reconstructed projected context, reconciles preserved Venue attachments, and dispatches a single continuation turn confirming the active `guidanceFingerprint`.
 - **Host-side `guidanceFingerprint` & coalesced stale-guidance notices:**
-  - Every Host and live session records `guidanceFingerprint = sha256(layer1Digest + layer2Digests + knowledgeOverlayDigest)` alongside `loadedAt` and per-layer source revisions.
+  - Every Host generation pins the fingerprint from its read-only projection. The fingerprint includes the base suite, the consuming suites in loadout order, the Knowledge overlay, and the loadout digest.
   - Switchframe/Gantry watchers update `availableGuidanceFingerprint` in Gateway state whenever any layer advances (`guidanceStatus: "current" | "stale"`, `changedSources`, `severity: "routine" | "required"`).
   - At the next turn start after `availableGuidanceFingerprint` advances past a session's last-notified digest, the Host injects **one** concise `[Aperture Host]` notice naming the changed layer(s), old/new short digests, and the `aperture_host_reload` action—coalescing multiple intermediate commits and never repeating for the same digest. Workbench UI and CLI render a matching non-blocking reload indicator.
 
@@ -133,6 +133,10 @@ Configure the Gateway with a `refreshProjectedVenue(venue, options)` adapter to 
 - Compute and expose 3-layer `guidanceFingerprint` / `guidanceStatus` (`loadedDigest`, `availableDigest`, `changedSources`, `severity`) on Hosts and Sessions in `gateway-state`, `/api/v1/observatory`, CLI, and Workbench UI.
 - Wire Switchframe slot / Knowledge Repo mirror watch events to deliver **one coalesced, deduplicated quiet-boundary `[Aperture Host]` notice** per new `availableDigest` into live sessions.
 - Implement `hosts.reload` and the terminal Host tool `aperture_host_reload` to checkpoint a session cleanly at a quiet boundary, re-bind/migrate onto the new generation `N+1` Host mounting the reconstructed read-only projected context, re-attach preserved Venues, and resume with updated core guidance active—never writing back into the projected context.
+
+Point `aperture ahp host --available-guidance-provenance` at the provenance file for the latest published projection, outside the running Host's pinned workspace. The Host watches that publication path and checks it periodically. Gantry can also publish the fingerprint directly with `hosts.reportAvailableGuidance`, including `severity: "required"` when needed.
+
+Register the replacement with a new `hostId`. `hosts.reload` with `sessionId` selects a Host that already mounts the reported guidance. Use `targetHostId` to select an authorized Host explicitly when multiple Hosts qualify. If the session is busy, wait for the current turn to finish and retry. `hosts.reload` with `hostId` instead stops that Host from accepting new sessions without suspending its existing sessions.
 
 ---
 

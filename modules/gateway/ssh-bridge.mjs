@@ -146,7 +146,7 @@ export function sendLocalGatewayIpc(pipePath, requestObj, { timeoutMs = 5000 } =
 
 // Opens a raw binary bidirectional pipe through the local Gateway Connector's Named Pipe / Unix socket.
 // Used directly by SSH ProxyCommand (`gateway proxy-ssh --machine <id> --role user|admin`).
-export function openPipeStream(pipePath, { service, role = null, machineId = null, grant = null, metadata = {}, timeoutMs = 15_000 }) {
+export function openPipeStream(pipePath, { service, role = null, machineId = null, providerHostId = null, grant = null, metadata = {}, timeoutMs = 15_000 }) {
   return new Promise((resolve, reject) => {
     const sock = createConnection(pipePath);
     let headerBuf = Buffer.alloc(0);
@@ -166,7 +166,7 @@ export function openPipeStream(pipePath, { service, role = null, machineId = nul
     sock.once('end', () => { if (!handshaked) finish(false, new Error('Gateway pipe closed before handshake')); });
     sock.once('close', () => { if (!handshaked) finish(false, new Error('Gateway pipe closed before handshake')); });
     sock.once('connect', () => {
-      sock.write(`${JSON.stringify({ cmd: 'open', service, role, machineId, grant, metadata })}\n`);
+      sock.write(`${JSON.stringify({ cmd: 'open', service, role, machineId, ...(providerHostId ? { providerHostId } : {}), grant, metadata })}\n`);
     });
     const onData = chunk => {
       if (headerBuf.length + chunk.length > MAX_CONTROL_BYTES) {

@@ -150,6 +150,38 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'hosts.get',
+    mcpName: 'aperture_hosts_get',
+    mutating: false,
+    description: 'Get an authorized AHP Host and its loaded and available guidance.',
+    inputSchema: { type: 'object', required: ['hostId'], properties: { hostId: { type: 'string' } } },
+  },
+  {
+    op: 'hosts.reportAvailableGuidance',
+    mcpName: 'aperture_hosts_report_available_guidance',
+    mutating: true,
+    description: 'Report the available immutable guidance for a Host and its sessions.',
+    inputSchema: { type: 'object', required: ['hostId', 'availableGuidanceFingerprint'], properties: {
+      hostId: { type: 'string' }, availableGuidanceFingerprint: { type: 'object' },
+      severity: { type: 'string', enum: ['routine', 'required'] },
+    } },
+  },
+  {
+    op: 'hosts.ackGuidanceNotice',
+    mutating: true,
+    description: 'Record a stale guidance notice delivered by the session Host.',
+    inputSchema: { type: 'object', required: ['hostId', 'sessionId', 'digest', 'severity'] },
+  },
+  {
+    op: 'hosts.reload',
+    mcpName: 'aperture_host_reload',
+    mutating: true,
+    description: 'Drain a Host generation, or move a quiet session to a Host with updated guidance.',
+    inputSchema: { type: 'object', properties: {
+      hostId: { type: 'string' }, sessionId: { type: 'string' }, targetHostId: { type: 'string' }, reason: { type: 'string' },
+    } },
+  },
+  {
     op: 'hosts.upsert',
     mcpName: 'aperture_hosts_upsert',
     mutating: true,
@@ -170,6 +202,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         workspace: { type: 'string' },
         capabilities: { type: 'array', items: { type: 'string' } },
         metadata: { type: 'object' },
+        guidanceFingerprint: { type: 'object' },
       },
     },
   },
@@ -2158,6 +2191,7 @@ export function createControlPlane({
   statePolicy = {},
   onEvent = null,
   refreshProjectedVenue = null,
+  reloadHostProvider = null,
   getForgeStore = null,
   getResourceFence = null,
   getWriteBroker = null,
@@ -2577,6 +2611,21 @@ export function createControlPlane({
     }
   }
 
+  function projectGuidanceForActor(record, actor, admin) {
+    if (!record.guidanceStatus && !record.guidanceFingerprint && !record.guidanceDraining) return record;
+    try {
+      assertMachineAuthorized(record.machineId, actor, admin);
+      assertOwnedOrAdmin(record, actor, admin, 'guidance record');
+      return record;
+    } catch (error) {
+      if (error.code !== 'forbidden') throw error;
+      const { guidanceFingerprint, availableGuidanceFingerprint, loadedGuidanceFingerprint, guidanceStatus,
+        guidanceChangedSources, guidanceSeverity, lastGuidanceNotifiedDigest, lastGuidanceNotifiedSeverity,
+        guidanceDraining, ...visible } = record;
+      return visible;
+    }
+  }
+
   function visibleVenueAttachments(store, filter, actor, admin) {
     const visibility = new Map();
     return store.listAttachments(filter).filter(({ venueId }) => {
@@ -2709,8 +2758,9 @@ export function createControlPlane({
     const filteredMachines = machines.filter(m => !filter.machineId || m.machineId === filter.machineId)
       .map(machine => redactMachineVenuePolicy(store, machine, actor, statePolicy, admin));
     const hosts = store.listHosts(filter.machineId ? { machineId: filter.machineId } : {}).map(h => ({
-      ...h,
-      liveProvider: providers.some(p => p.service === h.service && p.role === h.role && p.machineId === h.machineId),
+      ...projectGuidanceForActor(h, actor, admin),
+      liveProvider: providers.some(p => p.service === h.service && p.role === h.role && p.machineId === h.machineId
+        && (!p.metadata?.hostId || p.metadata.hostId === h.hostId)),
     }));
     const venueSources = store.listVenueSources(filter.machineId ? { machineId: filter.machineId } : {});
     const hiddenVenueIds = new Set();
@@ -2725,7 +2775,7 @@ export function createControlPlane({
     const worktrees = store.listAssets({ kind: 'worktree', ...(filter.machineId ? { machineId: filter.machineId } : {}) });
     const allAttachments = store.listAttachments({}).filter(attachment => !hiddenVenueIds.has(attachment.venueId));
     const sessions = store.listSessions(filter.machineId ? { machineId: filter.machineId } : {}).map(s => ({
-      ...s,
+      ...projectGuidanceForActor(s, actor, admin),
       attachments: allAttachments.filter(a => a.sessionId === s.sessionId && (a.status === 'pending' || a.status === 'attached')),
     }));
     const sessionIdSet = new Set(sessions.map(s => s.sessionId));
@@ -2986,6 +3036,14 @@ export function createControlPlane({
       ? hostRec.metadata.controlService.trim()
       : hostRec.service;
     return { sess, hostRec, hostControlService };
+  }
+
+  function findHostProvider(host, service = host.metadata?.controlService || host.service) {
+    const providers = listLiveProviders?.({ service, role: host.role, machineId: host.machineId }) ?? [];
+    const exact = providers.filter(provider => provider.metadata?.hostId === host.hostId);
+    return exact.sort((a, b) => b.generation - a.generation
+      || String(b.registeredAt).localeCompare(String(a.registeredAt)))[0]
+      ?? (providers.length === 1 && !providers[0].metadata?.hostId ? providers[0] : null);
   }
 
   const activeDispatches = new Set();
@@ -3629,6 +3687,7 @@ export function createControlPlane({
   }
 
   const lifecycleCommands = new Map();
+  const guidanceReloadAuthority = Symbol('guidance-reload');
   async function requestSessionLifecycle(store, sessionId, host, actor, operation, timeoutMs, registrationId = null, options = {}) {
     const session = store.getSession(sessionId);
     if (!session) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
@@ -3640,8 +3699,10 @@ export function createControlPlane({
     try {
       const service = typeof host.metadata?.controlService === 'string' && host.metadata.controlService.trim()
         ? host.metadata.controlService.trim() : host.service;
+      const provider = findHostProvider(host, service);
+      if (host.guidanceFingerprint && !registrationId && !provider) return { ok: false, code: 'host-unreachable', notSent: true };
       return await requestProviderJsonRpc({
-        service, role: host.role, machineId: host.machineId, registrationId, actor, timeoutMs,
+        service, role: host.role, machineId: host.machineId, registrationId: registrationId ?? provider?.registrationId, actor, timeoutMs,
         request: { op: operation, sessionId, authorityToken, ...options },
       });
     } finally {
@@ -3778,8 +3839,7 @@ export function createControlPlane({
     const service = typeof host.metadata?.controlService === 'string' && host.metadata.controlService.trim()
       ? host.metadata.controlService.trim() : host.service;
     const route = { service, machineId: host.machineId, role: host.role };
-    const provider = (listLiveProviders?.(route) || []).sort((a, b) => b.generation - a.generation
-      || String(b.registeredAt).localeCompare(String(a.registeredAt)))[0];
+    const provider = findHostProvider(host, service);
     if (!provider?.registrationId) return null;
     return {
       ...route,
@@ -4010,6 +4070,9 @@ export function createControlPlane({
             throw new StateStoreError('forbidden', 'Only the registered AHP Host can register native Sessions');
           }
           result = await withSessionLifecycleLock(params.sessionId, () => {
+            if (['draining', 'offline'].includes(store.getHost(host.hostId)?.status)) {
+              throw new StateStoreError('conflict', `AHP Host "${host.hostId}" is not accepting new sessions`);
+            }
             const existing = store.getSession(params.sessionId);
             if (existing) {
               assertForumWorkerAuthority(existing.sessionId);
@@ -4080,20 +4143,128 @@ export function createControlPlane({
         case 'hosts.list': {
           const providers = listLiveProviders({});
           result = store.listHosts(params).map(h => ({
-            ...h,
-            liveProvider: providers.some(p => p.service === h.service && p.role === h.role && p.machineId === h.machineId),
+            ...projectGuidanceForActor(h, actor, admin),
+            liveProvider: providers.some(p => p.service === h.service && p.role === h.role && p.machineId === h.machineId
+              && (!p.metadata?.hostId || p.metadata.hostId === h.hostId)),
           }));
+          break;
+        }
+        case 'hosts.get':
+        case 'hosts.reportAvailableGuidance':
+        case 'hosts.ackGuidanceNotice': {
+          const host = store.getHost(params.hostId);
+          if (!host) throw new StateStoreError('not-found', `AHP Host not found: ${params.hostId}`);
+          assertMachineAuthorized(host.machineId, actor, admin);
+          assertOwnedOrAdmin(host, actor, admin, `host "${host.hostId}"`);
+          if (op === 'hosts.get') result = host;
+          else if (op === 'hosts.ackGuidanceNotice') {
+            assertCurrentAhpSchema(host, `Host "${host.hostId}"`, StateStoreError);
+            const session = store.getSession(params.sessionId);
+            if (!session) throw new StateStoreError('not-found', `Session not found: ${params.sessionId}`);
+            assertMachineAuthorized(session.machineId, actor, admin);
+            assertOwnedOrAdmin(session, actor, admin, `session "${session.sessionId}"`);
+            result = { acknowledged: store.acknowledgeGuidanceNotice(host.hostId, session.sessionId, params.digest, params.severity) };
+          } else {
+            result = store.reportAvailableGuidance(host.hostId, params);
+            if (result.revision !== host.revision) emitChange('host.guidance_available', { hostId: host.hostId, machineId: host.machineId });
+          }
           break;
         }
         case 'hosts.upsert': {
           assertMachineAuthorized(params.machineId, actor, admin);
           const existing = typeof params.hostId === 'string' ? store.getHost(params.hostId) : null;
+          if (existing) assertMachineAuthorized(existing.machineId, actor, admin);
           assertOwnedOrAdmin(existing, actor, admin, `host "${params.hostId}"`);
           result = store.upsertHost({
             ...params,
             owner: admin && params.owner ? params.owner : actor.principal,
           });
           emitChange('host.upserted', { hostId: result.hostId, machineId: result.machineId });
+          break;
+        }
+        case 'hosts.reload': {
+          if (store.readOnly || store.standby) throw new StateStoreError('standby-writer', 'Gateway cannot reload Hosts in standby');
+          const authorizeHost = id => {
+            const host = id ? store.getHost(id) : null;
+            if (!host) throw new StateStoreError('not-found', `AHP Host not found: ${id ?? 'none'}`);
+            assertMachineAuthorized(host.machineId, actor, admin);
+            assertOwnedOrAdmin(host, actor, admin, `host "${host.hostId}"`);
+            assertCurrentAhpSchema(host, `Host "${host.hostId}"`, StateStoreError);
+            return host;
+          };
+          if ((params.sessionId === undefined) === (params.hostId === undefined)) {
+            throw new StateStoreError('invalid-input', 'hosts.reload requires exactly one of sessionId or hostId');
+          }
+          const reason = typeof params.reason === 'string' ? params.reason.trim().slice(0, 256) : 'guidance-reload';
+          if (params.hostId !== undefined) {
+            if (params.targetHostId !== undefined) throw new StateStoreError('invalid-input', 'targetHostId requires a sessionId');
+            const host = authorizeHost(params.hostId);
+            const drained = store.drainHostGuidance(host.hostId);
+            if (host.revision !== drained.revision) emitChange('host.draining', { hostId: host.hostId, machineId: host.machineId });
+            result = { ok: true, host: drained };
+            break;
+          }
+          const sid = params.sessionId;
+          result = await withSessionLifecycleLock(sid, async () => {
+            const session = store.getSession(sid);
+            if (!session) throw new StateStoreError('not-found', `Session not found: ${sid}`);
+            assertMachineAuthorized(session.machineId, actor, admin);
+            assertOwnedOrAdmin(session, actor, admin, `session "${sid}"`);
+            assertCurrentAhpSchema(session, `Session "${sid}"`, StateStoreError);
+            const source = authorizeHost(session.metadata?.hostId);
+            if (!['active', 'idle', 'suspended'].includes(session.status) || session.metadata?.hostClosePending === true
+              || pendingIdleRetirement(session) || findAgendaAssignment(session)) {
+              throw new StateStoreError('conflict', `Session "${sid}" cannot be reloaded in its current lifecycle state`);
+            }
+            assertForumWorkerAuthority(sid, { resume: true });
+            const explicit = params.targetHostId === undefined ? null : authorizeHost(params.targetHostId);
+            const previousDigest = session.loadedGuidanceFingerprint?.digest ?? source.guidanceFingerprint?.digest ?? null;
+            const availableDigest = source.availableGuidanceFingerprint?.digest;
+            const pendingTarget = session.metadata?.pendingMigrationTargetHostId;
+            if (!pendingTarget && previousDigest && availableDigest === previousDigest && (!explicit || explicit.hostId === source.hostId)) {
+              return { ok: true, session, previousHostId: source.hostId, targetHostId: source.hostId,
+                previousDigest, loadedDigest: previousDigest, reattachedVenues: [], deduplicated: true };
+            }
+            if (pendingTarget && explicit && pendingTarget !== explicit.hostId) {
+              throw new StateStoreError('conflict', `Session "${sid}" already has a pending migration`);
+            }
+            const matches = host => host.hostId !== source.hostId && host.status === 'online'
+              && Boolean(host.guidanceFingerprint?.digest) && host.guidanceFingerprint.digest !== previousDigest
+              && (pendingTarget === host.hostId || (host.guidanceStatus !== 'stale'
+                && (!availableDigest || availableDigest === previousDigest || host.guidanceFingerprint.digest === availableDigest)));
+            const candidates = store.listHosts({ machineId: source.machineId, status: 'online' })
+              .filter(host => (host.schemaVersion === undefined || host.schemaVersion === 1)
+                && (admin || !host.owner || host.owner === actor.principal) && matches(host));
+            const registered = (pendingTarget || explicit?.hostId)
+              ?? (candidates.length === 1 ? candidates[0].hostId : null);
+            if (!registered && candidates.length > 1) {
+              throw new StateStoreError('conflict', 'Multiple Hosts have updated guidance; specify targetHostId');
+            }
+            const provided = registered ? null : await reloadHostProvider?.({ host: source, session, actor, reason });
+            const targetId = registered ?? provided?.hostId ?? provided;
+            if (!targetId) throw new StateStoreError('guidance-target-unavailable', 'No online Host mounts the available guidance yet');
+            const target = authorizeHost(targetId);
+            const targetProvider = findHostProvider(target);
+            if (!matches(target) || !targetProvider || (target.machineId === source.machineId
+              && (target.metadata?.controlService || target.service) === (source.metadata?.controlService || source.service)
+              && targetProvider.metadata?.hostId !== target.hostId)) {
+              throw new StateStoreError('guidance-target-unavailable', 'Target Host must be online and mount the available guidance in a separate generation');
+            }
+            if (admittedSessionSends.has(sid)) throw new StateStoreError('session-not-idle', 'Finish the current turn before reloading guidance');
+            const invoke = async (op, params) => {
+              const reply = await dispatchRequest({ op, params }, actor, null, sid, guidanceReloadAuthority);
+              if (!reply.ok) throw new StateStoreError(reply.code, reply.message);
+              return reply.result;
+            };
+            if (!pendingTarget) await invoke('sessions.stop', { sessionId: sid, reason, requireHostConfirmation: true });
+            const resumed = await invoke('sessions.resume', {
+              sessionId: sid, targetHostId: target.hostId, reattachVenues: true, expectedGuidanceDigest: target.guidanceFingerprint.digest,
+            });
+            return { ok: true, session: resumed.session, previousHostId: source.hostId, targetHostId: target.hostId,
+              previousDigest, loadedDigest: resumed.session.loadedGuidanceFingerprint?.digest ?? null,
+              reattachedVenues: resumed.attachments.filter(attachment => attachment.status === 'attached'),
+              reattachErrors: resumed.reattachErrors };
+          });
           break;
         }
         case 'venueSources.list':
@@ -4262,7 +4433,7 @@ export function createControlPlane({
         case 'sessions.list': {
           const attachments = visibleVenueAttachments(store, {}, actor, admin);
           result = store.listSessions(params).map(s => ({
-            ...s,
+            ...projectGuidanceForActor(s, actor, admin),
             attachments: attachments.filter(a => a.sessionId === s.sessionId && (a.status === 'pending' || a.status === 'attached')),
           }));
           break;
@@ -4442,10 +4613,17 @@ export function createControlPlane({
               seenPrefixes.add(v.prefix);
             }
 
+            const currentHost = store.getHost(host.hostId);
+            if (!currentHost || ['offline', 'draining'].includes(currentHost.status)) {
+              throw new StateStoreError('conflict', `AHP Host "${host.hostId}" is not accepting new sessions`);
+            }
+            const provider = findHostProvider(currentHost, hostControlService);
+            if (currentHost.guidanceFingerprint && !provider) throw new StateStoreError('host-unreachable', 'Session Host provider is unavailable');
             const hostReply = await requestProviderJsonRpc({
               service: hostControlService,
               role: host.role,
               machineId: host.machineId,
+              registrationId: provider?.registrationId,
               actor,
               request: {
                 op: 'session.create',
@@ -4733,6 +4911,17 @@ export function createControlPlane({
             }
             const lifecycleGeneration = advanceSessionLifecycle(store, sess, assertAgendaWriter);
 
+            if (authority === guidanceReloadAuthority && !hostConfirmed && sess.status !== 'suspended') {
+              const source = store.getHost(sess.metadata.hostId);
+              const provider = findHostProvider(source);
+              if (!provider) throw new StateStoreError('host-unreachable', 'Source Host provider is unavailable');
+              const quiet = await requestSessionLifecycle(store, sid, source, actor, 'session.suspend', 5000, provider.registrationId,
+                { lifecycleGeneration, requireQuiet: true });
+              if (quiet?.ok !== true || quiet.suspended !== true || quiet.ahpIdle !== true || quiet.queuedTurns !== 0) {
+                throw new StateStoreError(quiet?.code || 'session-not-idle', quiet?.message || 'Finish the current turn before reloading guidance');
+              }
+            }
+
             const activeAtts = store.listAttachments({ sessionId: sid }).filter(a => a.status === 'attached' || a.status === 'pending');
             const detachedSpecs = [];
             for (const att of activeAtts) {
@@ -4940,7 +5129,7 @@ export function createControlPlane({
           const sid = params.sessionId.trim();
           result = await routeOperatorAgendaAction(op, store, sid, actor, admin, params);
           if (result) break;
-          result = await withSessionLifecycleLock(sid, async () => {
+          const resume = async () => {
             assertAgendaWriter?.();
             const sess = store.getSession(sid);
             if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
@@ -4990,6 +5179,9 @@ export function createControlPlane({
             }
             assertMachineAuthorized(hostRec.machineId, actor, admin);
             assertOwnedOrAdmin(hostRec, actor, admin, `host "${hostRec.hostId}"`);
+            if (authority === guidanceReloadAuthority && hostRec.guidanceFingerprint?.digest !== params.expectedGuidanceDigest) {
+              throw new StateStoreError('conflict', 'Target Host guidance changed; retry reload');
+            }
             if (migrating && hostRec.status !== 'online') {
               throw new StateStoreError('conflict', `Target AHP Host "${hostRec.hostId}" is not online (status=${hostRec.status})`);
             }
@@ -5055,6 +5247,7 @@ export function createControlPlane({
                     service: sourceControlService,
                     role: sourceHostRec.role,
                     machineId: sourceHostRec.machineId,
+                    registrationId: findHostProvider(sourceHostRec, sourceControlService)?.registrationId,
                     actor,
                     request: { op: 'session.state.export', sessionId: sid },
                     timeoutMs: 30_000,
@@ -5067,6 +5260,7 @@ export function createControlPlane({
                     service: hostControlService,
                     role: hostRec.role,
                     machineId: hostRec.machineId,
+                    registrationId: findHostProvider(hostRec, hostControlService)?.registrationId,
                     actor,
                     request: {
                       op: 'session.state.import',
@@ -5111,6 +5305,7 @@ export function createControlPlane({
             assertForumWorkerAuthority(sid, { resume: true });
             const resumeAck = await requestSessionLifecycle(store, sid, hostRec, actor, 'session.resume', 10_000, null, {
               lifecycleGeneration, recoverPendingClose: migrating || sess.retirementNeedsSettlement === true,
+              ...(authority === guidanceReloadAuthority ? { expectedGuidanceDigest: params.expectedGuidanceDigest } : {}),
             });
             if (!resumeAck.ok) {
               throw new StateStoreError('host-unreachable', `AHP Host "${hostRec.hostId}" failed to resume session "${sid}": ${resumeAck.message || 'unknown error'}`);
@@ -5353,7 +5548,8 @@ export function createControlPlane({
               reprovisioned,
               ahpProxyPath: `/api/v1/hosts/${encodeURIComponent(hostRec.hostId)}/ahp`,
             };
-          });
+          };
+          result = await (sid === heldSessionId && authority === guidanceReloadAuthority ? resume() : withSessionLifecycleLock(sid, resume));
           break;
         }
         case 'sessions.close': {
@@ -5783,6 +5979,8 @@ export function createControlPlane({
             return target;
           }
           const { sess, hostRec, hostControlService } = currentChatTarget();
+          const provider = findHostProvider(hostRec, hostControlService);
+          if (hostRec.guidanceFingerprint && !provider) throw new StateStoreError('host-unreachable', 'Session Host provider is unavailable');
           // Keys are scoped to the caller so one principal cannot collide with or replay another's sends.
           const scopedIdempotencyKey = typeof params.idempotencyKey === 'string'
             ? createHash('sha256').update(`${actor.principal}\0${params.idempotencyKey.trim()}`).digest('hex')
@@ -5792,6 +5990,7 @@ export function createControlPlane({
             service: hostControlService,
             role: hostRec.role,
             machineId: hostRec.machineId,
+            registrationId: provider?.registrationId,
             actor,
             request: { op: 'session.send', sessionId: sid, text: params.text, wait, timeoutMs, idempotencyKey: scopedIdempotencyKey,
               ...(actor === routinesActor ? { requireAcknowledgement: true } : {}) },
@@ -5833,10 +6032,13 @@ export function createControlPlane({
             throw new StateStoreError('invalid-input', 'sessions.transcript limit must be an integer between 1 and 200');
           }
           const { hostRec, hostControlService } = resolveChatHost(store, sid, actor, admin);
+          const provider = findHostProvider(hostRec, hostControlService);
+          if (hostRec.guidanceFingerprint && !provider) throw new StateStoreError('host-unreachable', 'Session Host provider is unavailable');
           const reply = await requestProviderJsonRpc({
             service: hostControlService,
             role: hostRec.role,
             machineId: hostRec.machineId,
+          registrationId: provider?.registrationId,
             actor,
             request: { op: 'session.transcript', sessionId: sid, limit },
             timeoutMs: 5000,
@@ -9577,7 +9779,7 @@ export function createGatewayControlClient({
       ? Math.max(timeoutMs, MUXED_EXECUTION_TIMEOUT_MS * 2 + 5000)
       : ['compute.provision', 'compute.lease.release', 'compute.custody.settle'].includes(op)
       ? Math.max(timeoutMs, 125_000)
-      : ['venues.provision', 'venue.commission', 'compute.lease.exclusive', 'compute.lease.subvenue', 'rollout.pause', 'rollout.pauseCheckpoint', 'rollout.resume', 'sessions.resume'].includes(op)
+      : ['venues.provision', 'venue.commission', 'compute.lease.exclusive', 'compute.lease.subvenue', 'rollout.pause', 'rollout.pauseCheckpoint', 'rollout.resume', 'sessions.resume', 'hosts.reload'].includes(op)
       ? Math.max(timeoutMs, 65_000)
       : (op === 'prs.wait' || op === 'prs.waitReconcile')
         ? Math.max(timeoutMs, Math.min(60_000, Math.max(50, Number(params.timeoutMs || 5000))) + 10_000)

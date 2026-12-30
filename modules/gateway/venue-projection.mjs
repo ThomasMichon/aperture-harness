@@ -13,9 +13,11 @@ export function isReservedMuxedVenuePrefix(prefix) {
 }
 
 export function venueProjectionOptions(host) {
-  return supportsVenueMuxing(host) && isRecord(host.metadata?.venueCoreSchemas)
-    ? { projectionMode: 'muxed', hostCoreSchemas: host.metadata.venueCoreSchemas }
-    : {};
+  return {
+    ...(supportsVenueMuxing(host) && isRecord(host.metadata?.venueCoreSchemas)
+      ? { projectionMode: 'muxed', hostCoreSchemas: host.metadata.venueCoreSchemas } : {}),
+    ...(host?.guidanceFingerprint ? { providerHostId: host.hostId } : {}),
+  };
 }
 
 export function classifyAttachTurnBoundary({

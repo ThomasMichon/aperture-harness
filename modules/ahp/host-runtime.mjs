@@ -3,6 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
 import { createConnection } from 'node:net';
 import { hostname } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { createGuidanceSourceWatcher, createStaleGuidanceTracker, readProjectedGuidanceFingerprint } from './guidance-reload.mjs';
 import { StringDecoder } from 'node:string_decoder';
 import { createGatewayControlClient, VENUE_ATTACH_SELECTION } from '../gateway/control-api.mjs';
 import { CORE_MUXED_VENUE_TOOLS, CORE_VENUE_TOOL_SCHEMAS, createVenueToolMuxer, VENUE_MUX_CAPABILITY } from './venue-tool-muxer.mjs';
@@ -311,6 +312,15 @@ export function importSessionStateFiles(baseDir, sessionId, files) {
 }
 
 const AGENT_TOOL_OPS = [
+  {
+    name: 'aperture_host_reload',
+    op: 'hosts.reload',
+    isTerminal: true,
+    description: 'Move this session to a Host with updated guidance after the current turn. Keep transcripts and Venue attachments.',
+    parameters: { type: 'object', properties: {
+      targetHostId: { type: 'string' }, reason: { type: 'string' },
+    } },
+  },
   {
     name: 'aperture_observatory_snapshot',
     op: 'observatory.snapshot',
@@ -950,8 +960,8 @@ export async function readAhpChatTranscript({ hostUrl, sessionId, sessionUri = n
 
 const pendingContinuations = new Map(); // sessionId -> { notes: string[], scheduled: boolean }
 
-export function trackHostSessionActivity(session, pendingMap = pendingContinuations) {
-  const activity = { idle: false, inFlight: 0 };
+export function trackHostSessionActivity(session, pendingMap = pendingContinuations, { initiallyIdle = false } = {}) {
+  const activity = { idle: initiallyIdle, inFlight: 0 };
   const unsubscribers = [
     session.on('user.message', () => { activity.idle = false; }),
     session.on('assistant.turn_start', () => { activity.idle = false; }),
@@ -1097,6 +1107,7 @@ export function buildControlToolsForSession({
   onContinuationSettled = null,
   scheduleContinuation = schedulePostIdleContinuation,
 }) {
+  const pendingReloads = new Map();
   const controlTools = AGENT_TOOL_OPS.map(spec => defineTool(spec.name, {
     description: spec.description,
     parameters: spec.parameters,
@@ -1109,6 +1120,35 @@ export function buildControlToolsForSession({
         args.sessionId = currentSid;
       }
       if (typeof onLog === 'function') onLog({ event: 'host-control-tool-call', tool: spec.name, args });
+
+      if (spec.op === 'hosts.reload') {
+        const session = getSession?.();
+        if (!currentSid || !session) return JSON.stringify({ ok: false, error: 'Session is not active' });
+        if (!pendingReloads.has(currentSid)) {
+          scheduleContinuation({
+            session, sessionId: currentSid, pendingMap: pendingReloads, onLog,
+            prompt: 'Reload Host guidance',
+            dispatchTurn: async () => {
+              let result;
+              try {
+                result = await controlClient.call('hosts.reload', {
+                  sessionId: currentSid, targetHostId: args.targetHostId, reason: args.reason,
+                });
+              } catch (error) {
+                await dispatchContinuation(currentSid, `[Aperture Host] Guidance reload did not complete: ${error.message}`);
+                return;
+              }
+              const digest = result.loadedDigest ?? 'unknown';
+              const failed = result.reattachErrors?.length ?? 0;
+              await controlClient.call('sessions.send', {
+                sessionId: currentSid, idempotencyKey: `guidance-reload:${result.targetHostId}:${digest}:${result.session?.lifecycleGeneration ?? ''}`,
+                text: `[Aperture Host] Active guidance fingerprint: ${digest}.${failed ? ` ${failed} Venue attachment(s) need attention.` : ''} Continue fulfilling the user's request.`,
+              });
+            },
+          });
+        }
+        return JSON.stringify({ ok: true, scheduled: true });
+      }
 
       if (spec.op === 'venues.attach') {
         if (args.venueId !== undefined && args.venueIds === undefined && args.targets === undefined) {
@@ -1276,10 +1316,14 @@ export function createHostSessionLifecycle({
         else if (reply?.ok) stoppedLocally.add(sessionId);
         return reply;
       }
-      const { generation, authorize, allowLegacy } = options;
+      const { generation, authorize, allowLegacy, checkQuiet } = options;
       const central = await checkLifecycle(sessionId, generation, { authorize, allowLegacy });
       if (central?.ok === false) return central;
       const record = sessionCache.get(sessionId);
+      const quiet = checkQuiet ? (record ? checkQuiet(record) : stoppedLocally.has(sessionId) ? { ahpIdle: true, queuedTurns: 0 } : null) : null;
+      if (checkQuiet && (!quiet?.ahpIdle || quiet.queuedTurns !== 0)) {
+        return { ok: false, code: 'session-not-idle', message: 'Finish the current turn before reloading guidance', ...quiet };
+      }
       if (record) {
         try {
           if (typeof record.session?.disconnect === 'function') await record.session.disconnect();
@@ -1292,7 +1336,7 @@ export function createHostSessionLifecycle({
       }
       stoppedLocally.add(sessionId);
       onLog({ event: 'host-session-suspended', sessionId });
-      return { ok: true, sessionId, suspended: true, resumable: true };
+      return { ok: true, sessionId, suspended: true, resumable: true, ...quiet };
     });
   }
 
@@ -1433,6 +1477,10 @@ export async function startProductionAhpHost({
   vaultTargetUrl = 'https://api.github.com',
   githubTokenEnv = null,
   sdkDir = null,
+  guidanceFingerprint = undefined,
+  guidanceSources = [],
+  availableGuidanceProvenance = null,
+  readCurrentGuidanceFingerprint = null,
   loadSdkPackages = loadAhpSdkPackages,
   onLog = null,
 } = {}) {
@@ -1443,7 +1491,18 @@ export async function startProductionAhpHost({
 
   const absWorkspace = resolve(workspace);
   const absBaseDir = resolve(baseDir);
-  mkdirSync(absWorkspace, { recursive: true });
+  const provenancePath = join(absWorkspace, 'harness-provenance.json');
+  const loadedGuidance = guidanceFingerprint ?? (existsSync(provenancePath) ? readProjectedGuidanceFingerprint(provenancePath) : null);
+  const guidanceTracker = createStaleGuidanceTracker();
+  if (loadedGuidance) {
+    let existingParent = absBaseDir;
+    while (!existsSync(existingParent) && dirname(existingParent) !== existingParent) existingParent = dirname(existingParent);
+    const statePath = resolve(realpathSync(existingParent), relative(existingParent, absBaseDir));
+    const fromProjection = relative(realpathSync(absWorkspace), statePath);
+    if (!fromProjection || (!isAbsolute(fromProjection) && fromProjection.split(/[\\/]/u)[0] !== '..')) {
+      throw new Error('Host state must be outside the read-only guidance workspace');
+    }
+  } else mkdirSync(absWorkspace, { recursive: true });
   mkdirSync(absBaseDir, { recursive: true, mode: 0o700 });
   if (process.platform !== 'win32') {
     try { chmodSync(absBaseDir, 0o700); } catch {}
@@ -1475,6 +1534,43 @@ export async function startProductionAhpHost({
   const stateClient = createGatewayStateClient({ connector });
   // Authority callbacks must not wait behind the Host's own rollout.resume request.
   const lifecycleAuthorityClient = createGatewayControlClient({ connector });
+  const guidanceClient = loadedGuidance ? createGatewayControlClient({ connector }) : null;
+
+  function withGuidanceNotice(config, getSessionId) {
+    if (!guidanceClient) return config;
+    return {
+      ...config,
+      hooks: {
+        ...config.hooks,
+        onUserPromptSubmitted: async (input, invocation) => {
+          const output = await config.hooks?.onUserPromptSubmitted?.(input, invocation);
+          const sessionId = getSessionId();
+          if (!sessionId) return output;
+          try {
+            const state = await guidanceClient.call('sessions.get', { sessionId });
+            if (state.metadata?.hostId !== hostId) return output;
+            guidanceTracker.trackSession(sessionId, state.loadedGuidanceFingerprint ?? loadedGuidance, {
+              lastNotifiedDigest: state.lastGuidanceNotifiedDigest, lastNotifiedSeverity: state.lastGuidanceNotifiedSeverity,
+            });
+            guidanceTracker.recordAvailableGuidance(state.availableGuidanceFingerprint, { severity: state.guidanceSeverity });
+            const notice = guidanceTracker.consumeTurnNotice(sessionId);
+            if (!notice) return output;
+            // Gateway admission also deduplicates a notice across Host restarts.
+            guidanceTracker.forgetSession(sessionId);
+            const reply = await guidanceClient.call('hosts.ackGuidanceNotice', {
+              hostId, sessionId, digest: notice.availableDigest, severity: notice.severity,
+            });
+            if (reply.acknowledged) {
+              return { ...output, additionalContext: [output?.additionalContext, notice.text].filter(Boolean).join('\n') };
+            }
+          } catch (error) {
+            log({ event: 'host-guidance-notice-unavailable', hostId, sessionId, code: error.code || 'notice-failed' });
+          }
+          return output;
+        },
+      },
+    };
+  }
   const effectiveHarnessMode = harnessMode || (pluginDir ? 'ro-slot' : 'checkout-free');
   const approveAll = async () => ({ kind: 'approved' });
   const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session, published }
@@ -1726,7 +1822,7 @@ export async function startProductionAhpHost({
       onContinuationSettled: notifyIdleWaiters,
     });
     const session = await client.createSession({
-      ...config,
+      ...withGuidanceNotice(config, () => boundSessionId),
       ...(sessionId ? { sessionId } : {}),
       ...(title ? { name: title.slice(0, 96) } : {}),
       model: modelOverride || config.model || model,
@@ -1747,7 +1843,7 @@ export async function startProductionAhpHost({
     }
     boundSession = session;
     boundSessionId = session.sessionId;
-    activities.set(session, trackHostSessionActivity(session, hostPendingContinuations));
+    activities.set(session, trackHostSessionActivity(session, hostPendingContinuations, { initiallyIdle: true }));
     if (!sessionCache.has(session.sessionId)) {
       sessionCache.set(session.sessionId, { sessionId: session.sessionId, sessionUri: `ahp-session:/${session.sessionId}`, session, published: false });
       attachSessionActivity(session.sessionId, session);
@@ -1803,7 +1899,7 @@ export async function startProductionAhpHost({
         onContinuationSettled: notifyIdleWaiters,
       });
       resumedRef = await client.resumeSession(targetSessionId, {
-        ...config,
+        ...withGuidanceNotice(config, () => targetSessionId),
         tools: {
           ...(config.tools || {}),
           definitions: [...(config.tools?.definitions || []), ...tools],
@@ -1811,7 +1907,7 @@ export async function startProductionAhpHost({
         systemMessage: { mode: 'append', content: HOST_SYSTEM_GUIDANCE },
         permissions: { onRequest: approveAll },
       });
-      activities.set(resumedRef, trackHostSessionActivity(resumedRef, hostPendingContinuations));
+      activities.set(resumedRef, trackHostSessionActivity(resumedRef, hostPendingContinuations, { initiallyIdle: true }));
       entry = { sessionId: targetSessionId, sessionUri: `ahp-session:/${targetSessionId}`, session: resumedRef, published: false };
       sessionCache.set(targetSessionId, entry);
       attachSessionActivity(targetSessionId, resumedRef);
@@ -1905,9 +2001,11 @@ export async function startProductionAhpHost({
       harnessMode: effectiveHarnessMode,
       ...(stateVolume ? { stateVolume } : {}),
       workspace: absWorkspace,
+      ...(loadedGuidance ? { guidanceFingerprint: loadedGuidance } : {}),
       capabilities: ['ahp/1.0', 'copilot-sdk', 'control-tools', 'dynamic-venues', VENUE_MUX_CAPABILITY],
       metadata: {
         controlService,
+        hostGeneration: generation,
         venueCoreSchemas: CORE_VENUE_TOOL_SCHEMAS,
         model,
         hostname: hostname(),
@@ -2419,9 +2517,16 @@ export async function startProductionAhpHost({
         if (req.op !== 'session.close') {
           if (sessionClose.isClosing(sid)) return { ok: false, code: 'session-closing', message: `Session "${sid}" is closing` };
           if (req.op === 'session.suspend') {
+            if (req.requireQuiet === true) {
+              if (!req.authorityToken) return { ok: false, code: 'forbidden', message: 'Guidance reload requires Gateway lifecycle authority' };
+              options.checkQuiet = record => activities.get(record.session)?.quietBoundary();
+            }
             const suspended = await sessionLifecycle.suspend(sid, options);
             if (suspended?.ok && !sessionCache.has(sid)) detachSessionActivity(sid);
             return suspended;
+          }
+          if (req.expectedGuidanceDigest !== undefined && req.expectedGuidanceDigest !== loadedGuidance?.digest) {
+            return { ok: false, code: 'guidance-mismatch', message: 'This generation does not mount the requested guidance' };
           }
           return await sessionLifecycle.resume(sid, options);
         }
@@ -2672,6 +2777,17 @@ export async function startProductionAhpHost({
 
   // 3. Upsert Host into Gateway Control Plane so Observatory, CLI, MCP, and Web UI discover it immediately.
   const hostRecord = await upsertHostRecord(host ? 'online' : 'starting');
+  const readAvailable = readCurrentGuidanceFingerprint ?? (availableGuidanceProvenance
+    ? () => readProjectedGuidanceFingerprint(availableGuidanceProvenance) : null);
+  const watcher = loadedGuidance && readAvailable ? createGuidanceSourceWatcher({
+    sources: [...new Set([...guidanceSources, ...(availableGuidanceProvenance ? [dirname(availableGuidanceProvenance)] : [])])],
+    readCurrentFingerprint: readAvailable,
+    onAvailableGuidance: (availableGuidanceFingerprint, { severity }) => guidanceClient.call('hosts.reportAvailableGuidance', {
+      hostId, availableGuidanceFingerprint, severity,
+    }),
+    onError: error => log({ event: 'host-guidance-watch-error', hostId, code: error.code || 'watch-failed' }),
+  }) : null;
+  void watcher?.refresh();
 
   return {
     hostId,
@@ -2682,6 +2798,8 @@ export async function startProductionAhpHost({
     ahpReg,
     controlReg,
     async dispose() {
+      watcher?.close();
+      guidanceClient?.close();
       for (const sid of [...sessionActivity.keys()]) detachSessionActivity(sid);
       sessionLifecycle.dispose();
       try { await upsertHostRecord('offline'); } catch {}

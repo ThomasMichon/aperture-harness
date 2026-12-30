@@ -209,7 +209,7 @@ export async function main(argv) {
 
   if (!command || command === 'help' || flags.help) {
     console.log('Usage: aperture ahp <host|allocator|venue> [options]');
-    console.log('  host       --host-id <id> --workspace <dir> --base-dir <dir> [--gateway-ws <url> --gateway-token-file <f> | --connector-config <f>] [--model <m>] [--sdk-dir <d>]');
+    console.log('  host       --host-id <id> --workspace <dir> --base-dir <dir> [--available-guidance-provenance <file>] [--gateway-ws <url> --gateway-token-file <f> | --connector-config <f>] [--model <m>] [--sdk-dir <d>]');
     console.log('  allocator  --sources-file <json> --worktrees-root <dir> [--machine <id>] [--gateway-ws <url> --gateway-token-file <f> | --connector-config <f>] [--sdk-dir <d>]');
     console.log('  venue      --venue-id <id> --prefix <p> --workspace <dir> [--gateway-ws <url> --gateway-token-file <f> | --connector-config <f>] [--sdk-dir <d>]');
     console.log('  For allocator and venue: --host-fence-dir <shared-mount> --custody-attestation-key-file <key-file> --runtime-executable <file> [--authority-id <id>]. See docs/self-hosting.md for Linux cgroup setup.');
@@ -243,6 +243,8 @@ export async function main(argv) {
       generation: flags.generation ? Number(flags.generation) : Math.floor(Date.now() / 1000),
       workspace,
       baseDir,
+      availableGuidanceProvenance: typeof flags['available-guidance-provenance'] === 'string'
+        ? resolve(flags['available-guidance-provenance']) : null,
       sessionLogging: {
         sessionStateDir: typeof flags['session-state-dir'] === 'string' ? resolve(flags['session-state-dir']) : undefined,
         spoolDir: typeof flags['session-log-spool-dir'] === 'string' ? resolve(flags['session-log-spool-dir']) : undefined,

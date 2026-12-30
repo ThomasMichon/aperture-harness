@@ -101,6 +101,7 @@ const FIXTURE_SNAPSHOT = {
       sessionId: 'sess-demo-0001-abcd-ef01',
       provider: 'ahp',
       title: 'Validate Workbench layout alignment across viewports',
+      guidanceStatus: 'stale',
       machineId: 'node-beta-wsl',
       status: 'active',
       updatedAt: '2026-12-29T00:00:00.000Z',
@@ -471,9 +472,11 @@ async function main() {
           // 3. Active Chat Session view (unconditionally require fixture session card & live AHP WebSocket init)
           await page.click('#btn-cancel-create');
           await page.waitForSelector('.session-card');
-          await page.locator('.session-card').first().click();
+          await page.locator('.session-card .title').first().click();
           await page.waitForSelector('#chat-shell.active');
           await page.waitForSelector('#btn-chat-send:not([disabled])');
+          await page.waitForSelector('#chat-guidance-pill:visible');
+          await page.waitForSelector('#btn-reload-guidance:visible');
           await page.waitForSelector('#chat-transcript .msg.assistant');
           report.push(await auditPage(page, `${bName}/${vp.name}/workbench-chat-active`));
           if (shotDir && (vp.name === '1280x800' || vp.name === '390x844')) {
