@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createQueueTurnAdmission, fenceQueueSessionSends } from '../modules/ahp/queue-turn-admission.mjs';
@@ -16,6 +17,8 @@ import { createControlMcpHandler } from '../modules/gateway/control-mcp.mjs';
 import { openForumStore } from '../modules/gateway/forum-store.mjs';
 import { openRoutingIntakeStore } from '../modules/gateway/routing-intake.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
+import { createLengthPrefixedParser, decodeFrame, encodeControl, encodeData, FRAME_DATA,
+  packLengthPrefixed, PROTOCOL_V1 } from '../modules/gateway/protocol.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
 import { createAhpControlOps } from '../modules/gateway/state-ahp.mjs';
 import { createGatewayStateStore, encodeGatewayStateBackup, GATEWAY_STATE_SCHEMA_VERSION, isGatewayStateId,
@@ -797,7 +800,8 @@ test('Bridge queues wait for a stop report from the hosting satellite', async t 
   const { state, queue, dispatch, control } = controlFixture(t);
   const sessionId = 'bridge-worker';
   const bridgeInstanceId = 'bridge-instance';
-  state.upsertSession({ sessionId, machineId: 'node-a', owner, provider: 'bridge', status: 'idle', metadata: { bridgeInstanceId } });
+  state.upsertSession({ sessionId, machineId: 'node-a', owner, provider: 'bridge', status: 'idle', metadata: { bridgeInstanceId } },
+    { bridgePrincipal: owner });
   const session = state.updateSessionStatus(sessionId, { status: 'idle' }, { executionEndConfirmed: true });
   const item = add(queue, { sessionId });
   const close = await dispatch('sessions.close', { sessionId, force: true, reason: 'Finish cleanup' }, admin);
@@ -821,7 +825,7 @@ test('authenticated Bridge suspension permits active handoff and later close wit
   const sessionId = 'bridge-worker';
   const bridgeInstanceId = 'bridge-instance';
   const session = state.upsertSession({ sessionId, machineId: 'node-a', owner, provider: 'bridge', status: 'idle',
-    metadata: { bridgeInstanceId } });
+    metadata: { bridgeInstanceId } }, { bridgePrincipal: owner });
   const item = add(queue, { sessionId, sessionCreatedAt: session.createdAt });
   const lease = state.upsertThread({ threadId: item.threadId, activeSessionId: sessionId });
   const started = queue.next({ sessionId, sessionCreatedAt: session.createdAt, currentThreadId: item.threadId, actor: owner,
@@ -852,6 +856,30 @@ test('authenticated Bridge suspension permits active handoff and later close wit
   assert.equal(find(queue, item).sessionId, 'session-d');
 });
 
+test('only the authenticated Bridge principal that created a session can confirm its stop after reconnect', t => {
+  const { state } = controlFixture(t);
+  const provider = { ...admin, machineId: 'node-a', principal: 'bridge-provider' };
+  const auth = { isAuthenticatedProviderPrincipal: identity => identity.service === 'bridge'
+    && identity.machineId === 'node-a' && identity.bridgeInstanceId === 'bound-instance' };
+  const create = dispatchStateRpc(state, {
+    op: 'sessions.upsert',
+    params: { sessionId: 'bound-bridge', machineId: 'node-a', generation: 1, provider: 'bridge', owner,
+      status: 'idle', metadata: { bridgeInstanceId: 'bound-instance', bridgeCreateId: 'bound-create' } },
+  }, { ...provider, connectionId: 'first-connection' }, {}, auth);
+  assert.equal(create.ok, true, create.message);
+  const bound = state.getSession('bound-bridge');
+  assert.equal(bound.bridgePrincipal, provider.principal);
+  const report = principal => dispatchStateRpc(state, {
+    op: 'sessions.updateStatus', params: { sessionId: bound.sessionId, status: 'closed', expectedRevision: bound.revision,
+      bridgeInstanceId: 'bound-instance', bridgeCreateId: 'bound-create',
+      bridgeSessionCreatedAt: bound.createdAt, bridgeExecutionEnded: true },
+  }, { ...provider, principal, connectionId: 'replacement-connection' }, {}, auth);
+  assert.equal(report('an-unrelated-provider').code, 'forbidden');
+  assert.deepEqual(state.getSession(bound.sessionId), bound);
+  assert.equal(report(provider.principal).ok, true);
+  assert.equal(state.getSession(bound.sessionId).bridgeExecutionEndConfirmed, true);
+});
+
 test('idle retirement does not alter a Bridge session or its claims without verified quiescence', async t => {
   const { state, queue, dispatch } = controlFixture(t);
   const sessionId = 'bridge-idle';
@@ -872,6 +900,36 @@ test('idle retirement does not alter a Bridge session or its claims without veri
   assert.equal(retired.result?.retired, true, retired.message);
   assert.equal(find(queue, item).status, 'returned');
   assert.equal(state.getClaim(claim.claimId).status, 'released');
+});
+
+test('same-Task activation refuses conflicting Forum and Gateway execution revisions', async t => {
+  const { state, dispatch, queue } = controlFixture(t, {
+    getForumStore: () => ({
+      getWorkerBinding: () => ({ threadId: 'task-a', executionRevision: 2 }),
+      getThread: () => ({ threadId: 'task-a', activeSessionId: 'session-a', executionRevision: 2 }),
+    }),
+  });
+  const item = add(queue);
+  const lease = state.upsertThread({ threadId: item.threadId, activeSessionId: item.sessionId });
+  assert.equal(lease.executionRevision, 1);
+  const reply = await dispatch('agents.queue.next', {
+    sessionId: item.sessionId, currentThreadId: item.threadId, idempotencyKey: 'conflicting-leases',
+  });
+  assert.equal(reply.code, 'task-switch-isolation-required');
+  assert.match(reply.message, /disagree on the execution revision/);
+  assert.equal(find(queue, item).status, 'queued');
+});
+
+test('an older Host generation cannot update any status on its replacement', async t => {
+  const { state, dispatch } = controlFixture(t);
+  const current = state.upsertHost({ hostId: 'queue-host', machineId: 'node-a', status: 'online',
+    metadata: { hostGeneration: 2, queueAdmissionInstanceId: 'current-instance' } });
+  for (const status of ['online', 'draining', 'offline']) {
+    const reply = await dispatch('hosts.upsert', { hostId: current.hostId, machineId: current.machineId,
+      status, metadata: { hostGeneration: 1, queueAdmissionInstanceId: 'old-instance' } }, admin);
+    assert.equal(reply.code, 'conflict');
+  }
+  assert.deepEqual(state.getHost(current.hostId), current);
 });
 
 test('a pre-queue Bridge can report closed during rollout only when its queue is empty', t => {
@@ -2103,6 +2161,42 @@ test('malformed queue config is refused and an explicitly missing offline snapsh
     'state-file': join(dir, 'state.json'), 'agent-queue-store-path': true,
   }, {}), /non-empty file path/u);
   assert.deepEqual(readdirSync(dir), []);
+});
+
+test('live backup with a configured queue companion', async t => {
+  const dir = directory(t);
+  const path = join(dir, 'missing.sqlite');
+  const state = createGatewayStateStore({ backupDir: dir });
+  const hub = createGatewayHub({
+    stateStore: state, closeStateStore: true, agentQueueStorePath: path,
+    verifyAuth: createStaticTokenVerifier({ fixture: admin }),
+  });
+  const incoming = new PassThrough();
+  const outgoing = new PassThrough();
+  hub.attachStdio(incoming, outgoing);
+  let accept;
+  outgoing.on('data', createLengthPrefixedParser(frame => accept(decodeFrame(frame))));
+  const exchange = frame => new Promise(resolve => {
+    accept = resolve;
+    incoming.write(packLengthPrefixed(frame));
+  });
+  try {
+    const hello = await exchange(encodeControl({ op: 'hello', protocols: [PROTOCOL_V1], machineId: 'node-a',
+      auth: { scheme: 'bearer', token: 'fixture' } }));
+    assert.equal(hello.message?.op, 'hello-ok');
+    const opened = await exchange(encodeControl({ op: 'open', service: 'gateway-state', streamId: 1 }));
+    assert.equal(opened.message?.op, 'open-ok');
+    await t.test('live backup fails when the explicitly configured queue is missing', async () => {
+      const backup = await exchange(encodeData(1, Buffer.from('{"id":"backup","op":"backup.create"}\n')));
+      assert.equal(backup.type, FRAME_DATA);
+      assert.equal(JSON.parse(backup.data).code, 'incomplete-backup');
+      assert.deepEqual(readdirSync(dir), []);
+    });
+  } finally {
+    incoming.end();
+    outgoing.end();
+    await hub.close();
+  }
 });
 
 test('refuses a future WAL-mode schema without changing bytes or creating sidecars, including at Hub startup', async t => {

@@ -1416,7 +1416,9 @@ export function createGatewayHub({
       if (machineId && reg.machineId !== machineId) continue;
       if (generation !== undefined && reg.generation !== generation) continue;
       if (queueAdmissionInstanceId !== undefined && reg.metadata?.queueAdmissionInstanceId !== queueAdmissionInstanceId) continue;
-      if (bridgeInstanceId !== undefined && (conn.id !== connectionId || reg.metadata?.bridgeInstanceId !== bridgeInstanceId)) continue;
+      if (bridgeInstanceId !== undefined && (conn.id !== connectionId || conn.machineId !== reg.machineId
+        || reg.service !== 'bridge' || reg.role !== 'provider' || !reg.providerInstanceId
+        || reg.metadata?.bridgeInstanceId !== bridgeInstanceId)) continue;
       if (hostId && (reg.metadata?.hostId !== hostId || conn.id !== connectionId
         || !authorizeRegisteredHostProvider(activeStateStore.getHost(hostId), reg))) continue;
       return true;
@@ -2073,6 +2075,7 @@ export function createGatewayHub({
                     computePoolStorePath,
                     forumStore: activeForumStore, forumStorePath: resolvedForumPath,
                     agentQueueStore: activeAgentQueueStore, agentQueueStorePath: resolvedAgentQueuePath,
+                    requireAgentQueueSnapshot: Boolean(agentQueueStorePath),
                     routinesStore: activeRoutinesStore, routinesStorePath: resolvedRoutinesPath,
                     routingIntakeStore: activeRoutingIntakeStore, routingIntakeStorePath: resolvedIntakePath,
                     forgeStorePath: activeForgeStore?.dbPath ?? forgeStorePath,

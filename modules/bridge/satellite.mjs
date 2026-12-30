@@ -186,13 +186,16 @@ export function createBridgeSatellite({
   let polling = false;
 
   const hostedSessions = new Map(); // sessionId -> ephemeral session entry
-  const pendingSessionIds = new Set(); // synchronous reservation for maxSessions & duplicate sessionId
+  const startingSessions = new Map(); // reserve IDs and track backends before Gateway registration
   const activeTurns = new Set(); // Promise<void> for graceful drain
   const inflightOps = new Set(); // Promise<void> barrier for create/resume/dispatch lifecycle ops
   const activeTaskLeases = new Map(); // taskId -> { leaseId, sessionId, renewTimer, released }
   const pendingDrainLeases = new Map();
   let drainAttempt = null;
   const openRpcStreams = new Set(); // active inbound Gateway stream handles
+
+  const trackedSessions = () => [...startingSessions.values(), ...hostedSessions.values()];
+  const isTracked = entry => startingSessions.get(entry.sessionId) === entry || hostedSessions.get(entry.sessionId) === entry;
 
   function trackInflight(promise) {
     const settled = promise.then(() => {}, () => {});
@@ -278,7 +281,7 @@ export function createBridgeSatellite({
       if (draining || closed) {
         throw new BridgeError('satellite-draining', `Bridge satellite on "${machineId}" (gen ${generation}) is draining; route new sessions to the active generation`);
       }
-      if (hostedSessions.size + pendingSessionIds.size >= maxSessions) {
+      if (hostedSessions.size + startingSessions.size >= maxSessions) {
         throw new BridgeError('capacity-exceeded', `Bridge satellite reached maxSessions limit (${maxSessions})`);
       }
       const backendName = registry.resolveName(params.backend, defaultBackend);
@@ -288,12 +291,12 @@ export function createBridgeSatellite({
       const sessionId = params.sessionId
         ? assertValidBridgeId(params.sessionId, 'sessionId')
         : `sess-${randomUUID().slice(0, 12)}`;
-      if (hostedSessions.has(sessionId) || pendingSessionIds.has(sessionId)) {
+      if (hostedSessions.has(sessionId) || startingSessions.has(sessionId)) {
         throw new BridgeError('conflict', `Session "${sessionId}" is already hosted or starting on this satellite`);
       }
 
-      // Synchronously reserve capacity & sessionId before any await.
-      pendingSessionIds.add(sessionId);
+      const entry = { sessionId, backendName, registrationState: 'unsubmitted', owner: actor.principal };
+      startingSessions.set(sessionId, entry);
       try {
         const title = typeof params.title === 'string' ? params.title.trim() : '';
         const worktreeAssetId = params.worktreeAssetId ? assertValidBridgeId(params.worktreeAssetId, 'worktreeAssetId') : null;
@@ -304,6 +307,7 @@ export function createBridgeSatellite({
         const metaForGateway = {
           ...userMetadata,
           bridgeInstanceId,
+          bridgeCreateId: randomUUID(),
           backend: backendName,
           callerPrincipal: actor.principal,
           ...(allowPeerPrincipals.length ? { allowPeerPrincipals } : {}),
@@ -312,31 +316,44 @@ export function createBridgeSatellite({
           ? { ...metaForGateway, handoffContext: params.handoffContext }
           : metaForGateway;
 
-        let entry;
-        let backendExited = false;
-        const onUnexpectedExit = () => {
-          backendExited = true;
-          if (!entry || hostedSessions.get(sessionId) !== entry) return;
+        Object.assign(entry, {
+          title, worktreeAssetId, allowPeerPrincipals, callerPrincipal: actor.principal, metadata: metaForGateway,
+          status: 'idle', activity: null, activeTurn: null, transcript: [], completedTurns: new Map(),
+          pendingHandoffContext: params.handoffContext || null, nextSeq: 1,
+        });
+        const onExit = async ({ boundaryConfirmed, unexpected }) => {
+          if (boundaryConfirmed === false || !isTracked(entry)) return;
           entry.backendStopped = true;
-          entry.pendingTerminalReport ??= { status: 'failed', activity: 'backend-exited', bridgeExecutionEnded: true };
-          return retryTerminalReport(entry);
+          if (unexpected && !entry.pendingStopStatus) {
+            entry.pendingStopStatus = 'failed';
+            entry.pendingStopReason = 'backend-exited';
+          }
+          if (!entry.backend || !entry.pendingStopStatus) return;
+          if (entry.stopPromise) {
+            try { await entry.stopPromise; } catch {}
+          }
+          if (isTracked(entry)) await stopHostedSession(entry).catch(() => {});
         };
-        const backend = await registry.create(backendName, {
+        entry.backend = await registry.create(backendName, {
           sessionId,
           machineId,
           title,
           worktreeAssetId,
           metadata: initMetadata,
           maxOutputChars,
-          onUnexpectedExit,
+          onExit,
+          onUnexpectedExit: details => onExit({ ...details, unexpected: true }),
         });
+        if (taskTracker) taskTracker.entry = entry;
 
-        if (draining || closed) {
-          try { await backend.close(); } catch {}
+        if (draining || closed || entry.stopRequested || entry.backendStopped) {
+          await stopHostedSession(entry, { reason: 'satellite-drained' });
+          if (entry.pendingStopStatus === 'failed') throw new BridgeError('backend-exited', 'Session backend exited before registration');
           throw new BridgeError('satellite-draining', `Bridge satellite on "${machineId}" began draining during session creation`);
         }
 
         let gwRecord;
+        entry.registrationState = 'pending';
         try {
           // expectedRevision: 0 atomically prevents overwriting an existing session owned by another principal or machine!
           gwRecord = await gwState.upsertSession({
@@ -353,50 +370,26 @@ export function createBridgeSatellite({
             metadata: metaForGateway,
             expectedRevision: 0,
           });
+          bindGatewaySession(entry, gwRecord);
         } catch (err) {
-          try { await backend.close(); } catch {}
+          entry.registrationState = 'uncertain';
+          await stopHostedSession(entry, { reason: 'session-registration-unconfirmed' }).catch(() => {});
           if (err?.code === 'conflict') {
             throw new BridgeError('conflict', `Session "${sessionId}" already exists in Gateway state`);
           }
           throw err;
         }
 
-        const nowIso = currentIso();
-        entry = {
-          sessionId,
-          backendName,
-          backend,
-          owner: gwRecord.owner || actor.principal,
-          callerPrincipal: actor.principal,
-          allowPeerPrincipals,
-          title,
-          activity: null,
-          worktreeAssetId,
-          status: 'idle',
-          activeTurn: null,
-          transcript: [],
-          completedTurns: new Map(), // idempotencyKey -> bounded turn result
-          pendingHandoffContext: params.handoffContext || null,
-          nextSeq: 1,
-          createdAt: gwRecord.createdAt || nowIso,
-          gatewayRevision: gwRecord.revision,
-          gatewayStatus: gwRecord.status,
-          updatedAt: gwRecord.updatedAt || nowIso,
-          metadata: metaForGateway,
-        };
-        if (taskTracker) taskTracker.entry = entry;
-        hostedSessions.set(sessionId, entry);
-        if (backendExited) {
-          await onUnexpectedExit();
-          throw new BridgeError('backend-exited', 'Session backend exited during registration');
-        }
-        if (draining || closed) {
+        if (draining || closed || entry.stopRequested || entry.backendStopped) {
           await stopHostedSession(entry, { reason: 'satellite-drained' });
+          if (entry.pendingStopStatus === 'failed') throw new BridgeError('backend-exited', 'Session backend exited during registration');
           throw new BridgeError('satellite-draining', `Bridge satellite on "${machineId}" began draining during session registration`);
         }
+        startingSessions.delete(sessionId);
+        hostedSessions.set(sessionId, entry);
         return { ...gwRecord, ...summarizeLocalSession(entry) };
       } finally {
-        pendingSessionIds.delete(sessionId);
+        if (!entry.backend && startingSessions.get(sessionId) === entry) startingSessions.delete(sessionId);
       }
     })());
   }
@@ -420,25 +413,50 @@ export function createBridgeSatellite({
     return `${lines.join('\n')}\n\n`;
   }
 
+  function matchesCreateAttempt(entry, current) {
+    return current?.sessionId === entry.sessionId && current.machineId === machineId && current.generation === generation
+      && current.metadata?.bridgeInstanceId === bridgeInstanceId
+      && current.metadata?.bridgeCreateId === entry.metadata.bridgeCreateId
+      && (!current.bridgePrincipal || current.bridgePrincipal === connector.principal);
+  }
+
+  function bindGatewaySession(entry, record) {
+    if (!matchesCreateAttempt(entry, record) || !Number.isFinite(Date.parse(record.createdAt))
+      || !Number.isSafeInteger(record.revision)) {
+      throw new BridgeError('bridge-session-mismatch', 'Gateway did not confirm the Bridge creation attempt');
+    }
+    entry.owner = record.owner || entry.owner;
+    entry.createdAt = record.createdAt;
+    entry.updatedAt = record.updatedAt || currentIso();
+    entry.gatewayRevision = record.revision;
+    entry.gatewayStatus = record.status;
+    entry.registrationState = 'known';
+  }
+
   async function reportHostedSessionStatus(entry, patch) {
     const report = expectedRevision => gwState.updateSessionStatus(entry.sessionId, {
-      ...patch, expectedRevision, bridgeInstanceId, bridgeSessionCreatedAt: entry.createdAt,
+      ...patch, expectedRevision, bridgeInstanceId, bridgeCreateId: entry.metadata.bridgeCreateId, bridgeSessionCreatedAt: entry.createdAt,
     });
     let record;
     try {
       record = await report(entry.gatewayRevision);
     } catch (err) {
-      if (!['conflict', 'stale-revision', 'not-found'].includes(err.code)) throw err;
+      if (!['conflict', 'stale-revision', 'not-found', 'forbidden'].includes(err.code)) throw err;
       const verifyingStop = entry.backendStopped && (patch.bridgeExecutionEnded || patch.bridgeExecutionSuspended);
-      const current = await gwState.getSession(entry.sessionId, { requireWriter: verifyingStop === true });
+      if (!verifyingStop && err.detail?.bridgeIdentityMismatch === true) {
+        throw new BridgeError('bridge-session-mismatch', err.message);
+      }
+      const current = await gwState.getSession(entry.sessionId, { requireWriter: true });
       const terminal = ['closed', 'failed', 'error'].includes(patch.status);
       if (verifyingStop && (!current || Date.parse(current.createdAt) > Date.parse(entry.createdAt))) {
         discardHostedSession(entry);
         throw err;
       }
-      if (!current || hostedSessions.get(entry.sessionId) !== entry || current.createdAt !== entry.createdAt
-        || current.metadata?.bridgeInstanceId !== bridgeInstanceId || current.machineId !== machineId
-        || current.owner !== entry.owner || current.generation !== generation) throw err;
+      if (!isTracked(entry) || !matchesCreateAttempt(entry, current) || current.createdAt !== entry.createdAt
+        || current.owner !== entry.owner) {
+        throw new BridgeError('bridge-session-mismatch', 'Gateway confirmed a different Bridge session incarnation');
+      }
+      if (err.code === 'forbidden') throw err;
       const canRetry = terminal || (patch.bridgeExecutionSuspended ? current.status !== 'closed'
         : patch.status === 'idle' ? ['starting', 'active', 'idle'].includes(current.status)
         : current.status === entry.gatewayStatus || current.status === patch.status);
@@ -510,10 +528,14 @@ export function createBridgeSatellite({
             activity: entry.activity,
           });
         } catch (err) {
+          if (err.code === 'bridge-session-mismatch') {
+            entry.stopRequested = true;
+            throw err;
+          }
           reportError(err, { op: 'sessions.updateStatus', sessionId: entry.sessionId, status: 'active' });
         }
 
-        if (draining || closed || !hostedSessions.has(entry.sessionId)) {
+        if (draining || closed || entry.stopRequested || hostedSessions.get(entry.sessionId) !== entry) {
           throw new BridgeError('satellite-draining', `Session "${entry.sessionId}" was drained or stopped before turn execution`);
         }
 
@@ -640,10 +662,11 @@ export function createBridgeSatellite({
     clearTerminalReportTimer(entry);
     entry.pendingTerminalReport = null;
     if (hostedSessions.get(entry.sessionId) === entry) hostedSessions.delete(entry.sessionId);
+    if (startingSessions.get(entry.sessionId) === entry) startingSessions.delete(entry.sessionId);
   }
 
   function scheduleTerminalReportRetry(entry) {
-    if (closed || !entry.pendingTerminalReport || entry.terminalReportTimer || hostedSessions.get(entry.sessionId) !== entry) return;
+    if (closed || !entry.pendingTerminalReport || entry.terminalReportTimer || !isTracked(entry)) return;
     const attempt = Math.min(entry.terminalReportAttempts ?? 0, 15);
     entry.terminalReportAttempts = attempt + 1;
     entry.terminalReportTimer = setTimeout(() => {
@@ -654,7 +677,7 @@ export function createBridgeSatellite({
   }
 
   function retryTerminalReport(entry) {
-    if (closed || !entry.pendingTerminalReport || hostedSessions.get(entry.sessionId) !== entry) return;
+    if (closed || !entry.pendingTerminalReport || !isTracked(entry)) return;
     if (entry.terminalReportAttempt) return entry.terminalReportAttempt;
     clearTerminalReportTimer(entry);
     entry.terminalReportAttempt = stopHostedSession(entry, { status: entry.pendingTerminalReport.status })
@@ -665,8 +688,9 @@ export function createBridgeSatellite({
   async function stopHostedSession(entry, { status = 'closed', reason = null } = {}) {
     if (entry.stopPromise) return entry.stopPromise;
     const terminal = ['closed', 'failed', 'error'];
-    if (terminal.includes(entry.stopStatus)) status = entry.stopStatus;
-    entry.stopStatus = status;
+    if (terminal.includes(entry.pendingStopStatus)) status = entry.pendingStopStatus;
+    entry.pendingStopStatus = status;
+    entry.pendingStopReason ??= reason;
     entry.stopRequested = true;
     entry.stopPromise = (async () => {
       const activeTurn = entry.activeTurn;
@@ -674,7 +698,12 @@ export function createBridgeSatellite({
         try { await entry.backend.cancel(activeTurn.turnId); } catch {}
       }
       if (!entry.backendStopped) {
-        try { await entry.backend.close(); }
+        try {
+          const result = await entry.backend.close();
+          if (result?.boundaryConfirmed === false && !entry.backendStopped) {
+            throw new BridgeError('backend-stop-unconfirmed', 'The worker boundary is not confirmed empty');
+          }
+        }
         catch (err) { throw new BridgeError('backend-stop-unconfirmed', `Backend stop was not confirmed: ${err.message}`); }
         entry.backendStopped = true;
       }
@@ -682,10 +711,21 @@ export function createBridgeSatellite({
         .map(([taskId, tracker]) => releaseDrainLease(taskId, tracker)));
       if (activeTurn) await activeTurn.promise.catch(() => {});
       const patch = entry.pendingTerminalReport ?? {
-        status, activity: reason ? String(reason) : null,
+        status, activity: entry.pendingStopReason ? String(entry.pendingStopReason) : null,
         ...(terminal.includes(status) ? { bridgeExecutionEnded: true } : { bridgeExecutionSuspended: true }),
       };
       if (terminal.includes(patch.status)) entry.pendingTerminalReport = patch;
+      if (entry.registrationState === 'pending') {
+        throw new BridgeError('session-registration-pending', 'Gateway has not confirmed the Bridge creation attempt');
+      }
+      if (entry.registrationState === 'uncertain') {
+        const current = await gwState.getSession(entry.sessionId, { requireWriter: true });
+        if (matchesCreateAttempt(entry, current)) bindGatewaySession(entry, current);
+      }
+      if (entry.registrationState !== 'known') {
+        discardHostedSession(entry);
+        return null;
+      }
       let gwRecord = await reportHostedSessionStatus(entry, patch);
       if (!terminal.includes(patch.status) && entry.pendingTerminalReport) {
         gwRecord = await reportHostedSessionStatus(entry, entry.pendingTerminalReport);
@@ -1011,7 +1051,7 @@ export function createBridgeSatellite({
         return { taskId, status: 'released' };
       }
       if (leaseTracker.drainOwned) return { taskId, status: 'draining' };
-      if (draining || closed) {
+      if (draining || closed || (leaseTracker.entry?.stopRequested && !leaseTracker.entry.backendStopped)) {
         takeDrainLease(taskId, leaseTracker);
         return { taskId, status: 'draining' };
       }
@@ -1196,7 +1236,7 @@ export function createBridgeSatellite({
       const newSessionId = params.sessionId
         ? assertValidBridgeId(params.sessionId, 'sessionId')
         : `sess-${randomUUID().slice(0, 12)}`;
-      if (hostedSessions.has(newSessionId) || pendingSessionIds.has(newSessionId)) {
+      if (hostedSessions.has(newSessionId) || startingSessions.has(newSessionId)) {
         throw new BridgeError('conflict', `Session "${newSessionId}" is already hosted or starting on this satellite`);
       }
 
@@ -1574,7 +1614,7 @@ export function createBridgeSatellite({
           backends: registry.list().map(b => b.name),
         },
         onStream: handleInboundStream,
-        onRegistered: () => Promise.all([...hostedSessions.values()]
+        onRegistered: () => Promise.all(trackedSessions()
           .filter(entry => entry.pendingTerminalReport).map(retryTerminalReport)),
       });
 
@@ -1630,7 +1670,7 @@ export function createBridgeSatellite({
         takeDrainLease(taskId, tracker);
       }
       activeTaskLeases.clear();
-      const remaining = [...hostedSessions.values()].filter(entry => !attempted.has(entry));
+      const remaining = trackedSessions().filter(entry => entry.backend && !attempted.has(entry));
       await Promise.allSettled(remaining.map(entry => {
         attempted.add(entry);
         return stopHostedSession(entry, { reason: 'satellite-drained' });
@@ -1657,8 +1697,8 @@ export function createBridgeSatellite({
       }
     }));
 
-    if (hostedSessions.size || inflightOps.size || pendingDrainLeases.size) {
-      return { drained: false, remainingSessions: hostedSessions.size, pendingTaskLeases: pendingDrainLeases.size,
+    if (hostedSessions.size || startingSessions.size || inflightOps.size || pendingDrainLeases.size) {
+      return { drained: false, remainingSessions: hostedSessions.size + startingSessions.size, pendingTaskLeases: pendingDrainLeases.size,
         remainingOperations: inflightOps.size };
     }
 

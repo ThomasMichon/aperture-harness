@@ -1552,7 +1552,7 @@ export function createGatewayStateStore({
     generation = undefined,
     metadata = undefined,
     expectedRevision = undefined,
-  }, { resetTaskAdmission = false, beforeWrite } = {}) {
+  }, { resetTaskAdmission = false, beforeWrite, bridgePrincipal } = {}) {
     assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidName(machineId, 'machineId');
@@ -1578,6 +1578,7 @@ export function createGatewayStateStore({
         || (metadata && Object.hasOwn(metadata, 'hostId') && metadata.hostId !== existing.metadata?.hostId)
       ) ? { freshQueueAdmission: false } : {}),
       ...(owner !== null ? { owner: String(owner) } : {}),
+      ...(bridgePrincipal !== undefined ? { bridgePrincipal } : {}),
       ...(existing?.hostCloseConfirmed === true && status !== 'closed' ? { hostCloseConfirmed: false } : {}),
       ...(existing?.status === 'closed' && status !== 'closed'
         ? { closeAcceptedRevision: null, hostLossConfirmed: false, executionEndConfirmed: false } : {}),
@@ -1632,9 +1633,11 @@ export function createGatewayStateStore({
           const { bridgeTermination, ...metadata } = record.metadata;
           record.metadata = metadata;
         }
-        if (hasBridgeSatelliteBinding(previous) && record.metadata?.bridgeInstanceId === previous.metadata?.bridgeInstanceId) {
-          const { bridgeInstanceId, backend, callerPrincipal, ...metadata } = record.metadata ?? {};
+        if (hasBridgeSatelliteBinding(previous) && record.metadata?.bridgeInstanceId === previous.metadata?.bridgeInstanceId
+          && record.metadata?.bridgeCreateId === previous.metadata?.bridgeCreateId) {
+          const { bridgeInstanceId, bridgeCreateId, backend, callerPrincipal, ...metadata } = record.metadata ?? {};
           record.metadata = metadata;
+          delete record.bridgePrincipal;
         }
       }
     } else {

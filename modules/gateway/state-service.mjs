@@ -74,7 +74,8 @@ export function isAdminActor(actor, policy = {}) {
 }
 
 export function assertPublicSessionMetadata(metadata) {
-  for (const key of ['hostClosePending', 'hostCloseAcknowledged', 'terminalLoggingHostId', 'hostCloseForumLease', 'idleRetirement', 'bridgeTermination']) {
+  for (const key of ['hostClosePending', 'hostCloseAcknowledged', 'terminalLoggingHostId', 'hostCloseForumLease', 'idleRetirement',
+    'bridgeTermination', 'bridgePrincipal']) {
     if (isPlainObject(metadata) && Object.hasOwn(metadata, key)) {
       throw new StateStoreError('invalid-input', `${key} is reserved for Gateway session teardown`);
     }
@@ -354,10 +355,15 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
         }
         const existingBridge = hasBridgeSatelliteBinding(existing) && !reusesSessionId;
         const bridgeInstanceId = params.metadata?.bridgeInstanceId;
+        const bridgeCreateId = params.metadata?.bridgeCreateId;
+        if (bridgeCreateId !== undefined && (!isGatewayStateId(bridgeCreateId) || !isGatewayStateId(bridgeInstanceId))) {
+          throw new StateStoreError('invalid-input', 'A Bridge creation ID requires a valid satellite instance');
+        }
         if (existingBridge && (machineId !== existing.machineId
           || (params.provider !== undefined && params.provider !== existing.provider)
           || (params.generation !== undefined && params.generation !== existing.generation)
-          || (bridgeInstanceId !== undefined && bridgeInstanceId !== existing.metadata?.bridgeInstanceId))) {
+          || (bridgeInstanceId !== undefined && bridgeInstanceId !== existing.metadata?.bridgeInstanceId)
+          || (bridgeCreateId !== undefined && bridgeCreateId !== existing.metadata?.bridgeCreateId))) {
           throw new StateStoreError('conflict', 'Cannot change the hosting Bridge identity of an existing session');
         }
         if (bridgeInstanceId !== undefined && !existingBridge
@@ -379,7 +385,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
           ...(existing?.agendaAssignmentId && { status: existing.status }),
           machineId,
           owner,
-        });
+        }, bridgeInstanceId !== undefined && !existingBridge ? { bridgePrincipal: actor.principal } : undefined);
         if (terminal) onSessionTerminal?.(updated, actor);
         result = projectSession(updated);
         break;
@@ -415,13 +421,18 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
           && params.bridgeExecutionEnded === undefined
           && !sessionHasQueuedWork?.(existing.sessionId);
         if (terminal && (!legacyBridgeClose || params.expectedRevision !== undefined)) requireStopRevision();
-        if (params.metadata && Object.hasOwn(params.metadata, 'bridgeInstanceId')) {
+        if (params.metadata && (Object.hasOwn(params.metadata, 'bridgeInstanceId') || Object.hasOwn(params.metadata, 'bridgeCreateId'))) {
           throw new StateStoreError('invalid-input', 'Bridge identity cannot be changed through a status report');
         }
-        if (params.bridgeInstanceId !== undefined || params.bridgeSessionCreatedAt !== undefined) {
+        if (params.bridgeInstanceId !== undefined || params.bridgeCreateId !== undefined || params.bridgeSessionCreatedAt !== undefined) {
+          stateStore.assertWritable();
           if (!existing?.metadata?.bridgeInstanceId || params.bridgeInstanceId !== existing.metadata.bridgeInstanceId
+            || params.bridgeCreateId !== existing.metadata.bridgeCreateId
             || params.bridgeSessionCreatedAt !== existing.createdAt) {
-            throw new StateStoreError('conflict', 'The Bridge session incarnation changed');
+            throw new StateStoreError('conflict', 'The Bridge session incarnation changed', { bridgeIdentityMismatch: true });
+          }
+          if (existing.bridgePrincipal && existing.bridgePrincipal !== actor.principal) {
+            throw new StateStoreError('forbidden', 'The Bridge session belongs to another authenticated provider', { bridgeIdentityMismatch: true });
           }
         }
         const bridgeExecutionEndConfirmed = params.bridgeExecutionEnded === true;
@@ -430,6 +441,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
         if ((bridgeExecutionEndConfirmed || bridgeSuspensionConfirmed)
           && ((bridgeExecutionEndConfirmed && !terminal) || (bridgeSuspensionConfirmed && params.status !== 'suspended')
           || !hasBridgeSatelliteBinding(existing)
+          || existing.bridgePrincipal !== actor.principal
           || params.bridgeSessionCreatedAt !== existing.createdAt || params.bridgeInstanceId !== existing.metadata?.bridgeInstanceId
           || !hasBridgeAuthority(existing.machineId, existing.generation, existing.metadata?.bridgeInstanceId))) {
           throw new StateStoreError('forbidden', 'Only the hosting Bridge satellite can confirm its worker stopped');

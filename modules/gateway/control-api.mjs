@@ -2993,6 +2993,9 @@ export function createControlPlane({
       if (forumThread.executionRevision !== binding.executionRevision) {
         throw new StateStoreError('task-switch-isolation-required', 'Forum worker admission is stale');
       }
+      if (threads.has(binding.threadId) && threads.get(binding.threadId) !== binding.executionRevision) {
+        throw new StateStoreError('task-switch-isolation-required', 'Forum and Gateway Task leases disagree on the execution revision');
+      }
       threads.set(binding.threadId, binding.executionRevision);
     }
     if (threads.size > 1 || (binding && threads.size && !threads.has(binding.threadId))) {
@@ -5558,6 +5561,15 @@ export function createControlPlane({
           const existing = typeof params.hostId === 'string' ? store.getHost(params.hostId) : null;
           if (existing) assertMachineAuthorized(existing.machineId, actor, admin);
           assertOwnedOrAdmin(existing, actor, admin, `host "${params.hostId}"`);
+          const currentGeneration = existing?.metadata?.hostGeneration;
+          const reportedGeneration = params.metadata?.hostGeneration;
+          if (reportedGeneration !== undefined && (!Number.isSafeInteger(reportedGeneration) || reportedGeneration < 1)) {
+            throw new StateStoreError('invalid-input', 'Host generation must be a positive integer');
+          }
+          if (Number.isSafeInteger(currentGeneration) && Number.isSafeInteger(reportedGeneration)
+            && reportedGeneration < currentGeneration) {
+            throw new StateStoreError('conflict', 'An older Host generation cannot update its successor');
+          }
           if (params.status === 'offline' && existing?.metadata?.queueAdmissionInstanceId && params.metadata?.queueAdmissionInstanceId
             && existing.metadata.queueAdmissionInstanceId !== params.metadata.queueAdmissionInstanceId) {
             throw new StateStoreError('conflict', 'A replaced Host instance cannot mark its successor offline');
