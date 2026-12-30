@@ -24,6 +24,10 @@ import {
   normalizeSuspendedVenueDescriptors,
 } from './thread-custody.mjs';
 import { ForumStoreError, forumArtifactScope } from './forum-store.mjs';
+import {
+  APPROVAL_MODES, ASSIGNMENT_MODES, DECISION_VERDICTS, INTAKE_STATUSES, ROUTE_KINDS, SOURCE_KINDS,
+  referencedIntakeThreadId,
+} from './routing-intake.mjs';
 
 export const GATEWAY_CONTROL_SERVICE = 'gateway-control';
 export const GATEWAY_CONTROL_PROTOCOL = 'gateway-control/1';
@@ -51,12 +55,105 @@ export const VENUE_ATTACH_SELECTION = {
   } },
 };
 
+const routeKindSchema = { type: 'string', enum: [...ROUTE_KINDS] };
+const assignmentModeSchema = { type: 'string', enum: [...ASSIGNMENT_MODES] };
+const intakeModeSchema = { type: 'string', enum: ['Discuss', 'Plan', 'Autopilot'] };
+const intakeKeySchema = { type: 'string', maxLength: 256 };
+const intakeRevisionSchema = { type: 'integer', minimum: 1 };
+const intakeTextSchema = { type: 'string', maxLength: 16_000 };
+const intakeOwnerSchema = { type: 'string', maxLength: 256 };
+const intakePageSchema = { limit: { type: 'integer', minimum: 1, maximum: 500 }, cursor: { type: 'string' } };
+const intakeVerdictSchema = { type: 'string', enum: [...DECISION_VERDICTS] };
+const intakeSourceSchema = { type: 'string', enum: [...SOURCE_KINDS] };
+
 // Single canonical operation catalog consumed identically by:
 //   - Gateway stream RPC (`service: "gateway-control", role: "authority"`)
 //   - Gateway authenticated HTTP API (`/api/v1/*`)
 //   - Thin CLI (`gateway api <op>`, `gateway observatory`)
 //   - Schema-driven MCP toolset (`gateway mcp`)
 export const CONTROL_OPERATIONS = Object.freeze([
+  {
+    op: 'intake.submit',
+    mcpName: 'intake_submit',
+    mutating: true,
+    description: 'Submit a message for routing and operator approval unless its route policy permits automatic routing.',
+    inputSchema: { type: 'object', required: ['message'], properties: {
+      message: intakeTextSchema, title: { type: 'string', maxLength: 256 }, machineId: { type: 'string' }, sourceKind: intakeSourceSchema,
+      idempotencyKey: intakeKeySchema, extra: { type: 'object' }, answerText: intakeTextSchema,
+      requirements: { type: 'object', properties: {
+        dedicatedAgent: { type: 'boolean' }, requireApproval: { type: 'boolean' }, targetThreadId: { type: 'string' },
+        requiredSpecialty: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 128 } },
+        exitCriteria: { type: 'array', maxItems: 32 }, priority: { type: 'number' }, mode: intakeModeSchema,
+      } },
+    } },
+  },
+  {
+    op: 'intake.get',
+    mcpName: 'intake_get',
+    description: 'Get an intake item and its proposal, decision, and dispatch result.',
+    inputSchema: { type: 'object', required: ['intakeId'], properties: { intakeId: { type: 'string' } } },
+  },
+  {
+    op: 'intake.list',
+    mcpName: 'intake_list',
+    description: 'List intake items visible to the caller.',
+    inputSchema: { type: 'object', properties: {
+      owner: intakeOwnerSchema, status: { type: 'string', enum: [...INTAKE_STATUSES] }, sourceKind: intakeSourceSchema, ...intakePageSchema,
+      limit: { type: 'integer', minimum: 1, maximum: 40 },
+    } },
+  },
+  {
+    op: 'intake.decide',
+    mcpName: 'intake_decide',
+    mutating: true,
+    description: 'Approve, override, or dismiss an intake proposal at its current revision.',
+    inputSchema: { type: 'object', required: ['intakeId', 'expectedRevision', 'verdict'], properties: {
+      intakeId: { type: 'string' }, expectedRevision: intakeRevisionSchema, verdict: intakeVerdictSchema,
+      idempotencyKey: intakeKeySchema, feedback: { type: 'string', maxLength: 1000 }, answerText: intakeTextSchema,
+      overrideRoute: { type: 'object', required: ['routeKind'], properties: {
+        routeKind: routeKindSchema, targetThreadId: { type: 'string' }, proposedMode: intakeModeSchema, mode: intakeModeSchema,
+        proposedAssignmentMode: assignmentModeSchema, assignmentMode: assignmentModeSchema,
+        proposedPriority: { type: 'number' }, priority: { type: 'number' }, operatorOverride: { type: 'boolean' },
+        inputType: { type: 'string', enum: ['reply', 'steer'] },
+      } },
+    } },
+  },
+  {
+    op: 'intake.tuning.list',
+    mcpName: 'intake_tuning_list',
+    description: 'List sanitized routing decisions visible to the caller.',
+    inputSchema: { type: 'object', properties: {
+      owner: intakeOwnerSchema, routeKind: routeKindSchema, verdict: intakeVerdictSchema, ...intakePageSchema,
+    } },
+  },
+  {
+    op: 'intake.tuning.summary',
+    mcpName: 'intake_tuning_summary',
+    description: 'Summarize routing outcomes and compare proposed routes with chosen routes.',
+    inputSchema: { type: 'object', properties: { owner: intakeOwnerSchema } },
+  },
+  {
+    op: 'intake.tuning.export',
+    mcpName: 'intake_tuning_export',
+    description: 'Export a versioned dataset of sanitized routing decisions.',
+    inputSchema: { type: 'object', properties: { owner: intakeOwnerSchema, limit: { type: 'integer', minimum: 1, maximum: 2000 } } },
+  },
+  {
+    op: 'intake.policy.get',
+    mcpName: 'intake_policy_get',
+    description: 'Read the automatic-routing threshold and approval mode for each route.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    op: 'intake.policy.set',
+    mcpName: 'intake_policy_set',
+    mutating: true,
+    description: 'Set the approval policy for one route at its current policy revision.',
+    inputSchema: { type: 'object', required: ['routeKind', 'approvalMode', 'expectedRevision'], properties: {
+      routeKind: routeKindSchema, approvalMode: { type: 'string', enum: [...APPROVAL_MODES] },
+      minConfidence: { type: 'number', minimum: 0, maximum: 1 }, expectedRevision: intakeRevisionSchema,
+    } },
+  },
   {
     op: 'sessions.checkLifecycleAuthority',
     mcpName: 'aperture_sessions_check_lifecycle_authority',
@@ -2229,6 +2326,9 @@ export function createControlPlane({
   getForumStore = null,
   forumStoreError = null,
   getForumStoreError = () => forumStoreError,
+  routingIntakeStore = null,
+  getRoutingIntakeStore = () => routingIntakeStore,
+  getRoutingIntakeStoreError = null,
   getArtifactStore = null,
   onQueueSteeringResume = null,
   onStopActiveWriters = null,
@@ -2355,23 +2455,24 @@ export function createControlPlane({
     }
   }
 
-  function emitChange(type, detail = {}) {
+  function emitChange(type, detail = {}, canRead = null) {
     if (type.startsWith('forum.')) {
       try { syncForumInbox(stateStore); }
       catch (err) { onRoutineTickError?.(err, { op: 'forum.inbox.projection' }); }
     }
     const ev = { type, timestamp: new Date().toISOString(), ...detail };
     for (const fn of sseListeners) {
-      try { fn(ev); } catch {}
+      try { fn(ev, canRead); } catch {}
     }
     if (typeof onEvent === 'function') {
       try { onEvent(ev); } catch {}
     }
   }
 
-  function subscribeEvents(fn) {
-    sseListeners.add(fn);
-    return () => sseListeners.delete(fn);
+  function subscribeEvents(fn, actor = null) {
+    const listener = (ev, canRead) => { if (!actor || !canRead || canRead(actor)) fn(ev); };
+    sseListeners.add(listener);
+    return () => sseListeners.delete(listener);
   }
 
   function authorizeControlRequest({ op, actor, refresh = false }) {
@@ -4124,6 +4225,124 @@ export function createControlPlane({
       assertOwnedOrAdmin(session, actor, admin, `session "${sessionId}"`);
       return fn(sessionId);
     });
+  }
+
+  function requireIntakeStore() {
+    const intake = getRoutingIntakeStore?.();
+    if (intake) return intake;
+    const error = getRoutingIntakeStoreError?.();
+    throw new StateStoreError(error?.code ?? 'intake-unavailable', error?.message ?? 'Routing intake is not available on this Gateway');
+  }
+
+  function assertIntakeWritable(store) {
+    if (store.readOnly || store.standby || isAuthorityRestricted?.()) {
+      throw new StateStoreError('standby-writer', 'Refusing routing intake mutation without Gateway writer authority');
+    }
+    store.assertWritable?.();
+  }
+
+  function intakeMachineScope(actor) {
+    return Array.isArray(actor.allowedMachines) && actor.allowedMachines.length && !actor.allowedMachines.includes('*')
+      ? actor.allowedMachines.map(machine => String(machine).trim().toLowerCase()) : null;
+  }
+
+  function assertIntakeAccess(item, actor, admin) {
+    if (!item) throw new StateStoreError('not-found', 'Intake item not found');
+    if (item.machineId) assertMachineAuthorized(item.machineId, actor, admin);
+    if (item.owner !== actor.principal && (!admin || (!item.machineId && intakeMachineScope(actor)))) {
+      throw new StateStoreError('forbidden', 'This intake item is outside the caller’s scope');
+    }
+  }
+
+  function intakeReadScope(owner, actor, admin, store) {
+    if (owner !== undefined && (typeof owner !== 'string' || !owner.trim() || owner.length > 256)) {
+      throw new StateStoreError('invalid-input', 'owner must be a non-empty principal');
+    }
+    if (!admin && owner !== undefined && owner !== actor.principal) {
+      throw new StateStoreError('forbidden', 'Only the owner can read these intake records');
+    }
+    const machineIds = intakeMachineScope(actor);
+    const deniedMachineIds = new Set();
+    if (!admin) {
+      const knownMachines = new Set([...Object.keys(statePolicy.machineOwners ?? {}), ...(store.listMachines?.() ?? []).map(machine => machine.machineId)]);
+      for (const machineId of knownMachines) {
+        try { assertMachineAuthorized(machineId, actor, admin); }
+        catch (error) {
+          if (error.code !== 'forbidden') throw error;
+          deniedMachineIds.add(machineId.trim().toLowerCase());
+        }
+      }
+    }
+    return { owner: admin ? owner : actor.principal, machineIds, unscopedOwner: actor.principal, deniedMachineIds: [...deniedMachineIds] };
+  }
+
+  function emitIntakeChange(type, item) {
+    emitChange(type, { intakeId: item.intakeId, status: item.status, revision: item.revision }, actor => {
+      assertIntakeAccess(item, actor, authorizeControlRequest({ op: 'intake.get', actor }).admin);
+      return true;
+    });
+  }
+
+  function assertIntakeThreadAccess(thread, { owner, machineId }, store, actor, admin) {
+    if (!thread) throw new StateStoreError('not-found', 'Target Forum thread not found');
+    for (const targetMachine of [thread.machineId, thread.metadata?.machineId, thread.activeSessionId && store.getSession(thread.activeSessionId)?.machineId]) {
+      if (!targetMachine) continue;
+      assertMachineAuthorized(targetMachine, actor, admin);
+      if (machineId && machineId.toLowerCase() !== targetMachine.toLowerCase()) {
+        throw new StateStoreError('forbidden', 'The target Forum thread is outside the intake machine scope');
+      }
+    }
+    if (thread.owner !== owner && !(admin && owner === actor.principal)) {
+      throw new StateStoreError('forbidden', 'The intake owner cannot submit input to this Forum thread');
+    }
+  }
+
+  async function dispatchIntakeRoute(intake, item, forum, store, actor, admin) {
+    if (!['approved', 'overridden', 'auto_routed'].includes(item.status)) return item;
+    assertIntakeWritable(store);
+    const route = item.finalRoute;
+    if (route.routeKind === 'instant_answer') {
+      return item.resultRef?.answerText ? intake.markDispatched({
+        intakeId: item.intakeId, expectedRevision: item.revision, status: 'answered', resultRef: item.resultRef,
+      }) : item;
+    }
+    if (!forum) return item;
+    if (store.withWriterLease) forum.bindWriterLease?.(store.withWriterLease);
+
+    // The Forum write may succeed before the intake result is recorded. Reuse its
+    // key and principal on retry, even after a Gateway restart.
+    const idempotencyKey = `routing:${item.intakeId}`;
+    let resultRef;
+    if (route.routeKind === 'new_task') {
+      const thread = forum.createThread({
+        title: item.title ?? (item.message.split(/\r?\n/u, 1)[0].slice(0, 256).trim() || 'New intake task'),
+        owner: item.owner, actor: item.owner, mode: route.proposedMode, initialBody: item.message,
+        externalOrigin: { source: item.sourceKind, intakeId: item.intakeId },
+        metadata: { ...(item.machineId ? { machineId: item.machineId } : {}), intakeId: item.intakeId,
+          assignmentMode: route.proposedAssignmentMode, priority: route.proposedPriority },
+        idempotencyKey,
+      });
+      resultRef = { threadId: thread.threadId };
+    } else {
+      const target = forum.getThread(route.targetThreadId);
+      assertIntakeThreadAccess(target, item, store, actor, admin);
+      const post = held => {
+        assertIntakeThreadAccess(forum.getThread(route.targetThreadId), item, store, actor, admin);
+        return forum.postInput({
+          threadId: target.threadId, inputType: route.inputType, actor: item.owner, body: item.message, idempotencyKey,
+          stopActiveWritersFn: info => onStopActiveWriters ? onStopActiveWriters(info) : stopForumWorker(info, actor, held),
+        });
+      };
+      const { input } = route.inputType === 'steer' ? await withForumWorker(forum, target, store, actor, admin, post) : await post(null);
+      resultRef = { threadId: target.threadId, inputId: input.inputId };
+    }
+    const dispatched = intake.markDispatched({ intakeId: item.intakeId, expectedRevision: item.revision, status: 'dispatched', resultRef });
+    const canRead = reader => {
+      assertIntakeAccess(item, reader, authorizeControlRequest({ op: 'intake.get', actor: reader }).admin);
+      return true;
+    };
+    emitChange(resultRef.inputId ? 'forum.input.posted' : 'forum.thread.created', resultRef, canRead);
+    return dispatched;
   }
 
   async function dispatchRequest(request, actor, routineCaller = null, heldSessionId = null, authority = null, assertAgendaWriter = null, signal = null) {
@@ -8596,6 +8815,103 @@ export function createControlPlane({
             if (inbox.hasForumCardProjection(answeredCardId)) throw new StateStoreError('forum-unavailable', 'The Forum Steering Card cannot be inspected');
             result = inbox.advanceSteeringCardTriage(answeredCardId);
           }
+          break;
+        }
+        case 'intake.submit': {
+          assertIntakeWritable(store);
+          if (params.machineId != null) assertMachineAuthorized(params.machineId, actor, admin);
+          const intake = requireIntakeStore();
+          const forum = getForumStore?.();
+          const scope = { owner: actor.principal, machineId: typeof params.machineId === 'string' ? params.machineId.trim() : null };
+          const openThreads = [];
+          if (forum) {
+            const explicitId = referencedIntakeThreadId(params.message);
+            for (const thread of [...forum.listThreads({ owner: admin ? null : actor.principal, limit: 500 }),
+              ...(explicitId ? [forum.getThread(explicitId)] : [])]) {
+              if (!thread || openThreads.some(candidate => candidate.threadId === thread.threadId)) continue;
+              try {
+                assertIntakeThreadAccess(thread, scope, store, actor, admin);
+                openThreads.push(thread);
+              } catch (error) {
+                if (error.code !== 'forbidden') throw error;
+              }
+            }
+          }
+          const router = getStatelessRouter?.();
+          result = await intake.submitIntake({
+            owner: actor.principal, message: params.message, sourceKind: params.sourceKind, title: params.title, machineId: params.machineId,
+            requirements: params.requirements, idempotencyKey: params.idempotencyKey, extra: params.extra, answerText: params.answerText,
+            openThreads, router: typeof router?.route === 'function' ? { route: input => router.route({ ...input, actor }) } : undefined,
+            beforeCommit: (route, item) => {
+              assertIntakeWritable(store);
+              if (item.machineId) assertMachineAuthorized(item.machineId, actor, admin);
+              if (forum && route.routeKind === 'continue_task') {
+                assertIntakeThreadAccess(forum.getThread(route.targetThreadId), item, store, actor, admin);
+              }
+            },
+          });
+          assertIntakeAccess(result, actor, admin);
+          emitIntakeChange('intake.submitted', result);
+          if (result.status === 'auto_routed') {
+            const dispatched = await dispatchIntakeRoute(intake, result, forum, store, actor, admin);
+            if (dispatched.revision !== result.revision) emitIntakeChange('intake.decided', dispatched);
+            result = dispatched;
+          }
+          break;
+        }
+        case 'intake.get': {
+          result = requireIntakeStore().getIntake(params.intakeId);
+          assertIntakeAccess(result, actor, admin);
+          break;
+        }
+        case 'intake.list':
+        case 'intake.tuning.list':
+        case 'intake.tuning.summary':
+        case 'intake.tuning.export': {
+          const intake = requireIntakeStore();
+          const scope = intakeReadScope(params.owner, actor, admin, store);
+          if (op === 'intake.list') result = intake.listIntake({ ...scope, status: params.status, sourceKind: params.sourceKind, limit: params.limit, cursor: params.cursor });
+          if (op === 'intake.tuning.list') result = intake.listRoutingDecisions({ ...scope, routeKind: params.routeKind, verdict: params.verdict, limit: params.limit, cursor: params.cursor });
+          if (op === 'intake.tuning.summary') result = intake.getTuningSummary(scope);
+          if (op === 'intake.tuning.export') result = intake.exportTuningDataset({ ...scope, limit: params.limit });
+          break;
+        }
+        case 'intake.decide': {
+          assertIntakeWritable(store);
+          const intake = requireIntakeStore();
+          const item = intake.getIntake(params.intakeId);
+          assertIntakeAccess(item, actor, admin);
+          const forum = getForumStore?.();
+          result = intake.decideIntake({
+            intakeId: item.intakeId, actorPrincipal: actor.principal, expectedRevision: params.expectedRevision, verdict: params.verdict,
+            overrideRoute: params.overrideRoute, feedback: params.feedback, answerText: params.answerText, idempotencyKey: params.idempotencyKey,
+            beforeCommit: (chosen, current) => {
+              if (forum && chosen?.routeKind === 'continue_task') {
+                assertIntakeThreadAccess(forum.getThread(chosen.targetThreadId), current, store, actor, admin);
+              }
+            },
+          });
+          try {
+            result = await dispatchIntakeRoute(intake, result, forum, store, actor, admin);
+          } finally {
+            emitIntakeChange('intake.decided', result);
+          }
+          break;
+        }
+        case 'intake.policy.get':
+          result = requireIntakeStore().getPolicy();
+          break;
+        case 'intake.policy.set': {
+          if (!admin && !(Array.isArray(statePolicy.allowedPrincipals)
+            && statePolicy.allowedPrincipals.length === 1 && statePolicy.allowedPrincipals[0] === actor.principal)) {
+            throw new StateStoreError('forbidden', 'Routing policy changes require a Gateway admin or the configured sole operator');
+          }
+          assertIntakeWritable(store);
+          result = requireIntakeStore().setPolicy({
+            routeKind: params.routeKind, approvalMode: params.approvalMode, minConfidence: params.minConfidence,
+            actorPrincipal: actor.principal, expectedRevision: params.expectedRevision,
+          });
+          emitChange('intake.policy_updated', { routeKind: result.routeKind, revision: result.revision });
           break;
         }
         case 'forum.threads.create': {
