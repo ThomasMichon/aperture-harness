@@ -1,18 +1,20 @@
 import { spawn } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { computeWorktreeBranch } from '../gateway/autonomous-compute.mjs';
+import { buildCleanGitEnv } from '../gateway/git-env.mjs';
 import { assertValidVenuePrefix } from '../gateway/state-ahp.mjs';
 import { StateStoreError } from '../gateway/state-store.mjs';
+import { disposeCleanWorktree, verifyWorktreeTrueClean } from '../gateway/worktree-clean-disposal.mjs';
+import { readVersionedState, writeVersionedStateAtomic } from '../state-contract.mjs';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
 
 const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/u;
 const SAFE_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/u;
 
-const CLEAN_GIT_ENV_KEYS = [
-  'PATH', 'Path', 'PATHEXT', 'SYSTEMROOT', 'SystemRoot', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC',
-  'HOME', 'USERPROFILE', 'TMP', 'TEMP', 'TMPDIR', 'LANG', 'LC_ALL', 'TZ',
-];
+export { buildCleanGitEnv };
 
 // Resolves the `git` binary even when invoked under Switchframe's sanitized `suite-cmd` PATH.
 export function resolveGitExecutable({
@@ -50,24 +52,6 @@ export function resolveGitExecutable({
     if (fileExists(candidate)) return candidate;
   }
   return 'git';
-}
-
-export function buildCleanGitEnv(baseEnv = process.env, { extraPath = [] } = {}) {
-  const env = {};
-  for (const key of CLEAN_GIT_ENV_KEYS) {
-    if (typeof baseEnv[key] === 'string' && baseEnv[key].length > 0) env[key] = baseEnv[key];
-  }
-  const extras = extraPath.filter(Boolean);
-  if (extras.length > 0) {
-    const sep = process.platform === 'win32' ? ';' : ':';
-    const existing = env.PATH || env.Path || '';
-    env.PATH = [...extras, ...(existing ? [existing] : [])].join(sep);
-    delete env.Path;
-  }
-  env.GIT_TERMINAL_PROMPT = '0';
-  env.GIT_CONFIG_NOSYSTEM = '1';
-  env.GIT_CONFIG_GLOBAL = process.platform === 'win32' ? 'NUL' : '/dev/null';
-  return env;
 }
 
 export function sanitizeSlug(input, fallback = 'repo') {
@@ -193,14 +177,66 @@ export function createWorktreeAllocator({
   const managedVenues = new Map(); // venueId -> { venueId, sourceId, prefix, workspace, branch, repo, codename, runtime }
   const inFlightRehydrations = new Map(); // venueId -> Promise<record>
   const venueDetachGen = new Map(); // venueId -> monotonic detach generation to cancel stale startup reconciliations
+  const disposingVenues = new Set();
+  const disposalDir = join(canonicalRoot, '.disposal-outcomes');
   const completedIdempotency = new Map(); // `${owner}\0${key}` -> { fingerprint, response }
   const inFlightIdempotency = new Map(); // `${owner}\0${key}` -> { fingerprint, promise }
+  const inFlightAllocations = new Set();
   let allocatorDraining = false;
+  let drainEpoch = 0;
+
+  const drainingReply = () => ({
+    ok: false, code: 'allocator-draining', notStarted: true,
+    message: `Allocator on ${machineId} is briefly paused for upgrade; retry shortly`,
+  });
+
+  async function trackAllocation(run) {
+    const pending = Promise.resolve().then(run);
+    inFlightAllocations.add(pending);
+    try { return await pending; } finally { inFlightAllocations.delete(pending); }
+  }
+
+  async function awaitLaunches(waitIdleMs) {
+    const pending = [...inFlightAllocations, ...inFlightRehydrations.values()];
+    if (!pending.length) return true;
+    let timer;
+    try {
+      return await Promise.race([
+        Promise.allSettled(pending).then(() => true),
+        new Promise(resolveWait => { timer = setTimeout(() => resolveWait(false), waitIdleMs); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   function bumpVenueDetachGen(venueId) {
     const next = (venueDetachGen.get(venueId) || 0) + 1;
     venueDetachGen.set(venueId, next);
     return next;
+  }
+
+  function disposalOutcomePath(venueId) {
+    const digest = createHash('sha256').update(venueId).digest('hex');
+    return join(disposalDir, `${digest}.json`);
+  }
+
+  function readDisposalOutcome(venueId) {
+    if (typeof venueId !== 'string' || !venueId || !existsSync(disposalDir)) return null;
+    if (relative(disposalDir, realpathSync(disposalDir))) throw new Error('Disposal outcomes directory must not be a symbolic link');
+    const path = disposalOutcomePath(venueId);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) return null;
+    if (!stat.isFile()) throw new Error('Disposal outcome must be a regular file');
+    const record = readVersionedState(path, { label: 'worktree disposal outcome' });
+    if (record.venueId !== venueId) throw new Error('Disposal outcome does not match the requested Venue');
+    return record;
+  }
+
+  function saveDisposalOutcome(record) {
+    mkdirSync(disposalDir, { mode: 0o700, recursive: true });
+    if (relative(disposalDir, realpathSync(disposalDir))) throw new Error('Disposal outcomes directory must not be a symbolic link');
+    writeVersionedStateAtomic(disposalOutcomePath(record.venueId), record);
   }
 
   function isAllowedRehydrationWorkspace(rawWorkspace, source = null) {
@@ -228,13 +264,14 @@ export function createWorktreeAllocator({
     return null;
   }
 
-  async function rehydrateVenue(req) {
+  async function rehydrateVenue(req, gatewaySource = null) {
     const venueId = typeof req?.venueId === 'string' ? req.venueId.trim() : '';
-    if (!venueId) return null;
+    if (!venueId || disposingVenues.has(venueId) || readDisposalOutcome(venueId)?.reply) return null;
     if (managedVenues.has(venueId)) return managedVenues.get(venueId);
     if (inFlightRehydrations.has(venueId)) return inFlightRehydrations.get(venueId);
+    if (allocatorDraining) throw new StateStoreError('allocator-draining', 'New Venue launches are paused for upgrade');
 
-    const declared = resolveSource({ sourceId: req.sourceId, repo: req.repo });
+    const declared = rehydrationSource(req, gatewaySource);
     const safeWorkspace = isAllowedRehydrationWorkspace(req.workspace, declared);
     if (!safeWorkspace) return null;
 
@@ -268,7 +305,9 @@ export function createWorktreeAllocator({
         repo: repoLabel,
         branch,
         codename: typeof req.codename === 'string' ? req.codename : null,
-        kind: 'worktree',
+        kind: declared?.kind === 'static-dir' || declared?.kind === 'singleton-repo' ? declared.kind : 'worktree',
+        source: declared,
+        intendedUpstreamRef: req.intendedUpstreamRef ?? null,
         platform,
         tools: Array.isArray(status.tools) ? status.tools : (Array.isArray(runtime.tools) ? runtime.tools : []),
         runtime,
@@ -280,6 +319,16 @@ export function createWorktreeAllocator({
     inFlightRehydrations.set(venueId, p);
     try { return await p; }
     finally { inFlightRehydrations.delete(venueId); }
+  }
+
+  function rehydrationSource(req, gatewaySource = null) {
+    const configured = req.sourceId ? sourceMap.get(req.sourceId) : resolveSource({ repo: req.repo });
+    const declared = configured || gatewaySource ? { ...configured, ...gatewaySource, path: gatewaySource?.path ?? configured?.path } : null;
+    const anchor = typeof req.repoAnchor === 'string' && isAbsolute(req.repoAnchor) ? req.repoAnchor : null;
+    if (anchor && req.sourceId && (!declared?.kind || declared.kind === 'worktree-root')) {
+      return { ...declared, sourceId: req.sourceId, repo: req.repo || declared?.repo, kind: 'worktree-root', path: anchor };
+    }
+    return declared || null;
   }
 
   function resolveSource({ sourceId = null, repo = null, repoKey = null } = {}) {
@@ -325,7 +374,7 @@ export function createWorktreeAllocator({
     try { await gitRunner(['-C', repoPath, 'branch', '-D', branch]); } catch {}
   }
 
-  async function provision(req) {
+  function resolveProvisionSource(req) {
     const reqRepoKey = typeof req.repoKey === 'string' && req.repoKey.trim()
       ? req.repoKey.trim()
       : (typeof req.sourceMetadata?.repoKey === 'string' && req.sourceMetadata.repoKey.trim() ? req.sourceMetadata.repoKey.trim() : null);
@@ -358,7 +407,7 @@ export function createWorktreeAllocator({
         path: nextPath,
         kind: typeof req.kind === 'string' && req.kind.trim() ? req.kind.trim() : (declared?.kind || 'worktree-root'),
         defaultPrefix: nextDefaultPrefix,
-        ...(typeof req.baseRef === 'string' && req.baseRef.trim() ? { baseRef: req.baseRef.trim() } : {}),
+        ...(typeof req.sourceMetadata.defaultBranch === 'string' ? { baseRef: req.sourceMetadata.defaultBranch } : {}),
         metadata: req.sourceMetadata,
       };
       sourceMap.set(sid, declared);
@@ -367,10 +416,17 @@ export function createWorktreeAllocator({
     if (!declared) {
       throw new StateStoreError('not-found', `Allocator has no declared source matching "${req.sourceId || req.repo || ''}"`);
     }
+    if (req.worktreeOnly === true && (declared.kind || 'worktree-root') !== 'worktree-root') {
+      throw new StateStoreError('invalid-input', 'Autonomous worktree compute requires a declared worktree source');
+    }
     if (!repoPath || !existsSync(repoPath)) {
       throw new StateStoreError('not-found', `Declared source path does not exist on ${machineId}: ${repoPath || '(missing)'}`);
     }
+    return { declared, repoPath };
+  }
 
+  async function provision(req) {
+    const { declared, repoPath } = resolveProvisionSource(req);
     const ownerScope = typeof req.owner === 'string' && req.owner.trim() ? req.owner.trim() : 'anonymous';
     const rawIdemKey = typeof req.idempotencyKey === 'string' && req.idempotencyKey.trim() ? req.idempotencyKey.trim() : null;
     const scopedIdemKey = rawIdemKey ? `${ownerScope}\0${rawIdemKey}` : null;
@@ -380,6 +436,7 @@ export function createWorktreeAllocator({
       repoPath,
       branch: req.branch || null,
       baseRef: req.baseRef || declared.baseRef || 'HEAD',
+      intendedUpstreamRef: req.intendedUpstreamRef,
       prefix: req.prefix || null,
       kind: declared.kind || req.kind || 'worktree-root',
     });
@@ -415,12 +472,19 @@ export function createWorktreeAllocator({
         ? assertValidGitBranch(String(req.branch).trim())
         : assertValidGitBranch(`aperture/${repoSlug}-${codename}`);
       const baseRef = resolveDefaultBaseRef(req.baseRef || declared.baseRef);
+      const selectedUpstream = req.intendedUpstreamRef === undefined ? baseRef : req.intendedUpstreamRef;
+      let intendedUpstreamRef = selectedUpstream === null || selectedUpstream === 'HEAD' ? null : resolveDefaultBaseRef(selectedUpstream);
 
       const sourceKind = declared.kind || req.kind || 'worktree-root';
       let workspace;
       let createdWorktree = false;
 
       if (sourceKind === 'worktree-root') {
+        if (selectedUpstream !== null) {
+          const resolvedRef = await gitRunner(['-C', repoPath, 'rev-parse', '--symbolic-full-name', '--verify', selectedUpstream]);
+          const namedRef = resolvedRef.status === 0 ? resolvedRef.stdout.trim() : '';
+          if (namedRef.startsWith('refs/')) intendedUpstreamRef = namedRef;
+        }
         const repoWorktreeBase = assertContainedPath(canonicalRoot, join(canonicalRoot, repoSlug));
         mkdirSync(repoWorktreeBase, { recursive: true });
         // Resolve realpath after mkdir to defeat pre-existing symlink escapes under worktreesRoot!
@@ -482,6 +546,8 @@ export function createWorktreeAllocator({
         branch: createdWorktree ? branch : null,
         codename,
         kind: createdWorktree ? 'worktree' : sourceKind,
+        source: declared,
+        intendedUpstreamRef,
         platform,
         tools: Array.isArray(status.tools) ? status.tools : (Array.isArray(runtime.tools) ? runtime.tools : []),
         runtime,
@@ -507,6 +573,7 @@ export function createWorktreeAllocator({
         metadata: {
           allocatedBy: machineId,
           repoAnchor: repoPath,
+          intendedUpstreamRef,
           codename,
         },
       };
@@ -530,6 +597,80 @@ export function createWorktreeAllocator({
     if (typeof role === 'string' && role.trim()) activeVenueRole = role.trim();
   }
 
+  async function findComputeWorktree(req) {
+    const branch = computeWorktreeBranch(req.idempotencyKey);
+    const { declared, repoPath } = resolveProvisionSource({ ...req, worktreeOnly: true });
+    const repo = declared.repo || req.repo || basename(repoPath);
+    const repoSlug = sanitizeSlug(repo.split('/').pop() || declared.sourceId);
+    const repoBase = join(canonicalRoot, repoSlug);
+    if (!existsSync(repoBase)) return null;
+    const safeRepoBase = assertContainedPath(canonicalRoot, realpathSync(repoBase));
+    const common = await gitRunner(['-C', repoPath, 'rev-parse', '--path-format=absolute', '--git-common-dir']);
+    if (common.status !== 0 || !common.stdout.trim()) return null;
+    const canonicalCommonDir = realpathSync(common.stdout.trim());
+    let workspace;
+    let codename;
+    // Let Git resolve the linked repository and checked-out branch, without parsing worktree listing paths or backlinks.
+    for (const entry of readdirSync(safeRepoBase, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !entry.name.startsWith(`${repoSlug}-`)) continue;
+      const candidateCodename = entry.name.slice(repoSlug.length + 1);
+      if (!isApertureCodename(candidateCodename)) continue;
+      const candidate = join(safeRepoBase, entry.name);
+      try {
+        if (!lstatSync(join(candidate, '.git')).isFile()) continue;
+        const resolved = await gitRunner(['-C', candidate, 'rev-parse', '--path-format=absolute', '--git-common-dir', '--symbolic-full-name', 'HEAD']);
+        const [commonDir, ref] = resolved.stdout.trim().split(/\r?\n/u);
+        if (resolved.status !== 0 || ref !== `refs/heads/${branch}`
+          || relative(canonicalCommonDir, realpathSync(commonDir)) !== '') continue;
+        workspace = candidate;
+        codename = candidateCodename;
+        break;
+      } catch {
+        // Missing or incomplete Git metadata is not proof of absence.
+      }
+    }
+    if (!workspace) return null;
+    const prefix = deriveVenuePrefix(declared.defaultPrefix || repoSlug);
+    const venueId = `venue-${repoSlug}-${codename}`;
+    return { declared, repoPath, repoSlug, branch, workspace, repo, prefix, codename, venueId };
+  }
+
+  async function recoverComputeWorktree(req) {
+    const found = await findComputeWorktree(req);
+    if (!found) return null;
+    const { declared, repoPath, repoSlug, branch, workspace, repo, prefix, codename, venueId } = found;
+    const entry = await rehydrateVenue({ venueId, sourceId: declared.sourceId, prefix, workspace, repo, branch, codename });
+    if (!entry) return null;
+    return {
+      ok: true, exists: true, state: 'running',
+      venueId, sourceId: declared.sourceId, workspace: entry.workspace, prefix, repo, branch, codename,
+      kind: 'worktree', platform, tools: entry.tools, venueModelRequests: 0,
+      service: activeVenueService, role: activeVenueRole, worktreeAssetId: `wt-${repoSlug}-${codename}`,
+      metadata: { allocatedBy: machineId, repoAnchor: repoPath, codename },
+    };
+  }
+
+  async function verifyComputeWorkspace(req) {
+    const found = await findComputeWorktree(req);
+    if (!found || req.venueId !== found.venueId || req.branch !== found.branch || !req.leaseId || !req.fenceToken
+      || !Number.isSafeInteger(req.incarnation) || typeof req.workspacePath !== 'string' || !existsSync(req.workspacePath)
+      || relative(realpathSync(found.workspace), realpathSync(req.workspacePath)) !== '') {
+      return { ok: true, workspaceClean: false };
+    }
+    const status = await gitRunner([
+      '-C', found.workspace, '--no-optional-locks', 'status',
+      '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none',
+    ]);
+    if (status.status !== 0 || status.stdout.length) return { ok: true, workspaceClean: false };
+    const branch = await gitRunner(['-C', found.workspace, 'symbolic-ref', 'HEAD']);
+    if (branch.status !== 0 || branch.stdout.trim() !== `refs/heads/${found.branch}`) return { ok: true, workspaceClean: false };
+    // The worktree branch itself is not evidence that its commits survive removal.
+    const unique = await gitRunner([
+      '-C', found.workspace, 'rev-list', '--count', 'HEAD', '--not', `--exclude=${found.branch}`, '--branches', '--remotes',
+    ]);
+    return { ok: true, workspaceClean: unique.status === 0 && unique.stdout.trim() === '0' };
+  }
+
   async function handleAllocatorRpc(req) {
     if (!req || typeof req !== 'object') return { ok: false, message: 'Request must be a JSON object' };
     try {
@@ -549,31 +690,52 @@ export function createWorktreeAllocator({
         };
       }
       if (req.op === 'venue.provision') {
-        if (allocatorDraining) {
-          return { ok: false, code: 'allocator-draining', message: `Allocator on ${machineId} is briefly paused for upgrade; retry shortly` };
+        if (allocatorDraining) return drainingReply();
+        return await trackAllocation(() => provision(req));
+      }
+      if (req.op === 'venue.verifyWorkspace') {
+        return await verifyComputeWorkspace(req);
+      }
+      if (req.op === 'venue.lookupProvisioned') {
+        if (req.owner !== 'gateway-compute') {
+          throw new StateStoreError('invalid-input', 'Expected a Gateway compute worktree lookup');
         }
-        return await provision(req);
+        const key = `${req.owner}\0${req.idempotencyKey}`;
+        const completed = completedIdempotency.get(key)?.response;
+        if (completed && managedVenues.has(completed.venueId)) {
+          return { ...completed, exists: true, state: 'running' };
+        }
+        if (inFlightIdempotency.has(key)) return { ok: true, exists: true, state: 'starting' };
+        if (allocatorDraining) return drainingReply();
+        return await trackAllocation(() => recoverComputeWorktree(req)) || { ok: true }; // A miss is not proof of absence.
       }
       if (req.op === 'allocator.drain') {
         allocatorDraining = true;
+        const epoch = drainEpoch;
         const waitIdleMs = Number.isFinite(Number(req.waitIdleMs)) ? Math.max(100, Number(req.waitIdleMs)) : 30_000;
-        const drainedVenues = [];
-        for (const entry of [...managedVenues.values()]) {
-          if (typeof entry.runtime?.drainInFlight === 'function') {
-            drainedVenues.push(await entry.runtime.drainInFlight({ waitIdleMs }));
-          } else {
-            drainedVenues.push({ ok: true, venueId: entry.venueId, drained: true, inFlightAtStart: 0, timedOut: false });
-          }
+        const deadline = performance.now() + waitIdleMs;
+        const launchesDrained = await awaitLaunches(waitIdleMs);
+        if (epoch !== drainEpoch) {
+          return { ok: true, machineId, draining: allocatorDraining, drained: false, drainedVenues: [] };
         }
+        const drainedVenues = await Promise.all([...managedVenues.values()].map(entry => {
+          if (typeof entry.runtime?.drainInFlight === 'function') {
+            // Still close admission when launches consumed the budget; zero permits no further wait.
+            const remainingMs = launchesDrained ? Math.max(0, Math.floor(deadline - performance.now())) : 0;
+            return entry.runtime.drainInFlight({ waitIdleMs: remainingMs });
+          }
+          return { ok: true, venueId: entry.venueId, drained: true, inFlightAtStart: 0, timedOut: false };
+        }));
         return {
           ok: true,
           machineId,
-          draining: true,
-          drained: drainedVenues.every(v => v.drained),
+          draining: allocatorDraining,
+          drained: launchesDrained && epoch === drainEpoch && drainedVenues.every(v => v.drained),
           drainedVenues,
         };
       }
       if (req.op === 'allocator.undrain') {
+        drainEpoch += 1;
         allocatorDraining = false;
         for (const entry of managedVenues.values()) {
           if (typeof entry.runtime?.resumeAdmission === 'function') entry.runtime.resumeAdmission();
@@ -597,19 +759,35 @@ export function createWorktreeAllocator({
     if (!req || typeof req !== 'object') return { ok: false, message: 'Request must be a JSON object' };
     try {
       if (req.op === 'venue.detach' && req.venueId) {
+        if (disposingVenues.has(req.venueId)) {
+          return { ok: false, code: 'venue-draining', message: 'Venue is checking worktree disposal; retry shortly' };
+        }
         // Invalidate any stale in-flight startup reconciliation before awaiting any concurrent rehydration.
-        bumpVenueDetachGen(req.venueId);
+        if (req.historicalLease !== true) bumpVenueDetachGen(req.venueId);
         if (inFlightRehydrations.has(req.venueId)) {
           try { await inFlightRehydrations.get(req.venueId); } catch {}
+        }
+        const prior = readDisposalOutcome(req.venueId);
+        if (prior && prior.leaseId === (req.leaseId ?? null) && prior.sessionId === (req.sessionId ?? null)) {
+          if (prior.reply) return prior.reply;
+          if (!existsSync(prior.workspace) || req.disposeIfClean !== true) {
+            return { ok: false, code: 'disposal-unresolved', message: 'Worktree disposal was interrupted and could not be confirmed' };
+          }
         }
       }
       let entry = managedVenues.get(req.venueId);
       if (!entry && (req.op === 'venue.attach' || req.op === 'status') && req.workspace) {
         entry = await rehydrateVenue(req);
       }
+      if (!entry && req.op === 'venue.detach' && req.disposeIfClean === true && req.workspace) {
+        entry = await rehydrateVenue(req);
+      }
       if (!entry) {
         // Detaching an already-unloaded venue after an allocator restart (with no in-flight launch) is a clean no-op.
         if (req.op === 'venue.detach') {
+          if (req.disposeIfClean === true || (req.workspace && !existsSync(req.workspace))) {
+            return { ok: false, code: 'disposal-unresolved', message: 'Worktree could not be loaded and there is no confirmed disposal outcome' };
+          }
           return { ok: true, venueId: req.venueId, sessionId: req.sessionId, detached: true, alreadyUnloaded: true };
         }
         return { ok: false, code: 'not-found', message: `Managed venue not found on ${machineId}: ${req.venueId}` };
@@ -628,21 +806,97 @@ export function createWorktreeAllocator({
         };
       }
       if (req.op === 'venue.attach') {
+        if (disposingVenues.has(entry.venueId)) {
+          return { ok: false, code: 'venue-draining', message: 'Venue is checking worktree disposal; retry shortly' };
+        }
         if (typeof entry.runtime?.attach !== 'function') {
           return { ok: true, venueId: entry.venueId, sessionId: req.sessionId, prefix: req.prefix || entry.prefix };
         }
         const res = await entry.runtime.attach(req);
         return { ok: true, venueId: entry.venueId, sessionId: req.sessionId, ...res };
       }
+      if (req.op === 'venue.verifyQuiescent') {
+        const quiescent = typeof entry.runtime?.verifyQuiescent === 'function'
+          && await entry.runtime.verifyQuiescent() === true;
+        return { ok: true, venueId: entry.venueId, quiescent };
+      }
       if (req.op === 'venue.detach') {
-        if (typeof entry.runtime?.detach === 'function') {
-          await entry.runtime.detach(req);
+        if (disposingVenues.has(entry.venueId)) {
+          return { ok: false, code: 'venue-draining', message: 'Venue is checking worktree disposal; retry shortly' };
         }
-        return { ok: true, venueId: entry.venueId, sessionId: req.sessionId, detached: true };
+        const reply = { ok: true, venueId: entry.venueId, sessionId: req.sessionId, detached: true };
+        const checkDisposal = req.disposeIfClean === true && entry.kind === 'worktree';
+        if (checkDisposal) disposingVenues.add(entry.venueId);
+        try {
+          if (typeof entry.runtime?.detach === 'function') await entry.runtime.detach(req);
+          if (checkDisposal) {
+            const source = entry.source?.path && existsSync(entry.source.path)
+              ? entry.source : rehydrationSource({ ...req, sourceId: entry.sourceId });
+            reply.disposal = await checkAndDisposeWorktree({ ...entry, source }, req, reply);
+          }
+          return reply;
+        } finally {
+          if (checkDisposal) disposingVenues.delete(entry.venueId);
+        }
       }
       return { ok: false, code: 'unknown-op', message: `Unsupported venue op: ${req.op}` };
     } catch (err) {
       return { ok: false, code: err.code || 'venue-error', message: err.message || String(err) };
+    }
+  }
+
+  async function checkAndDisposeWorktree(entry, req, reply) {
+    const retain = (reasons, dirtyState = 'unknown') => ({ disposed: false, dirtyState, reasons });
+    try {
+      if (!entry.source?.path || (entry.source.kind || 'worktree-root') !== 'worktree-root' || !existsSync(entry.source.path)) {
+        return retain(['disposal-unconfirmed:source-anchor-unavailable']);
+      }
+      assertContainedPath(canonicalRoot, realpathSync(entry.workspace));
+      if (typeof entry.runtime?.status !== 'function' || typeof entry.runtime?.dispose !== 'function') {
+        return retain(['writers-not-stopped']);
+      }
+      const status = await entry.runtime.status();
+      if (status.attachedSessions?.length || Object.keys(status.connectivity || {}).length) {
+        return retain(['venue-still-in-use']);
+      }
+      const runGit = async args => {
+        const result = await gitRunner(args, { timeoutMs: 1200 });
+        if (result.status !== 0) throw new Error((result.stderr || result.error || 'Git failed').trim());
+        return result;
+      };
+      const source = entry.source;
+      const intendedUpstreamRef = entry.intendedUpstreamRef;
+      const verification = await verifyWorktreeTrueClean({
+        workspaceDir: entry.workspace,
+        intendedUpstreamRef,
+        stopWritersFn: async () => {
+          if (typeof entry.runtime.verifyQuiescent === 'function' && await entry.runtime.verifyQuiescent() !== true) return false;
+          const stopped = await entry.runtime.dispose({ requireWriterStop: true });
+          if (stopped === false || stopped?.stopped === false) return false;
+          managedVenues.delete(entry.venueId);
+          return true;
+        },
+        gitRunner: runGit,
+      });
+      if (!verification.clean) return retain(verification.reasons, verification.dirtyState);
+      const outcome = {
+        venueId: entry.venueId, workspace: entry.workspace,
+        leaseId: req.leaseId ?? null, sessionId: req.sessionId ?? null,
+      };
+      saveDisposalOutcome(outcome);
+      const disposal = await disposeCleanWorktree({
+        repoPath: source.path, workspaceDir: entry.workspace, verification, gitRunner: runGit,
+      });
+      saveDisposalOutcome({ ...outcome, reply: { ...reply, disposal } });
+      return disposal;
+    } catch (err) {
+      if (!existsSync(entry.workspace)) {
+        throw new StateStoreError('disposal-unresolved', 'Worktree has disappeared without a durable disposal acknowledgment');
+      }
+      if (readDisposalOutcome(entry.venueId) && existsSync(entry.workspace)) {
+        rmSync(disposalOutcomePath(entry.venueId), { force: true });
+      }
+      return retain([`disposal-unconfirmed:${err.message}`]);
     }
   }
 
@@ -658,6 +912,7 @@ export function createWorktreeAllocator({
     const log = ev => { if (typeof onLog === 'function') onLog(ev); };
     const snap = await controlClient.call('observatory.snapshot', {});
     const venuesById = new Map((snap.venues || []).map(v => [v.venueId, v]));
+    const sourcesById = new Map((snap.venueSources || []).filter(s => s.machineId === machineId).map(s => [s.sourceId, s]));
     const sessionsById = new Map((snap.sessions || []).map(s => [s.sessionId, s]));
     const hostsById = new Map((snap.hosts || []).map(h => [h.hostId, h]));
 
@@ -687,16 +942,19 @@ export function createWorktreeAllocator({
           prefix: v.prefix,
           workspace: v.workspace,
           repo: v.metadata?.repo || null,
+          repoAnchor: v.metadata?.repoAnchor || null,
           branch: v.metadata?.branch || null,
+          intendedUpstreamRef: v.metadata?.intendedUpstreamRef || null,
           codename: v.metadata?.codename || null,
-        });
+        }, sourcesById.get(v.sourceId));
         if (!entry) {
           skipped += 1;
           log({ event: 'venue-reconcile-skipped', venueId: v.venueId, reason: 'workspace-missing-or-unconfined', workspace: v.workspace });
           continue;
         }
         // Abort if an explicit venue.detach arrived while this venue was still launching.
-        if ((venueDetachGen.get(v.venueId) || 0) !== startDetachGen) {
+        if (disposingVenues.has(v.venueId) || readDisposalOutcome(v.venueId)?.reply
+            || (venueDetachGen.get(v.venueId) || 0) !== startDetachGen) {
           skipped += 1;
           log({ event: 'venue-reconcile-cancelled-by-detach', venueId: v.venueId, sessionId: att.sessionId });
           continue;
@@ -825,7 +1083,7 @@ export async function registerWorktreeAllocatorOnGateway({
     service: allocatorService,
     role: allocatorRole,
     generation,
-    capabilities: ['venue-allocator/1', 'git-worktree', 'zero-inference'],
+    capabilities: ['venue-allocator/1', 'git-worktree', 'zero-inference', 'venue-allocator.compute-worktree/1'],
     metadata: { worktreesRoot: allocator.worktreesRoot, sourceCount: allocator.sources.length },
     onStream: makeNdjsonStreamHandler(req => allocator.handleAllocatorRpc(req)),
   });

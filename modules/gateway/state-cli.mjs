@@ -41,11 +41,12 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
   if (sub === 'restore') {
     const backupPath = flags['backup-file'] ?? subArgs[1];
     if (typeof flags['state-file'] !== 'string' || typeof backupPath !== 'string') {
-      throw new Error('Usage: gateway state restore <backup.json> --state-file <new-state.json> [--agenda-store-path <path>] [--forum-store-path <path>]');
+      throw new Error('Usage: gateway state restore <backup.json> --state-file <new-state.json> [--agenda-store-path <path>] [--forum-store-path <path>] [--compute-pool-db <path>]');
     }
     const output = restoreGatewayStateBackup({
       statePath: flags['state-file'], backupPath, agendaStorePath, forumStorePath: flags['forum-store-path'],
       routinesStorePath: flags['routines-store-path'],
+      computePoolStorePath: flags['compute-pool-db'],
     });
     console.log(JSON.stringify(output, null, 2));
     return;
@@ -92,6 +93,7 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
           ? localStore.createBackup(flags.reason || 'cli', {
             agendaStorePath: agendaStorePath ? resolve(agendaStorePath) : undefined, forumStorePath: flags['forum-store-path'],
             routinesStorePath: flags['routines-store-path'] ? resolve(flags['routines-store-path']) : undefined,
+            computePoolStorePath: flags['compute-pool-db'] ? resolve(flags['compute-pool-db']) : undefined,
           })
           : await client.createBackup(flags.reason || 'cli');
         break;

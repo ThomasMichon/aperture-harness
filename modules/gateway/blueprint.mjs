@@ -34,8 +34,8 @@ const SAFE_PREFIX_RE = /^[a-z][a-z0-9_]{1,31}$/u;
 const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/u;
 const SAFE_VAULT_BINDING_RE = /^[a-z0-9][a-z0-9._:/@-]{1,127}$/iu;
 const RAW_SECRET_RE = /(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|bearer\s+\S+|basic\s+\S+)/iu;
-const SECRET_PROP_NAME_RE = /^(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?header|authorization|cookie|credential|pat|webhook[_-]?secret|signing[_-]?key|session[_-]?secret|refresh[_-]?token|access[_-]?token)$/iu;
-const SECRET_QUERY_PARAM_RE = /^(?:token|access_token|api_key|apikey|key|password|passwd|pwd|secret|sig|signature|auth|authorization|pat|client_secret)$/iu;
+const SECRET_PROP_NAME_RE = /(?:^|[_-])(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?header|authorization|cookie|credentials?|pat|webhook[_-]?secret|signing[_-]?key|session[_-]?secret|refresh[_-]?token|access[_-]?token|connection[_-]?string)$/iu;
+const SECRET_QUERY_PARAM_RE = /^(?:key|sig|signature|auth)$/iu;
 const URL_WITH_SCHEME_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/giu;
 const MAX_BLUEPRINT_NESTING_DEPTH = 32;
 
@@ -54,6 +54,12 @@ function assertValidMachineId(val, label) {
   }
 }
 
+function isSecretProperty(name) {
+  return SECRET_PROP_NAME_RE.test(name
+    .replace(/([A-Z]+)([A-Z][a-z])/gu, '$1_$2')
+    .replace(/([a-z0-9])([A-Z])/gu, '$1_$2'));
+}
+
 function assertNoUrlCredentials(val, label) {
   if (typeof val !== 'string') return;
   URL_WITH_SCHEME_RE.lastIndex = 0;
@@ -68,16 +74,19 @@ function assertNoUrlCredentials(val, label) {
       throw new Error(`${label} contains credential-bearing URL userinfo; reference an Aperture Vault accountBinding instead`);
     }
     for (const [qk, qv] of parsed.searchParams.entries()) {
-      if (qv && SECRET_QUERY_PARAM_RE.test(qk)) {
+      if (qv && (SECRET_QUERY_PARAM_RE.test(qk) || isSecretProperty(qk))) {
         throw new Error(`${label} contains credential-bearing URL query parameter "${qk}"`);
       }
     }
     if (parsed.hash && parsed.hash.length > 1) {
-      const frag = parsed.hash.slice(1);
-      const fragParams = new URLSearchParams(frag);
-      for (const [fk, fv] of fragParams.entries()) {
-        if (fv && SECRET_QUERY_PARAM_RE.test(fk)) {
-          throw new Error(`${label} contains credential-bearing URL fragment parameter "${fk}"`);
+      const fragment = parsed.hash.slice(1);
+      const queryStart = fragment.indexOf('?');
+      const parts = queryStart === -1 ? [fragment] : [fragment, fragment.slice(queryStart + 1), ...fragment.split('?').slice(2)];
+      for (const part of parts) {
+        for (const [fk, fv] of new URLSearchParams(part)) {
+          if (fv && (SECRET_QUERY_PARAM_RE.test(fk) || isSecretProperty(fk))) {
+            throw new Error(`${label} contains credential-bearing URL fragment parameter "${fk}"`);
+          }
         }
       }
     }
@@ -93,7 +102,7 @@ function assertNoRawSecret(val, label) {
   }
 }
 
-function assertTreeContainsNoSecrets(val, path = 'blueprint', depth = 0) {
+export function assertTreeContainsNoSecrets(val, path = 'blueprint', depth = 0) {
   if (depth > MAX_BLUEPRINT_NESTING_DEPTH) {
     throw new Error(`${path} exceeds maximum Knowledge Blueprint nesting depth (${MAX_BLUEPRINT_NESTING_DEPTH})`);
   }
@@ -110,8 +119,9 @@ function assertTreeContainsNoSecrets(val, path = 'blueprint', depth = 0) {
   }
   if (typeof val === 'object') {
     for (const [k, v] of Object.entries(val)) {
+      assertNoRawSecret(k, path);
       const childPath = `${path}.${k}`;
-      if (SECRET_PROP_NAME_RE.test(k) && v !== null && v !== undefined) {
+      if (isSecretProperty(k) && v !== null && v !== undefined) {
         if (typeof v !== 'string') {
           throw new Error(`${childPath} must not contain a non-string credential value; reference a Vault accountBinding (vault:...) instead`);
         }

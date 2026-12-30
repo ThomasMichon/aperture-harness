@@ -10,12 +10,14 @@ import {
   encodeControl, encodeData, encodeWsFrame, packLengthPrefixed,
 } from './protocol.mjs';
 import {
-  GATEWAY_CONTROL_PROTOCOL, GATEWAY_CONTROL_SERVICE, createControlPlane,
+  GATEWAY_CONTROL_PROTOCOL, GATEWAY_CONTROL_SERVICE, assertVenueSourceAllocatable, createControlPlane, getVenueAllocatorRouting, registerProvisionedVenue,
 } from './control-api.mjs';
 import {
   GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
 import { createGatewayStateStore, StateStoreError } from './state-store.mjs';
+import { ComputeCreateNotSentError, openComputePoolStore } from './compute-pools.mjs';
+import { AUTONOMOUS_OCI_ENGINES, computeWorktreeBranch, createLocalOciDriver } from './autonomous-compute.mjs';
 import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
 import { AgendaSchedulerError, openAgendaScheduler } from './agenda-scheduler.mjs';
 import { openRoutinesAndInboxStore } from './routines-and-inbox.mjs';
@@ -49,6 +51,10 @@ export function createGatewayHub({
   stateBackupDir = null,
   artifactStore = null,
   artifactStoreDir = null,
+  computePoolStore = null,
+  computePoolStorePath = null,
+  getComputeDriver = null,
+  createOciDriver = createLocalOciDriver,
   agendaScheduler = null,
   agendaStorePath = null,
   recoveryStatePath = null,
@@ -120,6 +126,21 @@ export function createGatewayHub({
 
   const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
   const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
+  const ownsComputePoolStore = !computePoolStore && Boolean(computePoolStorePath);
+  let activeComputePoolStore = computePoolStore;
+  let computeOpenError = null;
+  if (ownsComputePoolStore) {
+    try {
+      activeComputePoolStore = openComputePoolStore(computePoolStorePath);
+    } catch (err) {
+      computeOpenError = {
+        status: 'unavailable',
+        code: err instanceof StateStoreError ? err.code : 'compute-store-open-failed',
+      };
+      reportStateError(err, { op: 'openComputePoolStore', ...computeOpenError });
+    }
+  }
+  const computeHealth = () => computeOpenError || { status: activeComputePoolStore ? 'available' : 'unconfigured' };
   const agendaStatePath = activeStateStore?.statePath || statePath;
   const resolvedAgendaPath = agendaStorePath || (agendaStatePath ? `${agendaStatePath}.agenda.sqlite` : null);
   let activeAgendaScheduler = agendaScheduler;
@@ -473,13 +494,22 @@ export function createGatewayHub({
 
   // Opens a Hub-initiated multiplexed stream to a live registered provider (used for
   // active connection probing, Host acknowledgement, and direct Hub AHP WebSocket proxying).
-  function openHubStream({ service, role = null, machineId = null, registrationId = null, actor = null, timeoutMs = 5000 }) {
+  function openHubStream({
+    service, role = null, machineId = null, registrationId = null, actor = null, timeoutMs = 5000, requiredCapability = null,
+  }) {
     const providerReg = findProvider({ service, role, machineId });
     if (!providerReg || providerReg.builtin || (registrationId && providerReg.registrationId !== registrationId)) {
       return Promise.resolve({
         ok: false,
         code: 'provider-not-found',
         message: `No live provider for service="${service}"${role ? ` role="${role}"` : ''}${machineId ? ` machine="${machineId}"` : ''}`,
+      });
+    }
+    if (requiredCapability && !providerReg.capabilities.includes(requiredCapability)) {
+      return Promise.resolve({
+        ok: false,
+        code: 'provider-capability-unavailable',
+        message: `Provider "${service}" does not support "${requiredCapability}"`,
       });
     }
     if (Array.isArray(actor?.allowedMachines) && actor.allowedMachines.length > 0 && !actor.allowedMachines.includes('*')) {
@@ -595,6 +625,392 @@ export function createGatewayHub({
     });
   }
 
+  const MAX_COMPUTE_DRIVER_REPLY_BYTES = 128 * 1024;
+
+  let maintenanceClosed = false;
+  function assertComputeWritable() {
+    if (maintenanceClosed) throw new StateStoreError('hub-closed', 'Compute effects are disabled while the Gateway Hub closes');
+    activeStateStore?.assertWritable();
+  }
+
+  async function callComputeDriverProvider({
+    service = 'compute-driver', role = null, machineId = null, registrationId = null,
+    actor = null, payload, timeoutMs = 30_000, requiredCapability = null,
+    beforeSend = null, classifyPreSend = false,
+  }) {
+    const preSendError = err => classifyPreSend ? new ComputeCreateNotSentError(err) : err;
+    const callerActor = actor || { principal: hubMachineId, roles: ['admin'] };
+    let opened;
+    try {
+      opened = await openHubStream({ service, role, machineId, registrationId, actor: callerActor, timeoutMs, requiredCapability });
+    } catch (err) {
+      throw preSendError(err);
+    }
+    if (!opened?.ok) {
+      throw preSendError(new StateStoreError(opened?.code || 'driver-unavailable', opened?.message || `No live compute driver provider for "${service}"`));
+    }
+    return new Promise((resolveCall, rejectCall) => {
+      let settled = false;
+      const chunks = [];
+      let totalBytes = 0;
+      const finish = (err, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try { opened.stream.end(0, 'rpc-done'); } catch {}
+        if (err) rejectCall(err);
+        else resolveCall(val);
+      };
+      const timer = setTimeout(() => finish(new Error(`Compute driver "${service}" timed out (${timeoutMs}ms)`)), timeoutMs);
+      timer.unref();
+      const parseReply = (buf) => {
+        const line = buf.toString('utf8').split('\n')[0].trim();
+        if (!line) return finish(new Error(`Compute driver "${service}" closed without reply`));
+        try {
+          const parsed = JSON.parse(line);
+          if (parsed?.ok === false) {
+            const err = new StateStoreError(parsed.code || 'driver-failed', parsed.message || `Compute driver "${service}" error`);
+            const refusedBeforeCreate = payload.op === 'venue.provision'
+              && parsed.code === 'allocator-draining' && parsed.notStarted === true;
+            return finish(refusedBeforeCreate ? preSendError(err) : err);
+          }
+          finish(null, parsed?.result !== undefined ? parsed.result : parsed);
+        } catch {
+          finish(new Error(`Compute driver "${service}" returned invalid JSON`));
+        }
+      };
+      opened.stream.onData(chunk => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > MAX_COMPUTE_DRIVER_REPLY_BYTES) {
+          finish(new Error(`Compute driver "${service}" reply exceeded ${MAX_COMPUTE_DRIVER_REPLY_BYTES} bytes`));
+          return;
+        }
+        chunks.push(buf);
+        if (buf.includes(0x0a)) parseReply(Buffer.concat(chunks));
+      });
+      opened.stream.onClose(() => { if (!settled) parseReply(Buffer.concat(chunks)); });
+      let requestBytes;
+      try {
+        requestBytes = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');
+        assertComputeWritable();
+        beforeSend?.();
+      } catch (err) {
+        finish(preSendError(err));
+        return;
+      }
+      // A failed write may have sent bytes. Only errors before this point prove that no create was sent.
+      try { opened.stream.write(requestBytes); } catch (err) { finish(err); }
+    });
+  }
+
+  function isProviderMachineAllowedForActor(machineId, actor) {
+    if (!actor) return true;
+    const verdict = isMachineAuthorizedForPrincipal({
+      machineId,
+      principal: actor.principal,
+      roles: Array.isArray(actor.roles) ? actor.roles : [],
+      allowedMachines: Array.isArray(actor.allowedMachines) ? actor.allowedMachines : null,
+    });
+    return verdict.ok;
+  }
+
+  function assertComputeEngineAllowed(engine, machineId) {
+    if (!AUTONOMOUS_OCI_ENGINES.includes(engine)) return;
+    const machinePolicy = activeStateStore?.getMachine(machineId)?.metadata;
+    const layers = [statePolicy?.allowedEngines, statePolicy?.containerPolicy?.allowedEngines,
+      machinePolicy?.allowedEngines, machinePolicy?.containerPolicy?.allowedEngines];
+    if (layers.some(allowed => Array.isArray(allowed) && !allowed.includes(engine))) {
+      throw new StateStoreError('engine-disallowed', `The ${engine} engine is not permitted on machine "${machineId}"`);
+    }
+  }
+
+  function autonomousDriver(engine, { profile, actor, machineId, podmanConnection = null, allocatorRouting = null }) {
+    if (engine === 'worktree') {
+      const sourceId = profile?.sourceId || profile?.profileId;
+      const source = sourceId ? activeStateStore?.getVenueSource(sourceId) : null;
+      machineId ||= source?.machineId;
+      if (!machineId) {
+        throw new StateStoreError('invalid-input', 'Declare a worktree allocator machine on the compute profile or its venue source');
+      }
+      const capability = 'venue-allocator.compute-worktree/1';
+      const routing = allocatorRouting || getVenueAllocatorRouting(source);
+      const allocator = findProvider({
+        ...routing, machineId,
+        predicate: reg => isProviderMachineAllowedForActor(reg.machineId, actor),
+      });
+      if (!allocator?.capabilities.includes(capability)) {
+        throw new StateStoreError('engine-unavailable', 'No authorized worktree compute allocator is available');
+      }
+      const call = (payload, beforeSend = null) => callComputeDriverProvider({
+        service: allocator.service, role: allocator.role, machineId: allocator.machineId, actor,
+        requiredCapability: capability, payload, beforeSend, classifyPreSend: payload.op === 'venue.provision',
+      });
+      function identity(correlationId) {
+        return { instanceId: `worktree-${correlationId}`, providerHandle: computeWorktreeBranch(correlationId) };
+      }
+      function sourceOnAllocator(sourceId) {
+        const source = activeStateStore?.getVenueSource(sourceId);
+        if (!source) throw new StateStoreError('not-found', 'Declared worktree Venue source not found');
+        if (source.machineId !== machineId || source.kind !== 'worktree-root') {
+          throw new StateStoreError('conflict', 'The worktree source does not match its bound allocator');
+        }
+        return source;
+      }
+      const sourceRequest = source => ({
+        sourceId: source.sourceId, repo: source.repo || null, repoKey: source.metadata?.repoKey || null,
+        ...(source.path ? { path: source.path } : {}), kind: source.kind, defaultPrefix: source.defaultPrefix,
+        sourceMetadata: source.metadata,
+      });
+      function publishVenue(reply, resource, sourceId, owner) {
+        assertComputeWritable();
+        if (!activeStateStore || !owner || reply?.kind !== 'worktree' || reply.branch !== resource.providerHandle
+          || reply.sourceId !== sourceId || typeof reply.workspace !== 'string' || !reply.workspace.trim()) {
+          throw new StateStoreError('driver-failed', 'Allocator did not confirm the declared worktree Venue');
+        }
+        const source = sourceOnAllocator(sourceId);
+        const { venue, worktreeAsset } = registerProvisionedVenue(activeStateStore, {
+          source,
+          reply,
+          owner,
+          metadata: { computeInstanceId: resource.instanceId },
+          authorizeExisting(existing) {
+            if (existing.owner !== owner) throw new StateStoreError('conflict', 'Allocated Venue belongs to another owner');
+          },
+        });
+        return {
+          ...resource,
+          metadata: {
+            venueId: venue.venueId,
+            sourceId: source.sourceId,
+            workspace: venue.workspace,
+            service: venue.metadata.service,
+            role: venue.metadata.role,
+            worktreeAssetId: worktreeAsset.assetId,
+          },
+        };
+      }
+      return {
+        providerMachineId: allocator.machineId,
+        driverRole: routing.service === 'venue-allocator' && routing.role === 'provider'
+          ? 'builtin-worktree' : `builtin-worktree:${routing.service}:${routing.role}`,
+        async verifyCustody(req) {
+          const instance = activeComputePoolStore.getInstance(req.instanceId);
+          const venueId = instance?.metadata?.venueId;
+          const venue = venueId ? activeStateStore?.getVenue(venueId) : null;
+          if (!venue || venue.machineId !== machineId || venue.workspace !== req.workspacePath
+            || venue.metadata?.branch !== instance.providerHandle) return { workspaceClean: false };
+          const isAttached = () => activeStateStore.listAttachments({ venueId })
+            .some(attachment => attachment.status === 'pending' || attachment.status === 'attached');
+          if (isAttached()) return { workspaceClean: false };
+          const runtimeRouting = { service: venue.metadata?.service || 'venue', role: venue.metadata?.role || 'provider', machineId };
+          const runtimeProviders = () => listProviders(runtimeRouting);
+          const [runtime, competing] = runtimeProviders();
+          if (!runtime || competing) return { workspaceClean: false };
+          const isQuiescent = async () => {
+            const [current, overlap] = runtimeProviders();
+            if (overlap || current?.registrationId !== runtime.registrationId || isAttached()) return false;
+            const reply = await callComputeDriverProvider({
+              ...runtimeRouting, actor, registrationId: runtime.registrationId, timeoutMs: 3000,
+              payload: { op: 'venue.verifyQuiescent', venueId },
+            });
+            assertComputeWritable();
+            const [after, newOverlap] = runtimeProviders();
+            return reply?.ok === true && reply.venueId === venueId && reply.quiescent === true
+              && after?.registrationId === runtime.registrationId && !newOverlap && !isAttached();
+          };
+          if (!await isQuiescent()) return { workspaceClean: false };
+          const source = sourceOnAllocator(venue.sourceId);
+          const reply = await call({
+            ...req,
+            ...sourceRequest(source),
+            op: 'venue.verifyWorkspace',
+            venueId,
+            branch: instance.providerHandle,
+            idempotencyKey: instance.correlationId,
+          });
+          assertComputeWritable();
+          return { workspaceClean: reply?.workspaceClean === true && await isQuiescent() };
+        },
+        async create({ profile: template, correlationId }) {
+          const { sourceId = template.profileId, baseRef } = template;
+          const checkSource = latest => assertVenueSourceAllocatable(latest, actor, Boolean(actor && isAdminActor(actor, statePolicy)));
+          let source;
+          let resource;
+          try {
+            if (typeof sourceId !== 'string' || !/^[a-z0-9][a-z0-9._:-]{0,127}$/iu.test(sourceId)) {
+              throw new StateStoreError('invalid-input', 'Autonomous worktree compute requires a declared sourceId');
+            }
+            source = sourceOnAllocator(sourceId);
+            checkSource(source);
+            resource = identity(correlationId);
+          } catch (err) {
+            throw new ComputeCreateNotSentError(err);
+          }
+          const reply = await call({
+            op: 'venue.provision', ...sourceRequest(source), baseRef, branch: resource.providerHandle,
+            worktreeOnly: true, owner: 'gateway-compute', idempotencyKey: correlationId,
+          }, () => {
+            const latest = sourceOnAllocator(sourceId);
+            checkSource(latest);
+            if (latest.revision !== source.revision) {
+              throw new StateStoreError('conflict', 'The worktree source changed before allocation; retry the request');
+            }
+          });
+          return publishVenue(reply, resource, sourceId, actor?.principal);
+        },
+        async lookupByCorrelation({ correlationId, intent }) {
+          const sourceId = intent.profileSnapshot?.sourceId || intent.profileId;
+          const source = sourceOnAllocator(sourceId);
+          const reply = await call({
+            op: 'venue.lookupProvisioned', ...sourceRequest(source), owner: 'gateway-compute', idempotencyKey: correlationId,
+          });
+          return reply?.state === 'running'
+            ? { exists: true, state: 'running', ...publishVenue(
+              reply, identity(correlationId), sourceId, intent.actor,
+            ) }
+            : (reply?.state === 'starting' ? { exists: true, state: 'starting' } : null);
+        },
+      };
+    }
+    if (!AUTONOMOUS_OCI_ENGINES.includes(engine)) return null;
+    if ((machineId && machineId !== hubMachineId) || !isProviderMachineAllowedForActor(hubMachineId, actor)) {
+      throw new StateStoreError('engine-unavailable', 'No authorized local OCI runtime is available for the selected machine');
+    }
+    assertComputeEngineAllowed(engine, hubMachineId);
+    const driver = createOciDriver({
+      engine, machineId: hubMachineId, podmanConnection,
+      assertWritable() {
+        assertComputeWritable();
+        assertComputeEngineAllowed(engine, hubMachineId);
+      },
+    });
+    return {
+      ...driver,
+      verifyCustody: req => {
+        const instance = activeComputePoolStore.getInstance(req.instanceId);
+        return driver.verifyCustody({ ...req, correlationId: instance?.correlationId });
+      },
+      stopAttributablePids: req => {
+        const instance = activeComputePoolStore.getInstance(req.instanceId);
+        return driver.stopAttributablePids({ ...req, correlationId: instance?.correlationId });
+      },
+    };
+  }
+
+  const effectiveGetComputeDriver = typeof getComputeDriver === 'function'
+    ? getComputeDriver
+    : (profileId, { actor = null, providerMachineId = null, driverRole = null, engine = null } = {}) => {
+      if (!activeComputePoolStore || !profileId) return null;
+      const profile = !driverRole || !engine ? activeComputePoolStore.getProfile(profileId) : null;
+      // A stored role takes precedence over the current profile.
+      const role = driverRole || profile?.driver || profile?.engine;
+      if (!role) return null;
+      const machineId = providerMachineId || profile?.machineId || null;
+      if (driverRole === 'builtin-worktree') return autonomousDriver('worktree', { actor, machineId });
+      if (driverRole?.startsWith('builtin-worktree:')) {
+        const [, service, role] = driverRole.split(':');
+        return autonomousDriver('worktree', { actor, machineId, allocatorRouting: { service, role } });
+      }
+      if (driverRole?.startsWith('builtin-oci-')) {
+        const [engine, connection = null] = driverRole.slice('builtin-oci-'.length).split(':');
+        return autonomousDriver(engine, { actor, machineId, podmanConnection: connection });
+      }
+      const liveProv = findProvider({
+        service: 'compute-driver',
+        role,
+        machineId,
+        predicate: reg => isProviderMachineAllowedForActor(reg.machineId, actor),
+      });
+      if (!liveProv) {
+        return !driverRole && profile?.tier === 'A' && role === profile.engine
+          ? autonomousDriver(profile.engine, { profile, actor, machineId, podmanConnection: statePolicy.podmanConnection ?? null })
+          : null;
+      }
+      const boundEngine = engine || profile?.engine;
+      assertComputeEngineAllowed(boundEngine, liveProv.machineId);
+      const callOpts = { service: liveProv.service, role: liveProv.role, machineId: liveProv.machineId, actor };
+      const call = (payload, requiredCapability = null) => callComputeDriverProvider({
+        ...callOpts, payload, requiredCapability,
+        beforeSend: () => {
+          assertComputeEngineAllowed(boundEngine, liveProv.machineId);
+          if (payload.op === 'compute.resume' && !(Date.parse(payload.intent?.expiresAt) > Date.now())) {
+            throw new StateStoreError('expired', 'Interactive compute intent expired before sending the continuation');
+          }
+        },
+        classifyPreSend: payload.op === 'compute.create' || payload.op === 'compute.resume',
+      });
+      const instancePayload = (op, req) => {
+        const inst = req?.instanceId && activeComputePoolStore ? activeComputePoolStore.getInstance(req.instanceId) : null;
+        return {
+          ...req,
+          op,
+          ...(inst?.providerHandle ? { providerHandle: inst.providerHandle } : {}),
+          ...(inst?.correlationId ? { correlationId: inst.correlationId } : {}),
+        };
+      };
+      return {
+        providerMachineId: liveProv.machineId,
+        driverRole: liveProv.role,
+        create: (req) => call({ ...req, op: 'compute.create' }),
+        lookupByCorrelation: (req) => call({ ...req, op: 'compute.lookup' }),
+        resumeInteractive: (req) => call({ ...req, op: 'compute.resume' }),
+        deleteProvisional: (req) => call({ ...req, op: 'compute.delete' }),
+        ...(liveProv.capabilities.includes('compute.subvenue/1') ? {
+          verifiesSubVenueCleanliness: liveProv.capabilities.includes('compute.subvenue.verified-clean/1'),
+          createSubVenue: (req) => call(instancePayload('compute.createSubVenue', req), 'compute.subvenue/1'),
+          releaseSubVenue: (req) => call(instancePayload('compute.releaseSubVenue', req),
+            req.verifyCleanliness === true ? 'compute.subvenue.verified-clean/1' : 'compute.subvenue/1'),
+        } : {}),
+        stopAttributablePids: (req) => call(instancePayload('compute.stopPids', req)),
+        stopPriorProcesses: (req) => call(instancePayload('compute.stopPids', req)),
+        ...(liveProv.capabilities.includes('compute.custody.verify/1') ? {
+          verifyCustody: req => call(instancePayload('compute.verifyCustody', req), 'compute.custody.verify/1'),
+        } : {}),
+      };
+    };
+
+  let computeReconcileInFlight = false;
+  function runComputeProvisionalReconciliation() {
+    if (maintenanceClosed || computeReconcileInFlight || !activeComputePoolStore) return;
+    if (activeStateStore && (activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly)) return;
+    if (activeStateStore?.autonomyPaused || readLiveRecoveryState()?.unattendedAutonomyPaused) return;
+    const profileIds = activeComputePoolStore.listUnresolvedIntentProfileIds();
+    if (profileIds.length === 0) return;
+    computeReconcileInFlight = true;
+    Promise.allSettled(profileIds.map(async (pid) => {
+      const resolveIntentDriver = intent => effectiveGetComputeDriver(pid, {
+        providerMachineId: intent.providerMachineId || null,
+        driverRole: intent.driverRole || null,
+        engine: intent.engine || intent.profileSnapshot?.engine || null,
+      });
+      await activeComputePoolStore.reconcileProvisionalIntents({
+        profileId: pid,
+        assertWritable() {
+          assertComputeWritable();
+          if (activeStateStore?.autonomyPaused || readLiveRecoveryState()?.unattendedAutonomyPaused) {
+            throw new StateStoreError('recovery-paused', 'Automatic compute reconciliation is paused by Safe-Start');
+          }
+        },
+        lookupByCorrelation: (req) => {
+          const targetDrv = resolveIntentDriver(req.intent);
+          if (typeof targetDrv?.lookupByCorrelation !== 'function') {
+            throw new Error(`Creating compute provider for intent "${req.intent.intentId}" is currently unavailable`);
+          }
+          return targetDrv.lookupByCorrelation(req);
+        },
+        deleteProvisional: (req) => {
+          const targetDrv = resolveIntentDriver(req.intent);
+          if (typeof targetDrv?.deleteProvisional !== 'function') {
+            throw new Error(`Creating compute provider for intent "${req.intent.intentId}" is currently unavailable for cleanup`);
+          }
+          return targetDrv.deleteProvisional(req);
+        },
+      });
+    })).catch(() => {}).finally(() => { computeReconcileInFlight = false; });
+  }
+
   const controlPlane = activeStateStore ? createControlPlane({
     stateStore: activeStateStore,
     listLiveProviders: filter => listProviders(filter),
@@ -626,6 +1042,14 @@ export function createGatewayHub({
       });
     },
     statePolicy,
+    getComputePoolStore: () => {
+      if (computeOpenError) {
+        throw new StateStoreError('compute-store-unavailable', 'Compute store unavailable; repair it and restart the Hub', computeHealth());
+      }
+      return activeComputePoolStore;
+    },
+    getComputeDriver: effectiveGetComputeDriver,
+    assertComputeWritable,
     getAgendaScheduler: () => {
       openAgendaIfWritable();
       if (agendaUnavailable) throw agendaUnavailable;
@@ -796,17 +1220,17 @@ export function createGatewayHub({
     return true;
   }
 
-  function findProvider({ service, role = null, machineId = null }) {
+  function findProvider({ service, role = null, machineId = null, predicate = () => true }) {
     const matches = [];
-    if (builtinStateProvider && matchesFilter(builtinStateProvider, { service, role, machineId })) {
+    if (builtinStateProvider && matchesFilter(builtinStateProvider, { service, role, machineId }) && predicate(builtinStateProvider)) {
       matches.push(builtinStateProvider);
     }
-    if (builtinControlProvider && matchesFilter(builtinControlProvider, { service, role, machineId })) {
+    if (builtinControlProvider && matchesFilter(builtinControlProvider, { service, role, machineId }) && predicate(builtinControlProvider)) {
       matches.push(builtinControlProvider);
     }
     for (const reg of registrations.values()) {
       if (!matchesFilter(reg, { service, role, machineId })) continue;
-      if (!connections.has(reg.connId)) continue;
+      if (!connections.has(reg.connId) || !predicate(reg)) continue;
       matches.push(reg);
     }
     if (!matches.length) return null;
@@ -989,12 +1413,15 @@ export function createGatewayHub({
         if (msg.op === 'register') {
           try {
             const service = assertValidName(msg.service, 'service');
-            const role = assertValidRole(msg.role);
+            const role = assertValidRole(msg.role, service);
+            if (service === 'compute-driver' && /^builtin-(?:worktree(?:$|:)|oci-)/iu.test(role)) {
+              throw new Error('This compute driver role is reserved by the Gateway Hub');
+            }
             if ((service === GATEWAY_STATE_SERVICE || service === GATEWAY_CONTROL_SERVICE) && role === 'authority') {
               throw new Error(`Service "${service}" role "authority" is reserved by the Gateway Hub`);
             }
             const svcPolicy = providerPolicy && typeof providerPolicy === 'object' ? providerPolicy[service] : null;
-            const restrictedDefault = service === 'search' || service === 'chronicle';
+            const restrictedDefault = service === 'search' || service === 'chronicle' || service === 'compute-driver';
             if (svcPolicy || restrictedDefault) {
               const actor = { principal: conn.principal, roles: conn.roles || [] };
               const allowedPrincipals = Array.isArray(svcPolicy?.allowedPrincipals) ? svcPolicy.allowedPrincipals : null;
@@ -1122,6 +1549,8 @@ export function createGatewayHub({
                   backupOptions: () => ({
                     agendaStorePath: activeAgendaScheduler?.dbPath ?? resolvedAgendaPath,
                     snapshotAgenda: activeAgendaScheduler?.snapshot,
+                    computePoolStore: activeComputePoolStore,
+                    computePoolStorePath,
                     forumStore: activeForumStore, forumStorePath: resolvedForumPath,
                     routinesStore: activeRoutinesStore, routinesStorePath: resolvedRoutinesPath,
                   }),
@@ -1155,8 +1584,10 @@ export function createGatewayHub({
             providerReg.service === 'ahp-host-control'
             || providerReg.service === 'venue-allocator'
             || providerReg.service === 'venue'
+            || providerReg.service === 'compute-driver'
             || providerReg.capabilities.includes('ahp-host-control/1')
             || providerReg.capabilities.includes('venue-allocator/1')
+            || providerReg.capabilities.includes('venue-allocator.compute-worktree/1')
             || providerReg.capabilities.includes('tools-only')
           );
           if (isInternalControlProvider) {
@@ -1467,6 +1898,7 @@ export function createGatewayHub({
           connections: connections.size,
           providers: registrations.size + (builtinStateProvider ? 1 : 0) + (builtinControlProvider ? 1 : 0),
           state: activeStateStore && !activeStateStore.closed ? activeStateStore.summary() : null,
+          compute: computeHealth(),
           ...(liveRecovery ? {
             recovery: {
               mode: liveRecovery.mode,
@@ -1867,7 +2299,6 @@ export function createGatewayHub({
 
   let moderatorSweepInFlight = false;
   let distillationInFlight = false;
-  let maintenanceClosed = false;
   let nextModeratorSweepAt = 0;
   function canRunMaintenance() {
     if (maintenanceClosed || !activeStateStore || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) return false;
@@ -1921,6 +2352,7 @@ export function createGatewayHub({
     if (browserAuthHandler && (activeAhpProxies.size > 0 || activeSseClients.size > 0)) {
       browserAuthHandler.checkSecretRotation();
     }
+    runComputeProvisionalReconciliation();
     if (canRunMaintenance()) {
       try {
         const routines = getRoutinesStore(false);
@@ -1932,6 +2364,7 @@ export function createGatewayHub({
       }
     }
     if (!canRunMaintenance()) return;
+    sweepIdleSessions().catch(err => reportStateError(err, 'idle-session-retirement'));
     if (typeof listSweepThreads === 'function' && activeModeratorCoordinator && !moderatorSweepInFlight && now >= nextModeratorSweepAt) {
       nextModeratorSweepAt = now + moderatorSweepIntervalMs;
       moderatorSweepInFlight = true;
@@ -1947,12 +2380,18 @@ export function createGatewayHub({
     }
   }, Math.min(30_000, Math.max(5_000, Math.floor(heartbeatTimeoutMs / 3))));
   sweepTimer.unref();
+  queueMicrotask(() => { try { runComputeProvisionalReconciliation(); } catch {} });
+
+  async function sweepIdleSessions() {
+    await controlPlane?.sweepIdleSessions();
+  }
 
   let closePromise;
   return {
     server,
     stateStore: activeStateStore,
     artifactStore: activeArtifactStore,
+    computePoolStore: activeComputePoolStore,
     get agendaScheduler() { return activeAgendaScheduler; },
     reconcileAgendaContinuations,
     get routinesStore() { return getRoutinesStore(false); },
@@ -1963,6 +2402,7 @@ export function createGatewayHub({
     moderatorCoordinator: activeModeratorCoordinator,
     get knowledgeDistiller() { return getEffectiveKnowledgeDistiller(); },
     reconcileLivePresence,
+    sweepIdleSessions,
     listProviders,
     attachStdio(readable, writable) {
       const attached = attachConnection({
@@ -1995,60 +2435,66 @@ export function createGatewayHub({
       stopAgendaDeadlines?.();
       routinesClosing = true;
       controlPlane?.stopRoutineAdmission();
-      if (browserAuthHandler) {
-        try { browserAuthHandler.close(); } catch {}
-      }
-      for (const sse of [...activeSseClients]) {
-        try { sse.close(); } catch {}
-      }
-      for (const proxy of [...activeAhpProxies]) {
-        try { proxy.close(); } catch {}
-      }
-      const departedMachines = new Set();
-      for (const conn of [...connections.values()]) {
-        if (conn.authenticated && conn.machineId) departedMachines.add(conn.machineId);
-        for (const splice of conn.streams.values()) {
-          if (splice.builtinSession) splice.builtinSession.onClose();
-          splice.hubConsumer?.onClose({ code: 'hub-shutdown', reason: 'Gateway is shutting down' });
+      closePromise = (async () => {
+        await controlPlane?.stopIdleRetirement().catch(err => reportStateError(err, 'idle-session-retirement'));
+        if (browserAuthHandler) {
+          try { browserAuthHandler.close(); } catch {}
         }
-        conn.streams.clear();
-        conn.destroy();
-      }
-      connections.clear();
-      registrations.clear();
-      let storeErr = null;
-      closePromise = new Promise((resolve, reject) => {
-        server.close(async () => {
-          try { await controlPlane?.drainRoutines(); } catch {}
-          if (activeStateStore && !activeStateStore.closed) {
-            for (const machineId of departedMachines) {
-              syncMachinePresence(machineId);
+        for (const sse of [...activeSseClients]) {
+          try { sse.close(); } catch {}
+        }
+        for (const proxy of [...activeAhpProxies]) {
+          try { proxy.close(); } catch {}
+        }
+        const departedMachines = new Set();
+        for (const conn of [...connections.values()]) {
+          if (conn.authenticated && conn.machineId) departedMachines.add(conn.machineId);
+          for (const splice of conn.streams.values()) {
+            if (splice.builtinSession) splice.builtinSession.onClose();
+            splice.hubConsumer?.onClose({ code: 'hub-shutdown', reason: 'Gateway is shutting down' });
+          }
+          conn.streams.clear();
+          conn.destroy();
+        }
+        connections.clear();
+        registrations.clear();
+        let storeErr = null;
+        return new Promise((resolve, reject) => {
+          server.close(async () => {
+            try { await controlPlane?.drainRoutines(); } catch {}
+            if (activeStateStore && !activeStateStore.closed) {
+              for (const machineId of departedMachines) {
+                syncMachinePresence(machineId);
+              }
+              try {
+                if (shouldCloseStore) activeStateStore.close();
+                else activeStateStore.flush();
+              } catch (err) {
+                storeErr = err;
+              }
             }
-            try {
-              if (shouldCloseStore) activeStateStore.close();
-              else activeStateStore.flush();
-            } catch (err) {
-              storeErr = err;
+            // Close owned artifact & routines stores ONLY after active HTTP requests finish draining.
+            if (ownsRoutinesStore && activeRoutinesStore) {
+              try { activeRoutinesStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
             }
-          }
-          // Close owned artifact & routines stores ONLY after active HTTP requests finish draining.
-          if (ownsRoutinesStore && activeRoutinesStore) {
-            try { activeRoutinesStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
-          }
-          routinesReader?.close();
-          if (ownsAgendaScheduler && activeAgendaScheduler) {
-            try { activeAgendaScheduler.close(); } catch (err) { if (!storeErr) storeErr = err; }
-          }
-          if (ownsForumStore && activeForumStore) {
-            try { activeForumStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
-          }
-          if (ownsArtifactStore && activeArtifactStore) {
-            try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
-          }
-          if (storeErr) reject(storeErr);
-          else resolve();
+            routinesReader?.close();
+            if (ownsAgendaScheduler && activeAgendaScheduler) {
+              try { activeAgendaScheduler.close(); } catch (err) { if (!storeErr) storeErr = err; }
+            }
+            if (ownsForumStore && activeForumStore) {
+              try { activeForumStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+            }
+            if (ownsArtifactStore && activeArtifactStore) {
+              try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+            }
+            if (ownsComputePoolStore && activeComputePoolStore) {
+              try { activeComputePoolStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+            }
+            if (storeErr) reject(storeErr);
+            else resolve();
+          });
         });
-      });
+      })();
       return closePromise;
     },
   };
