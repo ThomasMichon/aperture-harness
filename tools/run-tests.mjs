@@ -27,6 +27,7 @@ const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-whole-system-backups.mjs'),
   join(REPO_ROOT, 'tools', 'test-control-plane.mjs'),
   join(REPO_ROOT, 'tools', 'test-ahp.mjs'),
+  join(REPO_ROOT, 'tools', 'test-venue-tool-muxing.mjs'),
   join(REPO_ROOT, 'tools', 'test-ssh-and-broker.mjs'),
   join(REPO_ROOT, 'tools', 'test-containers.mjs'),
   join(REPO_ROOT, 'tools', 'test-container-rollout.mjs'),

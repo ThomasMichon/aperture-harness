@@ -1818,9 +1818,9 @@ test('[os-boundary] Gateway-served HTTP API, SSE events, /ui/ HTML, localhost re
     const okProxyBody = await okProxy.json();
     assert.equal(okProxyBody.result.hostId, 'host-via-proxy');
 
-    // 3) Schema-derived MCP server exposes all CONTROL_OPERATIONS and calls Gateway identically
+    // 3) Schema-derived MCP server exposes the public MCP operations and calls Gateway identically
     const tools = listControlMcpTools();
-    assert.equal(tools.length, CONTROL_OPERATIONS.length);
+    assert.equal(tools.length, CONTROL_OPERATIONS.filter(op => op.mcpName).length);
     const ctrlClient = createGatewayControlClient({ connector: opConn });
     const mcp = createControlMcpHandler({ controlClient: ctrlClient });
 
@@ -1828,7 +1828,7 @@ test('[os-boundary] Gateway-served HTTP API, SSE events, /ui/ HTML, localhost re
     assert.equal(initReply.result.serverInfo.name, 'aperture-gateway-control');
 
     const listReply = await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
-    assert.equal(listReply.result.tools.length, CONTROL_OPERATIONS.length);
+    assert.deepEqual(listReply.result.tools, tools);
 
     const callReply = await mcp({
       jsonrpc: '2.0',

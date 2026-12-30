@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { assertValidName } from './protocol.mjs';
 import { CLAIM_OWNER_KINDS, isConfirmedDeliberateDetach, normalizeThreadHandback, THREAD_STATUSES } from './thread-custody.mjs';
+import { isReservedMuxedVenuePrefix, normalizeVenueProjection, supportsVenueMuxing } from './venue-projection.mjs';
 
 export const HOST_STATUSES = new Set(['online', 'starting', 'draining', 'offline']);
 export const HARNESS_MODES = new Set(['ro-slot', 'resident-sidecar', 'checkout-free']);
@@ -21,7 +23,7 @@ export const RESERVED_CORE_TOOLS = new Set([
 
 const PREFIX_RE = /^[a-z][a-z0-9_]{1,31}$/u;
 
-export function assertValidVenuePrefix(prefix, StateStoreError) {
+export function assertValidVenuePrefix(prefix, StateStoreError, { host, reservedCode = 'invalid-input' } = {}) {
   if (typeof prefix !== 'string' || !PREFIX_RE.test(prefix)) {
     throw new StateStoreError(
       'invalid-input',
@@ -42,7 +44,23 @@ export function assertValidVenuePrefix(prefix, StateStoreError) {
       );
     }
   }
+  if (supportsVenueMuxing(host) && isReservedMuxedVenuePrefix(prefix)) {
+    throw new StateStoreError(reservedCode, `Venue prefix "${prefix}" is reserved for statically registered Venue tools; choose another prefix`);
+  }
   return prefix;
+}
+
+function incompatibleAhpSchemaError(record, label, StateStoreError) {
+  return new StateStoreError(
+    'incompatible-schema',
+    `${label} uses unsupported schemaVersion=${String(record.schemaVersion)} and is write-blocked pending version-aware repair`,
+  );
+}
+
+export function assertCurrentAhpSchema(record, label, StateStoreError) {
+  if (record?.schemaVersion !== undefined && record.schemaVersion !== 1) {
+    throw incompatibleAhpSchemaError(record, label, StateStoreError);
+  }
 }
 
 /**
@@ -475,15 +493,9 @@ export function createAhpControlOps({
   }
 
   function assertCompatibleAhpSchema(rec, label) {
-    if (rec && rec.schemaVersion !== undefined) {
-      const ver = Number(rec.schemaVersion);
-      if (!Number.isInteger(ver) || ver > 1) {
-        throw new StateStoreError(
-          'incompatible-schema',
-          `${label} uses unsupported schemaVersion=${String(rec.schemaVersion)} and is write-blocked pending version-aware repair`,
-        );
-      }
-    }
+    if (rec?.schemaVersion === undefined) return;
+    const version = Number(rec.schemaVersion);
+    if (!Number.isInteger(version) || version > 1) throw incompatibleAhpSchemaError(rec, label, StateStoreError);
   }
 
   function newVenueLeaseId() {
@@ -592,6 +604,15 @@ export function createAhpControlOps({
 
   // --- 1-to-N Session <-> Venue Attachments (with prefix-collision & idempotency checks) ---
 
+  function validateExistingAttachmentPrefix(attachment, session, reservedCode) {
+    const hosts = getDoc().hosts;
+    const host = hosts?.[attachment.hostId];
+    const currentHost = hosts?.[session?.metadata?.hostId];
+    assertValidVenuePrefix(attachment.prefix, StateStoreError, {
+      host: supportsVenueMuxing(host) ? host : currentHost, reservedCode,
+    });
+  }
+
   function attachVenue({
     sessionId,
     venueId,
@@ -618,7 +639,9 @@ export function createAhpControlOps({
     const now = nowMs();
     const nowIso = currentIso();
     const effectiveOwner = owner ? String(owner) : (session.owner || null);
-    const effectivePrefix = assertValidVenuePrefix(prefix || venue.prefix, StateStoreError);
+    const resolvedHostId = hostId || session.metadata?.hostId || session.machineId;
+    const prefixOptions = { host: doc.hosts?.[resolvedHostId] };
+    const effectivePrefix = assertValidVenuePrefix(prefix || venue.prefix, StateStoreError, prefixOptions);
     // Validate TTL and metadata BEFORE any state reconciliation so invalid inputs never mutate records!
     const ttl = parseTtlSec(ttlSec, 1800);
     const validatedMetadata = assertBoundedJson(metadata, 'metadata');
@@ -660,6 +683,7 @@ export function createAhpControlOps({
           return structuredClone(attachments[existingByKey.attachmentId]);
         }
         if (existingByKey.status === 'attached' || (existingByKey.status === 'pending' && !runtimeConfirmed)) {
+          validateExistingAttachmentPrefix(existingByKey, session);
           return structuredClone(existingByKey);
         }
       }
@@ -694,6 +718,8 @@ export function createAhpControlOps({
       const attLive = Boolean(attVenue && isLeaseLive(attVenue.lease, now) && (!attVenue.lease?.sessionId || attVenue.lease.sessionId === sessionId));
       if (!attLive) continue;
       if (att.venueId === venueId) {
+        assertValidVenuePrefix(att.prefix, StateStoreError, prefixOptions);
+        validateExistingAttachmentPrefix(att, session);
         if (idempotencyKey && att.idempotencyKey !== String(idempotencyKey)) {
           throw new StateStoreError(
             'conflict',
@@ -752,7 +778,6 @@ export function createAhpControlOps({
     reconcileExpiredAttachmentsForVenue(venueId, now, nowIso);
 
     const attachmentId = `att-${randomUUID().slice(0, 12)}`;
-    const resolvedHostId = hostId || session.metadata?.hostId || session.machineId;
     const leaseId = (liveLease && venue.lease?.leaseId) || newVenueLeaseId();
     const leaseExpiresAt = new Date(now + ttl * 1000).toISOString();
     let lifecycleSequence = 1;
@@ -804,7 +829,7 @@ export function createAhpControlOps({
   }
 
   // Confirms ONLY a specific pending attachment reservation (never creates a new attachment or reacquires a released lease).
-  function confirmAttachment(attachmentId) {
+  function confirmAttachment(attachmentId, projection) {
     assertWritable();
     assertValidId(attachmentId, 'attachmentId');
     const attachments = ensureCollection('attachments');
@@ -812,23 +837,26 @@ export function createAhpControlOps({
     const existing = attachments[attachmentId];
     if (!existing) throw new StateStoreError('not-found', `Attachment not found: ${attachmentId}`);
     assertCompatibleAhpSchema(existing, `Attachment ${attachmentId}`);
+    const session = ensureCollection('sessions')[existing.sessionId];
+    validateExistingAttachmentPrefix(existing, session);
     if (existing.status === 'attached') return structuredClone(existing);
     if (existing.status !== 'pending') {
       throw new StateStoreError('conflict', `Attachment "${attachmentId}" is "${existing.status}" and can no longer be confirmed`);
     }
-    const session = ensureCollection('sessions')[existing.sessionId];
     if (!session || session.status === 'draining' || session.status === 'closed') {
       throw new StateStoreError('conflict', `Session "${existing.sessionId}" is not accepting Venue attachments`);
     }
     const now = nowMs();
     const venue = venues[existing.venueId];
-    if (!venue || !isLeaseLive(venue.lease, now) || (venue.lease?.sessionId && venue.lease.sessionId !== existing.sessionId)) {
+    if (!venue || !isLeaseLive(venue.lease, now) || (existing.leaseId && venue.lease?.leaseId !== existing.leaseId)
+      || (venue.lease?.sessionId && venue.lease.sessionId !== existing.sessionId)) {
       throw new StateStoreError('conflict', `Lease for attachment "${attachmentId}" is no longer held by session "${existing.sessionId}"`);
     }
     assertCompatibleAhpSchema(venue, `Venue ${existing.venueId}`);
     const nowIso = currentIso();
     const prevVenue = venue;
     attachments[attachmentId] = deepMergePreservingUnknown(existing, {
+      ...normalizeVenueProjection(projection),
       status: 'attached',
       updatedAt: nowIso,
       revision: existing.revision + 1,
@@ -927,6 +955,7 @@ export function createAhpControlOps({
     health = 'connected',
     reconnectCount = undefined,
     lastError = undefined,
+    projection = undefined,
   }) {
     assertWritable();
     assertValidEnum(health, VENUE_HEALTH_STATES, 'venue connectivity health');
@@ -965,6 +994,7 @@ export function createAhpControlOps({
     if (!session || session.status === 'closed' || session.status === 'draining') {
       throw new StateStoreError('conflict', `Session "${target.sessionId}" is closed or draining; stopping venue renewal`);
     }
+    validateExistingAttachmentPrefix(target, session, 'conflict');
     if (leaseId && target.leaseId && String(leaseId) !== target.leaseId) {
       throw new StateStoreError('conflict', `Lease mismatch for attachment "${target.attachmentId}" (expected "${target.leaseId}")`);
     }
@@ -996,13 +1026,15 @@ export function createAhpControlOps({
       || (prevConnectivity.lastError || null) !== (nextConnectivity.lastError || null)
       || (prevConnectivity.reconnectCount || 0) !== nextConnectivity.reconnectCount;
     const leaseSignificantlyExtended = (nextExpMs - prevExpMs) >= 60_000 || (prevExpMs - now) < (ttl * 500);
-    const shouldPersist = healthChanged || leaseSignificantlyExtended;
+    const projectionPatch = leaseId && leaseId === target.leaseId && health === 'connected'
+      ? normalizeVenueProjection(projection) : {};
+    const projectionChanged = Object.entries(projectionPatch).some(([key, value]) => !isDeepStrictEqual(target[key], value));
+    const shouldPersist = healthChanged || leaseSignificantlyExtended || projectionChanged;
+    const attachmentPatch = { ...projectionPatch, connectivity: nextConnectivity };
 
     if (!shouldPersist) {
       // Steady-state heartbeat: update in-memory connectivity without triggering a redundant whole-file disk rewrite!
-      attachments[target.attachmentId] = deepMergePreservingUnknown(target, {
-        connectivity: nextConnectivity,
-      });
+      attachments[target.attachmentId] = deepMergePreservingUnknown(target, attachmentPatch);
       venues[target.venueId] = deepMergePreservingUnknown(venue, {
         connectivity: nextConnectivity,
       });
@@ -1010,8 +1042,8 @@ export function createAhpControlOps({
     }
 
     attachments[target.attachmentId] = deepMergePreservingUnknown(target, {
+      ...attachmentPatch,
       leaseExpiresAt: nextExpiresAt,
-      connectivity: nextConnectivity,
       updatedAt: nowIso,
       revision: target.revision + 1,
     });
@@ -1042,7 +1074,8 @@ export function createAhpControlOps({
       // Reflect expired venue leases honestly so stale attachments never report as active!
       if (copy.status === 'pending' || copy.status === 'attached') {
         const v = venues[copy.venueId];
-        const live = Boolean(v && isLeaseLive(v.lease, now) && (!v.lease?.sessionId || v.lease.sessionId === copy.sessionId));
+        const live = Boolean(v && isLeaseLive(v.lease, now) && (!copy.leaseId || v.lease?.leaseId === copy.leaseId)
+          && (!v.lease?.sessionId || v.lease.sessionId === copy.sessionId));
         if (!live) {
           copy.status = 'detached';
           copy.detachReason = copy.detachReason || 'lease-expired';
