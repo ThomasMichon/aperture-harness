@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { validateProjectionPathList } from './projection-policy.mjs';
+import { isHomeWorkspace, validateProjectionPathList } from './projection-policy.mjs';
 import { assertValidName } from './protocol.mjs';
 import { CLAIM_OWNER_KINDS, isConfirmedDeliberateDetach, normalizeThreadHandback, THREAD_STATUSES } from './thread-custody.mjs';
 
@@ -301,12 +301,23 @@ export function createAhpControlOps({
     }
   }
 
+  function isHomeVenue({ kind, machineId, workspace }) {
+    return kind === 'home-escape-hatch' || isHomeWorkspace(workspace, getDoc().machines[machineId]);
+  }
+
   function assertMachineVenueReady(venue) {
     if (venue.kind !== 'machine-harness') return;
     const policy = getDoc().machines[venue.machineId]?.blueprintVenuePolicy;
     if (policy?.schemaVersion !== 1 || policy.machineVenue?.enabled !== true || !policy.desiredPolicyDigest
       || !venue.projectionDigest || venue.appliedPolicyDigest !== policy.desiredPolicyDigest) {
       throw new StateStoreError('unavailable', `Machine Venue "${venue.venueId}" is disabled or its projection is out of date; refresh the enabled Machine Venue first`);
+    }
+  }
+
+  function assertPendingVenuePolicy(venue, attachment) {
+    if (isHomeVenue(venue)) assertHomeEscapeHatch(venue.machineId, attachment.homeEscapeHatchApproved === true);
+    if (venue.kind === 'machine-harness' && attachment.appliedPolicyDigest !== venue.appliedPolicyDigest) {
+      throw new StateStoreError('conflict', 'Machine Venue policy changed after attachment was reserved; retry attachment');
     }
   }
 
@@ -359,11 +370,12 @@ export function createAhpControlOps({
     const existing = venues[venueId] || null;
     kind ??= existing?.kind ?? 'static';
     assertValidEnum(kind, VENUE_KINDS, 'venue kind');
-    if (kind === 'home-escape-hatch' || existing?.kind === 'home-escape-hatch') {
+    if (isHomeVenue({ kind, machineId, workspace: workspace !== null ? String(workspace) : existing?.workspace })) {
       assertHomeEscapeHatch(machineId, authorizedHomeApproval === true);
-      if (existing && (existing.kind !== kind || existing.machineId !== machineId)) {
-        throw new StateStoreError('forbidden', 'A Home escape hatch cannot change machine or Venue kind');
-      }
+    }
+    if (existing && (kind === 'home-escape-hatch' || existing.kind === 'home-escape-hatch')
+      && (existing.kind !== kind || existing.machineId !== machineId)) {
+      throw new StateStoreError('forbidden', 'A Home escape hatch cannot change machine or Venue kind');
     }
     if (kind === 'machine-harness' && venueId !== machineId) {
       throw new StateStoreError('invalid-input', 'A Machine Venue uses its machineId as its venueId');
@@ -715,8 +727,6 @@ export function createAhpControlOps({
     const venue = venues[venueId];
     if (!venue) throw new StateStoreError('not-found', `Venue not found: ${venueId}`);
     assertCompatibleAhpSchema(venue, `Venue ${venueId}`);
-    if (venue.kind === 'home-escape-hatch') assertHomeEscapeHatch(venue.machineId, authorizedHomeApproval === true);
-    assertMachineVenueReady(venue);
 
     const now = nowMs();
     const nowIso = currentIso();
@@ -729,6 +739,7 @@ export function createAhpControlOps({
     const liveLease = isLeaseLive(venue.lease, now);
 
     // Resolve completed/active idempotency records BEFORE draining checks so stale retries remain idempotent!
+    let replayPending = null;
     if (idempotencyKey) {
       const keyStr = String(idempotencyKey);
       const existingByKey = Object.values(attachments).find(
@@ -762,14 +773,22 @@ export function createAhpControlOps({
           commitMutation(() => { attachments[existingByKey.attachmentId] = prevExpired; });
           return structuredClone(attachments[existingByKey.attachmentId]);
         }
-        if (existingByKey.status === 'attached' || (existingByKey.status === 'pending' && !runtimeConfirmed)) {
+        if (existingByKey.status === 'attached') {
           return structuredClone(existingByKey);
         }
+        if (existingByKey.status === 'pending' && !runtimeConfirmed) replayPending = existingByKey;
       }
     }
 
+    const homeVenue = isHomeVenue(venue);
+    if (homeVenue) assertHomeEscapeHatch(venue.machineId, authorizedHomeApproval === true);
+    assertMachineVenueReady(venue);
     if (venue.state === 'draining') {
       throw new StateStoreError('conflict', `Venue "${venueId}" is draining and cannot be attached`);
+    }
+    if (replayPending) {
+      assertPendingVenuePolicy(venue, replayPending);
+      return structuredClone(replayPending);
     }
 
     // Snapshot attachments before reconciling expired ones so rollback stays clean.
@@ -803,25 +822,9 @@ export function createAhpControlOps({
             `Venue "${venueId}" is already attached to session "${sessionId}" under a different idempotency key`,
           );
         }
-        if (runtimeConfirmed && att.status === 'pending') {
-          assertCompatibleAhpSchema(att, `Attachment ${att.attachmentId}`);
-          const prevAtt = att;
-          attachments[att.attachmentId] = deepMergePreservingUnknown(att, {
-            status: 'attached',
-            updatedAt: nowIso,
-            revision: att.revision + 1,
-          });
-          const prevVenue = venue;
-          venues[venueId] = deepMergePreservingUnknown(venue, {
-            state: 'claimed',
-            updatedAt: nowIso,
-            revision: venue.revision + 1,
-          });
-          commitMutation(() => {
-            attachments[att.attachmentId] = prevAtt;
-            venues[venueId] = prevVenue;
-          });
-          return structuredClone(attachments[att.attachmentId]);
+        if (att.status === 'pending') {
+          if (runtimeConfirmed) return confirmAttachment(att.attachmentId);
+          assertPendingVenuePolicy(venue, att);
         }
         return structuredClone(att);
       }
@@ -872,6 +875,7 @@ export function createAhpControlOps({
       venueId,
       lifecycleSequence,
       prefix: effectivePrefix,
+      ...(homeVenue ? { homeEscapeHatchApproved: true } : {}),
       ...(venue.kind === 'machine-harness' ? { appliedPolicyDigest: venue.appliedPolicyDigest } : {}),
       leaseId,
       leaseExpiresAt,
@@ -930,11 +934,8 @@ export function createAhpControlOps({
       throw new StateStoreError('conflict', `Lease for attachment "${attachmentId}" is no longer held by session "${existing.sessionId}"`);
     }
     assertCompatibleAhpSchema(venue, `Venue ${existing.venueId}`);
-    if (venue.kind === 'home-escape-hatch') assertHomeEscapeHatch(venue.machineId, true);
     assertMachineVenueReady(venue);
-    if (venue.kind === 'machine-harness' && existing.appliedPolicyDigest !== venue.appliedPolicyDigest) {
-      throw new StateStoreError('conflict', 'Machine Venue policy changed after attachment was reserved; retry attachment');
-    }
+    assertPendingVenuePolicy(venue, existing);
     const nowIso = currentIso();
     const prevVenue = venue;
     attachments[attachmentId] = deepMergePreservingUnknown(existing, {

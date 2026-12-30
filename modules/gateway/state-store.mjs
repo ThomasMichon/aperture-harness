@@ -171,6 +171,23 @@ function deepMergePreservingUnknown(base, patch) {
   return out;
 }
 
+function mergeBlueprintVenuePolicy(existing, next) {
+  const updated = deepMergePreservingUnknown(existing, next ?? {});
+  for (const field of ['schemaVersion', 'desiredPolicyDigest', 'homeDir']) {
+    if (!Object.hasOwn(next ?? {}, field)) delete updated[field];
+  }
+  for (const [group, fields] of [
+    ['machineVenue', ['enabled', 'syncRoots', 'authorizedPaths', 'profile', 'consumingSuites']],
+    ['homeEscapeHatch', ['allowHomeEscapeHatch', 'requireOperatorApproval']],
+  ]) {
+    if (!isPlainObject(updated[group])) continue;
+    const nextGroup = next?.[group] ?? {};
+    for (const field of fields) if (!Object.hasOwn(nextGroup, field)) delete updated[group][field];
+    if (!Object.hasOwn(next ?? {}, group) && !Object.keys(updated[group]).length) delete updated[group];
+  }
+  return next === null && !Object.keys(updated).length ? null : updated;
+}
+
 export function isGatewayStateId(value) {
   return typeof value === 'string' && ID_RE.test(value);
 }
@@ -1345,7 +1362,6 @@ export function createGatewayStateStore({
       ...(capabilities !== undefined ? { capabilities: normalizeStringList(capabilities) } : {}),
       ...(providers !== undefined ? { providers: Array.isArray(providers) ? structuredClone(providers) : [] } : {}),
       ...(platform !== undefined ? { platform: isPlainObject(platform) ? structuredClone(platform) : null } : {}),
-      ...(blueprintVenuePolicy !== undefined ? { blueprintVenuePolicy: structuredClone(blueprintVenuePolicy) } : {}),
       ...(generation !== undefined ? { generation: Number.isSafeInteger(generation) && generation >= 1 ? generation : 1 } : {}),
       ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
       lastSeenAt: nowIso,
@@ -1370,7 +1386,11 @@ export function createGatewayStateStore({
     };
     const prevRecord = existing;
     doc.machines[machineId] = deepMergePreservingUnknown(base, patch);
-    if (blueprintVenuePolicy !== undefined) doc.machines[machineId].blueprintVenuePolicy = patch.blueprintVenuePolicy;
+    if (blueprintVenuePolicy !== undefined) {
+      doc.machines[machineId].blueprintVenuePolicy = mergeBlueprintVenuePolicy(
+        existing?.blueprintVenuePolicy, structuredClone(blueprintVenuePolicy),
+      );
+    }
     commitMutation(() => {
       if (prevRecord) doc.machines[machineId] = prevRecord;
       else delete doc.machines[machineId];

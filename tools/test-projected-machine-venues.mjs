@@ -4,9 +4,9 @@ import {
   chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync,
   symlinkSync, writeFileSync,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
 import {
   buildMachineVenueContainerSpec, buildProjectedContext, parseApertureLoadout,
 } from '../modules/ahp/projected-context.mjs';
@@ -18,13 +18,12 @@ import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 
-const workspace = fileURLToPath(new URL('../', import.meta.url));
 const sha256 = data => createHash('sha256').update(data).digest('hex');
 const admin = { principal: 'operator', roles: ['admin'], allowedMachines: ['worker-a'] };
 const user = { principal: 'member', machineId: 'worker-a', roles: [], allowedMachines: ['worker-a'] };
 
 function fixture(t) {
-  const root = realpathSync(mkdtempSync(join(process.env.APERTURE_TEST_SANDBOX ?? workspace, '.projected-venues-')));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aperture-projected-venues-')));
   t.after(() => {
     function unfreeze(path) {
       const stat = lstatSync(path);
@@ -118,13 +117,13 @@ test('Host projection uses ordered allowlists, scopes, and Knowledge override wi
   ]);
   assert.deepEqual(manifest.files, [
     { path: '.github/skills/adopt/SKILL.md', ownerLayerId: 'filtered', sourceRepoKey: 'forge:domain/suite',
-      blueprintSourceId: null, sha256: sha256('adopted') },
+      blueprintSourceId: null, sha256: sha256('adopted'), executable: false },
     { path: 'AGENTS.md', ownerLayerId: 'knowledge-overlay', sourceRepoKey: 'forge:user/knowledge',
-      blueprintSourceId: 'knowledge', sha256: sha256('knowledge') },
+      blueprintSourceId: 'knowledge', sha256: sha256('knowledge'), executable: false },
     { path: 'plugins/allowed/plugin.json', ownerLayerId: 'filtered', sourceRepoKey: 'forge:domain/suite',
-      blueprintSourceId: null, sha256: sha256('{}') },
+      blueprintSourceId: null, sha256: sha256('{}'), executable: false },
     { path: 'rules/shared.md', ownerLayerId: 'precedence', sourceRepoKey: null,
-      blueprintSourceId: null, sha256: sha256('last consuming suite') },
+      blueprintSourceId: null, sha256: sha256('last consuming suite'), executable: false },
   ]);
   assert.deepEqual(readdirSync(join(output, 'rules')), ['shared.md']);
   assert.deepEqual(readdirSync(output).sort(), ['.github', 'AGENTS.md', 'harness-provenance.json', 'plugins', 'rules']);
@@ -302,10 +301,10 @@ test('Only an authorized Knowledge mirror owner can refresh and the Gateway requ
   assert.equal(state.getVenue('knowledge').customizationNonce, refreshed.result.customizationNonce);
 });
 
-function policyFixture(t, refreshProjectedVenue) {
+function policyFixture(t, refreshProjectedVenue, options = {}) {
   const state = createGatewayStateStore();
   t.after(() => state.close());
-  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], refreshProjectedVenue });
+  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], refreshProjectedVenue, ...options });
   const venueId = 'worker-a';
   const sessionId = 'session-a';
   state.upsertSession({ sessionId, machineId: venueId, status: 'active', owner: admin.principal });
@@ -406,6 +405,159 @@ test('Blueprint reconciliation detects an incompatible Machine Venue handle befo
   ] }), { code: 'conflict' });
   assert.deepEqual(f.state.listMachines(), machines);
   assert.deepEqual(f.state.listVenues(), venues);
+});
+
+test('A direct home workspace requires policy and operator approval regardless of Venue kind', async t => {
+  const f = policyFixture(t);
+  const record = { machineId: f.venueId, venueId: 'standalone', kind: 'static', prefix: 'standalone',
+    workspace: 'c:/users/example/' };
+  // An existing Venue can predate the machine reporting its home.
+  f.state.upsertVenue(record);
+  f.state.upsertMachine({ machineId: f.venueId, platform: { os: 'windows', homeDir: 'C:\\Users\\Example' } });
+  const attach = { venueId: record.venueId, sessionId: f.sessionId };
+  assert.equal((await f.dispatch('venues.attach', { ...attach, operatorApproved: true })).code, 'forbidden');
+  f.reconcile({}, { machines: [{ machineId: f.venueId, os: 'windows', homeEscapeHatch: { allowHomeEscapeHatch: true } }] });
+  assert.equal((await f.dispatch('venues.upsert', { ...record, operatorApproved: true }, user)).code, 'forbidden');
+  assert.equal((await f.dispatch('venues.upsert', { ...record, operatorApproved: true })).ok, true);
+  assert.equal((await f.dispatch('venues.attach', attach)).code, 'forbidden');
+  const pending = await f.dispatch('venues.attach', { ...attach, operatorApproved: true });
+  assert.equal(pending.result.status, 'pending');
+  f.reconcile(null);
+  assert.throws(() => f.state.confirmAttachment(pending.result.attachmentId), { code: 'forbidden' });
+});
+
+test('Projected executable scripts retain execute permission and mode-only changes refresh the digest',
+  { skip: process.platform === 'win32' && 'Windows ACLs do not expose POSIX execute bits' }, t => {
+    const { args, base, output } = machineFixture(t);
+    const hook = put(base, 'hooks/check.sh', '#!/bin/sh\nexit 0\n');
+    chmodSync(hook, 0o644);
+    const before = buildProjectedContext(args);
+    chmodSync(hook, 0o744);
+    const after = buildProjectedContext(args);
+    const hookMode = result => result.provenance.files.find(file => file.path === 'hooks/check.sh');
+    assert.equal(hookMode(before).sha256, hookMode(after).sha256);
+    assert.equal(hookMode(before).executable, false);
+    assert.equal(hookMode(after).executable, true);
+    assert.notEqual(before.projectionDigest, after.projectionDigest);
+    assert.equal(lstatSync(join(output, 'hooks', 'check.sh')).mode & 0o777, 0o555);
+    after.retirePrevious();
+  });
+
+test('Changing the normalized OS invalidates an otherwise identical applied Machine Venue policy', async t => {
+  const f = policyFixture(t, () => ({ projectionDigest: sha256('unchanged') }));
+  const declare = os => f.reconcile(null, { machines: [{ machineId: f.venueId, os, machineVenue: { enabled: true } }] });
+  declare('Linux');
+  const before = await f.refresh();
+  declare('linux');
+  assert.equal(f.state.getMachine(f.venueId).blueprintVenuePolicy.desiredPolicyDigest, before.result.appliedPolicyDigest);
+  declare('Windows');
+  assert.notEqual(f.state.getMachine(f.venueId).blueprintVenuePolicy.desiredPolicyDigest, before.result.appliedPolicyDigest);
+  assert.equal((await f.attach()).code, 'unavailable');
+  assert.equal((await f.refresh()).ok, true);
+  assert.equal((await f.attach()).result.status, 'pending');
+});
+
+test('OS reconciliation updates the existing Venue platform without resetting its prefix, projection, or live lease', async t => {
+  const f = policyFixture(t, () => ({ projectionDigest: sha256('active projection') }));
+  f.reconcile({});
+  assert.equal((await f.refresh()).ok, true);
+  const pending = await f.attach();
+  f.state.confirmAttachment(pending.result.attachmentId);
+  const before = f.state.getVenue(f.venueId);
+  f.reconcile(null, { machines: [{ machineId: f.venueId, os: 'win32', machineVenue: { enabled: true } }] });
+  const updated = f.state.getVenue(f.venueId);
+  assert.equal(updated.platform, 'win32');
+  for (const field of ['prefix', 'projectionDigest', 'appliedPolicyDigest', 'lease', 'state']) {
+    assert.deepEqual(updated[field], before[field]);
+  }
+});
+
+test('Completed attachment and detachment replays survive revocation but pending replays do not', async t => {
+  const f = policyFixture(t, () => ({ projectionDigest: sha256('active projection') }));
+  const reserve = idempotencyKey => f.dispatch('venues.attach', { venueId: f.venueId, sessionId: f.sessionId, idempotencyKey });
+  f.reconcile({});
+  assert.equal((await f.refresh()).ok, true);
+  const first = await reserve('first');
+  const attached = f.state.confirmAttachment(first.result.attachmentId);
+  f.reconcile(null);
+  assert.deepEqual((await reserve('first')).result, attached);
+  const detached = f.state.detachVenue({ attachmentId: attached.attachmentId, cleanupConfirmed: true });
+  assert.deepEqual((await reserve('first')).result, detached);
+  f.reconcile({});
+  assert.equal((await reserve('second')).result.status, 'pending');
+  f.reconcile(null);
+  assert.equal((await reserve('second')).code, 'unavailable');
+});
+
+test('Resume releases an invalidated pending attachment only after the provider confirms cleanup', async t => {
+  for (const cleanupConfirmed of [true, false]) {
+    const operations = [];
+    const f = policyFixture(t, () => ({ projectionDigest: sha256('projected') }), {
+      listLiveProviders: () => [{ role: 'provider', machineId: 'worker-a' }],
+      openHubStream: async () => {
+        let onData;
+        return { ok: true, stream: {
+          onData: handler => { onData = handler; }, onClose() {}, end() {},
+          write(bytes) {
+            const request = JSON.parse(String(bytes));
+            operations.push(request);
+            if (request.op === 'venue.attach') f.reconcile(null);
+            if (request.op === 'venue.detach') assert.equal(f.state.listAttachments()[0].status, 'pending');
+            onData(Buffer.from(`${JSON.stringify({ ok: request.op !== 'venue.detach' || cleanupConfirmed })}\n`));
+          },
+        } };
+      },
+    });
+    f.reconcile({});
+    assert.equal((await f.refresh()).ok, true);
+    f.state.upsertHost({ hostId: 'host-a', machineId: f.venueId, status: 'online', owner: admin.principal });
+    f.state.upsertSession({ sessionId: f.sessionId, machineId: f.venueId, owner: admin.principal, status: 'suspended',
+      metadata: { hostId: 'host-a', suspendedVenueIds: [f.venueId] } });
+    const res = await f.dispatch('sessions.resume', { sessionId: f.sessionId });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.deepEqual(operations.map(rpc => rpc.op), ['session.resume', 'venue.attach', 'venue.detach']);
+    assert.equal(operations[2].leaseId, operations[1].leaseId);
+    assert.equal(res.result.reattachErrors[0].code, 'unavailable');
+    assert.equal(f.state.listAttachments()[0].status, cleanupConfirmed ? 'detached' : 'pending');
+    assert.equal(f.state.getVenue(f.venueId).state, cleanupConfirmed ? 'available' : 'draining');
+  }
+});
+
+test('Control and state machine read RPCs redact out-of-scope policies, including for scoped admins', async t => {
+  const f = policyFixture(t);
+  f.reconcile({ authorizedPaths: ['/data/private'], syncRoots: ['/data/sync'] });
+  for (const actor of [user, admin]) {
+    const excluded = { ...actor, allowedMachines: ['worker-b'] };
+    for (const [op, params] of [['machines.list', {}], ['machines.get', { machineId: f.venueId }]]) {
+      const stateRead = who => dispatchStateRpc(f.state, { op, params }, who);
+      for (const [allowed, denied] of [[await f.dispatch(op, params, actor), await f.dispatch(op, params, excluded)],
+        [stateRead(actor), stateRead(excluded)]]) {
+        const machine = response => Array.isArray(response.result) ? response.result[0] : response.result;
+        assert.deepEqual(machine(allowed).blueprintVenuePolicy.machineVenue.authorizedPaths, ['/data/private']);
+        assert.equal(machine(denied).blueprintVenuePolicy, undefined);
+        assert.doesNotMatch(JSON.stringify(denied), /\/data\/(?:private|sync)/u);
+      }
+    }
+  }
+});
+
+test('Reconciliation removes revoked policy fields but preserves Gateway-only N+1 fields', t => {
+  const f = policyFixture(t);
+  f.state.upsertMachine({ machineId: f.venueId, blueprintVenuePolicy: {
+    schemaVersion: 1, desiredPolicyDigest: sha256('prior'), futureRoot: { value: 'retained' },
+    machineVenue: { enabled: true, authorizedPaths: ['/data/revoked'], syncRoots: ['/data/revoked'],
+      profile: 'review', consumingSuites: ['revoked'], futureMounts: ['later'] },
+    homeEscapeHatch: { allowHomeEscapeHatch: true, requireOperatorApproval: false, futureConsent: 'later' },
+  } });
+  f.reconcile({});
+  const policy = f.state.getMachine(f.venueId).blueprintVenuePolicy;
+  assert.deepEqual(policy.futureRoot, { value: 'retained' });
+  assert.deepEqual(policy.machineVenue, { enabled: true, futureMounts: ['later'] });
+  assert.deepEqual(policy.homeEscapeHatch, { allowHomeEscapeHatch: false, requireOperatorApproval: true, futureConsent: 'later' });
+  f.reconcile(null);
+  assert.deepEqual(f.state.getMachine(f.venueId).blueprintVenuePolicy, {
+    futureRoot: { value: 'retained' }, machineVenue: { futureMounts: ['later'] }, homeEscapeHatch: { futureConsent: 'later' },
+  });
 });
 
 test('Aperture discovery prefers aperture/ and preserves additive Blueprint and loadout fields', t => {

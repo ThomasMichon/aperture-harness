@@ -69,7 +69,7 @@ function readRegularFile(path, root, stat) {
       || lstatSync(path).isSymbolicLink() || !contains(root, realpathSync(path))) {
       throw new Error(`Projection input changed while opening: ${path}`);
     }
-    return readFileSync(fd);
+    return { bytes: readFileSync(fd), executable: (opened.mode & 0o111) !== 0 };
   } finally { closeSync(fd); }
 }
 
@@ -103,8 +103,8 @@ function readLayer(root, subpath, suite, commonOnly) {
         if (!contains(root, realpathSync(path))) throw new Error(`Projection input escapes its layer root: ${path}`);
         walk(path, parts);
       } else {
-        const bytes = readRegularFile(path, root, stat);
-        files.set(parts.join('/'), { bytes, sha256: digest(bytes) });
+        const { bytes, executable } = readRegularFile(path, root, stat);
+        files.set(parts.join('/'), { bytes, executable, sha256: digest(bytes) });
       }
     }
   }
@@ -156,12 +156,13 @@ function publishProjection(output, files, provenance, retainPrevious) {
   const directories = new Set([stage]);
   let backedUp = false;
   try {
-    for (const [name, { bytes }] of [...files, ['harness-provenance.json', { bytes: `${JSON.stringify(provenance, null, 2)}\n` }]]) {
+    for (const [name, { bytes, executable }] of [...files, ['harness-provenance.json', { bytes: `${JSON.stringify(provenance, null, 2)}\n` }]]) {
       const path = join(stage, ...name.split('/'));
       for (let dir = dirname(path); !directories.has(dir); dir = dirname(dir)) directories.add(dir);
       mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, bytes, { flag: 'wx', mode: 0o444 });
-      chmodSync(path, 0o444);
+      const mode = executable ? 0o555 : 0o444;
+      writeFileSync(path, bytes, { flag: 'wx', mode });
+      chmodSync(path, mode);
     }
     if (process.platform !== 'win32') {
       for (const dir of directories) chmodSync(dir, 0o555);
@@ -245,7 +246,7 @@ export function buildProjectedContext({
       }
       const mapped = subpath || '.';
       entry.mappedSubpaths.push(mapped);
-      content.push([mapped, entriesSorted(files).map(([name, file]) => [name, file.sha256])]);
+      content.push([mapped, entriesSorted(files).map(([name, file]) => [name, file.sha256, file.executable])]);
       for (const [name, file] of files) {
         const owned = { ...file, path: name, ownerLayerId: id, sourceRepoKey: entry.sourceRepoKey, blueprintSourceId: entry.blueprintSourceId };
         const key = name.toLowerCase();
@@ -299,7 +300,7 @@ export function buildProjectedContext({
   }
   const projectionDigest = digest(canonical({ targetKind, layers, loadout: parsed, ...(facts ? { machineFacts: facts } : {}) }));
   function putGenerated(path, bytes, owner = {}) {
-    projected.set(path.toLowerCase(), { bytes, path, sha256: digest(bytes), ownerLayerId: owner.ownerLayerId ?? null,
+    projected.set(path.toLowerCase(), { bytes, path, executable: false, sha256: digest(bytes), ownerLayerId: owner.ownerLayerId ?? null,
       sourceRepoKey: owner.sourceRepoKey ?? null, blueprintSourceId: owner.blueprintSourceId ?? null });
   }
   if (facts) {

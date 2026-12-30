@@ -5,11 +5,12 @@ import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
 import { runWithForgeRequestContext } from './forge-adapters.mjs';
 import { assertValidBranchName, normalizeForgeRepo } from './forge-normalize.mjs';
 import { isForgePrClaimResourceId, MAX_PR_WAIT_EVENTS, resolvePrOwningThread } from './forge-store.mjs';
+import { isHomeWorkspace } from './projection-policy.mjs';
 import { assertCustodyOperatorId, normalizeResourceKey } from './resource-fence.mjs';
 import { evaluateRoutineEvidence, MAX_ROUTINE_EXIT_CRITERIA, queryEmptyInbox } from './routines-and-inbox.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
 import { assertValidVenuePrefix, PROJECTED_VENUE_KINDS, VENUE_KINDS } from './state-ahp.mjs';
-import { assertPublicSessionMetadata, configuredMachineOwnerAllows, isAdminActor } from './state-service.mjs';
+import { assertPublicSessionMetadata, configuredMachineOwnerAllows, isAdminActor, redactMachineVenuePolicy } from './state-service.mjs';
 import { StateStoreError, createNdjsonLineParser } from './state-store.mjs';
 import {
   evaluateHostStateReclamation,
@@ -89,6 +90,13 @@ export const CONTROL_OPERATIONS = Object.freeze([
         service: { type: 'string' },
       },
     },
+  },
+  {
+    op: 'machines.get',
+    mcpName: 'aperture_machines_get',
+    mutating: false,
+    description: 'Read one fleet machine. Machine Venue policy is visible only to authorized principals.',
+    inputSchema: { type: 'object', required: ['machineId'], properties: { machineId: { type: 'string' } } },
   },
   {
     op: 'roles.list',
@@ -2518,7 +2526,7 @@ export function createControlPlane({
   }
 
   function canReadVenue(venue, actor, admin) {
-    if (!PROJECTED_VENUE_KINDS.has(venue.kind) && venue.kind !== 'home-escape-hatch') return true;
+    if (!PROJECTED_VENUE_KINDS.has(venue.kind) && !isHomeVenue(venue)) return true;
     if (!actor) return false;
     try {
       assertMachineAuthorized(venue.machineId, actor, admin);
@@ -2528,6 +2536,11 @@ export function createControlPlane({
       if (err?.code !== 'forbidden') throw err;
       return false;
     }
+  }
+
+  function isHomeVenue(venue) {
+    return venue.kind === 'home-escape-hatch'
+      || (venue.workspace && isHomeWorkspace(venue.workspace, requireStore().getMachine(venue.machineId)));
   }
 
   function assertClaimAuthorized(store, claim, actor, admin) {
@@ -2643,14 +2656,8 @@ export function createControlPlane({
     const store = requireStore();
     const providers = listLiveProviders(filter.machineId ? { machineId: filter.machineId } : {});
     const machines = store.listMachines(filter.machineId ? { machineId: filter.machineId } : {});
-    const filteredMachines = machines.filter(m => !filter.machineId || m.machineId === filter.machineId).map(machine => {
-      const { blueprintVenuePolicy, ...other } = machine;
-      if (!blueprintVenuePolicy) return machine;
-      const venue = store.getVenue(machine.machineId);
-      return canReadVenue(venue?.kind === 'machine-harness' ? venue : {
-        kind: 'machine-harness', machineId: machine.machineId,
-      }, actor, admin) ? machine : other;
-    });
+    const filteredMachines = machines.filter(m => !filter.machineId || m.machineId === filter.machineId)
+      .map(machine => redactMachineVenuePolicy(store, machine, actor, statePolicy, admin));
     const hosts = store.listHosts(filter.machineId ? { machineId: filter.machineId } : {}).map(h => ({
       ...h,
       liveProvider: providers.some(p => p.service === h.service && p.role === h.role && p.machineId === h.machineId),
@@ -2796,6 +2803,30 @@ export function createControlPlane({
         onWriteError(err);
       }
     });
+  }
+
+  async function confirmProviderAttachment(store, reserved, { service, role, machineId, actor, beforeConfirm }) {
+    try {
+      beforeConfirm?.();
+      return store.confirmAttachment(reserved.attachmentId);
+    } catch (confirmErr) {
+      const cleanup = await requestProviderJsonRpc({
+        service, role, machineId, actor,
+        request: { op: 'venue.detach', sessionId: reserved.sessionId, venueId: reserved.venueId, leaseId: reserved.leaseId },
+        timeoutMs: 2000,
+      }).catch(() => null);
+      try {
+        if (cleanup?.ok === true) {
+          store.detachVenue({
+            attachmentId: reserved.attachmentId, leaseId: reserved.leaseId,
+            reason: 'attach-confirmation-failed', cleanupConfirmed: true,
+          });
+        } else {
+          store.transitionVenueState(reserved.venueId, { state: 'draining' });
+        }
+      } catch {}
+      throw confirmErr;
+    }
   }
 
   // Resolves a session's owning Host for chat operations after machine and ownership checks.
@@ -3840,7 +3871,10 @@ export function createControlPlane({
           result = buildObservatorySnapshot(params, actor, admin);
           break;
         case 'machines.list':
-          result = store.listMachines(params);
+          result = store.listMachines(params).map(machine => redactMachineVenuePolicy(store, machine, actor, statePolicy, admin));
+          break;
+        case 'machines.get':
+          result = redactMachineVenuePolicy(store, store.getMachine(params.machineId), actor, statePolicy, admin);
           break;
         case 'roles.list':
           result = listLiveProviders(params);
@@ -4189,7 +4223,7 @@ export function createControlPlane({
               if (!v) throw new StateStoreError('not-found', `Venue not found: ${vid}`);
               assertMachineAuthorized(v.machineId, actor, admin);
               assertOwnedOrAdmin(v, actor, admin, `venue "${vid}"`);
-              if (v.kind === 'home-escape-hatch') {
+              if (isHomeVenue(v)) {
                 throw new StateStoreError('forbidden', 'Attach a home escape hatch separately with explicit admin operator approval');
               }
               if (v.state === 'draining') {
@@ -5079,8 +5113,10 @@ export function createControlPlane({
                     },
                     timeoutMs: 15_000,
                   });
+                  if (ack.ok === true) return confirmProviderAttachment(store, reserved, {
+                    service: venueSvc, role: venueRole, machineId: v.machineId, actor, beforeConfirm: assertAgendaWriter,
+                  });
                   assertAgendaWriter?.();
-                  if (ack.ok === true) return store.confirmAttachment(reserved.attachmentId);
                   if (ack.explicitRejection) {
                     try { store.detachVenue({ attachmentId: reserved.attachmentId, reason: 'resume-reattach-rejected' }); } catch {}
                     throw new StateStoreError('venue-attach-failed', `Venue "${vid}" rejected reattach: ${ack.message || 'rejected'}`);
@@ -7196,29 +7232,7 @@ export function createControlPlane({
               timeoutMs: 15_000,
             });
             if (ack.ok === true) {
-              try {
-                return store.confirmAttachment(reserved.attachmentId);
-              } catch (confirmErr) {
-                const cleanup = await requestProviderJsonRpc({
-                  service: venueSvc,
-                  role: venueRole,
-                  machineId: venue.machineId,
-                  actor,
-                  request: { op: 'venue.detach', sessionId: reserved.sessionId, venueId: reserved.venueId, leaseId: reserved.leaseId },
-                  timeoutMs: 2000,
-                }).catch(() => null);
-                try {
-                  if (cleanup?.ok === true) {
-                    store.detachVenue({
-                      attachmentId: reserved.attachmentId, leaseId: reserved.leaseId,
-                      reason: 'attach-confirmation-failed', cleanupConfirmed: true,
-                    });
-                  } else {
-                    store.transitionVenueState(reserved.venueId, { state: 'draining' });
-                  }
-                } catch {}
-                throw confirmErr;
-              }
+              return confirmProviderAttachment(store, reserved, { service: venueSvc, role: venueRole, machineId: venue.machineId, actor });
             }
             if (ack.explicitRejection) {
               try { store.detachVenue({ attachmentId: reserved.attachmentId, reason: 'runtime-attach-rejected' }); } catch {}

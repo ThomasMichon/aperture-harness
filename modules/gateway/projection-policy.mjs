@@ -66,6 +66,24 @@ export function validateProjectionPathList(value, label) {
   return stringList(value, label, validateHostDataPath);
 }
 
+export function isHomeWorkspace(workspace, machine) {
+  if (typeof workspace !== 'string' || !workspace) return false;
+  if (/^~[/\\]*$/u.test(workspace)) return true;
+  for (const home of [machine?.platform?.homeDir, machine?.blueprintVenuePolicy?.homeDir, machine?.metadata?.homeDir]) {
+    if (typeof home !== 'string' || !home) continue;
+    const windows = ['win32', 'windows'].includes(machine?.platform?.os?.toLowerCase?.())
+      || /^(?:[a-z]:[/\\]|[/\\]{2})/iu.test(home);
+    const paths = windows ? win32 : posix;
+    if (!paths.isAbsolute(home) || !paths.isAbsolute(workspace)) continue;
+    const canonical = path => windows
+      ? win32.normalize(path.replace(/^\\\\\?\\UNC\\/iu, '\\\\').replace(/^\\\\\?\\/u, ''))
+        .replace(/[. ]+(?=\\|$)/gu, '').replace(/\\+$/u, '').toLowerCase()
+      : posix.normalize(path).replace(/\/+$/u, '');
+    if (canonical(home) === canonical(workspace)) return true;
+  }
+  return false;
+}
+
 function parseSuite(raw, label, defaults = {}) {
   const suite = { ...defaults, ...object(raw, label) };
   validateProjectionId(suite.id, `${label}.id`);
