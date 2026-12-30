@@ -12,17 +12,20 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
   if ([string]::IsNullOrWhiteSpace($line)) { continue }
   $id = 0
   try {
-    $req = $line | ConvertFrom-Json
-    $id = [int]$req.id
-    $path = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String([string]$req.pathB64))
-    if ($req.op -eq 'staging') {
+    $parts = $line.Split([char]9)
+    if ($parts.Length -ne 4) { throw 'Malformed ACL request' }
+    $id = [int]$parts[0]
+    $op = $parts[1]
+    $directoryOnly = $parts[2] -eq '1'
+    $path = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($parts[3]))
+    if ($op -eq 'staging') {
       $acl = [Security.AccessControl.DirectorySecurity]::new()
       $acl.SetAccessRuleProtection($true, $false)
       $rule = [Security.AccessControl.FileSystemAccessRule]::new(
         $user, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
       $acl.AddAccessRule($rule)
       [IO.Directory]::SetAccessControl($path, $acl)
-    } elseif ($req.op -eq 'database') {
+    } elseif ($op -eq 'database') {
       $dir = [IO.Path]::GetDirectoryName($path)
       $allowedPaths = @($path, "$path-wal", "$path-shm", "$path-journal")
       $acl = [IO.Directory]::GetAccessControl($dir)
@@ -43,7 +46,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
           $user, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
         [IO.Directory]::SetAccessControl($dir, $privateDir)
       }
-      if (-not [bool]$req.directoryOnly) {
+      if (-not $directoryOnly) {
         foreach ($file in $allowedPaths) {
           if (![IO.File]::Exists($file)) { continue }
           $privateFile = [Security.AccessControl.FileSecurity]::new()
@@ -65,20 +68,25 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
 
 const ENCODED_LOOP_SCRIPT = Buffer.from(POWERSHELL_LOOP_SCRIPT, 'utf16le').toString('base64');
 
+function formatRequestLine({ id, op, directoryOnly, pathB64 }) {
+  if (op !== 'staging' && op !== 'database') throw new Error('Unsupported ACL operation');
+  return `${id}\t${op}\t${directoryOnly ? '1' : '0'}\t${pathB64}\n`;
+}
+
 function resolvePowerShellPath() {
   const root = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
   return join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 }
 
 function runDirectFallback({ op, path, directoryOnly = false, timeoutMs = DEFAULT_TIMEOUT_MS }) {
-  const payload = JSON.stringify({
+  const payload = formatRequestLine({
     id: 1,
     op,
     pathB64: Buffer.from(String(path), 'utf16le').toString('base64'),
     directoryOnly: Boolean(directoryOnly),
   });
   const res = spawnSync(resolvePowerShellPath(), ['-NoProfile', '-NonInteractive', '-EncodedCommand', ENCODED_LOOP_SCRIPT], {
-    input: `${payload}\n`,
+    input: payload,
     windowsHide: true,
     timeout: timeoutMs,
     encoding: 'utf8',
@@ -220,7 +228,7 @@ if (!isMainThread && parentPort && workerData?.apertureWindowsAclWorker === true
     try {
       const proc = ensureChild(exePath);
       pending = { id, signal };
-      proc.stdin.write(`${JSON.stringify({ id, op, pathB64, directoryOnly: Boolean(directoryOnly) })}\n`);
+      proc.stdin.write(formatRequestLine({ id, op, pathB64, directoryOnly: Boolean(directoryOnly) }));
     } catch {
       pending = { id, signal };
       stopChild();
