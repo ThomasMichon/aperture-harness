@@ -745,6 +745,14 @@ export function resolveRoutinesStorePath(override, configured) {
   return resolve(path);
 }
 
+function resolveIntakeStorePath(path) {
+  if (path === undefined) return null;
+  if (typeof path !== 'string' || !path.trim() || path.includes('\0') || path.trim() === ':memory:') {
+    throw new Error('Routing intake store path (--intake-store-path or routingIntakeStorePath) must be a non-empty file path');
+  }
+  return resolve(path);
+}
+
 export async function main(argv) {
   const { positional, flags } = parseArgs(argv);
   const [command] = positional;
@@ -762,6 +770,7 @@ export async function main(argv) {
     if (flags['forum-store'] !== undefined) resolveForumStorePath(flags['forum-store']);
     resolveAgentQueueConfigPath(flags['agent-queue-store-path']);
     if (flags['routines-store-path'] !== undefined) resolveRoutinesStorePath(flags['routines-store-path']);
+    if (flags['intake-store-path'] !== undefined) resolveIntakeStorePath(flags['intake-store-path']);
     if (flags['healthz-mode'] !== undefined) {
       const cliHealthzMode = String(flags['healthz-mode']);
       if (cliHealthzMode !== 'full' && cliHealthzMode !== 'minimal') {
@@ -795,6 +804,7 @@ export async function main(argv) {
           resolveForumStorePath(flags['forum-store'], c.forumStorePath);
           resolveAgentQueueConfigPath(flags['agent-queue-store-path'], c.agentQueueStorePath);
           resolveRoutinesStorePath(flags['routines-store-path'], c.routinesStorePath);
+          resolveIntakeStorePath(flags['intake-store-path'] ?? c.routingIntakeStorePath);
           if (c.port !== undefined) {
             const p = Number(c.port);
             if (!Number.isSafeInteger(p) || p < 0 || p > 65535) throw new Error(`Invalid gateway-hub port: ${c.port}`);
@@ -878,6 +888,7 @@ export async function main(argv) {
       const forumStorePath = resolveForumStorePath(flags['forum-store'], cfg.forumStorePath);
       const agentQueueStorePath = resolveAgentQueueConfigPath(flags['agent-queue-store-path'], cfg.agentQueueStorePath);
       const routinesStorePath = resolveRoutinesStorePath(flags['routines-store-path'], cfg.routinesStorePath);
+      const routingIntakeStorePath = resolveIntakeStorePath(flags['intake-store-path'] ?? cfg.routingIntakeStorePath);
       const agendaPath = flags['agenda-store-path'] ?? process.env.APERTURE_AGENDA_STORE_PATH ?? cfg.agendaStorePath;
       const agendaStorePath = agendaPath ? resolve(agendaPath) : null;
       const isCliRecoveryPaused = () => {
@@ -914,7 +925,7 @@ export async function main(argv) {
       const postgresRecovery = Boolean(configuredRecoveryPath && relPg && !stateIdentity);
       const { assertNoInterruptedRestore } = await import('./state-store.mjs');
       assertNoInterruptedRestore(statePath, relSqlitePath, recoveryStatePath, artifactStoreDir, workingWikiDir,
-        forumStorePath, routinesStorePath, agendaStorePath, forgeStorePath, computePoolStorePath);
+        forumStorePath, routinesStorePath, routingIntakeStorePath, agendaStorePath, forgeStorePath, computePoolStorePath);
       let authorityPaths = null;
       try {
         authorityPaths = gatewayAuthorityStorePaths({
@@ -1031,6 +1042,7 @@ export async function main(argv) {
         forumStorePath,
         agentQueueStorePath,
         routinesStorePath,
+        routingIntakeStorePath,
         statePolicy: stateCfg?.policy || {},
         providerPolicy: cfg.providerPolicy || {},
         hubMachineId: stateCfg?.machineId || 'gateway-hub',

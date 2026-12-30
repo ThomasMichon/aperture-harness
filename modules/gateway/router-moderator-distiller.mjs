@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { StateStoreError } from './state-store.mjs';
+import { isIntakeRouterDecision } from './routing-intake.mjs';
 
 // Phase 9.3: Stateless `decision.ask` Router, Sharded/Rolling Moderators & Idle-Capacity Knowledge Distiller.
 // Architectural invariants from `visions/forum-and-agenda.md` (§§3, 7, 8):
@@ -92,6 +93,17 @@ export function createStatelessRouter({
       throw new StateStoreError('invalid-input', `Unsupported router task "${String(effectiveTask)}"`);
     }
 
+    const raw = await askDecision(effectiveTask, payload, { actor, workClass, threadId });
+    const validated = validateRouterDecision(effectiveTask, raw, domainSet);
+    return {
+      routedViaLlm: true,
+      deterministic: false,
+      task: effectiveTask,
+      decision: validated,
+    };
+  }
+
+  async function askDecision(effectiveTask, payload, { actor, workClass, threadId }) {
     const serialized = JSON.stringify(payload || {});
     if (serialized.length > maxPromptChars) {
       throw new StateStoreError('payload-too-large', `Router payload (${serialized.length} chars) exceeds maxPromptChars (${maxPromptChars})`);
@@ -113,13 +125,22 @@ export function createStatelessRouter({
       throw new StateStoreError('invalid-router-output', `decision.ask (${effectiveTask}) must return a structured JSON object`);
     }
 
-    const validated = validateRouterDecision(effectiveTask, raw, domainSet);
-    return {
-      routedViaLlm: true,
-      deterministic: false,
-      task: effectiveTask,
-      decision: validated,
-    };
+    return raw;
+  }
+
+  async function routeIntake({ message, title, sourceKind, requirements, candidates = [], actor = null } = {}) {
+    if (!Array.isArray(candidates) || candidates.length > 5 || candidates.some(candidate =>
+      !isPlainObject(candidate) || typeof candidate.threadId !== 'string' || !SAFE_ID_RE.test(candidate.threadId))) {
+      throw new StateStoreError('invalid-input', 'Intake routing requires at most five candidate threads with valid IDs');
+    }
+    const payload = { message, title, sourceKind, requirements, candidates };
+    const workClass = sourceKind === 'operator' ? 'interactive' : sourceKind === 'routine' ? 'routine' : 'background';
+    const raw = await askDecision('intake-routing', payload, { actor, workClass });
+    if (!isIntakeRouterDecision(raw, candidates)) {
+      throw new StateStoreError('invalid-router-output', 'Intake routing returned an invalid decision or an unknown candidate thread');
+    }
+    const { routeKind, confidence, rationale, targetThreadId, proposedMode, proposedAssignmentMode } = raw;
+    return { routeKind, confidence, rationale, targetThreadId, proposedMode, proposedAssignmentMode };
   }
 
   function parseStrictBoolean(val, field, defaultVal = undefined) {
@@ -184,7 +205,7 @@ export function createStatelessRouter({
     return { llmCallCount, deterministicShortCircuitCount };
   }
 
-  return { routeEvent, stats };
+  return { routeEvent, routeIntake, stats };
 }
 
 /**

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
+import { askHostDecision } from '../modules/ahp/host-decisions.mjs';
 import {
   createKnowledgeDistiller,
   createModeratorCoordinator,
@@ -20,6 +21,34 @@ function makeTmp(prefix) {
 describe('Phase 9.3 Stateless decision.ask Router, Sharded Moderators & Knowledge Distiller', () => {
   after(() => {
     for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
+  });
+
+  test('Intake routes through the Host stateless choice protocol and verifies its candidate selection', async () => {
+    const actor = { principal: 'operator', allowedMachines: ['machine-a'] };
+    const input = { message: 'Keep the earlier work', sourceKind: 'operator', actor,
+      candidates: [{ threadId: 'earlier-thread', title: 'Earlier work', score: 0.6 }] };
+    const ask = route => askHostDecision(route, async () => ({
+      ask: async ({ questions }) => {
+        assert.deepEqual(questions.find(question => question.name === 'targetThreadId').options, [{ value: 'earlier-thread' }]);
+        return { answers: [
+          { kind: 'choice', name: 'routeKind', value: 'continue_task', confidence: 0.93 },
+          { kind: 'choice', name: 'targetThreadId', value: 'earlier-thread', confidence: 0.87 },
+        ] };
+      },
+    }));
+    const router = createStatelessRouter({ askHostFn: async request => {
+      assert.equal(request.actor, actor);
+      assert.equal(request.stateless, true);
+      assert.deepEqual(request.transcript, []);
+      const { result } = await ask(request);
+      return result;
+    } });
+    const decision = await router.routeIntake(input);
+    assert.deepEqual([decision.routeKind, decision.targetThreadId, decision.confidence], ['continue_task', 'earlier-thread', 0.87]);
+    for (const invalid of [{ targetThreadId: 'not-a-candidate' }, { confidence: '0.95' }, { proposedMode: 'Write' }, { proposedAssignmentMode: 'invalid' }]) {
+      const badRouter = createStatelessRouter({ askHostFn: async () => ({ ...decision, ...invalid }) });
+      await assert.rejects(badRouter.routeIntake(input), { code: 'invalid-router-output' });
+    }
   });
 
   test('stateless decision.ask router short-circuits deterministic events with zero LLM calls and enforces stateless empty transcript on ambiguous routing', async () => {

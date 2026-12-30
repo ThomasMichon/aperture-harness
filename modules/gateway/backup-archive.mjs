@@ -22,6 +22,7 @@ import { assertSafeDatabasePaths, FORUM_STORE_SCHEMA_VERSION, secureWindowsDatab
 import { AGENT_QUEUE_SCHEMA_VERSION, prepareRestoredAgentQueueDatabase, snapshotAgentQueueDatabase } from './agent-queues.mjs';
 import { FORGE_SCHEMA_VERSION } from './forge-normalize.mjs';
 import { openRoutinesAndInboxStore, snapshotRoutinesDatabase } from './routines-and-inbox.mjs';
+import { ROUTING_INTAKE_SCHEMA_VERSION, snapshotRoutingIntakeDatabase } from './routing-intake.mjs';
 import { openComputeSnapshotSource, snapshotComputeConnection, validateComputeSnapshot } from './compute-snapshot.mjs';
 import { acquireGatewayFileLock, assertNoInterruptedRestore, resumeGuardPath } from './state-store.mjs';
 import { isInteractiveRecoveryTask, readTaskDispatch } from './state-work.mjs';
@@ -919,7 +920,8 @@ function agendaSessionsForSnapshot(state, snapshot) {
 
 function assertSeparateBackupOutput(outputPath, {
   tier1, artifactStoreDir, wikiRepoDir, sessionLogDbPath, sessionLogBlobDir, sessionLogSpoolDir,
-  agendaStorePath, forumStorePath, agentQueueStorePath, routinesStorePath, forgeStorePath, computePoolStorePath, authorityPaths, recoveryStatePath,
+  agendaStorePath, forumStorePath, agentQueueStorePath, routinesStorePath, routingIntakeStorePath,
+  forgeStorePath, computePoolStorePath, authorityPaths, recoveryStatePath,
 }) {
   if (!outputPath) return;
   const outputs = pathAliases(outputPath);
@@ -933,8 +935,8 @@ function assertSeparateBackupOutput(outputPath, {
       for (const suffix of ['', '.lock', '.lock.reclaim', '.resume-guard']) files.add(`${path}${suffix}`);
     }
   }
-  for (const dbPath of [tier1?.sqlitePath, sessionLogDbPath, agendaStorePath, forumStorePath, agentQueueStorePath, routinesStorePath, forgeStorePath,
-    computePoolStorePath, ...authorityPaths].filter(Boolean)) {
+  for (const dbPath of [tier1?.sqlitePath, sessionLogDbPath, agendaStorePath, forumStorePath, agentQueueStorePath,
+    routinesStorePath, routingIntakeStorePath, forgeStorePath, computePoolStorePath, ...authorityPaths].filter(Boolean)) {
     for (const path of pathAliases(dbPath)) {
       for (const suffix of ['', '-wal', '-shm', '-journal']) files.add(`${path}${suffix}`);
     }
@@ -960,6 +962,18 @@ function assertSeparateBackupOutput(outputPath, {
   }
 }
 
+export function assertRoutingBackupCutUnchanged({ forum, intake }) {
+  for (const [label, probe] of [['Forum', forum], ['routing intake', intake]]) {
+    if (!probe) continue;
+    const { identity, version } = probe.observe();
+    const before = probe.identity;
+    if (Boolean(identity) !== Boolean(before)
+      || (identity && (identity.dev !== before.dev || identity.ino !== before.ino || version !== probe.version))) {
+      throw new Error(`Consistent cross-tier backup cut aborted: ${label} SQLite changed during snapshot`);
+    }
+  }
+}
+
 /**
  * Captures a consistent encrypted backup of Tier 1 state, pinned CAS objects, the Working
  * Wiki, and Session Logging. Optionally writes to a separate path and ships to off-host sinks.
@@ -970,6 +984,7 @@ export async function createWholeSystemBackup({
   forumStorePath = null,
   agentQueueStorePath = null,
   routinesStorePath = null,
+  routingIntakeStorePath = null,
   forgeStorePath = null,
   resourceFencePath = null,
   writeBrokerPath = null,
@@ -999,7 +1014,7 @@ export async function createWholeSystemBackup({
   const agendaSource = agendaPath && existsSync(agendaPath) ? agendaPath : null;
   if (agendaStorePath && !agendaSource) throw new Error('Configured Agenda SQLite database not found');
   const defaultForumPath = tier1?.statePath ? `${resolve(tier1.statePath)}.forum.sqlite` : null;
-  const forumSource = forumStorePath || (defaultForumPath && existsSync(defaultForumPath) ? defaultForumPath : null);
+  const forumPath = forumStorePath || defaultForumPath;
   const queuePath = resolveAgentQueueStorePath(tier1?.statePath || tier1?.sqlitePath, agentQueueStorePath);
   if (queuePath) {
     assertNoInterruptedRestore(queuePath);
@@ -1009,6 +1024,7 @@ export async function createWholeSystemBackup({
   if (agentQueueStorePath && !queueSource) throw new Error('Configured agent queue SQLite database not found');
   const defaultRoutinesPath = tier1?.statePath ? `${resolve(tier1.statePath)}.routines.sqlite` : null;
   const routinesSource = routinesStorePath || (defaultRoutinesPath && existsSync(defaultRoutinesPath) ? defaultRoutinesPath : null);
+  const intakePath = routingIntakeStorePath || (tier1?.statePath ? `${resolve(tier1.statePath)}.intake.sqlite` : null);
   const defaultForgePath = tier1?.statePath ? `${resolve(tier1.statePath)}.forges.sqlite` : null;
   const forgeSource = forgeStorePath || (defaultForgePath && existsSync(defaultForgePath) ? defaultForgePath : null);
   const stateSource = tier1?.statePath || tier1?.sqlitePath;
@@ -1032,7 +1048,7 @@ export async function createWholeSystemBackup({
     tier1, artifactStoreDir, wikiRepoDir, sessionLogDbPath, sessionLogBlobDir, sessionLogSpoolDir,
     agendaStorePath: agendaPath,
     agentQueueStorePath: queuePath,
-    forumStorePath: forumStorePath || defaultForumPath, routinesStorePath: routinesStorePath || defaultRoutinesPath,
+    forumStorePath: forumPath, routinesStorePath: routinesStorePath || defaultRoutinesPath, routingIntakeStorePath: intakePath,
     forgeStorePath: forgeStorePath || defaultForgePath,
     recoveryStatePath,
     authorityPaths: [...Object.values(authorityPaths), executorGuardPath, ...Object.values(authorityPaths)
@@ -1061,7 +1077,8 @@ export async function createWholeSystemBackup({
   // Pin Tier 2 non-regenerable CAS objects BEFORE reading Tier 1 (preventing GC deletion) AND re-pin
   // AFTER reading Tier 1 so any artifact added right before Tier 1 was snapshotted is also captured!
   const hasOtherTiers = Boolean(artifactStoreDir || wikiRepoDir || sessionLogDbPath || agendaSource
-    || forumSource || queueSource || routinesSource || forgeSource || computeSource || authoritySources.length);
+    || (forumPath && existsSync(forumPath)) || queueSource || routinesSource || (intakePath && existsSync(intakePath))
+    || forgeSource || computeSource || authoritySources.length);
   if (
     tier1
     && (tier1.backendKind === 'sqlite' || tier1.backendKind === 'postgres')
@@ -1120,6 +1137,11 @@ export async function createWholeSystemBackup({
   let agendaSessions;
   let routinesMeta = null;
   let routinesPayloadB64 = null;
+  let intakeMeta = null;
+  let intakePayloadB64 = null;
+  let intakeProbe;
+  let intakeVersion;
+  let intakeIdentity;
   let forgeMeta = null;
   let forgePayloadB64 = null;
   let forgeProbe = null;
@@ -1147,6 +1169,24 @@ export async function createWholeSystemBackup({
   let artPreRefs = [];
   let capturedWiki = null;
 
+  function routingCutProbe(path, identity, version, db) {
+    return {
+      identity, version,
+      observe() {
+        assertSafeDatabasePaths(path);
+        const latest = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+        return { identity: latest, version: latest && db?.prepare('PRAGMA data_version').get().data_version };
+      },
+    };
+  }
+
+  function assertRoutingCutUnchanged() {
+    assertRoutingBackupCutUnchanged({
+      forum: forumPath && (forumProbe || intakeProbe || queueProbe) ? routingCutProbe(forumPath, forumIdentity, forumVersion, forumProbe) : null,
+      intake: intakePath ? routingCutProbe(intakePath, intakeIdentity, intakeVersion, intakeProbe) : null,
+    });
+  }
+
   const captureCut = async () => {
     if (queueSource) {
       const DatabaseSync = await getDatabaseSync();
@@ -1154,6 +1194,30 @@ export async function createWholeSystemBackup({
       queueIdentity = statSync(queueSource, { bigint: true });
       queueProbe = new DatabaseSync(queueSource, { readOnly: true });
       queueVersion = queueProbe.prepare('PRAGMA data_version').get().data_version;
+    }
+    if (intakePath) {
+      assertNoInterruptedRestore(intakePath);
+      assertSafeDatabasePaths(intakePath);
+      intakeIdentity = lstatSync(intakePath, { bigint: true, throwIfNoEntry: false });
+      if (intakeIdentity) {
+        if (!intakeIdentity.isFile() || intakeIdentity.nlink !== 1n) throw new Error('Routing intake backup source must be a regular, unlinked SQLite file');
+        const DatabaseSync = await getDatabaseSync();
+        intakeProbe = new DatabaseSync(intakePath, { readOnly: true });
+        intakeVersion = intakeProbe.prepare('PRAGMA data_version').get().data_version;
+      } else if (routingIntakeStorePath) {
+        throw new Error('Configured routing intake SQLite database not found');
+      }
+    }
+    if (forumPath) {
+      assertSafeDatabasePaths(forumPath);
+      forumIdentity = lstatSync(forumPath, { bigint: true, throwIfNoEntry: false });
+      if (!forumIdentity && forumStorePath) throw new Error('Configured Forum SQLite database not found');
+      if (forumIdentity && (artifactStoreDir || intakeProbe || queueProbe)) {
+        // Start both probes before either snapshot so a dispatch cannot straddle the cut.
+        const DatabaseSync = await getDatabaseSync();
+        forumProbe = new DatabaseSync(forumPath, { readOnly: true });
+        forumVersion = forumProbe.prepare('PRAGMA data_version').get().data_version;
+      }
     }
     for (const { key, option } of authoritySources) {
       const path = authorityPaths[option];
@@ -1252,19 +1316,12 @@ export async function createWholeSystemBackup({
       }
     }
 
-    if (forumSource) {
-      const source = resolve(forumSource);
+    assertRoutingCutUnchanged();
+    if (forumIdentity) {
       const stageDir = packed ? null : mkdtempSync(join(tmpdir(), 'apbk-forum-'));
       try {
         const path = packed ? nextStageFile() : join(stageDir, 'snapshot.sqlite');
-        if (artifactStoreDir) {
-          assertSafeDatabasePaths(source);
-          forumIdentity = statSync(source, { bigint: true });
-          const DatabaseSync = await getDatabaseSync();
-          forumProbe = new DatabaseSync(source, { readOnly: true });
-          forumVersion = forumProbe.prepare('PRAGMA data_version').get().data_version;
-        }
-        snapshotForumDatabase(source, path);
+        snapshotForumDatabase(forumPath, path);
         const snapshot = packed ? fileSource(path) : readFileSync(path);
         forumMeta = describeSource(snapshot);
         forumPayloadB64 = storeBytes(snapshot);
@@ -1281,6 +1338,19 @@ export async function createWholeSystemBackup({
         const snapshot = packed ? fileSource(path) : readFileSync(path);
         queueMeta = describeSource(snapshot);
         queuePayload = storeBytes(snapshot);
+      } finally {
+        if (stageDir) rmSync(stageDir, { recursive: true, force: true });
+      }
+    }
+
+    if (intakeProbe) {
+      const stageDir = packed ? null : mkdtempSync(join(tmpdir(), 'apbk-intake-'));
+      try {
+        const path = packed ? nextStageFile() : join(stageDir, 'snapshot.sqlite');
+        snapshotRoutingIntakeDatabase(intakePath, path);
+        const snapshot = packed ? fileSource(path) : readFileSync(path);
+        intakeMeta = describeSource(snapshot);
+        intakePayloadB64 = storeBytes(snapshot);
       } finally {
         if (stageDir) rmSync(stageDir, { recursive: true, force: true });
       }
@@ -1506,13 +1576,7 @@ export async function createWholeSystemBackup({
       }
     }
 
-    if (forumProbe) {
-      const latest = statSync(forumSource, { bigint: true });
-      if (latest.dev !== forumIdentity.dev || latest.ino !== forumIdentity.ino
-        || forumProbe.prepare('PRAGMA data_version').get().data_version !== forumVersion) {
-        throw new Error('Consistent cross-tier backup cut aborted: Forum SQLite changed during snapshot');
-      }
-    }
+    assertRoutingCutUnchanged();
     if (queueProbe) {
       const latest = statSync(queueSource, { bigint: true });
       if (latest.dev !== queueIdentity.dev || latest.ino !== queueIdentity.ino
@@ -1568,6 +1632,7 @@ export async function createWholeSystemBackup({
     agendaProbe?.close();
     forumProbe?.close();
     queueProbe?.close();
+    intakeProbe?.close();
     forgeProbe?.close();
     for (const { db } of authorityProbes) db.close();
     computeProbe?.close();
@@ -1589,6 +1654,7 @@ export async function createWholeSystemBackup({
     ...(forumMeta ? { forum: forumMeta } : {}),
     ...(queueMeta ? { agentQueues: queueMeta } : {}),
     ...(routinesMeta ? { routines: routinesMeta } : {}),
+    ...(intakeMeta ? { intake: intakeMeta } : {}),
     ...(forgeMeta ? { forge: forgeMeta } : {}),
     ...(authoritySources.length ? { authorityStores: authoritySnapshots } : {}),
     ...(computeMeta ? { compute: computeMeta } : {}),
@@ -1605,6 +1671,7 @@ export async function createWholeSystemBackup({
       ...(forumMeta ? { forumSqliteB64: forumPayloadB64 } : {}),
       ...(queueMeta ? { agentQueuesSqliteB64: queuePayload } : {}),
       ...(routinesMeta ? { routinesSqliteB64: routinesPayloadB64 } : {}),
+      ...(intakeMeta ? { intakeSqliteB64: intakePayloadB64 } : {}),
       ...(forgeMeta ? { forgeSqliteB64: forgePayloadB64 } : {}),
       ...(authoritySources.length ? { authoritySqlite: authorityPayloads } : {}),
       ...(computeMeta ? { computeSqliteB64: computePayloadB64 } : {}),
@@ -1850,7 +1917,7 @@ async function stageRestoredAuthorityDatabase(path, key, incarnation) {
 }
 
 function reclaimAbandonedRestoreStages(targetDir) {
-  const stageFile = /^\.restore-(?:t1-[0-9a-f]{8}\.(?:json|sqlite)|(?:agenda|forum|agent-queues|routines|authority|compute|forge|sl|sl-q)-[0-9a-f]{8}\.sqlite|recovery-[0-9a-f]{8}\.json)(?:-(?:wal|shm|journal)|\.tmp-\d+-[0-9a-f]{12})?$/u;
+  const stageFile = /^\.restore-(?:t1-[0-9a-f]{8}\.(?:json|sqlite)|(?:agenda|forum|agent-queues|routines|intake|authority|compute|forge|sl|sl-q)-[0-9a-f]{8}\.sqlite|recovery-[0-9a-f]{8}\.json)(?:-(?:wal|shm|journal)|\.tmp-\d+-[0-9a-f]{12})?$/u;
   const stageDir = /^\.restore-(?:(?:artifacts|wiki-repo|sl-(?:spool|blobs|cursors|batches))-[0-9a-f]{8}|wiki-bundle-[a-zA-Z0-9]{6})$/u;
   for (const entry of readdirSync(targetDir, { withFileTypes: true })) {
     if ((entry.isFile() && (stageFile.test(entry.name) || /^\.restore-transition\.json\.tmp-\d+-[0-9a-f]{12}$/u.test(entry.name)))
@@ -1873,7 +1940,7 @@ function assertCleanTargetDir(abs, { allowOverwrite = false } = {}) {
   if (allowOverwrite) {
     const managed = new Set([
       ...JSON_TIER1_NAMES, ...JSON_TIER1_NAMES.map(resumeGuardPath), 'gateway-state.sqlite',
-      ...JSON_TIER1_NAMES.flatMap(name => ['agenda', 'forum', 'agent-queues', 'routines', 'compute-pools', 'forges'].flatMap(kind =>
+      ...JSON_TIER1_NAMES.flatMap(name => ['agenda', 'forum', 'agent-queues', 'routines', 'intake', 'compute-pools', 'forges'].flatMap(kind =>
         ['', '-wal', '-shm', '-journal'].map(suffix => `${name}.${kind}.sqlite${suffix}`))),
       ...['', '-wal', '-shm', '-journal'].map(suffix => `gateway-state.sqlite.agent-queues.sqlite${suffix}`),
       'gateway-state.sqlite-wal', 'gateway-state.sqlite-shm', 'gateway-state.sqlite-journal',
@@ -1908,6 +1975,7 @@ if (!isMainThread && workerData?.backupRestoreStage) {
         await validateArchivedStore(options.path, 'agent_queue', AGENT_QUEUE_SCHEMA_VERSION);
         prepareRestoredAgentQueueDatabase(options.path);
         break;
+      case 'intake': value = await validateArchivedStore(options.path, 'intake', ROUTING_INTAKE_SCHEMA_VERSION); break;
       case 'routines': {
         const routines = openRoutinesAndInboxStore(options.path, { readOnly: true });
         try {
@@ -2040,7 +2108,7 @@ async function validateArchivedStore(path, kind, schemaVersion, sessions) {
   const DatabaseSync = await getDatabaseSync();
   const db = new DatabaseSync(path, { readOnly: true });
   try {
-    const label = { agenda: 'Agenda', forum: 'Forum', agent_queue: 'agent queue' }[kind];
+    const label = { agenda: 'Agenda', forum: 'Forum', agent_queue: 'agent queue', intake: 'Routing intake' }[kind];
     const version = db.prepare(`SELECT value FROM ${kind}_meta WHERE key = 'schemaVersion'`).get()?.value;
     if (version !== String(schemaVersion)) throw new Error(`Unsupported archived ${label} SQLite schema version`);
     const checks = db.prepare('PRAGMA quick_check').all();
@@ -2166,6 +2234,7 @@ function verifyRestoredBundleChecksums(bundle) {
   if (manifest.forum) verify(manifest.forum, payloads.forumSqliteB64, 'Forum SQLite snapshot');
   if (manifest.agentQueues) verify(manifest.agentQueues, payloads.agentQueuesSqliteB64, 'Agent queues SQLite snapshot');
   if (manifest.routines) verify(manifest.routines, payloads.routinesSqliteB64, 'Routines SQLite snapshot');
+  if (manifest.intake) verify(manifest.intake, payloads.intakeSqliteB64, 'Routing intake SQLite snapshot');
   if (manifest.forge) verify(manifest.forge, payloads.forgeSqliteB64, 'Forge SQLite snapshot');
   if (manifest.schemaVersion === AUTHORITY_BACKUP_MANIFEST_VERSION && !AUTHORITY_STORES.some(({ key }) => manifest.authorityStores?.[key])) {
     throw new Error('Backup manifest is missing authority SQLite snapshots');
@@ -2793,7 +2862,7 @@ async function restoreVerifiedWholeSystemBackup({
   const jsonPaths = JSON_TIER1_NAMES.map(name => join(absTarget, name));
   const existingSqlitePath = join(absTarget, 'gateway-state.sqlite');
   const queueCandidates = [...jsonPaths, existingSqlitePath];
-  for (const [entry, suffix] of [['compute', '.compute-pools.sqlite'], ['forge', '.forges.sqlite']]) {
+  for (const [entry, suffix] of [['compute', '.compute-pools.sqlite'], ['forge', '.forges.sqlite'], ['intake', '.intake.sqlite']]) {
     if (!manifest[entry]) continue;
     const base = jsonPaths.find(path => existsSync(`${path}${suffix}`)) || jsonPaths[0];
     secureWindowsDatabasePaths(`${base}${suffix}`, undefined, { directoryOnly: true });
@@ -2893,6 +2962,8 @@ async function restoreVerifiedWholeSystemBackup({
         included: Boolean(manifest.agentQueues), label: 'Agent queues SQLite' },
       { present: jsonPaths.some(path => ['', '-wal', '-shm', '-journal'].some(suffix => existsSync(`${path}.routines.sqlite${suffix}`))),
         included: Boolean(manifest.routines), label: 'Routines SQLite' },
+      { present: jsonPaths.some(path => ['', '-wal', '-shm', '-journal'].some(suffix => existsSync(`${path}.intake.sqlite${suffix}`))),
+        included: Boolean(manifest.intake), label: 'Routing intake SQLite' },
       { present: jsonPaths.some(path => ['', '-wal', '-shm', '-journal'].some(suffix => existsSync(`${path}.forges.sqlite${suffix}`))),
         included: Boolean(manifest.forge), label: 'Forge SQLite' },
       { present: jsonPaths.some(path => ['', '-wal', '-shm', '-journal'].some(suffix => existsSync(`${path}.compute-pools.sqlite${suffix}`))),
@@ -2951,6 +3022,9 @@ async function restoreVerifiedWholeSystemBackup({
     }
     if (jsonPaths.some(path => path !== jsonTier1Path && existsSync(`${path}.routines.sqlite`))) {
       throw new Error('Refusing overwrite restore: Routines SQLite path does not match the incumbent Tier 1 filename');
+    }
+    if (jsonPaths.some(path => path !== jsonTier1Path && ['', '-wal', '-shm', '-journal'].some(suffix => existsSync(`${path}.intake.sqlite${suffix}`)))) {
+      throw new Error('Refusing overwrite restore: routing intake SQLite path does not match the incumbent Tier 1 filename');
     }
     if (jsonPaths.some(path => path !== jsonTier1Path && existsSync(`${path}.forges.sqlite`))) {
       throw new Error('Refusing overwrite restore: Forge SQLite path does not match the incumbent Tier 1 filename');
@@ -3022,6 +3096,7 @@ async function restoreVerifiedWholeSystemBackup({
     forumStorePath: null,
     agentQueueStorePath: null,
     routinesStorePath: null,
+    routingIntakeStorePath: null,
     forgeStorePath: null,
     resourceFencePath: null,
     writeBrokerPath: null,
@@ -3245,6 +3320,19 @@ async function restoreVerifiedWholeSystemBackup({
       sidecarTargets: ['-wal', '-shm', '-journal'].map(suffix => `${out}${suffix}`),
     });
     restoredPaths.agentQueueStorePath = out;
+  }
+
+  if (manifest.intake) {
+    const intakeOut = `${jsonTier1Path}.intake.sqlite`;
+    const path = join(absTarget, `.restore-intake-${randomBytes(4).toString('hex')}.sqlite`);
+    stagedTempFiles.push(path);
+    await writeSourceAsync(path, payloadSource(payloads.intakeSqliteB64));
+    await runRestoreStage('intake', { path });
+    stagedPublications.push({
+      stagePath: path, targetPath: intakeOut,
+      sidecarTargets: ['-wal', '-shm', '-journal'].map(suffix => `${intakeOut}${suffix}`),
+    });
+    restoredPaths.routingIntakeStorePath = intakeOut;
   }
 
   if (manifest.routines) {
