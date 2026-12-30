@@ -242,6 +242,9 @@ let sharedWorker = null;
 let sharedPidSlot = null;
 let nextRequestId = 0;
 let activeSignal = null;
+let workerSpawns = 0;
+let workerCalls = 0;
+let fallbackCalls = 0;
 
 function wakeActiveSignal() {
   const sig = activeSignal;
@@ -298,6 +301,7 @@ function getWorker() {
   });
   sharedWorker = worker;
   sharedPidSlot = pidSlot;
+  workerSpawns += 1;
   return worker;
 }
 
@@ -311,8 +315,10 @@ function registerExitHook() {
 export function runWindowsAclOp({ op, path, directoryOnly = false, timeoutMs = DEFAULT_TIMEOUT_MS }) {
   if (process.platform !== 'win32') return true;
   if (!isMainThread || typeof SharedArrayBuffer !== 'function') {
+    fallbackCalls += 1;
     return runDirectFallback({ op, path, directoryOnly, timeoutMs });
   }
+  workerCalls += 1;
   registerExitHook();
   const exePath = resolvePowerShellPath();
   const id = ++nextRequestId;
@@ -335,6 +341,10 @@ export function runWindowsAclOp({ op, path, directoryOnly = false, timeoutMs = D
   } finally {
     if (activeSignal === signal) activeSignal = null;
   }
+}
+
+export function getWindowsAclHelperStats() {
+  return { workerSpawns, workerCalls, fallbackCalls };
 }
 
 export function shutdownWindowsAclHelper() {

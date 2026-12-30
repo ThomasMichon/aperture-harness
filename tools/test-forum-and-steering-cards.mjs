@@ -13,7 +13,7 @@ import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { CONTROL_OPERATIONS, createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { normalizePrId } from '../modules/gateway/forge-normalize.mjs';
 import { forumArtifactScope, makeSnapshotStagingPrivate, openForumStore, sanitizeExecutionAttachment, secureWindowsDatabasePaths } from '../modules/gateway/forum-store.mjs';
-import { shutdownWindowsAclHelper } from '../modules/gateway/windows-acl-helper.mjs';
+import { getWindowsAclHelperStats, shutdownWindowsAclHelper } from '../modules/gateway/windows-acl-helper.mjs';
 import { openRoutinesAndInboxStore } from '../modules/gateway/routines-and-inbox.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
@@ -1930,14 +1930,23 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
     assert.deepEqual(echoed, { echo: 'ok' });
 
     if (process.platform !== 'win32') return;
+    shutdownWindowsAclHelper();
+    const before = getWindowsAclHelperStats();
     const dir = makeTmp('win-acl-helper-caf\u00e9 ');
     makeSnapshotStagingPrivate(dir);
     const dbPath = join(dir, 'store.sqlite');
     secureWindowsDatabasePaths(dbPath, undefined, { directoryOnly: true });
     writeFileSync(dbPath, '');
     secureWindowsDatabasePaths(dbPath);
+    const mid = getWindowsAclHelperStats();
+    assert.equal(mid.workerSpawns - before.workerSpawns, 1);
+    assert.equal(mid.workerCalls - before.workerCalls, 3);
+    assert.equal(mid.fallbackCalls, before.fallbackCalls);
     shutdownWindowsAclHelper();
     secureWindowsDatabasePaths(dbPath);
+    const afterRestart = getWindowsAclHelperStats();
+    assert.equal(afterRestart.workerSpawns - mid.workerSpawns, 1);
+    assert.equal(afterRestart.workerCalls - mid.workerCalls, 1);
 
     const shared = makeTmp('win-acl-shared-');
     writeFileSync(join(shared, 'unrelated.txt'), 'keep');

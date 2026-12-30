@@ -9,7 +9,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { run as runNodeTests } from 'node:test';
@@ -19,12 +19,13 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const HYGIENE_SCRIPT = join(REPO_ROOT, 'tools', 'hygiene-lint.mjs');
 const CLI_ENTRY = join(REPO_ROOT, 'modules', 'gateway', 'cli.mjs');
 const UNIT_FILES = [
+  join(REPO_ROOT, 'tools', 'test-whole-system-backups.mjs'),
+  join(REPO_ROOT, 'tools', 'test-fencing-and-broker.mjs'),
   join(REPO_ROOT, 'tools', 'test-gateway.mjs'),
   join(REPO_ROOT, 'tools', 'test-gateway-state.mjs'),
   join(REPO_ROOT, 'tools', 'test-postgres-store.mjs'),
   join(REPO_ROOT, 'tools', 'test-tier2-tier3-storage.mjs'),
   join(REPO_ROOT, 'tools', 'test-artifact-store.mjs'),
-  join(REPO_ROOT, 'tools', 'test-whole-system-backups.mjs'),
   join(REPO_ROOT, 'tools', 'test-control-plane.mjs'),
   join(REPO_ROOT, 'tools', 'test-ahp.mjs'),
   join(REPO_ROOT, 'tools', 'test-venue-tool-muxing.mjs'),
@@ -47,7 +48,6 @@ const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-search.mjs'),
   join(REPO_ROOT, 'tools', 'test-chronicle.mjs'),
   join(REPO_ROOT, 'tools', 'test-telemetry.mjs'),
-  join(REPO_ROOT, 'tools', 'test-fencing-and-broker.mjs'),
   join(REPO_ROOT, 'tools', 'test-session-logging.mjs'),
   join(REPO_ROOT, 'tools', 'test-telemetry-pod.mjs'),
   join(REPO_ROOT, 'tools', 'test-multiforge-prs.mjs'),
@@ -230,8 +230,12 @@ async function main() {
     const suiteFailures = [];
     const expectedFiles = new Map(files.map(f => [relative(REPO_ROOT, f).replaceAll('\\', '/'), 0]));
     const activeStacks = new Map();
+    const cpus = typeof availableParallelism === 'function' ? availableParallelism() : 1;
+    // Cap at 2 concurrent files so multi-core CI runners overlap I/O without starving per-test budgets.
+    const concurrency = Math.max(1, Math.min(2, cpus));
     const stream = runNodeTests({
       files,
+      concurrency,
       timeout: budgets.suiteMaxMs,
     });
 
