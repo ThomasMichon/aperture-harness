@@ -1,6 +1,6 @@
 # Aperture Harness Roadmap
 
-Last updated: 2026-12-29
+Last updated: 2026-12-30
 
 Authoritative intent lives in [visions/README.md](visions/README.md). This top-level roadmap summarizes the shipped baseline, standing engineering gates, and the active build-out phases—with detailed slice plans broken out into focused sub-pages under `docs/roadmap/` so every document stays small and easy to maintain.
 
@@ -45,6 +45,7 @@ No fifth host daemon, no host-side agent orchestrator, and no host-side Python v
 | **Phase 7** | Four-Tier Gateway Storage, Resource-Boundary Fencing & Whole-System Backups | **Shipped** *(PRs #71, #72, #74, #75 merged to `dev`)* | [docs/roadmap/phase-7-storage-fencing-and-recovery.md](docs/roadmap/phase-7-storage-fencing-and-recovery.md) |
 | **Phase 8** | Declarative Blueprint, Multi-Forge PRs, Reusable Compute & Thread-Custody Ephemeral Sessions | **Shipped** *(PRs #78, #80, #81, #83 merged to `dev`)* | [docs/roadmap/phase-8-blueprint-venues-and-ephemeral-sessions.md](docs/roadmap/phase-8-blueprint-venues-and-ephemeral-sessions.md) |
 | **Phase 9** | Slow Chat Forum, Steering Cards, Global Agenda DAG & Fresh-Session Automated Routines | **Shipped** *(PRs #84, #85, #86, #87 merged to `dev`)* | [docs/roadmap/phase-9-slow-chat-forum-and-routines.md](docs/roadmap/phase-9-slow-chat-forum-and-routines.md) |
-| **Phase 10** | Minimal Machine Harness Venues, Multi-Venue Tool Muxing (`venue_*`) & Immutable Host Guidance Reload | **Planned** | [docs/roadmap/phase-10-machine-harnesses-tool-muxing-and-guidance-reload.md](docs/roadmap/phase-10-machine-harnesses-tool-muxing-and-guidance-reload.md) |
+| **Phase 10** | Minimal Machine Harness Venues, Multi-Venue Tool Muxing (`venue_*`) & Immutable Host Guidance Reload | **Shipped** *(PRs #91, #94, #95, #96, #97 merged to `dev`)* | [docs/roadmap/phase-10-machine-harnesses-tool-muxing-and-guidance-reload.md](docs/roadmap/phase-10-machine-harnesses-tool-muxing-and-guidance-reload.md) |
+| **Phase 11** | Primary `Forum & Tasks` Space, Interactive Route Approval & Tuning Engine, Fleet-Steward Agent Queues & Obligation Visibility | **Planned** | [docs/roadmap/phase-11-forum-tasks-routing-approval-and-agent-queues.md](docs/roadmap/phase-11-forum-tasks-routing-approval-and-agent-queues.md) |
 
-> **Sequencing note:** Phase 10 builds directly on the shipped Phases 7–9 and Phase 6 core substrate (while Phase 6's remaining Gantry telemetry-pod deployment and automated Connector backfill finish independently) and breaks into four independently shippable vertical slices gated by unit, AHP-protocol, and containerized verification.
+> **Sequencing note:** Phase 11 builds directly on the shipped Phases 7–10 and Phase 6 core substrate (while Phase 6's remaining Gantry telemetry-pod deployment and automated Connector backfill finish independently) and breaks into four independently shippable vertical slices gated by unit, control-plane, and Playwright UX verification.
