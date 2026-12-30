@@ -288,9 +288,6 @@ export function createBridgeSatellite({
       if (!backendName) {
         throw new BridgeError('no-backend', 'No Bridge session backend is configured on this satellite');
       }
-      if (taskTracker && !registry.supportsTaskDispatch(backendName)) {
-        throw new BridgeError('bridge-boundary-unverifiable', 'This backend cannot verify queued worker shutdown on this platform');
-      }
       if (!registry.isCustom(backendName) && connector.supportsCapability?.('bridge-boundary-v1') === false) {
         throw new BridgeError('bridge-boundary-unverifiable', 'Upgrade Gateway before starting this backend without a verified stop boundary');
       }
@@ -366,13 +363,7 @@ export function createBridgeSatellite({
         });
         entry.metadata.bridgeQueueStopVerifiable = entry.backend.verifiableStopBoundary === true;
         if (earlyExit) recordBackendExit(earlyExit);
-        if (taskTracker) {
-          taskTracker.entry = entry;
-          if (!entry.metadata.bridgeQueueStopVerifiable) {
-            entry.stopRequested = true;
-            throw new BridgeError('bridge-boundary-unverifiable', 'This backend cannot verify queued worker shutdown');
-          }
-        }
+        if (taskTracker) taskTracker.entry = entry;
 
         if (draining || closed || entry.stopRequested || entry.backendStopped || entry.backendExited) {
           await stopHostedSession(entry, { reason: 'satellite-drained' });
@@ -683,36 +674,36 @@ export function createBridgeSatellite({
     return await turnPromise;
   }
 
-  function clearTerminalReportTimer(entry) {
-    clearTimeout(entry.terminalReportTimer);
-    entry.terminalReportTimer = null;
+  function clearStopReportTimer(entry) {
+    clearTimeout(entry.stopReportTimer);
+    entry.stopReportTimer = null;
   }
 
   function discardHostedSession(entry) {
-    clearTerminalReportTimer(entry);
-    entry.pendingTerminalReport = null;
+    clearStopReportTimer(entry);
+    entry.pendingStopReport = null;
     if (hostedSessions.get(entry.sessionId) === entry) hostedSessions.delete(entry.sessionId);
     if (startingSessions.get(entry.sessionId) === entry) startingSessions.delete(entry.sessionId);
   }
 
-  function scheduleTerminalReportRetry(entry) {
-    if (closed || entry.unverifiableStopBlocked || !entry.pendingTerminalReport || entry.terminalReportTimer || !isTracked(entry)) return;
-    const attempt = Math.min(entry.terminalReportAttempts ?? 0, 15);
-    entry.terminalReportAttempts = attempt + 1;
-    entry.terminalReportTimer = setTimeout(() => {
-      entry.terminalReportTimer = null;
-      if (connector.connected !== false) void retryTerminalReport(entry);
+  function scheduleStopReportRetry(entry) {
+    if (closed || entry.unverifiableStopBlocked || !entry.pendingStopReport || entry.stopReportTimer || !isTracked(entry)) return;
+    const attempt = Math.min(entry.stopReportAttempts ?? 0, 15);
+    entry.stopReportAttempts = attempt + 1;
+    entry.stopReportTimer = setTimeout(() => {
+      entry.stopReportTimer = null;
+      if (connector.connected !== false) void retryStopReport(entry);
     }, Math.min(maxTerminalReportRetryMs, reportRetryBase * (2 ** attempt)));
-    entry.terminalReportTimer.unref?.();
+    entry.stopReportTimer.unref?.();
   }
 
-  function retryTerminalReport(entry) {
-    if (closed || entry.unverifiableStopBlocked || !entry.pendingTerminalReport || !isTracked(entry)) return;
-    if (entry.terminalReportAttempt) return entry.terminalReportAttempt;
-    clearTerminalReportTimer(entry);
-    entry.terminalReportAttempt = stopHostedSession(entry, { status: entry.pendingTerminalReport.status })
-      .catch(() => {}).finally(() => { entry.terminalReportAttempt = null; });
-    return entry.terminalReportAttempt;
+  function retryStopReport(entry) {
+    if (closed || entry.unverifiableStopBlocked || !entry.pendingStopReport || !isTracked(entry)) return;
+    if (entry.stopReportAttempt) return entry.stopReportAttempt;
+    clearStopReportTimer(entry);
+    entry.stopReportAttempt = stopHostedSession(entry, { status: entry.pendingStopReport.status })
+      .catch(() => {}).finally(() => { entry.stopReportAttempt = null; });
+    return entry.stopReportAttempt;
   }
 
   async function stopHostedSession(entry, { status = 'closed', reason = null } = {}) {
@@ -720,6 +711,7 @@ export function createBridgeSatellite({
     if (!entry.pendingStopStatus || (!terminal.includes(entry.pendingStopStatus) && terminal.includes(status))) {
       entry.pendingStopStatus = status;
       entry.pendingStopReason = reason;
+      entry.pendingStopReport = null;
     }
     if (entry.stopPromise) return entry.stopPromise;
     const stopReport = () => ({
@@ -747,13 +739,12 @@ export function createBridgeSatellite({
         }
         catch (err) { throw new BridgeError('backend-stop-unconfirmed', `Backend stop was not confirmed: ${err.message}`); }
       }
-      if (entry.backendStopped) {
+      if (entry.backendStopped || entry.backendExited) {
         await Promise.all([...pendingDrainLeases].filter(([, tracker]) => tracker.entry === entry)
           .map(([taskId, tracker]) => releaseDrainLease(taskId, tracker)));
       }
       if (activeTurn) await activeTurn.promise.catch(() => {});
-      const patch = entry.pendingTerminalReport ?? stopReport();
-      if (terminal.includes(patch.status)) entry.pendingTerminalReport = patch;
+      const patch = entry.pendingStopReport ??= stopReport();
       if (entry.registrationState === 'pending') {
         throw new BridgeError('session-registration-pending', 'Gateway has not confirmed the Bridge creation attempt');
       }
@@ -767,8 +758,8 @@ export function createBridgeSatellite({
       }
       let gwRecord = await reportHostedSessionStatus(entry, patch);
       if (!terminal.includes(patch.status) && terminal.includes(entry.pendingStopStatus)) {
-        entry.pendingTerminalReport = stopReport();
-        gwRecord = await reportHostedSessionStatus(entry, entry.pendingTerminalReport);
+        entry.pendingStopReport = stopReport();
+        gwRecord = await reportHostedSessionStatus(entry, entry.pendingStopReport);
       }
       discardHostedSession(entry);
       return gwRecord;
@@ -781,10 +772,10 @@ export function createBridgeSatellite({
         && ['bridge-boundary-unverifiable', 'bridge-binding-unverified', 'bridge-stop-unconfirmed'].includes(err.code)) {
         entry.unverifiableStopBlocked = true;
       }
-      if ((entry.backendStopped || entry.backendExited) && terminal.includes(entry.pendingStopStatus)) {
-        entry.pendingTerminalReport ??= stopReport();
+      if (entry.backendStopped || entry.backendExited) {
+        entry.pendingStopReport ??= stopReport();
       }
-      scheduleTerminalReportRetry(entry);
+      scheduleStopReportRetry(entry);
       throw err;
     } finally { entry.stopPromise = null; }
   }
@@ -1026,12 +1017,11 @@ export function createBridgeSatellite({
       if (payload.sessionId != null) {
         const entry = hostedSessions.get(assertValidBridgeId(payload.sessionId, 'payload.sessionId'));
         if (!entry || entry.stopRequested || entry.activeTurn || entry.backend.closed
-          || entry.metadata.bridgeQueueStopVerifiable !== true
           || (payload.backend && registry.resolveName(payload.backend) !== entry.backendName)) return null;
         return { entry, backendName: entry.backendName };
       }
       const backendName = registry.resolveName(payload.backend, dispatchCfg.defaultBackend || defaultBackend);
-      return backendName && registry.supportsTaskDispatch(backendName) ? { backendName } : null;
+      return backendName ? { backendName } : null;
     } catch { return null; }
   }
 
@@ -1121,7 +1111,7 @@ export function createBridgeSatellite({
       if (leaseTracker.drainOwned) return { taskId, status: 'draining' };
       if (err?.code === 'backend-cleanup-unconfirmed' && leaseTracker.entry) leaseTracker.entry.stopRequested = true;
       if (draining || closed || err?.code === 'backend-cleanup-unconfirmed'
-        || (leaseTracker.entry?.stopRequested && !leaseTracker.entry.backendStopped)) {
+        || (leaseTracker.entry?.stopRequested && !leaseTracker.entry.backendStopped && !leaseTracker.entry.backendExited)) {
         takeDrainLease(taskId, leaseTracker);
         return { taskId, status: 'draining' };
       }
@@ -1689,7 +1679,7 @@ export function createBridgeSatellite({
         },
         onStream: handleInboundStream,
         onRegistered: () => Promise.all(trackedSessions()
-          .filter(entry => entry.pendingTerminalReport).map(retryTerminalReport)),
+          .filter(entry => entry.pendingStopReport).map(retryStopReport)),
       });
 
       if (dispatchCfg.enabled) {
@@ -1766,7 +1756,7 @@ export function createBridgeSatellite({
     await stopDrainSessions();
     await Promise.all([...pendingDrainLeases].map(([taskId, tracker]) => {
       const entry = tracker.entry;
-      if (entry ? entry.backendStopped : (tracker.operationFinished || inflightOps.size === 0)) {
+      if (entry ? entry.backendStopped || entry.backendExited : (tracker.operationFinished || inflightOps.size === 0)) {
         return releaseDrainLease(taskId, tracker);
       }
     }));

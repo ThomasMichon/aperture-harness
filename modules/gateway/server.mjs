@@ -472,6 +472,7 @@ export function createGatewayHub({
   const resolvedAgentQueuePath = resolveAgentQueueStorePath(persistentStatePath, agentQueueStorePath);
   const ownsAgentQueueStore = !agentQueueStore && Boolean(resolvedAgentQueuePath);
   let activeAgentQueueStore = agentQueueStore;
+  if (activeStateStore?.withWriterLease) activeAgentQueueStore?.bindWriterLease?.(activeStateStore.withWriterLease);
   let agentQueueStoreError = null;
   let agentQueueOpenRetry = null;
   let scanQueueOrphans = Boolean(agentQueueStore);

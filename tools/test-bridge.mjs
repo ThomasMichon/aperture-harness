@@ -82,6 +82,7 @@ function statusFixture(t, close, beforeReport = () => {}, onDeregister = () => {
       },
     }, stateClient,
     terminalReportRetryMs: worker.terminalReportRetryMs,
+    backends: worker.backends,
     backendFactories: { test: backendFactory },
     defaultBackend: 'test',
   });
@@ -217,6 +218,35 @@ test('an empty POSIX process group does not make an uncontained backend queue-ca
   assert.deepEqual(await backend.close(), { boundaryConfirmed: false, rootExited: true, cleanupPending: false });
 });
 
+test('Windows backends drain buffered output then disconnect pipes that outlive the root', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const create of [createCommandBackend, createStdioNdjsonBackend]) {
+    let child;
+    const exited = Promise.withResolvers();
+    const backend = create({ command: 'fixture' }, {
+      sessionId: 'windows-pipe-drain', platform: 'win32', onExit: exited.resolve,
+      createBoundary: () => ({ registerPid() {} }),
+      spawnFn() {
+        child = Object.assign(new EventEmitter(), {
+          pid: 42, exitCode: 0, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+        });
+        child.stdout.once('close', () => child.emit('close', 0, null));
+        return child;
+      },
+    });
+    const command = create === createCommandBackend;
+    const turn = backend.send({ turnId: 'tail-turn', prompt: 'Review' });
+    child.emit('exit', 0, null);
+    t.mock.timers.tick(49);
+    assert.equal(child.stdout.destroyed, false);
+    child.stdout.write(command ? 'tail' : '{"id":"tail-turn","ok":true,"output":"tail"}\n');
+    t.mock.timers.tick(1);
+    assert.equal(child.stderr.destroyed, true);
+    assert.equal((await turn).output, 'tail');
+    assert.equal((await (command ? backend.close() : exited.promise)).boundaryConfirmed, false);
+  }
+});
+
 test('zero-exit command cleanup failure is reported and an affected task lease is retained', async t => {
   let child;
   let canStop = false;
@@ -288,6 +318,18 @@ test('dispatch leaves incompatible backends and session targets queued before cl
     assert.equal(state.getTask(task.taskId).status, 'queued');
     assert.equal(state.getTask(task.taskId).claim, null);
   }
+});
+
+test('ordinary dispatch accepts both new and existing sessions without verified containment', async t => {
+  const { state, actor, satellite, call } = statusFixture(t, () => {}, undefined, undefined, { verifiableStopBoundary: false });
+  assert.equal((await call('sessions.create', 'ordinary-dispatch')).ok, true);
+  const tasks = [{ backend: 'test' }, { sessionId: 'ordinary-dispatch' }].map(payload =>
+    state.createTask({ title: 'Run the task', targetMachineId: actor.machineId, createdBy: actor.principal, payload }));
+  const { claimed, results } = await satellite.pollDispatchOnce({ actor });
+  assert.equal(claimed, 2);
+  assert.deepEqual(tasks.map(task => state.getTask(task.taskId).status), ['completed', 'completed']);
+  assert.equal(state.getSession(results[0].result.sessionId).bridgeExecutionEndConfirmed, undefined);
+  assert.equal((await satellite.drain({ graceMs: 0 })).drained, true);
 });
 
 test('command cancellation does not admit a different turn before the first child exits', async () => {
@@ -529,6 +571,52 @@ test('explicit Bridge stop retries a terminal report and suspension reports quie
   assert.equal(satellite.hostedSessionCount, 0);
   assert.deepEqual(closes, ['suspend-worker', 'stop-worker']);
   assert.equal(state.getSession('stop-worker').bridgeExecutionEndConfirmed, true);
+});
+
+test('failed suspension reports retry on reconnect and backoff without closing the backend again', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let onRegistered;
+  let reports = 0;
+  let closes = 0;
+  const accepted = Promise.withResolvers();
+  const { state, satellite, call } = statusFixture(t, () => { closes++; }, patch => {
+    if (patch.status === 'closed') {
+      assert.equal(patch.bridgeExecutionEnded, true);
+      return;
+    }
+    assert.equal(patch.status, 'suspended');
+    assert.equal(patch.bridgeExecutionSuspended, true);
+    if (++reports !== 3) throw new BridgeError('stream-closed', 'Gateway did not accept suspension');
+    accepted.resolve();
+  }, undefined, {
+    onRegistration(callback) { onRegistered = callback; },
+    terminalReportRetryMs: 1,
+  });
+  await satellite.start();
+  const id = 'retry-suspension';
+  assert.equal((await call('sessions.create', id)).ok, true);
+  assert.equal((await call('sessions.stop', id, { suspend: true })).code, 'stream-closed');
+  await onRegistered();
+  assert.equal(reports, 2);
+  t.mock.timers.tick(1);
+  assert.equal(reports, 2);
+  t.mock.timers.tick(1);
+  await accepted.promise;
+  await onRegistered();
+  assert.equal(state.getSession(id).status, 'suspended');
+  assert.equal(state.getSession(id).bridgeSuspensionConfirmed, true);
+  assert.notEqual(state.getSession(id).bridgeExecutionEndConfirmed, true);
+  assert.equal(closes, 1);
+  assert.equal(satellite.hostedSessionCount, 0);
+
+  const superseded = 'superseded-suspension-report';
+  assert.equal((await call('sessions.create', superseded)).ok, true);
+  assert.equal((await call('sessions.stop', superseded, { suspend: true })).code, 'stream-closed');
+  assert.equal((await call('sessions.stop', superseded)).ok, true);
+  await onRegistered();
+  assert.equal(state.getSession(superseded).status, 'closed');
+  assert.equal(reports, 4);
+  assert.equal(closes, 2);
 });
 
 test('a retry with authoritative proof the stopped incarnation is gone clears the entry', async t => {
@@ -1616,7 +1704,7 @@ describe('bridge backends: real subprocess adapters & credential-free environmen
     }
   });
 
-  test('[os-boundary] command backend pipes prompt over stdin with sanitized env and bounded output', async () => {
+  test('[os-boundary] command backend pipes prompt over stdin with sanitized env and bounded output', async t => {
     const prevSecret = process.env.APERTURE_TEST_SECRET_TOKEN;
     process.env.APERTURE_TEST_SECRET_TOKEN = 'must-not-leak';
     try {
@@ -1631,6 +1719,22 @@ describe('bridge backends: real subprocess adapters & credential-free environmen
         assert.equal(res.truncated, true);
       } finally {
         assert.equal((await backend.close()).boundaryConfirmed, false);
+      }
+      const { state, actor, satellite } = statusFixture(t, () => {}, undefined, undefined, {
+        backends: {
+          command: { kind: 'command', command: process.execPath, args: [cmdWorkerPath] },
+          stdio: { kind: 'stdio-ndjson', command: process.execPath, args: [ndjsonWorkerPath] },
+        },
+      });
+      try {
+        for (const [name, output] of [['command', 'cmd[CLEAN]:dispatch'], ['stdio', 'worker:dispatch']]) {
+          const task = state.createTask({ title: 'Dispatch to a built-in backend', targetMachineId: actor.machineId,
+            createdBy: actor.principal, payload: { backend: name, prompt: 'dispatch' } });
+          assert.equal((await satellite.pollDispatchOnce({ actor })).results[0]?.result?.output, output);
+          assert.equal(state.getTask(task.taskId).status, 'completed');
+        }
+      } finally {
+        assert.equal((await satellite.drain({ graceMs: 0 })).drained, true);
       }
     } finally {
       if (prevSecret === undefined) delete process.env.APERTURE_TEST_SECRET_TOKEN; else process.env.APERTURE_TEST_SECRET_TOKEN = prevSecret;

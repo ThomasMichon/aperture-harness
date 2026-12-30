@@ -5452,8 +5452,18 @@ export function createControlPlane({
               const sess = store.getSession(params.sessionId);
               if (!sess) throw new StateStoreError('not-found', 'Session not found');
               assertCurrentAhpSchema(sess, `Session "${sess.sessionId}"`, StateStoreError);
-              if (!hasBridgeSatelliteBinding(sess) || sess.metadata?.bridgeInstanceId !== params.bridgeInstanceId
-                || sess.revision !== params.expectedRevision || sess.pendingHostCloseIds?.length
+              if (!hasBridgeSatelliteBinding(sess) || sess.metadata?.bridgeInstanceId !== params.bridgeInstanceId) {
+                throw new StateStoreError('conflict', 'The Session or Bridge instance changed before termination was recorded');
+              }
+              const prior = sess.metadata.bridgeTermination;
+              const evidence = params.terminationEvidence.trim();
+              if (sess.bridgeExecutionEndConfirmed === true && prior?.instanceId === params.bridgeInstanceId
+                && prior.createdAt === sess.createdAt && prior.expectedRevision === params.expectedRevision
+                && prior.actor === actor.principal && prior.evidence === evidence) {
+                reclaimSessionQueue(sess, actor.principal, params.reason);
+                return sess;
+              }
+              if (sess.revision !== params.expectedRevision || sess.pendingHostCloseIds?.length
                 || sess.metadata?.pendingMigrationTargetHostId || sessionProvisionLocks.has(sess.sessionId)) {
                 throw new StateStoreError('conflict', 'The Session or Bridge instance changed before termination was recorded');
               }
@@ -5468,7 +5478,7 @@ export function createControlPlane({
               const lost = store.updateSessionStatus(sess.sessionId, {
                 status: sess.status === 'closed' ? 'closed' : 'draining', expectedRevision: sess.revision,
                 metadata: { bridgeTermination: { instanceId: params.bridgeInstanceId, actor: actor.principal,
-                  evidence: params.terminationEvidence.trim(), confirmedAt: new Date().toISOString() } },
+                  evidence, createdAt: sess.createdAt, expectedRevision: sess.revision, confirmedAt: new Date().toISOString() } },
               }, { bridgeExecutionEndConfirmed: true, executionEndConfirmed: true });
               reclaimSessionQueue(lost, actor.principal, params.reason);
               emitChange('session.host_lost', { sessionId: lost.sessionId, reason: params.reason }, [lost]);
@@ -7229,7 +7239,9 @@ export function createControlPlane({
             const continuingClose = params.expectedRevision === sess.closeAcceptedRevision
               && Number.isSafeInteger(sess.closeAcceptedRevision)
               && (['draining', 'closed'].includes(sess.status) || sess.metadata?.hostClosePending === true);
-            if (!staleCloseRevision || continuingClose) requireBridgeStopConfirmation(sess);
+            if ((!staleCloseRevision || continuingClose) && (sess.status !== 'closed' || requireHostConfirmation)) {
+              requireBridgeStopConfirmation(sess);
+            }
             if (sess.status === 'closed' && (!requireHostConfirmation || sess.hostCloseConfirmed === true)) {
               if (staleCloseRevision && !continuingClose) {
                 return { session: sess, hostClosed: hasBridgeSatelliteBinding(sess) ? canReclaimSessionQueue(sess)

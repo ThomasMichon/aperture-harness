@@ -306,6 +306,22 @@ test('a same-Task handoff cannot merge two active items even at distinct positio
   assert.equal(queue.handoffToSuccessor(request).activeItemId, from.queueItemId);
 });
 
+test('handoff appends incoming positions after the successor maximum in source order', t => {
+  const queue = fixture(t);
+  const first = add(queue, { priority: 10 });
+  const gap = add(queue);
+  const last = add(queue, { priority: 90 });
+  setStatus(queue, gap, 'done');
+  const predecessor = add(queue, { sessionId: 'session-b' });
+  const existing = add(queue, { sessionId: 'session-b' });
+  setStatus(queue, predecessor, 'done');
+  queue.handoffToSuccessor({ fromSessionId: first.sessionId, toSessionId: existing.sessionId, actor: owner });
+  assert.deepEqual([existing, first, last].map(item => {
+    const moved = find(queue, item);
+    return [moved.sessionId, moved.position];
+  }), [['session-b', 1], ['session-b', 2], ['session-b', 3]]);
+});
+
 test('handoff transfers active and waiting items before close; orphan recovery returns all three nonterminal states', t => {
   const queue = fixture(t);
   const a = setStatus(queue, add(queue), 'active');
@@ -1080,6 +1096,51 @@ test('a fleet operator can verify termination of a specific crashed Bridge insta
   assert.equal(stopped.result.metadata.bridgeTermination.evidence, params.terminationEvidence);
   assert.equal(find(queue, item).status, 'returned');
   assert.deepEqual(find(queue, item).blockerInfo, blockerInfo);
+});
+
+test('Bridge termination replays the accepted revision but rejects a changed report or replacement', async t => {
+  const { state, dispatch } = controlFixture(t);
+  const bridgeInstanceId = 'terminated-satellite';
+  const sessionId = 'terminated-worker';
+  const session = state.upsertSession({ sessionId, machineId: 'node-a', owner, status: 'idle', metadata: { bridgeInstanceId } });
+  const params = { sessionId, bridgeInstanceId, reason: 'bridge-instance-terminated',
+    expectedRevision: session.revision, terminationConfirmed: true, terminationEvidence: 'supervisor-record' };
+  const report = extra => dispatch('sessions.reportUnrecoverable', { ...params, ...extra }, { ...admin, allowedMachines: ['*'] });
+  const first = await report();
+  assert.equal(first.ok, true, first.message);
+  assert.equal(first.result.metadata.bridgeTermination.expectedRevision, session.revision);
+  assert.deepEqual((await report()).result, first.result);
+  assert.equal((await report({ terminationEvidence: 'different-record' })).code, 'conflict');
+  const closed = state.updateSessionStatus(sessionId, { status: 'closed' });
+  assert.deepEqual((await report()).result, closed);
+  const replacement = state.updateSessionStatus(sessionId, { status: 'idle' });
+  assert.notEqual(replacement.createdAt, session.createdAt);
+  assert.equal((await report()).code, 'conflict');
+  assert.equal(state.getSession(sessionId).revision, replacement.revision);
+});
+
+test('closing a Bridge session after root exit returns the closed record without settling claims', async t => {
+  const { state, dispatch, control } = controlFixture(t);
+  const sessionId = 'closed-root-worker';
+  const bridgeInstanceId = 'root-satellite';
+  const session = state.upsertSession({ sessionId, machineId: 'node-a', owner, status: 'idle',
+    metadata: { bridgeInstanceId }, provider: 'bridge' }, { bridgePrincipal: owner, bridgeQueueStopVerifiable: false });
+  const claim = state.upsertClaim({ sessionId, machineId: 'node-a', owner, resourceKind: 'container',
+    resourceId: 'remaining-custody', status: 'active' });
+  const closed = dispatchStateRpc(state, {
+    op: 'sessions.updateStatus', params: { sessionId, status: 'closed', expectedRevision: session.revision,
+      bridgeInstanceId, bridgeSessionCreatedAt: session.createdAt, bridgeWorkerExited: true },
+  }, { ...operator, connectionId: 'root-provider' }, {}, {
+    isAuthenticatedProviderPrincipal: identity => identity.connectionId === 'root-provider',
+    sessionHasQueuedWork: control.sessionHasQueuedWork,
+  });
+  assert.equal(closed.ok, true, closed.message);
+  const retried = await dispatch('sessions.close', { sessionId });
+  assert.equal(retried.result?.hostClosed, false, retried.message);
+  assert.deepEqual(retried.result.session, closed.result);
+  assert.deepEqual(retried.result.releasedClaims, []);
+  assert.deepEqual(state.getClaim(claim.claimId), claim);
+  assert.equal((await dispatch('sessions.close', { sessionId, requireHostConfirmation: true })).code, 'bridge-stop-unconfirmed');
 });
 
 test('close retry uses persisted execution confirmation to release the Forum lease', async t => {
@@ -2424,6 +2485,23 @@ test('Hub keeps failed orphan returns pending until the next eligible sweep', as
     assert.equal(hub.agentQueueStore.get(waiting.queueItemId).status, 'returned');
     assert.deepEqual(find(queue, waiting).blockerInfo, blockerInfo);
     assert.equal(attempts, 2);
+  } finally { await hub.close(); }
+});
+
+test('Hub injection fences queue mutations with the current Gateway writer lease', async t => {
+  const queue = fixture(t);
+  const state = createGatewayStateStore({ statePath: null });
+  t.after(() => state.close());
+  let writer = true;
+  t.mock.method(state, 'withWriterLease', fn => fn(() => {
+    if (!writer) throw Object.assign(new Error('Gateway no longer holds the writer lease'), { code: 'concurrent-writer' });
+  }));
+  const hub = createGatewayHub({ verifyAuth: createStaticTokenVerifier({ fixture: operator }), stateStore: state, agentQueueStore: queue });
+  try {
+    const item = add(queue);
+    writer = false;
+    assert.throws(() => setStatus(queue, item, 'active'), { code: 'concurrent-writer' });
+    assert.deepEqual(find(queue, item), item);
   } finally { await hub.close(); }
 });
 

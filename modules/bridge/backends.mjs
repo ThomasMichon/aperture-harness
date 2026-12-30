@@ -14,6 +14,7 @@ const SAFE_OS_ENV_KEYS = new Set([
 
 const MAX_STDERR_BYTES = 8 * 1024;
 const MAX_WORKER_LINE_BYTES = 4 * 1024 * 1024;
+const WINDOWS_PIPE_DRAIN_MS = 50;
 
 /**
  * Builds a minimal, credential-free subprocess environment for Bridge agent backends.
@@ -79,7 +80,9 @@ function spawnWorker(command, args, options, spawnFn, createBoundary, platform) 
   let boundaryConfirmed = false;
   let groupStopped = false;
   let stopping;
+  let pipeDrainTimer;
   const exited = new Promise(resolve => child.once('close', (code, signal) => {
+    clearTimeout(pipeDrainTimer);
     processClosed = true;
     rootExited = true;
     resolve({ code, signal });
@@ -105,7 +108,7 @@ function spawnWorker(command, args, options, spawnFn, createBoundary, platform) 
           } else if (!processClosed) {
             killProcessBestEffort(child);
           }
-          if (tracksGroup || !rootExited) await waitForProcessExit(exited);
+          if (tracksGroup || !rootExited || platform === 'win32') await waitForProcessExit(exited);
           groupStopped = tracksGroup;
           // Neither a process group nor a Windows tree-kill establishes containment.
           boundaryConfirmed = !child.pid && processClosed;
@@ -121,6 +124,10 @@ function spawnWorker(command, args, options, spawnFn, createBoundary, platform) 
   child.once('exit', () => {
     rootExited = true;
     if (tracksGroup) void worker.stop();
+    else if (platform === 'win32' && !processClosed) {
+      pipeDrainTimer = setTimeout(() => worker.disconnectExitedRoot(), WINDOWS_PIPE_DRAIN_MS);
+      pipeDrainTimer.unref?.();
+    }
   });
   return worker;
 }
@@ -475,9 +482,6 @@ export function createBackendRegistry(configuredBackends = {}, customFactories =
     },
     isCustom(name) {
       return factories.has(name);
-    },
-    supportsTaskDispatch(name) {
-      return factories.get(name)?.verifiableStopBoundary === true;
     },
     async create(name, ctx) {
       if (factories.has(name)) {

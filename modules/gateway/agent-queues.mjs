@@ -283,7 +283,17 @@ function fencedTransaction(db, assertWriterFence, write) {
   }
 }
 
-export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = fn => fn(() => {}) } = {}) {
+export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease: writerLease } = {}) {
+  const unguardedTransaction = fn => fn(() => {});
+  let withWriterLease = unguardedTransaction;
+  function bindWriterLease(guard) {
+    if (typeof guard !== 'function') throw new TypeError('Agent queue writer lease guard must be a function');
+    if (withWriterLease !== unguardedTransaction && withWriterLease !== guard) {
+      throw new TypeError('Agent queue store is already bound to another writer lease');
+    }
+    withWriterLease = guard;
+  }
+  if (writerLease !== undefined) bindWriterLease(writerLease);
   const { DatabaseSync } = require('node:sqlite');
   const memory = dbPath === ':memory:';
   if (!memory) dbPath = resolve(dbPath);
@@ -591,17 +601,17 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
     if (rows.filter(row => row.status === 'active').length + destination.filter(row => row.status === 'active').length > 1) {
       throw error('queue-handoff-conflict', 'A successor queue cannot hold more than one active follow-up');
     }
-    const positions = new Set(destination.map(row => row.position));
-    if (rows.some(row => positions.has(row.position) || (!operatorOverride && destination.some(target => target.thread_id !== row.thread_id
-      && (target.assignment_mode === 'dedicated' || row.assignment_mode === 'dedicated'))))) {
+    if (!operatorOverride && rows.some(row => destination.some(target => target.thread_id !== row.thread_id
+      && (target.assignment_mode === 'dedicated' || row.assignment_mode === 'dedicated')))) {
       throw error('queue-handoff-conflict', 'The successor queue conflicts with the incoming queue');
     }
     const time = at();
-    const write = db.prepare(`UPDATE agent_queue_items SET session_id = ?, machine_id = ?, session_created_at = ?, status = ?, blocker_json = ?,
+    let position = destination.length ? destination.at(-1).position + 1 : null;
+    const write = db.prepare(`UPDATE agent_queue_items SET session_id = ?, machine_id = ?, session_created_at = ?, position = ?, status = ?, blocker_json = ?,
       active_execution_revision = ?, revision = revision + 1, updated_at = ? WHERE queue_item_id = ?`);
     for (const row of rows) {
       const activate = row.queue_item_id === activeId;
-      write.run(toSessionId, machineId ?? null, sessionCreatedAt, activate ? 'active' : row.status,
+      write.run(toSessionId, machineId ?? null, sessionCreatedAt, position === null ? row.position : position++, activate ? 'active' : row.status,
         activate ? null : row.blocker_json, activate ? activeExecutionRevision : row.active_execution_revision, time, row.queue_item_id);
       audit(row, 'successor-handoff', actor, time, toSessionId, { reason, activated: activate, ...(operatorOverride ? { operatorOverride } : {}) });
     }
@@ -859,6 +869,7 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       }));
   }
   return {
+    bindWriterLease,
     dbPath, enqueue, get, list, listUnassigned: ({ owner, limit } = {}) => list({ owner, status: 'returned', limit }),
     hasNonterminalItems: sessionId => Boolean(db.prepare(`SELECT 1 FROM agent_queue_items WHERE session_id = ? AND ${LIVE_SQL} LIMIT 1`)
       .get(id(sessionId, 'sessionId'))),
