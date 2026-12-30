@@ -14,7 +14,7 @@ import {
   deriveAssetId as deriveAssetIdImpl,
   normalizeAssetPath as normalizeAssetPathImpl,
 } from './state-assets.mjs';
-import { createAhpControlOps } from './state-ahp.mjs';
+import { assertCurrentAhpSchema, createAhpControlOps, guidanceFields } from './state-ahp.mjs';
 import { createWorkRoutingOps } from './state-work.mjs';
 import { assertSafeDatabasePaths, secureWindowsDatabasePaths, snapshotForumDatabase, snapshotSqliteDatabase } from './forum-store.mjs';
 import { snapshotComputeDatabase } from './compute-snapshot.mjs';
@@ -1448,6 +1448,7 @@ export function createGatewayStateStore({
     assertValidName(machineId, 'machineId');
     assertValidEnum(status, SESSION_STATUSES, 'session status');
     const existing = doc.sessions[sessionId] || null;
+    assertCurrentAhpSchema(existing, `Session "${sessionId}"`, StateStoreError);
     if (existing) checkExpectedRevision(existing, expectedRevision, `sessions/${sessionId}`);
     else if (expectedRevision !== undefined && expectedRevision !== 0) {
       checkExpectedRevision(null, expectedRevision, `sessions/${sessionId}`);
@@ -1467,12 +1468,14 @@ export function createGatewayStateStore({
       ...(containerId !== undefined ? { containerId: containerId === null ? null : String(containerId) } : {}),
       ...(generation !== undefined ? { generation: Number.isSafeInteger(generation) && generation >= 1 ? generation : 1 } : {}),
       ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
+      ...(!existing?.loadedGuidanceFingerprint && metadata?.hostId ? guidanceFields(doc.hosts?.[metadata.hostId], existing) : {}),
       lastHeartbeatAt: nowIso,
       updatedAt: nowIso,
       revision: (existing?.revision ?? 0) + 1,
     };
 
     const base = existing || {
+      schemaVersion: 1,
       sessionId,
       machineId,
       owner: owner ? String(owner) : null,
@@ -1525,12 +1528,13 @@ export function createGatewayStateStore({
     lifecycleGeneration = undefined,
     agendaAssignmentId = undefined,
     expectedRevision = undefined,
-  }, { forumBound, hostClosed = false, pendingHostCloseIds, compensatedInstantiation = false } = {}) {
+  }, { forumBound, hostClosed = false, pendingHostCloseIds, compensatedInstantiation = false, guidanceReloadReceipt } = {}) {
     assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidEnum(status, SESSION_STATUSES, 'session status');
     const existing = doc.sessions[sessionId];
     if (!existing) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
+    assertCurrentAhpSchema(existing, `Session "${sessionId}"`, StateStoreError);
     checkExpectedRevision(existing, expectedRevision, `sessions/${sessionId}`);
 
     const nowIso = currentIso();
@@ -1548,6 +1552,7 @@ export function createGatewayStateStore({
       revision: existing.revision + 1,
     };
     const nextSession = deepMergePreservingUnknown(existing, patch);
+    if (guidanceReloadReceipt !== undefined) nextSession.guidanceReloadReceipt = assertBoundedJson(guidanceReloadReceipt, 'guidanceReloadReceipt');
     if (retirementNeedsSettlement !== undefined) nextSession.retirementNeedsSettlement = retirementNeedsSettlement === true;
     if (settlementRecoveryActive !== undefined) nextSession.settlementRecoveryActive = settlementRecoveryActive === true;
     if (lifecycleGeneration !== undefined) nextSession.lifecycleGeneration = lifecycleGeneration;
@@ -1587,13 +1592,14 @@ export function createGatewayStateStore({
     status,
     metadata = undefined,
     expectedRevision = undefined,
-  }) {
+  }, { guidanceReloadReceipt } = {}) {
     assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidName(machineId, 'machineId');
     assertValidEnum(status, SESSION_STATUSES, 'session status');
     const existing = doc.sessions[sessionId];
     if (!existing) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
+    assertCurrentAhpSchema(existing, `Session "${sessionId}"`, StateStoreError);
     checkExpectedRevision(existing, expectedRevision, `sessions/${sessionId}`);
 
     const nowIso = currentIso();
@@ -1601,11 +1607,14 @@ export function createGatewayStateStore({
       machineId,
       status,
       ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
+      ...(metadata?.hostId ? guidanceFields(doc.hosts?.[metadata.hostId], existing) : {}),
       lastHeartbeatAt: nowIso,
       updatedAt: nowIso,
       revision: existing.revision + 1,
     };
-    return saveSessionRecord(sessionId, existing, deepMergePreservingUnknown(existing, patch));
+    const nextSession = deepMergePreservingUnknown(existing, patch);
+    if (guidanceReloadReceipt !== undefined) nextSession.guidanceReloadReceipt = assertBoundedJson(guidanceReloadReceipt, 'guidanceReloadReceipt');
+    return saveSessionRecord(sessionId, existing, nextSession);
   }
 
   function getSession(sessionId) {

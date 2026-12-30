@@ -333,7 +333,7 @@ export function buildProjectedContext({
   }
   const entries = entriesSorted(projected).map(([, file]) => [file.path, file]);
   const provenance = {
-    schemaVersion: 1, targetKind, projectionDigest, generatedAt: new Date().toISOString(), layers,
+    schemaVersion: 1, targetKind, projectionDigest, loadoutDigest: digest(canonical(parsed)), generatedAt: new Date().toISOString(), layers,
     files: entries.map(([, { bytes, ...file }]) => file), editGuidance: EDIT_GUIDANCE,
   };
   const published = publishProjection(output, entries, provenance, retainPrevious);

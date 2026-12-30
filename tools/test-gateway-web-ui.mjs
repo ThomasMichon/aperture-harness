@@ -3,6 +3,105 @@ import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { renderObservatoryHtml } from '../modules/gateway/web-ui.mjs';
 
+test('Workbench reconnects a recovered session on the same Host without re-entering connection setup', async () => {
+  const sockets = [];
+  class FixtureWebSocket extends EventTarget {
+    static OPEN = 1;
+    constructor(url) {
+      super();
+      this.url = url;
+      this.closed = false;
+      sockets.push(this);
+    }
+    close() {
+      this.closed = true;
+      this.dispatchEvent(new Event('close'));
+    }
+    open() {
+      this.readyState = FixtureWebSocket.OPEN;
+      this.dispatchEvent(new Event('open'));
+    }
+    send(payload) {
+      const { id } = JSON.parse(payload);
+      queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id, result: {} }) })));
+    }
+  }
+  const element = () => ({ style: {}, classList: { add() {} }, replaceChildren() {}, focus() {} });
+  const context = {
+    document: { getElementById: element },
+    window: { location: { protocol: 'https:', host: 'example.org' } },
+    WebSocket: FixtureWebSocket, launchToken: null, directBearer: null,
+    activeSnap: null, snapshotSequence: 0, chatSessionId: null, chatSessionStatus: null, chatWs: null, chatHostId: null,
+    chatLifecycleGeneration: null, chatUri: null, activeWsCleanup: null,
+    chatConnectingSessionId: null, chatLifecycleGeneration: null, wasSuspended: false, wasUpgradePaused: false, rpcSeq: 1,
+    partNodes: new Map(), seenTurnIds: new Set(),
+    uiSet() {}, uiGet: (_key, fallback) => fallback,
+    showAlert() {}, updatePrDrawerVisibility() {}, renderSessionList() {}, appendChatMsg() {}, setWsStatus() {}, log() {},
+    renderSelectedWorktrees: snap => context.renderSessionHeaderState(snap),
+    makeCopyPill: element,
+  };
+  for (const key of ['chatTitleEl', 'chatHostPillEl', 'lifecyclePillEl', 'chatIdStripEl', 'guidancePillEl',
+    'reloadGuidanceBtn', 'stopSessionBtn', 'resumeSessionBtn', 'closeSessionBtn', 'quickAttachBtn',
+    'chatInputEl', 'chatSendBtn', 'lifecycleBannerEl', 'transcriptEl']) context[key] = element();
+  const html = renderObservatoryHtml();
+  const render = html.slice(html.indexOf('    function renderSessionHeaderState('), html.indexOf('    function renderSelectedWorktrees('));
+  const connect = html.slice(html.indexOf('    async function connectChatSession('), html.indexOf('    function sendPrompt('));
+  runInNewContext(`${render}\n${connect}`, context);
+  const session = { sessionId: 'session-one', provider: 'ahp', status: 'active', metadata: { hostId: 'host-one' } };
+  const update = value => {
+    context.activeSnap = { sessions: [value] };
+    context.renderSessionHeaderState(context.activeSnap);
+  };
+
+  context.activeSnap = { sessions: [session] };
+  await context.connectChatSession(session);
+  assert.equal(sockets.length, 1);
+  update({ ...session, status: 'suspended' });
+  assert.equal(sockets[0].closed, true);
+  assert.equal(sockets.length, 1);
+  update(session);
+  update(session);
+  assert.equal(sockets.length, 2);
+  assert.equal(sockets[1].url, sockets[0].url);
+
+  // Recovery can complete without Workbench observing the intermediate suspended snapshot.
+  sockets[1].close();
+  assert.equal(context.chatSendBtn.disabled, true);
+  update({ ...session, lifecycleGeneration: 2 });
+  assert.equal(sockets.length, 3);
+  sockets[2].open();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(context.chatInputEl.disabled, false);
+  assert.equal(context.chatSendBtn.disabled, false);
+
+  // Rendering a stale snapshot during connection must not divert the new WebSocket to the old Host.
+  await context.connectChatSession({ ...session, metadata: { hostId: 'host-two' } });
+  assert.equal(sockets.length, 4);
+  assert.equal(context.snapshotSequence, 1);
+  assert.match(sockets[3].url, /\/hosts\/host-two\/ahp$/u);
+  context.activeWsCleanup('test complete');
+});
+
+test('an overlapping stale snapshot cannot switch Workbench back to the source Host', async () => {
+  const html = renderObservatoryHtml();
+  const refresh = html.slice(html.indexOf('    async function refreshSnapshot('), html.indexOf('    function refresh()'));
+  const previous = Promise.withResolvers();
+  const latest = Promise.withResolvers();
+  const replies = [previous.promise, latest.promise];
+  const context = { activeSnap: null, snapshotSequence: 0, rpc: () => replies.shift(), log() {} };
+  runInNewContext(refresh, context);
+  const rendered = [];
+  const apply = snap => rendered.push(snap.host);
+  const first = context.refreshSnapshot(apply);
+  const second = context.refreshSnapshot(apply);
+  latest.resolve({ host: 'replacement' });
+  await second;
+  previous.resolve({ host: 'source' });
+  await first;
+  assert.equal(context.activeSnap.host, 'replacement');
+  assert.deepEqual(rendered, ['replacement']);
+});
+
 test('the PR drawer watches one conversation at a time and cancels on hide or collapse', async () => {
   const drawer = new EventTarget();
   drawer.open = false;

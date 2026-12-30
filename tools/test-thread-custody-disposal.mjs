@@ -44,6 +44,10 @@ function mockProvider(handle) {
   };
 }
 
+function listMockHostProviders() {
+  return [{ service: 'ahp-host', role: 'provider', machineId: 'machine', metadata: { hostId: 'host' } }];
+}
+
 function connectControl(plane, actor) {
   const opened = [];
   const closed = [];
@@ -605,7 +609,8 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
   test('without a Host boundary, closing accepts only a fallback for this session with an explicit scope', async () => {
     const store = createGatewayStateStore();
     const actor = { principal: 'operator' };
-    const plane = createControlPlane({ stateStore: store, openHubStream: mockProvider(() => ({ ok: true, closed: true })) });
+    const plane = createControlPlane({ stateStore: store, listLiveProviders: listMockHostProviders,
+      openHubStream: mockProvider(() => ({ ok: true, closed: true })) });
     try {
       store.upsertHost({ hostId: 'host', machineId: 'machine' });
       for (const sessionId of ['unscoped', 'foreign-source', 'scoped']) {
@@ -698,7 +703,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     const admin = { principal: 'operator', roles: ['admin'] };
     const { promise: closing, resolve: hostEntered } = Promise.withResolvers();
     const { promise: hostReply, resolve: finishClose } = Promise.withResolvers();
-    const plane = createControlPlane({ stateStore: store, statePolicy: { adminPrincipals: ['operator'] },
+    const plane = createControlPlane({ stateStore: store, statePolicy: { adminPrincipals: ['operator'] }, listLiveProviders: listMockHostProviders,
       openHubStream: mockProvider(async req => { hostEntered(); return { ...await hostReply, retirementId: req.retirementId }; }) });
     try {
       store.upsertHost({ hostId: 'host', machineId: 'machine' });
@@ -770,7 +775,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       resourceId: 'output', dirtyState: 'clean', metadata: { preserved: true } });
     const entered = Promise.withResolvers();
     const acknowledge = Promise.withResolvers();
-    const plane = createControlPlane({ stateStore: store, openHubStream: mockProvider(async req => {
+    const plane = createControlPlane({ stateStore: store, listLiveProviders: listMockHostProviders, openHubStream: mockProvider(async req => {
       assert.equal(req.op, 'session.close');
       entered.resolve();
       await acknowledge.promise;
@@ -864,7 +869,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     const entered = Promise.withResolvers();
     const acknowledge = Promise.withResolvers();
     const requests = [];
-    const plane = createControlPlane({ stateStore: store, openHubStream: mockProvider(async req => {
+    const plane = createControlPlane({ stateStore: store, listLiveProviders: listMockHostProviders, openHubStream: mockProvider(async req => {
       requests.push(req.retirementId);
       entered.resolve();
       await acknowledge.promise;
@@ -901,7 +906,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     const store = createGatewayStateStore();
     const actor = { principal: 'operator', machineId: 'machine' };
     let hostAcknowledges = false;
-    const plane = createControlPlane({ stateStore: store,
+    const plane = createControlPlane({ stateStore: store, listLiveProviders: listMockHostProviders,
       openHubStream: mockProvider(async req => {
         assert.equal(req.op, 'session.close');
         assert.equal(store.getSession('worker').status, 'draining');
@@ -983,7 +988,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     store.upsertSession({ sessionId, provider: 'ahp', machineId: 'machine', metadata: { hostId: 'host' } });
     store.upsertThread({ threadId: 'thread', activeSessionId: sessionId });
     let attempt = 0;
-    const plane = createControlPlane({ stateStore: store, openHubStream: mockProvider(() => {
+    const plane = createControlPlane({ stateStore: store, listLiveProviders: listMockHostProviders, openHubStream: mockProvider(() => {
       switch (++attempt) {
         case 1: return { ok: false, code: 'close-failed' };
         case 2: return { ok: false, code: 'session-not-idle', explicitRejection: true };
@@ -1009,7 +1014,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     let hostClosed = false;
     const reply = mockProvider(req => attempts === 2 ? { ok: false, explicitRejection: true }
       : { ok: true, sessionId: req.sessionId, closed: hostClosed });
-    const plane = createControlPlane({ stateStore: store, openHubStream: async () => {
+    const plane = createControlPlane({ stateStore: store, listLiveProviders: listMockHostProviders, openHubStream: async () => {
       if (++attempts !== 1) return reply();
       let disconnect;
       return { ok: true, stream: {
@@ -1286,7 +1291,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
   test('unverified standalone claims block retirement, and claim owner kinds cannot contradict custody', async () => {
     const store = createGatewayStateStore();
     const operator = { principal: 'operator' };
-    const plane = createControlPlane({ stateStore: store, openHubStream: mockProvider(() => {
+    const plane = createControlPlane({ stateStore: store, listLiveProviders: listMockHostProviders, openHubStream: mockProvider(() => {
       assert.fail('Unverified custody must block retirement before any Host call');
     }) });
     try {

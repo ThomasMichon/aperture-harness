@@ -25,6 +25,7 @@ import {
 } from '../modules/gateway/protocol.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { openPipeStream, registerDualTierSshProviders, sendLocalGatewayIpc } from '../modules/gateway/ssh-bridge.mjs';
+import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 
 function makeSignedJwt(privateKeyObj, claims, alg = 'EdDSA') {
   const header = Buffer.from(JSON.stringify({ alg, typ: 'JWT' })).toString('base64url');
@@ -65,6 +66,66 @@ function collectOnce(stream, expectedLen) {
     stream.onClose(() => { clearTimeout(t); resolve(Buffer.concat(chunks)); });
   });
 }
+
+test('raw AHP tunnel admission authorizes the chosen Host, not a sibling on its route', async t => {
+  const machineId = 'shared-machine';
+  const stateStore = createGatewayStateStore();
+  stateStore.upsertHost({ hostId: 'host-a', machineId, owner: 'operator-a' });
+  stateStore.upsertHost({ hostId: 'host-b', machineId, owner: 'operator-b' });
+  stateStore.upsertHost({ hostId: 'legacy-host', machineId, service: 'legacy-ahp', owner: 'operator-a' });
+  const hub = createGatewayHub({
+    stateStore, closeStateStore: true,
+    statePolicy: { machineOwners: { [machineId]: ['operator-a', 'operator-b'] } },
+    verifyAuth: createStaticTokenVerifier({
+      'fixture-token': { principal: 'operator-a', roles: [] },
+      'other-token': { principal: 'operator-b', roles: [] },
+    }),
+  });
+  function connect(token) {
+    const incoming = new PassThrough();
+    const outgoing = new PassThrough();
+    hub.attachStdio(incoming, outgoing);
+    return createGatewayConnector({
+      machineId, auth: { scheme: 'bearer', token },
+      async openCarrier() {
+        const listeners = [];
+        outgoing.on('data', createLengthPrefixedParser(frame => listeners.forEach(fn => fn(frame))));
+        return {
+          url: 'stdio://fixture', ready: Promise.resolve(),
+          send: frame => incoming.write(packLengthPrefixed(frame)),
+          close() { incoming.end(); outgoing.end(); },
+          onFrame: fn => listeners.push(fn), onClose: fn => outgoing.on('close', fn), onError() {},
+        };
+      },
+    });
+  }
+  const connector = connect('fixture-token');
+  const other = connect('other-token');
+  t.after(async () => { try { await Promise.all([connector.close(), other.close()]); } finally { await hub.close(); } });
+  await Promise.all([connector.start(), other.start()]);
+  const delivered = [];
+  const register = (hostId, generation, service = 'ahp-host', conn = connector) => conn.registerProvider({
+    service, role: 'provider', generation,
+    metadata: hostId ? { hostId } : {},
+    onStream() { delivered.push(hostId ?? service); return { ok: true }; },
+  });
+  await register('host-a', 1);
+  await register('host-b', 2, 'ahp-host', other);
+  const route = { service: 'ahp-host', role: 'provider', machineId };
+  await assert.rejects(() => connector.openStream({ ...route, providerHostId: 'host-b' }), /^Error: forbidden:/u);
+  await assert.rejects(() => connector.openStream(route), /^Error: forbidden:/u);
+  await register('unregistered-host', 3);
+  await assert.rejects(() => connector.openStream({ ...route, providerHostId: 'unregistered-host' }), /provider-not-found/u);
+  await register(null, 4);
+  await assert.rejects(() => connector.openStream(route), /forbidden: Multiple Hosts/u);
+  assert.deepEqual(delivered, []);
+  const own = await connector.openStream({ ...route, providerHostId: 'host-a' });
+  own.stream.end();
+  await register(null, 1, 'legacy-ahp');
+  const legacy = await connector.openStream({ ...route, service: 'legacy-ahp' });
+  legacy.stream.end();
+  assert.deepEqual(delivered, ['host-a', 'legacy-ahp']);
+});
 
 describe('gateway protocol, dual-tier SSH, and regressions', () => {
   let hub, wsUrl, userSshBackend, adminSshBackend, adminKeys, pipeA, masterConn, edgeAConn, edgeBConn;

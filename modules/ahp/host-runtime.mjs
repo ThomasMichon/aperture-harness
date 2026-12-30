@@ -3,7 +3,9 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
 import { createConnection } from 'node:net';
 import { hostname } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { consumeRecordedGuidanceNotice, createGuidanceSourceWatcher, createStaleGuidanceTracker, readProjectedGuidanceFingerprint } from './guidance-reload.mjs';
 import { StringDecoder } from 'node:string_decoder';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { createGatewayControlClient, VENUE_ATTACH_SELECTION } from '../gateway/control-api.mjs';
 import { CORE_MUXED_VENUE_TOOLS, CORE_VENUE_TOOL_SCHEMAS, createVenueToolMuxer, VENUE_MUX_CAPABILITY } from './venue-tool-muxer.mjs';
 import { connectAhpVenueProjection } from './ahp-muxer.mjs';
@@ -314,6 +316,15 @@ export function importSessionStateFiles(baseDir, sessionId, files) {
 
 const AGENT_TOOL_OPS = [
   {
+    name: 'aperture_host_reload',
+    op: 'hosts.reload',
+    isTerminal: true,
+    description: 'Move this session to a Host with updated guidance after the current turn. Keep transcripts and Venue attachments.',
+    parameters: { type: 'object', properties: {
+      targetHostId: { type: 'string' }, reason: { type: 'string' },
+    } },
+  },
+  {
     name: 'aperture_observatory_snapshot',
     op: 'observatory.snapshot',
     description: 'Inspect the live Aperture fleet observatory: machines, AHP Hosts, declared repo Venue sources, active dynamic Venues, durable worktrees, and sessions.',
@@ -579,12 +590,16 @@ export function createSendDeduplicator({ maxEntries = AHP_SEND_DEDUPE_MAX } = {}
   };
 }
 
-export function runHostSessionSend(deduper, sessionId, key, wait, sendTurn) {
-  if (!key) return sendTurn().then(result => ({ result, deduplicated: false }));
-  return deduper.run(sessionId, key, sendTurn, result => {
+export function runHostSessionSend(deduper, sessionId, key, wait, sendTurn, { refreshProjection } = {}) {
+  const dispatch = refreshProjection ? async replayOnly => {
+    if (!replayOnly) await refreshProjection();
+    return sendTurn(replayOnly);
+  } : sendTurn;
+  if (!key) return dispatch().then(result => ({ result, deduplicated: false }));
+  return deduper.run(sessionId, key, dispatch, result => {
     if (!wait) return null;
-    if (result.status === 'dispatched') return () => sendTurn(false);
-    if (result.status === 'started' || result.code === 'turn-timeout') return () => sendTurn(true);
+    if (result.status === 'dispatched') return () => dispatch(false);
+    if (result.status === 'started' || result.code === 'turn-timeout') return () => dispatch(true);
     return null;
   });
 }
@@ -970,8 +985,8 @@ export async function readAhpChatTranscript({ hostUrl, sessionId, sessionUri = n
 
 const pendingContinuations = new Map(); // sessionId -> { notes: string[], scheduled: boolean }
 
-export function trackHostSessionActivity(session, pendingMap = pendingContinuations) {
-  const activity = { idle: false, inFlight: 0 };
+export function trackHostSessionActivity(session, pendingMap = pendingContinuations, { initiallyIdle = false } = {}) {
+  const activity = { idle: initiallyIdle, inFlight: 0 };
   const unsubscribers = [
     session.on('user.message', () => { activity.idle = false; }),
     session.on('assistant.turn_start', () => { activity.idle = false; }),
@@ -1048,6 +1063,9 @@ export function schedulePostIdleContinuation({
   pendingMap = pendingContinuations,
   onSettled = null,
   interrupt = false,
+  keepQueued = false,
+  setTimer = setTimeout,
+  clearTimer = clearTimeout,
 }) {
   if (!session || !sessionId || !prompt || typeof session.on !== 'function' || typeof dispatchTurn !== 'function') return;
   let state = pendingMap.get(sessionId);
@@ -1061,38 +1079,53 @@ export function schedulePostIdleContinuation({
 
   let fired = false;
   let unsub = null;
+  let unsubShutdown = null;
+  let guardTimer;
+  let nextTurnTimer;
+  const unsubscribe = fn => { if (typeof fn === 'function') { try { fn(); } catch {} } };
+  const settled = () => { if (typeof onSettled === 'function') { try { onSettled(sessionId); } catch {} } };
+  state.cancel = () => {
+    if (pendingMap.get(sessionId) !== state) return;
+    fired = true;
+    clearTimer(guardTimer);
+    clearTimer(nextTurnTimer);
+    unsubscribe(unsub);
+    unsubscribe(unsubShutdown);
+    pendingMap.delete(sessionId);
+    settled();
+  };
   const trigger = () => {
     if (fired) return;
     fired = true;
-    if (typeof unsub === 'function') { try { unsub(); } catch {} }
-    clearTimeout(guardTimer);
+    unsubscribe(unsub);
+    unsub = null;
+    clearTimer(guardTimer);
     // Allow a brief settle tick for AHP turn completion + activeClientSet confirmation before starting the next turn.
-    const nextTurnTimer = setTimeout(() => {
-      const current = pendingMap.get(sessionId);
-      const combinedPrompt = current?.notes?.length ? current.notes.join('\n') : String(prompt);
-      if (typeof onLog === 'function') onLog({ event: 'host-venue-auto-continue', sessionId, coalescedCount: current?.notes?.length || 1 });
+    nextTurnTimer = setTimer(() => {
+      if (pendingMap.get(sessionId) !== state) return;
+      unsubscribe(unsubShutdown);
+      const combinedPrompt = state.notes.join('\n');
+      if (typeof onLog === 'function') onLog({ event: 'host-venue-auto-continue', sessionId, coalescedCount: state.notes.length });
       // Invoke dispatchTurn before deleting pendingMap entry so Host continuation tracking sees zero gap.
-      const turnPromise = Promise.resolve(dispatchTurn(combinedPrompt));
+      let turnPromise;
+      try { turnPromise = Promise.resolve(dispatchTurn(combinedPrompt)); }
+      catch (err) { turnPromise = Promise.reject(err); }
       pendingMap.delete(sessionId);
       turnPromise
         .catch(err => {
           if (typeof onLog === 'function') onLog({ event: 'host-venue-auto-continue-error', sessionId, error: err?.message || String(err) });
         })
-        .finally(() => {
-          if (typeof onSettled === 'function') { try { onSettled(sessionId); } catch {} }
-        });
+        .finally(settled);
     }, 200);
-    nextTurnTimer.unref();
+    nextTurnTimer?.unref?.();
   };
   unsub = session.on('session.idle', trigger);
-  const guardTimer = setTimeout(() => {
-    if (!fired) {
-      pendingMap.delete(sessionId);
-      if (typeof unsub === 'function') { try { unsub(); } catch {} }
-      if (typeof onSettled === 'function') { try { onSettled(sessionId); } catch {} }
-    }
-  }, 15_000);
-  guardTimer.unref();
+  if (keepQueued) {
+    unsubShutdown = session.on('session.shutdown', state.cancel);
+  } else {
+    guardTimer = setTimer(state.cancel, 15_000);
+    guardTimer?.unref?.();
+  }
   if (interrupt && typeof session.abort === 'function') {
     setImmediate(() => {
       if (!fired && pendingMap.get(sessionId) === state) {
@@ -1104,9 +1137,40 @@ export function schedulePostIdleContinuation({
   }
 }
 
+export function createHostReloadQueue() {
+  const pending = new Map();
+  const active = new Map();
+  return {
+    pending,
+    cancel(id) {
+      pending.get(id)?.cancel?.();
+      active.get(id)?.abort();
+    },
+    has: id => pending.has(id) || active.has(id),
+    isActive: id => active.has(id),
+    get size() { return pending.size + active.size; },
+    async run(id, work) {
+      const controller = new AbortController();
+      active.set(id, controller);
+      try { return await work(controller.signal); }
+      finally { active.delete(id); }
+    },
+  };
+}
+
+export function readHostQuietBoundary(activity, { sessionBusy, pendingReload = false }) {
+  const quiet = activity?.quietBoundary();
+  if (!quiet) return undefined;
+  return {
+    ahpIdle: quiet.ahpIdle && !sessionBusy && !pendingReload,
+    queuedTurns: quiet.queuedTurns + Number(pendingReload),
+  };
+}
+
 export function buildControlToolsForSession({
   defineTool,
   controlClient,
+  reloadControlClient,
   hostId,
   muxer,
   getSessionId,
@@ -1116,6 +1180,8 @@ export function buildControlToolsForSession({
   pendingContinuationsMap = pendingContinuations,
   onContinuationSettled = null,
   scheduleContinuation = schedulePostIdleContinuation,
+  reloadQueue = createHostReloadQueue(),
+  reloadRetryDelay = (ms, options) => sleep(ms, undefined, options),
 }) {
   const controlTools = AGENT_TOOL_OPS.map(spec => defineTool(spec.name, {
     description: spec.description,
@@ -1129,6 +1195,66 @@ export function buildControlToolsForSession({
         args.sessionId = currentSid;
       }
       if (typeof onLog === 'function') onLog({ event: 'host-control-tool-call', tool: spec.name, args });
+
+      if (spec.op === 'hosts.reload') {
+        const session = getSession?.();
+        if (!currentSid || !session) return JSON.stringify({ ok: false, error: 'Session is not active' });
+        if (!reloadControlClient) return JSON.stringify({ ok: false, error: 'Host reload control is unavailable' });
+        if (!reloadQueue.has(currentSid)) {
+          const reloadKey = randomUUID();
+          scheduleContinuation({
+            session, sessionId: currentSid, pendingMap: reloadQueue.pending, onLog, onSettled: onContinuationSettled, keepQueued: true,
+            prompt: 'Reload Host guidance',
+            dispatchTurn: () => reloadQueue.run(currentSid, async signal => {
+              const request = {
+                sessionId: currentSid, sourceHostId: hostId, targetHostId: args.targetHostId, reason: args.reason, reloadKey,
+              };
+              let continuationPending = false;
+              let failure;
+              let quietRetries = 0;
+              let continuationRetries = 0;
+              const notifySourceFailure = async () => {
+                if (failure.detail?.sourceRecoveryNoticeSent) return;
+                if (!dispatchContinuation) throw failure;
+                await dispatchContinuation(currentSid, `[Aperture Host] Guidance reload did not complete: ${failure.message}`.slice(0, 4000));
+              };
+              for (;;) {
+                try {
+                  const result = await reloadControlClient.call('hosts.reload', request);
+                  if (!result.continuationError) return;
+                  continuationPending = true;
+                  failure = new Error(result.continuationError);
+                } catch (error) {
+                  failure = error;
+                  if (['session-not-idle', 'not-idle'].includes(error.code)) {
+                    const retrySignal = continuationPending ? undefined : signal;
+                    if (retrySignal?.aborted) return;
+                    // Allow a 125 s Venue call to settle, without delaying a short turn unnecessarily.
+                    if (quietRetries >= 28) break;
+                    try { await reloadRetryDelay(Math.min(100 * 4 ** quietRetries++, 5000), { signal: retrySignal }); }
+                    catch (err) { if (!retrySignal?.aborted) throw err; }
+                    if (retrySignal?.aborted) return;
+                    continue;
+                  }
+                  if (!continuationPending && error.code) break;
+                }
+                const delay = [100, 400][continuationRetries++];
+                if (!delay) break;
+                await reloadRetryDelay(delay);
+              }
+              if (!continuationPending && failure?.code) return notifySourceFailure();
+              try {
+                const report = await reloadControlClient.call('hosts.reload', { ...request, reportContinuationFailure: true });
+                if (report.continuationError) throw new Error(report.continuationError);
+              } catch (error) {
+                if (!continuationPending && !signal.aborted && dispatchContinuation) return notifySourceFailure();
+                throw new Error(`Could not deliver the reload continuation or failure notice: ${error.message}`, { cause: failure });
+              }
+            }),
+          });
+        }
+        return JSON.stringify({ ok: true, scheduled: true });
+      }
 
       if (spec.op === 'venues.attach') {
         if (args.venueId !== undefined && args.venueIds === undefined && args.targets === undefined) {
@@ -1222,7 +1348,8 @@ export function buildControlToolsForSession({
 }
 
 export function createHostSessionLifecycle({
-  sessionCache = new Map(), resumeSession, getSessionStatus, getSessionRecord, onLog = () => {}, maxTerminalEntries = 1024, serialize,
+  sessionCache = new Map(), resumeSession, getSessionStatus, getSessionRecord, unpublishSession, publishSession,
+  onLog = () => {}, maxTerminalEntries = 1024, serialize,
 } = {}) {
   const tails = new Map();
   const lifecycleGenerations = new Map();
@@ -1296,23 +1423,48 @@ export function createHostSessionLifecycle({
         else if (reply?.ok) stoppedLocally.add(sessionId);
         return reply;
       }
-      const { generation, authorize, allowLegacy } = options;
+      const { generation, authorize, allowLegacy, checkQuiet } = options;
       const central = await checkLifecycle(sessionId, generation, { authorize, allowLegacy });
       if (central?.ok === false) return central;
       const record = sessionCache.get(sessionId);
-      if (record) {
-        try {
+      let restorePublication = false;
+      try {
+        if (checkQuiet && record && record.published !== false) {
+          if (typeof unpublishSession !== 'function' || typeof publishSession !== 'function') {
+            throw new Error('Host cannot fence direct session turns before suspension');
+          }
+          await unpublishSession(sessionId);
+          record.published = false;
+          restorePublication = true;
+        }
+        // Check after fencing direct AHP turns. A cold Host has no runtime to disconnect.
+        const quiet = checkQuiet ? (record ? checkQuiet(record) : { ahpIdle: true, queuedTurns: 0 }) : null;
+        if (checkQuiet && (!quiet?.ahpIdle || quiet.queuedTurns !== 0)) {
+          return { ok: false, code: 'session-not-idle', message: 'Finish the current turn before reloading guidance', ...quiet };
+        }
+        if (record) {
           if (typeof record.session?.disconnect === 'function') await record.session.disconnect();
           else if (typeof record.session?.abort === 'function') await record.session.abort();
           else return { ok: false, code: 'host-suspend-failed', message: 'Session handle cannot be suspended' };
-        } catch (error) {
-          return { ok: false, code: 'host-suspend-failed', message: error.message };
+          sessionCache.delete(sessionId);
         }
-        sessionCache.delete(sessionId);
+        restorePublication = false;
+        stoppedLocally.add(sessionId);
+        onLog({ event: 'host-session-suspended', sessionId });
+        return { ok: true, sessionId, suspended: true, resumable: true, ...quiet };
+      } catch (error) {
+        return { ok: false, code: 'host-suspend-failed', message: error.message };
+      } finally {
+        if (restorePublication) {
+          try {
+            const pub = await publishSession(sessionId);
+            record.sessionUri = pub?.resource || pub?.sessionUri || record.sessionUri;
+            record.published = true;
+          } catch (error) {
+            onLog({ event: 'host-session-republish-failed', sessionId, error: error.message });
+          }
+        }
       }
-      stoppedLocally.add(sessionId);
-      onLog({ event: 'host-session-suspended', sessionId });
-      return { ok: true, sessionId, suspended: true, resumable: true };
     });
   }
 
@@ -1538,6 +1690,10 @@ export async function startProductionAhpHost({
   vaultTargetUrl = 'https://api.github.com',
   githubTokenEnv = null,
   sdkDir = null,
+  guidanceFingerprint = undefined,
+  guidanceSources = [],
+  availableGuidanceProvenance = null,
+  readCurrentGuidanceFingerprint = null,
   loadSdkPackages = loadAhpSdkPackages,
   onLog = null,
 } = {}) {
@@ -1548,7 +1704,18 @@ export async function startProductionAhpHost({
 
   const absWorkspace = resolve(workspace);
   const absBaseDir = resolve(baseDir);
-  mkdirSync(absWorkspace, { recursive: true });
+  const provenancePath = join(absWorkspace, 'harness-provenance.json');
+  const loadedGuidance = guidanceFingerprint ?? (existsSync(provenancePath) ? readProjectedGuidanceFingerprint(provenancePath) : null);
+  const guidanceTracker = createStaleGuidanceTracker();
+  if (loadedGuidance) {
+    let existingParent = absBaseDir;
+    while (!existsSync(existingParent) && dirname(existingParent) !== existingParent) existingParent = dirname(existingParent);
+    const statePath = resolve(realpathSync(existingParent), relative(existingParent, absBaseDir));
+    const fromProjection = relative(realpathSync(absWorkspace), statePath);
+    if (!fromProjection || (!isAbsolute(fromProjection) && fromProjection.split(/[\\/]/u)[0] !== '..')) {
+      throw new Error('Host state must be outside the read-only guidance workspace');
+    }
+  } else mkdirSync(absWorkspace, { recursive: true });
   mkdirSync(absBaseDir, { recursive: true, mode: 0o700 });
   if (process.platform !== 'win32') {
     try { chmodSync(absBaseDir, 0o700); } catch {}
@@ -1580,6 +1747,40 @@ export async function startProductionAhpHost({
   const stateClient = createGatewayStateClient({ connector });
   // Authority callbacks must not wait behind the Host's own rollout.resume request.
   const lifecycleAuthorityClient = createGatewayControlClient({ connector });
+  // Source suspension can wait for a Venue roster request on controlClient.
+  const reloadControlClient = createGatewayControlClient({ connector });
+  const guidanceClient = loadedGuidance ? createGatewayControlClient({ connector }) : null;
+
+  function withGuidanceNotice(config, getSessionId) {
+    if (!guidanceClient) return config;
+    return {
+      ...config,
+      hooks: {
+        ...config.hooks,
+        onUserPromptSubmitted: async (input, invocation) => {
+          const output = await config.hooks?.onUserPromptSubmitted?.(input, invocation);
+          const sessionId = getSessionId();
+          if (!sessionId) return output;
+          try {
+            const state = await guidanceClient.call('sessions.get', { sessionId });
+            if (state.metadata?.hostId !== hostId) return output;
+            const notice = consumeRecordedGuidanceNotice(guidanceTracker, sessionId, state, loadedGuidance);
+            if (!notice) return output;
+            // Gateway admission also deduplicates a notice across Host restarts.
+            const reply = await guidanceClient.call('hosts.ackGuidanceNotice', {
+              hostId, sessionId, digest: notice.availableDigest, severity: notice.severity,
+            });
+            if (reply.acknowledged) {
+              return { ...output, additionalContext: [output?.additionalContext, notice.text].filter(Boolean).join('\n') };
+            }
+          } catch (error) {
+            log({ event: 'host-guidance-notice-unavailable', hostId, sessionId, code: error.code || 'notice-failed' });
+          }
+          return output;
+        },
+      },
+    };
+  }
   const effectiveHarnessMode = harnessMode || (pluginDir ? 'ro-slot' : 'checkout-free');
   const approveAll = async () => ({ kind: 'approved' });
   const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session, published }
@@ -1618,6 +1819,7 @@ export async function startProductionAhpHost({
   const sessionActivity = new Map(); // sessionId -> { busy, pendingTools, pendingToolCounter, pendingExternalTools, backgroundTasks, unsubs }
   const hostPendingContinuations = new Map(); // sessionId -> { notes, scheduled }
   const activeContinuations = new Set();
+  const reloadQueue = createHostReloadQueue();
   const idleWaiters = new Set();
 
   function notifyIdleWaiters() {
@@ -1627,6 +1829,8 @@ export async function startProductionAhpHost({
   }
 
   function detachSessionActivity(sessionId) {
+    reloadQueue.cancel(sessionId);
+    guidanceTracker.forgetSession(sessionId);
     const st = sessionActivity.get(sessionId);
     if (!st) return;
     for (const unsub of st.unsubs) {
@@ -1703,6 +1907,13 @@ export async function startProductionAhpHost({
     return Boolean(st.busy || st.pendingTools.size > 0 || st.pendingToolCounter > 0 || st.pendingExternalTools > 0 || st.backgroundTasks > 0);
   }
 
+  function sessionQuietBoundary(sessionId, record, { excludeReload = false } = {}) {
+    return readHostQuietBoundary(activities.get(record.session), {
+      sessionBusy: isSessionBusy(sessionId),
+      pendingReload: reloadQueue.has(sessionId) && !(excludeReload && reloadQueue.isActive(sessionId)),
+    });
+  }
+
   const sessionClose = createHostSessionCloseGate(sessionCache, (record, sessionId) => {
     activities.get(record?.session)?.dispose();
     if (record?.idempotencyKey) idempotencyMap.delete(record.idempotencyKey);
@@ -1723,6 +1934,14 @@ export async function startProductionAhpHost({
   const withSessionOpLock = sessionClose.run;
   const sessionLifecycle = createHostSessionLifecycle({
     sessionCache, serialize: withSessionOpLock,
+    unpublishSession: sessionId => {
+      if (typeof host?.unpublishSession !== 'function') throw new Error('Host cannot unpublish the session');
+      return host.unpublishSession(sessionId);
+    },
+    publishSession: sessionId => {
+      sessionClose.assertCanPublish(sessionId);
+      return host.publishSession(sessionId);
+    },
     getSessionRecord: sessionId => stateClient.getSession(sessionId),
     getSessionStatus: async sessionId => (await stateClient.getSession(sessionId))?.status,
     resumeSession: async (sessionId, options) => {
@@ -1744,7 +1963,7 @@ export async function startProductionAhpHost({
     const busySessionIds = [...sessionCache.keys()].filter(isSessionBusy);
     const activeSends = activeSendPromises.size;
     const activeDecisionCount = activeDecisions.size;
-    const pendingContCount = hostPendingContinuations.size + activeContinuations.size;
+    const pendingContCount = hostPendingContinuations.size + activeContinuations.size + reloadQueue.size;
     const pendingLifecycleOps = includePendingLifecycle ? sessionClose.pendingSessionIds().length : 0;
     const busy = busySessionIds.length > 0
       || activeSends > 0
@@ -1853,13 +2072,15 @@ export async function startProductionAhpHost({
       hostId, muxer,
       getSessionId: () => boundSessionId,
       getSession: () => boundSession,
+      reloadControlClient,
+      reloadQueue,
       dispatchContinuation,
       onLog: log,
       pendingContinuationsMap: hostPendingContinuations,
       onContinuationSettled: notifyIdleWaiters,
     });
     const session = await client.createSession({
-      ...config,
+      ...withGuidanceNotice(config, () => boundSessionId),
       ...(sessionId ? { sessionId } : {}),
       ...(title ? { name: title.slice(0, 96) } : {}),
       model: modelOverride || config.model || model,
@@ -1880,7 +2101,7 @@ export async function startProductionAhpHost({
     }
     boundSession = session;
     boundSessionId = session.sessionId;
-    activities.set(session, trackHostSessionActivity(session, hostPendingContinuations));
+    activities.set(session, trackHostSessionActivity(session, hostPendingContinuations, { initiallyIdle: true }));
     if (!sessionCache.has(session.sessionId)) {
       sessionCache.set(session.sessionId, { sessionId: session.sessionId, sessionUri: `ahp-session:/${session.sessionId}`, session, published: false });
       attachSessionActivity(session.sessionId, session);
@@ -1930,13 +2151,15 @@ export async function startProductionAhpHost({
         hostId, muxer,
         getSessionId: () => targetSessionId,
         getSession: () => resumedRef,
+        reloadControlClient,
+        reloadQueue,
         dispatchContinuation,
         onLog: log,
         pendingContinuationsMap: hostPendingContinuations,
         onContinuationSettled: notifyIdleWaiters,
       });
       resumedRef = await client.resumeSession(targetSessionId, {
-        ...config,
+        ...withGuidanceNotice(config, () => targetSessionId),
         tools: {
           ...(config.tools || {}),
           definitions: [...(config.tools?.definitions || []), ...tools],
@@ -1944,7 +2167,7 @@ export async function startProductionAhpHost({
         systemMessage: { mode: 'append', content: HOST_SYSTEM_GUIDANCE },
         permissions: { onRequest: approveAll },
       });
-      activities.set(resumedRef, trackHostSessionActivity(resumedRef, hostPendingContinuations));
+      activities.set(resumedRef, trackHostSessionActivity(resumedRef, hostPendingContinuations, { initiallyIdle: true }));
       entry = { sessionId: targetSessionId, sessionUri: `ahp-session:/${targetSessionId}`, session: resumedRef, published: false };
       sessionCache.set(targetSessionId, entry);
       attachSessionActivity(targetSessionId, resumedRef);
@@ -2039,9 +2262,11 @@ export async function startProductionAhpHost({
       harnessMode: effectiveHarnessMode,
       ...(stateVolume ? { stateVolume } : {}),
       workspace: absWorkspace,
+      ...(loadedGuidance ? { guidanceFingerprint: loadedGuidance } : {}),
       capabilities: ['ahp/1.0', 'copilot-sdk', 'control-tools', 'dynamic-venues', VENUE_MUX_CAPABILITY, AHP_NON_CORE_MUX_CAPABILITY],
       metadata: {
         controlService,
+        hostGeneration: generation,
         venueCoreSchemas: CORE_VENUE_TOOL_SCHEMAS,
         model,
         hostname: hostname(),
@@ -2090,6 +2315,7 @@ export async function startProductionAhpHost({
         ahpHost = null;
         ahpPort = null;
         for (const sid of [...sessionActivity.keys()]) detachSessionActivity(sid);
+        guidanceTracker.clearSessions();
         await closeVenueProjections();
         try { await previousHost?.dispose?.(); } catch {}
         try { await previousClient?.stop?.(); } catch {}
@@ -2304,7 +2530,7 @@ export async function startProductionAhpHost({
               }
             }
             const postFenceBusy = toFence.filter(isSessionBusy);
-            if (postFenceBusy.length > 0 || activeSendPromises.size > 0 || hostPendingContinuations.size > 0 || activeContinuations.size > 0) {
+            if (postFenceBusy.length > 0 || activeSendPromises.size > 0 || getHostBusyState().pendingContinuations > 0) {
               await republishFenced();
               return {
                 ok: true,
@@ -2562,12 +2788,19 @@ export async function startProductionAhpHost({
         if (req.op !== 'session.close') {
           if (sessionClose.isClosing(sid)) return { ok: false, code: 'session-closing', message: `Session "${sid}" is closing` };
           if (req.op === 'session.suspend') {
+            if (req.requireQuiet === true) {
+              if (!req.authorityToken) return { ok: false, code: 'forbidden', message: 'Guidance reload requires Gateway lifecycle authority' };
+              options.checkQuiet = record => sessionQuietBoundary(sid, record, { excludeReload: true });
+            }
             const suspended = await sessionLifecycle.suspend(sid, options);
             if (suspended?.ok && !sessionCache.has(sid)) {
               detachSessionActivity(sid);
               await closeVenueProjection(sid);
             }
             return suspended;
+          }
+          if (req.expectedGuidanceDigest !== undefined && req.expectedGuidanceDigest !== loadedGuidance?.digest) {
+            return { ok: false, code: 'guidance-mismatch', message: 'This generation does not mount the requested guidance' };
           }
           return await sessionLifecycle.resume(sid, options);
         }
@@ -2655,7 +2888,7 @@ export async function startProductionAhpHost({
       if (req.op === 'session.quietBoundary') {
         const rec = sessionCache.get(req.sessionId);
         if (!rec || closingSessions.has(req.sessionId) || sessionClose.isClosing(req.sessionId)) return { ok: false, code: 'session-not-active' };
-        return { ok: true, ...activities.get(rec.session)?.quietBoundary() };
+        return { ok: true, ...sessionQuietBoundary(req.sessionId, rec) };
       }
       async function retireIdleSession(sid, req, options) {
         const retirementId = req.retirementId;
@@ -2675,7 +2908,7 @@ export async function startProductionAhpHost({
           }
           const rec = sessionCache.get(sid);
           const activity = activities.get(rec?.session);
-          const quiet = activity?.quietBoundary() || (!rec && durable?.ahpIdle === true && durable.queuedTurns === 0
+          const quiet = (rec && sessionQuietBoundary(sid, rec)) || (!rec && durable?.ahpIdle === true && durable.queuedTurns === 0
             ? { ahpIdle: true, queuedTurns: 0 } : undefined);
           if (req.idleOnly === true && (!quiet?.ahpIdle || quiet.queuedTurns !== 0)) {
             return { ok: false, code: 'session-not-idle', explicitRejection: true, ...quiet };
@@ -2750,7 +2983,9 @@ export async function startProductionAhpHost({
           });
           const activity = activities.get(rec.session);
           activity.inFlight += 1;
-          const runPromise = runHostSessionSend(sendDeduper, sid, idemKey, req.wait === true, sendTurn);
+          const runPromise = runHostSessionSend(sendDeduper, sid, idemKey, req.wait === true, sendTurn, {
+            refreshProjection: req.flushProjection === true ? () => refreshVenueProjection(sid, { flush: true }) : undefined,
+          });
           activeSendPromises.add(runPromise);
           try {
             const { result: reply, deduplicated } = await runPromise;
@@ -2819,6 +3054,17 @@ export async function startProductionAhpHost({
 
   // 3. Upsert Host into Gateway Control Plane so Observatory, CLI, MCP, and Web UI discover it immediately.
   const hostRecord = await upsertHostRecord(host ? 'online' : 'starting');
+  const readAvailable = readCurrentGuidanceFingerprint ?? (availableGuidanceProvenance
+    ? () => readProjectedGuidanceFingerprint(availableGuidanceProvenance) : null);
+  const watcher = loadedGuidance && readAvailable ? createGuidanceSourceWatcher({
+    sources: [...new Set([...guidanceSources, ...(availableGuidanceProvenance ? [dirname(availableGuidanceProvenance)] : [])])],
+    readCurrentFingerprint: readAvailable,
+    onAvailableGuidance: (availableGuidanceFingerprint, { severity }) => guidanceClient.call('hosts.reportAvailableGuidance', {
+      hostId, availableGuidanceFingerprint, severity,
+    }),
+    onError: error => log({ event: 'host-guidance-watch-error', hostId, code: error.code || 'watch-failed' }),
+  }) : null;
+  void watcher?.refresh();
 
   return {
     hostId,
@@ -2830,7 +3076,11 @@ export async function startProductionAhpHost({
     controlReg,
     async dispose() {
       hostDisposing = true;
+      watcher?.close();
+      guidanceClient?.close();
+      reloadControlClient.close();
       for (const sid of [...sessionActivity.keys()]) detachSessionActivity(sid);
+      guidanceTracker.clearSessions();
       await closeVenueProjections();
       sessionLifecycle.dispose();
       try { await upsertHostRecord('offline'); } catch {}
