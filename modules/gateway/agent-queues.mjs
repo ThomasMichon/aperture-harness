@@ -126,11 +126,11 @@ function assertStorageFiles(path) {
   }
 }
 
-function snapshot(db, destination) {
-  return writeDatabaseSnapshot(db, destination, { error, stagingPrefix: '.agent-queues-' });
+function snapshot(db, destination, prepareSnapshot) {
+  return writeDatabaseSnapshot(db, destination, { error, stagingPrefix: '.agent-queues-', prepareSnapshot });
 }
 
-export function snapshotAgentQueueDatabase(source, destination) {
+export function snapshotAgentQueueDatabase(source, destination, { forRestore = false } = {}) {
   const { DatabaseSync } = require('node:sqlite');
   const path = resolve(source);
   assertStorageFiles(path);
@@ -138,7 +138,79 @@ export function snapshotAgentQueueDatabase(source, destination) {
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     checkAgentQueueSchema(db, { required: true });
-    return snapshot(db, destination);
+    return snapshot(db, destination, forRestore ? prepareRestoredAgentQueueDatabase : undefined);
+  } finally { db.close(); }
+}
+
+export function clearArchivedQueueReservations(db) {
+  checkAgentQueueSchema(db, { required: true });
+  const columns = new Set(db.prepare('PRAGMA table_info(agent_queue_next_requests)').all().map(row => row.name));
+  const hasHostClaimId = columns.has('host_claim_id');
+  const hasClaims = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'agent_queue_host_claims'").get();
+  if (!hasClaims && !hasHostClaimId) return;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (hasClaims) {
+      const expiryColumn = columns.has('expires_at') ? ', expires_at' : '';
+      const expiryValue = expiryColumn ? ", '1970-01-01T00:00:00.000Z'" : '';
+      db.exec(`INSERT OR IGNORE INTO agent_queue_next_requests
+        (session_id, actor, idempotency_key, fingerprint, result_json${expiryColumn})
+        SELECT source_session_id, actor, idempotency_key, '', ''${expiryValue}
+        FROM agent_queue_host_claims;
+        UPDATE agent_queue_next_requests SET result_json = ''${hasHostClaimId ? ', host_claim_id = NULL' : ''}
+          WHERE ${hasHostClaimId ? 'host_claim_id IS NOT NULL OR ' : ''}EXISTS (SELECT 1 FROM agent_queue_host_claims c
+            WHERE c.source_session_id = agent_queue_next_requests.session_id AND c.actor = agent_queue_next_requests.actor
+            AND c.idempotency_key = agent_queue_next_requests.idempotency_key);
+        DELETE FROM agent_queue_host_claims;`);
+    } else {
+      db.exec("UPDATE agent_queue_next_requests SET result_json = '', host_claim_id = NULL WHERE host_claim_id IS NOT NULL");
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export function prepareRestoredAgentQueueDatabase(path) {
+  assertStorageFiles(path);
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(path);
+  try {
+    checkAgentQueueSchema(db, { required: true });
+    db.exec('PRAGMA journal_mode = DELETE');
+    clearArchivedQueueReservations(db);
+  }
+  finally { db.close(); }
+}
+
+export function withAgentQueueReader(source, read) {
+  if (!source) return read(null);
+  const path = resolve(source);
+  assertStorageFiles(path);
+  const original = lstatSync(path, { throwIfNoEntry: false, bigint: true });
+  if (!original) return read(null);
+  const wal = () => lstatSync(`${path}-wal`, { throwIfNoEntry: false })?.size;
+  const journal = () => existsSync(`${path}-journal`);
+  const hasWal = Boolean(wal());
+  if (journal() || (hasWal && !existsSync(`${path}-shm`))) {
+    throw error('agent-queue-unavailable', 'Agent queues require writer recovery before they can be listed');
+  }
+  const uri = pathToFileURL(path);
+  if (!hasWal) uri.searchParams.set('immutable', '1');
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(uri, { readOnly: true });
+  try {
+    checkAgentQueueSchema(db, { required: true });
+    const result = read({ list: options => listQueueItems(db, options) });
+    if (!hasWal) {
+      const current = lstatSync(path, { throwIfNoEntry: false, bigint: true });
+      if (!current || current.dev !== original.dev || current.ino !== original.ino
+        || current.mtimeNs !== original.mtimeNs || current.size !== original.size || wal() || journal()) {
+        throw error('agent-queue-unavailable', 'The agent queue changed while listing; retry the read');
+      }
+    }
+    return result;
   } finally { db.close(); }
 }
 
@@ -158,6 +230,41 @@ function project(row) {
     reason: row.reason, idempotencyKey: row.idempotency_key, revision: row.revision, extra: decode(row.extra_json),
     createdAt: row.created_at, updatedAt: row.updated_at,
   };
+}
+
+function listQueueItems(db, { owner, sessionId, agentKey, threadId, status, includeTerminal = false, limit = 100, cursor, allow } = {}) {
+  integer(limit, 'limit', 1, MAX_LIMIT);
+  if (typeof includeTerminal !== 'boolean') throw invalid('includeTerminal must be a boolean');
+  const clauses = ['removed = 0'];
+  const args = [];
+  for (const [column, value] of Object.entries({
+    owner: owner === undefined ? undefined : text(owner, 'owner', 1024),
+    session_id: sessionId == null ? sessionId : id(sessionId, 'sessionId'),
+    agent_key: agentKey === undefined ? undefined : id(agentKey, 'agentKey'),
+    thread_id: threadId === undefined ? undefined : id(threadId, 'threadId'),
+    status,
+  })) {
+    if (value === undefined) continue;
+    if (column === 'status' && !QUEUE_ITEM_STATUSES.has(value)) throw invalid('Invalid queue status');
+    clauses.push(`${column} IS ?`);
+    args.push(value);
+  }
+  if (status === undefined && !includeTerminal) clauses.push(LIVE_SQL);
+  if (cursor !== undefined) {
+    const row = db.prepare('SELECT * FROM agent_queue_items WHERE queue_item_id = ? AND removed = 0').get(id(cursor, 'cursor'));
+    if (!row || (allow && !allow(project(row)))) throw invalid('Invalid queue cursor');
+    clauses.push('(-priority, position, queue_item_id) > (?, ?, ?)');
+    args.push(-row.priority, row.position, row.queue_item_id);
+  }
+  const stmt = db.prepare(`SELECT * FROM agent_queue_items WHERE ${clauses.join(' AND ')} ORDER BY ${QUEUE_ORDER}${allow ? '' : ' LIMIT ?'}`);
+  if (!allow) return stmt.all(...args, limit).map(project);
+  const items = [];
+  for (const row of stmt.iterate(...args)) {
+    const item = project(row);
+    if (allow(item)) items.push(item);
+    if (items.length >= limit) break;
+  }
+  return items;
 }
 
 export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = fn => fn() } = {}) {
@@ -351,40 +458,7 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
       return get(queueItemId);
     });
   }
-  function list({ owner, sessionId, agentKey, threadId, status, includeTerminal = false, limit = 100, cursor, allow } = {}) {
-    integer(limit, 'limit', 1, MAX_LIMIT);
-    if (typeof includeTerminal !== 'boolean') throw invalid('includeTerminal must be a boolean');
-    const clauses = ['removed = 0'];
-    const args = [];
-    for (const [column, value] of Object.entries({
-      owner: owner === undefined ? undefined : text(owner, 'owner', 1024),
-      session_id: sessionId == null ? sessionId : id(sessionId, 'sessionId'),
-      agent_key: agentKey === undefined ? undefined : id(agentKey, 'agentKey'),
-      thread_id: threadId === undefined ? undefined : id(threadId, 'threadId'),
-      status,
-    })) {
-      if (value === undefined) continue;
-      if (column === 'status' && !QUEUE_ITEM_STATUSES.has(value)) throw invalid('Invalid queue status');
-      clauses.push(`${column} IS ?`);
-      args.push(value);
-    }
-    if (status === undefined && !includeTerminal) clauses.push(LIVE_SQL);
-    if (cursor !== undefined) {
-      const row = getRow.get(id(cursor, 'cursor'));
-      if (!row || (allow && !allow(project(row)))) throw invalid('Invalid queue cursor');
-      clauses.push('(-priority, position, queue_item_id) > (?, ?, ?)');
-      args.push(-row.priority, row.position, row.queue_item_id);
-    }
-    const stmt = db.prepare(`SELECT * FROM agent_queue_items WHERE ${clauses.join(' AND ')} ORDER BY ${QUEUE_ORDER}${allow ? '' : ' LIMIT ?'}`);
-    if (!allow) return stmt.all(...args, limit).map(project);
-    const items = [];
-    for (const row of stmt.iterate(...args)) {
-      const item = project(row);
-      if (allow(item)) items.push(item);
-      if (items.length >= limit) break;
-    }
-    return items;
-  }
+  const list = options => listQueueItems(db, options);
   function reorder({ sessionId, orderedItemIds, expectedRevisions, actor, authorize }) {
     actor = text(actor, 'actor', 1024);
     if (!Array.isArray(orderedItemIds) || !object(expectedRevisions)) {
@@ -576,6 +650,9 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
         throw error('task-switch-isolation-required', 'The reported current Task does not match active queue work');
       }
       if (row.thread_id === currentThreadId) {
+        if (rows.some(item => item.status === 'active')) {
+          throw error('queue-work-active', 'Finish, park, or return the active follow-up before activating another');
+        }
         const time = at();
         db.prepare(`UPDATE agent_queue_items SET status = 'active', blocker_json = NULL, revision = revision + 1,
           updated_at = ? WHERE queue_item_id = ?`).run(time, row.queue_item_id);

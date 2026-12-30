@@ -5,9 +5,10 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createQueueTurnAdmission, fenceQueueSessionSends } from '../modules/ahp/queue-turn-admission.mjs';
-import { confirmMissingHostSession, reportMissingHostSession } from '../modules/ahp/host-runtime.mjs';
+import { confirmMissingHostSession, rehydrateHostSession, reportMissingHostSession } from '../modules/ahp/host-runtime.mjs';
 import { randomBytes } from 'node:crypto';
-import { checkAgentQueueSchema, openAgentQueueStore, snapshotAgentQueueDatabase } from '../modules/gateway/agent-queues.mjs';
+import { checkAgentQueueSchema, clearArchivedQueueReservations, openAgentQueueStore,
+  snapshotAgentQueueDatabase, withAgentQueueReader } from '../modules/gateway/agent-queues.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { applySafeStartToSqliteConnection, createWholeSystemBackup, selectBackupManifestVersion } from '../modules/gateway/backup-archive.mjs';
 import { createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
@@ -228,7 +229,9 @@ test('a same-Task next retry does not consume a second queued item', t => {
   const activated = queue.next(args);
   assert.equal(activated.queueItemId, first.queueItemId);
   assert.deepEqual(queue.next(args), activated);
+  assert.throws(() => queue.next({ ...args, idempotencyKey: 'next-b' }), { code: 'queue-work-active' });
   assert.equal(find(queue, second).status, 'queued');
+  setStatus(queue, activated, 'waiting', { blockerInfo });
   assert.equal(queue.next({ ...args, idempotencyKey: 'next-b' }).queueItemId, second.queueItemId);
 });
 
@@ -244,6 +247,7 @@ test('empty polls leave no receipt and expired activation keys cannot consume mo
   time += 25 * 60 * 60 * 1000;
   assert.throws(() => queue.next(args), { code: 'idempotency-expired' });
   assert.equal(find(queue, second).status, 'queued');
+  setStatus(queue, find(queue, first), 'done');
   assert.equal(queue.next({ ...args, idempotencyKey: 'poll-b' }).queueItemId, second.queueItemId);
   time -= 25 * 60 * 60 * 1000;
   assert.throws(() => queue.next(args), { code: 'idempotency-expired' });
@@ -355,7 +359,7 @@ test('compensated Host instantiation returns work queued before attachment faile
           write(data) {
             const request = JSON.parse(data.toString('utf8'));
             if (request.op === 'session.create') hostCreates += 1;
-            const result = request.op === 'session.create' ? { sessionId: request.sessionId ?? 'session-new', deduplicated: false }
+            const result = request.op === 'session.create' ? { sessionId: request.sessionId ?? 'session-new', deduplicated: false, fresh: true }
               : { sessionId: request.sessionId, closed: true };
             queueMicrotask(() => receive(Buffer.from(`${JSON.stringify({ ok: true, ...result })}\n`)));
           },
@@ -381,6 +385,131 @@ test('compensated Host instantiation returns work queued before attachment faile
   assert.deepEqual(find(queue, waiting).blockerInfo, blockerInfo);
   assert.equal(state.getSession('session-starting').freshQueueAdmission, true);
 });
+
+test('a forced close does not return follow-ups until both Hosts have stopped', async t => {
+  let migrationHostStopped = false;
+  const { queue, state, dispatch, provider, providers } = controlFixture(t, {}, (request, selected) => {
+    if (request.op !== 'session.close') return false;
+    return selected.registrationId === provider.registrationId || migrationHostStopped
+      ? { ok: true, closed: true } : { ok: false, code: 'host-unreachable' };
+  });
+  const waiting = setStatus(queue, add(queue), 'waiting', { blockerInfo });
+  bindFreshSuccessor(state, waiting.sessionId);
+  state.upsertHost({ hostId: 'target-host', machineId: 'node-a', service: 'ahp-host', role: 'provider', status: 'online' });
+  providers.push({ ...provider, registrationId: 'target-registration', metadata: { hostId: 'target-host' } });
+  state.updateSessionStatus(waiting.sessionId, { status: 'idle', metadata: { pendingMigrationTargetHostId: 'target-host' } });
+  const params = { sessionId: waiting.sessionId, expectedRevision: state.getSession(waiting.sessionId).revision,
+    force: true, reason: 'Record closure and reconcile the other Host' };
+  const first = await dispatch('sessions.close', params, admin);
+  assert.equal(first.result.session.status, 'closed', first.message);
+  assert.deepEqual(first.result.session.pendingHostCloseIds, ['target-host']);
+  assert.equal(find(queue, waiting).status, 'waiting');
+  assert.equal((await dispatch('agents.queue.reclaimOrphaned', { sessionId: waiting.sessionId }, admin)).code, 'invalid-state');
+  migrationHostStopped = true;
+  const second = await dispatch('sessions.close', params, admin);
+  assert.equal(second.result.hostClosed, true, second.message);
+  assert.equal(find(queue, waiting).status, 'returned');
+  assert.deepEqual(find(queue, waiting).blockerInfo, blockerInfo);
+});
+
+for (const op of ['sessions.close', 'sessions.retireIdle']) {
+  test(`${op} returns follow-ups after confirmed stop but keeps a late unsettled claim`, async t => {
+    let claim;
+    const { queue, state, dispatch } = controlFixture(t, {}, request => {
+      if (request.op !== 'session.close') return false;
+      claim = state.upsertClaim({ claimId: claim.claimId, sessionId: request.sessionId, machineId: 'node-a', owner,
+        resourceKind: 'container', resourceId: 'existing-container', dirtyState: 'dirty' });
+      return { ok: true, closed: true, retirementId: request.retirementId, ahpIdle: true, queuedTurns: 0 };
+    });
+    const waiting = setStatus(queue, add(queue), 'waiting', { blockerInfo });
+    bindFreshSuccessor(state, waiting.sessionId);
+    claim = state.upsertClaim({ sessionId: waiting.sessionId, machineId: 'node-a', owner,
+      resourceKind: 'container', resourceId: 'existing-container', dirtyState: 'clean' });
+    const result = await dispatch(op, { sessionId: waiting.sessionId, quietBoundary: { ahpIdle: true, queuedTurns: 0 } });
+    if (op === 'sessions.close') assert.equal(result.code, 'requires-settlement', result.message);
+    else assert.equal(result.result?.retired, false, result.message);
+    assert.ok(claim);
+    assert.equal(state.getSession(waiting.sessionId).executionEndConfirmed, true);
+    assert.equal(state.getSession(waiting.sessionId).status, 'draining');
+    assert.equal(state.getClaim(claim.claimId).status, 'requires-settlement');
+    assert.equal(find(queue, waiting).status, 'returned');
+    assert.deepEqual(find(queue, waiting).blockerInfo, blockerInfo);
+  });
+}
+
+test('failed queue verification discards a newly acknowledged unregistered Host session', async t => {
+  const requests = [];
+  const { state, dispatch } = controlFixture(t, { isQueueStoreCheckUnavailable: () => true, getAgentQueueStore: () => null }, request => {
+    requests.push(request);
+    return request.op === 'session.create' ? { ok: true, sessionId: 'new-host-session', fresh: true }
+      : { ok: true, sessionId: request.sessionId, closed: true };
+  });
+  const reply = await dispatch('sessions.instantiate', { hostId: 'queue-host' });
+  assert.equal(reply.code, 'queue-reclaim-pending', reply.message);
+  assert.deepEqual(requests.map(request => request.op), ['session.create', 'session.close']);
+  assert.equal(requests[1].discardUnregistered, true);
+  assert.equal(state.getSession('new-host-session'), null);
+});
+
+test('a deduplicated but unused Host session remains eligible as a successor', async t => {
+  const { state, dispatch } = controlFixture(t, {}, request => request.op === 'session.create'
+    ? { ok: true, sessionId: request.sessionId, deduplicated: true, fresh: true } : true);
+  const result = await dispatch('sessions.instantiate', { hostId: 'queue-host', sessionId: 'fresh-retry', idempotencyKey: 'session-retry' });
+  assert.equal(result.ok, true, result.message);
+  assert.equal(state.getSession('fresh-retry').freshQueueAdmission, true);
+});
+
+test('list does not open a writable queue or initialize an absent database', async t => {
+  const dir = directory(t);
+  const path = join(dir, 'uninitialized.sqlite');
+  const { dispatch } = controlFixture(t, {
+    getAgentQueueStore: () => { throw new Error('list must not enter the writer or orphan sweep'); },
+    readAgentQueueStore: read => withAgentQueueReader(path, read),
+  });
+  const result = await dispatch('agents.queue.list', { sessionId: 'session-a' });
+  assert.deepEqual(result.result, { items: [], nextCursor: null });
+  assert.deepEqual(readdirSync(dir), []);
+});
+
+test('enqueue and reassign validate an admitted Task even when the target queue is empty', async t => {
+  const { queue, state, dispatch } = controlFixture(t);
+  state.upsertThread({ threadId: 'task-a', activeSessionId: 'session-d' });
+  const item = add(queue, { threadId: 'task-b' });
+  const enqueue = { sessionId: 'session-d', threadId: 'task-b', title: 'Unrelated follow-up', assignmentMode: 'dedicated' };
+  const reassign = { queueItemId: item.queueItemId, toSessionId: 'session-d', expectedRevision: item.revision };
+  assert.equal((await dispatch('agents.queue.enqueue', enqueue)).code, 'dedicated-agent-required');
+  assert.equal((await dispatch('agents.queue.enqueue', { ...enqueue, assignmentMode: 'queued' })).code, 'dedicated-agent-required');
+  assert.equal((await dispatch('agents.queue.reassign', reassign)).code, 'dedicated-agent-required');
+  assert.equal((await dispatch('agents.queue.reassign', { ...reassign, operatorOverride: true })).code, 'forbidden');
+  assert.equal((await dispatch('agents.queue.reassign', { ...reassign, operatorOverride: true }, admin)).result.sessionId, 'session-d');
+  assert.equal((await dispatch('agents.queue.enqueue', { ...enqueue, operatorOverride: true }, admin)).result.assignmentMode, 'dedicated');
+});
+
+for (const status of ['suspended', 'idle']) {
+  test(`a ${status === 'idle' ? 'pending-close' : status} session can receive waiting work but not active work`, async t => {
+    const { queue, state, dispatch } = controlFixture(t);
+    const target = add(queue, { sessionId: 'session-d' });
+    const active = setStatus(queue, add(queue), 'active');
+    const thread = state.upsertThread({ threadId: target.threadId, activeSessionId: active.sessionId });
+    state.upsertThread({ threadId: thread.threadId, activeSessionId: target.sessionId, expectedRevision: thread.revision });
+    state.updateSessionStatus(target.sessionId, { status, metadata: { hostClosePending: status === 'idle' } });
+    const next = await dispatch('agents.queue.next', {
+      sessionId: target.sessionId, currentThreadId: target.threadId, idempotencyKey: 'next-a',
+    });
+    assert.equal(next.code, 'invalid-state');
+    assert.equal(find(queue, target).status, 'queued');
+    // Keep distinct positions so the successor's existing queued item does not conflict with the handoff.
+    setStatus(queue, target, 'done');
+    const transfer = () => dispatch('agents.queue.handoffToSuccessor', {
+      fromSessionId: active.sessionId, toSessionId: target.sessionId, idempotencyKey: 'handoff-a',
+    });
+    assert.equal((await transfer()).code, 'invalid-state');
+    assert.equal(find(queue, active).status, 'active');
+    setStatus(queue, active, 'waiting', { blockerInfo });
+    assert.equal((await transfer()).result.transferredCount, 1);
+    assert.deepEqual(find(queue, active).blockerInfo, blockerInfo);
+  });
+}
 
 test('a stale revision refuses a live close but replays an already-completed terminal close', async t => {
   const { state, dispatch } = controlFixture(t);
@@ -506,10 +635,12 @@ test('native SDK sends consume freshness and cannot start while Gateway holds a 
   const previouslyUsed = { send: async () => 'turn started' };
   assert.equal(fenceQueueSessionSends(previouslyUsed, used), true);
   assert.equal(await previouslyUsed.send(), 'turn started');
+  assert.equal(used.isFresh(), false);
   assert.equal(used.claim('request-a', () => true), false);
   const fresh = createQueueTurnAdmission();
   const successor = { send: async () => 'turn started' };
   fenceQueueSessionSends(successor, fresh);
+  assert.equal(fresh.isFresh(), true);
   assert.equal(fresh.claim('request-b', () => true), true);
   assert.equal(fresh.claim('request-c', () => true), false);
   await assert.rejects(successor.send(), { code: 'queue-admission-pending' });
@@ -899,7 +1030,7 @@ test('confirmed Host loss returns work without skipping coordinated Venue and cl
   let hostCalls = 0;
   const forum = openForumStore(':memory:');
   t.after(() => forum.close());
-  const { state, queue, dispatch } = controlFixture(t, {
+  const { state, queue, dispatch, control } = controlFixture(t, {
     getForumStore: () => forum,
     isAuthenticatedProviderPrincipal: args => args.principal === 'host-provider' && args.generation === 1
       && args.queueAdmissionInstanceId === { 'current-host': 'queue-instance', 'old-host': 'stale-instance' }[args.connectionId],
@@ -918,6 +1049,10 @@ test('confirmed Host loss returns work without skipping coordinated Venue and cl
   const params = { sessionId: waiting.sessionId, hostId: 'queue-host', hostGeneration: 1,
     expectedRevision: state.getSession(waiting.sessionId).revision, reason: 'durable-session-missing' };
   const hostActor = { principal: 'host-provider', machineId: 'node-a', connectionId: 'current-host' };
+  const visible = [];
+  const hidden = [];
+  t.after(control.subscribeEvents(event => visible.push(event.type), operator));
+  t.after(control.subscribeEvents(event => hidden.push(event.type), { ...admin, allowedMachines: ['node-b'] }));
   const report = (override, actor = hostActor) => dispatch('sessions.reportUnrecoverable', { ...params, ...override }, actor);
   assert.equal((await report({ reason: 'network-disconnect' })).code, 'invalid-input');
   assert.equal((await report({}, operator)).code, 'forbidden');
@@ -928,6 +1063,8 @@ test('confirmed Host loss returns work without skipping coordinated Venue and cl
   const lost = (await report({})).result;
   assert.equal(lost.status, 'draining');
   assert.equal(lost.hostLossConfirmed, true);
+  assert.ok(visible.includes('session.host_lost'));
+  assert.ok(!hidden.includes('session.host_lost'));
   assert.equal(find(queue, waiting).status, 'returned');
   assert.deepEqual(find(queue, waiting).blockerInfo, blockerInfo);
   assert.equal(state.getClaim(claim.claimId).status, 'active');
@@ -939,6 +1076,26 @@ test('confirmed Host loss returns work without skipping coordinated Venue and cl
   assert.deepEqual(closed.result.detachedVenueIds, ['pending-venue']);
   assert.equal(state.getClaim(claim.claimId).status, 'released');
   assert.equal(hostCalls, 0);
+});
+
+test('rehydration checks for a missing Forum session even when the restore lease is gone', async () => {
+  const session = { sessionId: 'forum-worker', provider: 'ahp', status: 'idle', revision: 3, forumBound: true,
+    metadata: { hostId: 'queue-host' } };
+  const reports = [];
+  const restore = code => rehydrateHostSession(session.sessionId, {
+    rehydrate: async (id, authorize) => authorize(id),
+    getSession: async () => session,
+    isActiveOnHost: () => true,
+    assertRestoreAuthority: async () => { throw Object.assign(new Error('Cannot resume Forum worker'), { code }); },
+    onRestoreFailure: candidate => reportMissingHostSession({
+      session: candidate, hostId: 'queue-host', hostGeneration: 1, getSession: async () => session,
+      confirmMissing: async () => true, report: async evidence => { reports.push(evidence); },
+    }),
+  });
+  await assert.rejects(restore('forbidden'), { code: 'forbidden' });
+  await assert.rejects(restore('recovery-paused'), { code: 'recovery-paused' });
+  assert.deepEqual(reports, [{ sessionId: session.sessionId, expectedRevision: 3, hostId: 'queue-host',
+    hostGeneration: 1, reason: 'durable-session-missing' }]);
 });
 
 test('Host retries a transient starting-session loss report after rechecking revision and absence', async () => {
@@ -1082,6 +1239,38 @@ test('the queue schema probe admits empty initialization but rejects a database 
     assert.throws(() => checkAgentQueueSchema(db), { code: 'unsupported-schema' });
     assert.throws(() => checkAgentQueueSchema(db, { required: true }), { code: 'unsupported-schema' });
     assert.equal(db.prepare('SELECT name FROM inventory').get().name, 'apples');
+  } finally { db.close(); }
+});
+
+test('restore clears Host reservations without recycling their request keys or changing queue history', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(`
+      CREATE TABLE agent_queue_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO agent_queue_meta VALUES ('schemaVersion', '1');
+      CREATE TABLE agent_queue_items (queue_item_id TEXT, status TEXT);
+      INSERT INTO agent_queue_items VALUES ('work-a', 'active'), ('work-b', 'waiting');
+      CREATE TABLE agent_queue_events (queue_item_id TEXT, event_type TEXT);
+      INSERT INTO agent_queue_events VALUES ('work-a', 'successor-handoff');
+      CREATE TABLE agent_queue_next_requests (
+        session_id TEXT, actor TEXT, idempotency_key TEXT, fingerprint TEXT, result_json TEXT, expires_at TEXT, host_claim_id TEXT,
+        PRIMARY KEY (session_id, actor, idempotency_key)
+      );
+      INSERT INTO agent_queue_next_requests VALUES
+        ('old-session', 'operator', 'committed', 'request-a', '{"queueItemId":"work-a"}', '2100-01-01', 'claim-a'),
+        ('new-session', 'operator', 'acknowledged', 'request-c', '{"queueItemId":"work-b"}', '2100-01-01', NULL);
+      CREATE TABLE agent_queue_host_claims (claim_id TEXT, source_session_id TEXT, actor TEXT, idempotency_key TEXT);
+      INSERT INTO agent_queue_host_claims VALUES ('claim-a', 'old-session', 'operator', 'committed'),
+        ('claim-b', 'old-session', 'operator', 'unconfirmed');
+    `);
+    clearArchivedQueueReservations(db);
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM agent_queue_host_claims').get().count, 0);
+    assert.deepEqual(db.prepare('SELECT idempotency_key, result_json, host_claim_id FROM agent_queue_next_requests ORDER BY idempotency_key').all()
+      .map(row => Object.values(row)), [
+      ['acknowledged', '{"queueItemId":"work-b"}', null], ['committed', '', null], ['unconfirmed', '', null],
+    ]);
+    assert.deepEqual(db.prepare('SELECT status FROM agent_queue_items ORDER BY queue_item_id').all().map(row => row.status), ['active', 'waiting']);
+    assert.equal(db.prepare('SELECT event_type FROM agent_queue_events').get().event_type, 'successor-handoff');
   } finally { db.close(); }
 });
 

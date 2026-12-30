@@ -23,6 +23,17 @@ import { resolveAgentQueueStorePath } from './authority-store-paths.mjs';
 import { isGatewayStateId } from './gateway-state-id.mjs';
 
 export const GATEWAY_STATE_SCHEMA_VERSION = SUPPORTED_STATE_SCHEMA_VERSION;
+export function canReclaimSessionQueue(session) {
+  if (!session) return true;
+  if (session.pendingHostCloseIds?.length) return false;
+  if (session.executionEndConfirmed === true || session.hostLossConfirmed === true) return true;
+  const terminal = ['closed', 'failed', 'error'].includes(session.status);
+  if (terminal && (session.provider !== 'ahp' || session.hostCloseConfirmed === true
+    || session.hostClosedRevision === session.revision && Number.isSafeInteger(session.hostClosedRevision)
+    || session.compensatedInstantiationRevision === session.revision && Number.isSafeInteger(session.compensatedInstantiationRevision))) return true;
+  return session.metadata?.hostCloseAcknowledged === true
+    && (terminal || session.status === 'draining' || (session.status === 'suspended' && session.retirementNeedsSettlement === true));
+}
 const QUEUE_STATE_BACKUP_FORMAT = 2;
 
 export function encodeGatewayStateBackup(doc, companions) {
@@ -133,7 +144,7 @@ export function restoreGatewayStateBackup({ backupPath, statePath, agendaStorePa
         restoredForum = true;
       }
       if (hasQueues) {
-        snapshotAgentQueueDatabase(queueSource, queueTarget);
+        snapshotAgentQueueDatabase(queueSource, queueTarget, { forRestore: true });
         restoredQueues = true;
       }
       if (existsSync(agendaSource)) {
@@ -1523,7 +1534,8 @@ export function createGatewayStateStore({
       ) ? { freshQueueAdmission: false } : {}),
       ...(owner !== null ? { owner: String(owner) } : {}),
       ...(existing?.hostCloseConfirmed === true && status !== 'closed' ? { hostCloseConfirmed: false } : {}),
-      ...(existing?.status === 'closed' && status !== 'closed' ? { closeAcceptedRevision: null, hostLossConfirmed: false } : {}),
+      ...(existing?.status === 'closed' && status !== 'closed'
+        ? { closeAcceptedRevision: null, hostLossConfirmed: false, executionEndConfirmed: false } : {}),
       ...(title !== undefined ? { title: String(title) } : {}),
       ...(activity !== undefined ? { activity: activity === null ? null : String(activity) } : {}),
       ...(worktreeAssetId !== undefined ? { worktreeAssetId: worktreeAssetId === null ? null : assertValidId(worktreeAssetId, 'worktreeAssetId') } : {}),
@@ -1593,7 +1605,7 @@ export function createGatewayStateStore({
     agendaAssignmentId = undefined,
     expectedRevision = undefined,
   }, { forumBound, hostClosed = false, pendingHostCloseIds, compensatedInstantiation = false, guidanceReloadReceipt,
-    freshQueueAdmission, closeAcceptedRevision, hostLossConfirmed } = {}) {
+    freshQueueAdmission, closeAcceptedRevision, hostLossConfirmed, executionEndConfirmed } = {}) {
     assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidEnum(status, SESSION_STATUSES, 'session status');
@@ -1610,6 +1622,9 @@ export function createGatewayStateStore({
         : existing.status === 'closed' && status !== 'closed' ? { closeAcceptedRevision: null } : {}),
       ...(hostLossConfirmed !== undefined ? { hostLossConfirmed: hostLossConfirmed === true }
         : existing.status === 'closed' && status !== 'closed' ? { hostLossConfirmed: false } : {}),
+      ...(executionEndConfirmed !== undefined || hostClosed || compensatedInstantiation
+        ? { executionEndConfirmed: executionEndConfirmed === true || hostClosed || compensatedInstantiation }
+        : status !== existing.status && ['starting', 'active', 'idle'].includes(status) ? { executionEndConfirmed: false } : {}),
       ...(freshQueueAdmission !== undefined ? { freshQueueAdmission: freshQueueAdmission === true }
         : existing.freshQueueAdmission && (['draining', 'closed'].includes(status) || lifecycleGeneration !== undefined)
           ? { freshQueueAdmission: false } : {}),

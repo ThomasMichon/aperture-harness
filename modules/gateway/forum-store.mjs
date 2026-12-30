@@ -147,7 +147,7 @@ export function secureWindowsDatabasePaths(path, error = makeError, { directoryO
   }
 }
 
-export function writeDatabaseSnapshot(db, destination, { error = makeError, stagingPrefix = '.forum-' } = {}) {
+export function writeDatabaseSnapshot(db, destination, { error = makeError, stagingPrefix = '.forum-', prepareSnapshot } = {}) {
   const path = resolve(destination);
   const dir = dirname(path);
   assertSafeDatabasePaths(path, error);
@@ -159,6 +159,7 @@ export function writeDatabaseSnapshot(db, destination, { error = makeError, stag
     makeSnapshotStagingPrivate(staging, error);
     db.prepare('VACUUM INTO ?').run(temporary);
     if (process.platform !== 'win32') chmodSync(temporary, 0o600);
+    prepareSnapshot?.(temporary);
     linkSync(temporary, path);
   } finally {
     rmSync(staging, { recursive: true, force: true });

@@ -19,7 +19,7 @@ import { AGENDA_SCHEMA_VERSION, snapshotAgendaFile, validateAgendaAssignments } 
 import { DEFAULT_MAX_OBJECT_BYTES, DEFAULT_STORE_BUDGET_BYTES, openArtifactStore } from './artifact-store.mjs';
 import { openWorkingWiki } from './working-wiki.mjs';
 import { assertSafeDatabasePaths, FORUM_STORE_SCHEMA_VERSION, secureWindowsDatabasePaths, snapshotForumDatabase, snapshotSqliteDatabase } from './forum-store.mjs';
-import { AGENT_QUEUE_SCHEMA_VERSION, snapshotAgentQueueDatabase } from './agent-queues.mjs';
+import { AGENT_QUEUE_SCHEMA_VERSION, prepareRestoredAgentQueueDatabase, snapshotAgentQueueDatabase } from './agent-queues.mjs';
 import { FORGE_SCHEMA_VERSION } from './forge-normalize.mjs';
 import { openRoutinesAndInboxStore, snapshotRoutinesDatabase } from './routines-and-inbox.mjs';
 import { openComputeSnapshotSource, snapshotComputeConnection, validateComputeSnapshot } from './compute-snapshot.mjs';
@@ -1904,7 +1904,10 @@ if (!isMainThread && workerData?.backupRestoreStage) {
       case 'authority': value = await stageRestoredAuthorityDatabase(options.path, options.key, options.incarnation); break;
       case 'agenda': value = await validateArchivedStore(options.path, 'agenda', AGENDA_SCHEMA_VERSION, options.sessions); break;
       case 'forum': value = await validateArchivedStore(options.path, 'forum', FORUM_STORE_SCHEMA_VERSION); break;
-      case 'agent-queues': value = await validateArchivedStore(options.path, 'agent_queue', AGENT_QUEUE_SCHEMA_VERSION); break;
+      case 'agent-queues':
+        await validateArchivedStore(options.path, 'agent_queue', AGENT_QUEUE_SCHEMA_VERSION);
+        prepareRestoredAgentQueueDatabase(options.path);
+        break;
       case 'routines': {
         const routines = openRoutinesAndInboxStore(options.path, { readOnly: true });
         try {

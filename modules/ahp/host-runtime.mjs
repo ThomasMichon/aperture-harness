@@ -74,6 +74,24 @@ export async function reportMissingHostSession({
   }
 }
 
+export async function rehydrateHostSession(sessionId, {
+  rehydrate, getSession, isActiveOnHost, assertRestoreAuthority, onRestoreFailure,
+}) {
+  let checkedSession;
+  try {
+    return await rehydrate(sessionId, async sid => {
+      const current = await getSession(sid);
+      if (!isActiveOnHost(current)) return false;
+      checkedSession = current;
+      await assertRestoreAuthority(sid);
+      return true;
+    });
+  } catch (err) {
+    if (checkedSession && err?.code !== 'recovery-paused') await onRestoreFailure(checkedSession);
+    throw err;
+  }
+}
+
 function assertNotSymlinkIfExists(targetPath, label) {
   const st = lstatSync(targetPath, { throwIfNoEntry: false });
   if (st?.isSymbolicLink()) {
@@ -2256,14 +2274,27 @@ export async function startProductionAhpHost({
     const candidates = (Array.isArray(sessions) ? sessions : []).filter(isActiveOnHost);
     let restored = 0;
     for (const s of candidates) {
-      let checkedSession;
       try {
-        const record = await sessionLifecycle.rehydrate(s.sessionId, async sid => {
-          const current = await stateClient.getSession(sid);
-          if (!isActiveOnHost(current)) return false;
-          await assertRawRestoreAuthority(sid);
-          checkedSession = current;
-          return true;
+        const record = await rehydrateHostSession(s.sessionId, {
+          rehydrate: sessionLifecycle.rehydrate,
+          getSession: sid => stateClient.getSession(sid),
+          isActiveOnHost,
+          assertRestoreAuthority: assertRawRestoreAuthority,
+          async onRestoreFailure(checkedSession) {
+            const rehydratingClient = client;
+            try {
+              await reportMissingHostSession({
+                session: checkedSession, hostId, hostGeneration: generation,
+                getSession: sid => stateClient.getSession(sid),
+                confirmMissing: sid => confirmMissingHostSession(absBaseDir, sid, () => rehydratingClient.listSessions()),
+                canReport: () => !hostDisposing && Boolean(rehydratingClient)
+                  && client === rehydratingClient && !sessionCache.has(s.sessionId),
+                report: params => lifecycleAuthorityClient.call('sessions.reportUnrecoverable', params),
+              });
+            } catch (reportError) {
+              log({ event: 'host-session-loss-report-failed', hostId, sessionId: s.sessionId, code: reportError.code || 'report-failed' });
+            }
+          },
         });
         if (!record) continue;
         restored += 1;
@@ -2271,21 +2302,6 @@ export async function startProductionAhpHost({
         log({ event: 'host-session-rehydrated', hostId, sessionId: s.sessionId, sessionUri: record.sessionUri });
       } catch (err) {
         log({ event: 'host-session-rehydrate-skipped', hostId, sessionId: s.sessionId, reason: err?.message || String(err) });
-        if (checkedSession) {
-          const rehydratingClient = client;
-          try {
-            await reportMissingHostSession({
-              session: checkedSession, hostId, hostGeneration: generation,
-              getSession: sid => stateClient.getSession(sid),
-              confirmMissing: sid => confirmMissingHostSession(absBaseDir, sid, () => rehydratingClient.listSessions()),
-              canReport: () => !hostDisposing && Boolean(rehydratingClient)
-                && client === rehydratingClient && !sessionCache.has(s.sessionId),
-              report: params => lifecycleAuthorityClient.call('sessions.reportUnrecoverable', params),
-            });
-          } catch (reportError) {
-            log({ event: 'host-session-loss-report-failed', hostId, sessionId: s.sessionId, code: reportError.code || 'report-failed' });
-          }
-        }
       }
     }
     const upgradePaused = (Array.isArray(sessions) ? sessions : []).filter(s =>
@@ -2869,7 +2885,8 @@ export async function startProductionAhpHost({
           }
           sessionClose.assertCanPublish(sid);
           log({ event: 'host-session-created', hostId, sessionId: sid, sessionUri: rec.sessionUri });
-          return { ok: true, sessionId: sid, sessionUri: rec.sessionUri, deduplicated };
+          return { ok: true, sessionId: sid, sessionUri: rec.sessionUri, deduplicated,
+            fresh: rec.queueAdmission?.isFresh() === true };
         }, false, req.recreateCompensated === true);
         return result || { ok: false, code: 'session-suspended', message: 'Session is suspended; resume it through Gateway' };
       }

@@ -3,6 +3,7 @@ export function createQueueTurnAdmission() {
   let claimId = null;
   const canceled = new Set();
   return {
+    isFresh: () => state === 'fresh',
     admitTurn() {
       if (state === 'reserved') {
         throw Object.assign(new Error('Gateway is committing a Task-switch admission; retry the turn after handoff'),

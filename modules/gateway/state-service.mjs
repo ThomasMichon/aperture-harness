@@ -322,8 +322,11 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
       case 'sessions.upsert': {
         const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
         const existing = typeof params.sessionId === 'string' ? stateStore.getSession(params.sessionId) : null;
-        if (existing) checkSessionMachineScope(existing.machineId);
-        checkSessionMachineScope(machineId);
+        const reusesSessionId = !terminal && (!existing || existing.status === 'closed');
+        if (terminal || reusesSessionId) {
+          if (existing) checkSessionMachineScope(existing.machineId);
+          checkSessionMachineScope(machineId);
+        }
         if (existing && !admin && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
           throw new StateStoreError('forbidden', `Refusing overwrite of session "${params.sessionId}" owned by another machine/principal`);
         }
@@ -333,7 +336,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
         if (!admin && params.metadata?.hostId !== undefined && params.metadata.hostId !== existing?.metadata?.hostId) {
           throw new StateStoreError('forbidden', 'Session Host binding is controlled by Gateway');
         }
-        if (!terminal && (!existing || existing.status === 'closed')) {
+        if (reusesSessionId) {
           onSessionReuse?.(existing ?? { sessionId: params.sessionId, machineId }, actor);
         }
         const owner = resolvePrincipalField(params.owner, actor, admin);
@@ -355,7 +358,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
           throw new StateStoreError('forbidden', 'Only an admin can record Agenda session provenance');
         }
         const existing = stateStore.getSession(params.sessionId);
-        if (existing) checkSessionMachineScope(existing.machineId);
+        if (existing && (terminal || existing.status === 'closed')) checkSessionMachineScope(existing.machineId);
         if (existing && !admin && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
           throw new StateStoreError(
             'forbidden',

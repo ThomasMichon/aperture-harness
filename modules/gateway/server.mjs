@@ -17,7 +17,7 @@ import {
 import {
   GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, configuredMachineOwnerAllows, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
-import { createGatewayStateStore, isGatewayStateId, StateStoreError } from './state-store.mjs';
+import { canReclaimSessionQueue, createGatewayStateStore, isGatewayStateId, StateStoreError } from './state-store.mjs';
 import { createForgeAdapterRegistry } from './forge-adapters.mjs';
 import { openForgeStore } from './forge-store.mjs';
 import { readRecoveryState, resolveAgentQueueStorePath, UNREADABLE_RECOVERY_STATE } from './authority-store-paths.mjs';
@@ -27,7 +27,7 @@ import { ComputeCreateNotSentError, openComputePoolStore } from './compute-pools
 import { AUTONOMOUS_OCI_ENGINES, computeWorktreeBranch, createLocalOciDriver } from './autonomous-compute.mjs';
 import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
 import { AgendaSchedulerError, openAgendaScheduler } from './agenda-scheduler.mjs';
-import { openAgentQueueStore } from './agent-queues.mjs';
+import { openAgentQueueStore, withAgentQueueReader } from './agent-queues.mjs';
 import { openRoutinesAndInboxStore } from './routines-and-inbox.mjs';
 import { openForumStore } from './forum-store.mjs';
 import {
@@ -485,8 +485,7 @@ export function createGatewayHub({
         for (const sessionId of activeAgentQueueStore.listBoundSessionIds()) {
           if (sessionId === excludeSessionId) continue;
           const session = activeStateStore?.getSession(sessionId);
-          if ((!session || session.hostLossConfirmed === true || ['closed', 'failed', 'error'].includes(session.status))
-            && !pendingQueueReclaims.has(sessionId)) {
+          if (canReclaimSessionQueue(session) && !pendingQueueReclaims.has(sessionId)) {
             pendingQueueReclaims.set(sessionId, { principal: hubMachineId, reason: 'session-closed', after: 0 });
           }
         }
@@ -495,7 +494,7 @@ export function createGatewayHub({
       for (const [sessionId, retry] of pendingQueueReclaims) {
         if (sessionId === excludeSessionId || retry.after > Date.now()) continue;
         const session = activeStateStore?.getSession(sessionId);
-        if (session && session.hostLossConfirmed !== true && !['closed', 'failed', 'error'].includes(session.status)) {
+        if (!canReclaimSessionQueue(session)) {
           continue;
         }
         try {
@@ -1446,6 +1445,7 @@ export function createGatewayHub({
     getForumStore,
     getForumStoreError: () => forumStoreError,
     getAgentQueueStore,
+    readAgentQueueStore: read => activeAgentQueueStore ? read(activeAgentQueueStore) : withAgentQueueReader(resolvedAgentQueuePath, read),
     getAgentQueueStoreError: () => agentQueueStoreError,
     isQueueStoreCheckUnavailable: () => Boolean(resolvedAgentQueuePath || agentQueueStore)
       && Boolean(agentQueueStoreError || activeStateStore?.standby || activeStateStore?.readOnly || activeStateStore?.closed),
