@@ -870,6 +870,48 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     }
   });
 
+  test('a forced close keeps the Thread lease until the offline Host confirms closure', async t => {
+    const store = createGatewayStateStore();
+    t.after(() => store.close());
+    const actor = { principal: 'operator', machineId: 'machine' };
+    const sessionId = 'worker';
+    const threadId = 'thread';
+    let hostAvailable = false;
+    const plane = createControlPlane({
+      stateStore: store,
+      listLiveProviders: () => hostAvailable ? [{ registrationId: 'host-provider', generation: 1 }] : [],
+      openHubStream: mockProvider(req => {
+        assert.equal(req.op, 'session.close');
+        return { ok: true, closed: true, sessionId: req.sessionId };
+      }),
+    });
+    const close = params => callOp(plane, 'sessions.close', { sessionId, ...params }, actor);
+    const getThread = () => callOp(plane, 'threads.get', { threadId }, actor);
+    store.upsertHost({ hostId: 'host', machineId: 'machine' });
+    store.upsertSession({ sessionId, machineId: 'machine', provider: 'ahp', metadata: { hostId: 'host' } });
+    store.upsertSession({ sessionId: 'next-worker', machineId: 'machine' });
+    const initialVacancy = store.upsertThread({ threadId });
+    store.upsertThread({ threadId, activeSessionId: sessionId, expectedRevision: initialVacancy.revision });
+
+    const forced = await close({ force: true, reason: 'Host unavailable' });
+    assert.equal(forced.session.status, 'closed');
+    assert.equal(forced.hostClosed, false);
+    assert.deepEqual(forced.session.pendingHostCloseIds, ['host']);
+    assert.equal((await getThread()).activeSessionId, sessionId);
+    const claim = expectedRevision => plane.dispatch({ op: 'threads.upsert', params: {
+      threadId, activeSessionId: 'next-worker', expectedRevision,
+    } }, actor);
+    assert.equal((await claim(initialVacancy.revision)).code, 'conflict');
+
+    hostAvailable = true;
+    const reconciled = await close();
+    assert.equal(reconciled.hostClosed, true);
+    assert.deepEqual(reconciled.session.pendingHostCloseIds, []);
+    const vacant = await getThread();
+    assert.equal(vacant.activeSessionId, null);
+    assert.equal((await claim(vacant.revision)).result?.activeSessionId, 'next-worker');
+  });
+
   test('a failed Host teardown is not a refusal and keeps the worker fenced', async t => {
     const store = createGatewayStateStore();
     t.after(() => store.close());

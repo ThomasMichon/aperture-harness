@@ -1433,7 +1433,8 @@ export function createGatewayStateStore({
   function saveSessionRecord(sessionId, previous, record) {
     const threads = doc.threads;
     const cleared = [];
-    if (record.status === 'closed' && threads) {
+    const pendingHostClose = Array.isArray(record.pendingHostCloseIds) && record.pendingHostCloseIds.length > 0;
+    if (record.status === 'closed' && !pendingHostClose && threads) {
       for (const [id, thread] of Object.entries(threads)) {
         if (thread?.activeSessionId !== sessionId) continue;
         cleared.push([id, thread]);
