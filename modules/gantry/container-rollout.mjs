@@ -309,13 +309,26 @@ function defaultSpawnOci(engine, args, { timeoutMs = 120_000, connection = null 
   return { status: r.status ?? 1, stdout: (r.stdout || '').trim(), stderr: (r.stderr || '').trim() };
 }
 
-function defaultInvokeGatewayControl({ op, params, namespace = null, slotDir = null, timeoutMs = 45_000 }) {
+function defaultInvokeGatewayControl({
+  op,
+  params,
+  namespace = null,
+  slotDir = null,
+  suiteRoot = null,
+  runtimeDir = null,
+  timeoutMs = 45_000,
+}) {
   const cliPath = slotDir
     ? join(slotDir, 'modules', 'gateway', 'cli.mjs')
     : resolve(dirname(fileURLToPath(import.meta.url)), '..', 'gateway', 'cli.mjs');
+  const candidateRuntime = runtimeDir
+    || process.env.APERTURE_RUNTIME_DIR
+    || process.env.SWITCHFRAME_RUNTIME_DIR
+    || (suiteRoot && existsSync(join(suiteRoot, 'runtime')) ? join(suiteRoot, 'runtime') : null);
   const rpcTimeoutMs = Math.max(5000, Math.floor(timeoutMs - 2000));
   const args = [
     cliPath, 'api',
+    ...(candidateRuntime ? ['--runtime-dir', candidateRuntime] : []),
     ...(namespace ? ['--namespace', namespace] : []),
     '--timeout-ms', String(rpcTimeoutMs),
     op,
@@ -515,6 +528,7 @@ function attemptGatewayResume({
         params: resumeParams,
         namespace: spec.namespace,
         slotDir: slotInfo.slotDir,
+        suiteRoot: slotInfo.suiteRoot || null,
         timeoutMs: Math.max(5000, Math.min(30_000, remaining)),
       });
       const resumeErrors = Array.isArray(res?.resumeErrors) ? res.resumeErrors : [];
@@ -899,6 +913,7 @@ export function rolloutOciContainer({
         params: pauseParams,
         namespace: spec.namespace,
         slotDir: slotInfo.slotDir,
+        suiteRoot: slotInfo.suiteRoot || null,
         timeoutMs: pauseTimeoutMs,
       });
       if (pauseRes?.ok === false) {
