@@ -128,13 +128,17 @@ export function workspaceFileSegments(root, path) {
 
 export function createWorkspaceFileDispatcher(root, execute) {
   const tails = new Map();
-  return function dispatch(name, args) {
+  return function dispatch(name, args, { beforeExecute } = {}) {
     if (typeof args?.path !== 'string' || !args.path.trim()) throw new Error('A workspace file path is required');
     const segments = workspaceFileSegments(root, args.path);
     if (segments.length || name !== 'view') checkSegments(segments);
     const key = segments.join('/');
     // Wait for the entire helper, including its write and exit, before starting another call on this path.
-    const operation = (tails.get(key) ?? Promise.resolve()).then(() => execute(name, segments, args));
+    const operation = (tails.get(key) ?? Promise.resolve()).then(() => {
+      // Check authorization synchronously after the prior helper exits, just before starting the next one.
+      beforeExecute?.();
+      return execute(name, segments, args);
+    });
     const tail = operation.then(() => {}, () => {});
     tails.set(key, tail);
     tail.then(() => { if (tails.get(key) === tail) tails.delete(key); });

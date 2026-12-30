@@ -8,6 +8,7 @@ import { after, describe, test } from 'node:test';
 import { createWorktreeAllocator } from '../modules/ahp/worktree-allocator.mjs';
 import { captureHostTerminalBoundary, persistHostRetirementReply, readHostRetirementRecord, schedulePostIdleContinuation, startProductionAhpHost } from '../modules/ahp/host-runtime.mjs';
 import { startVenueRuntime } from '../modules/ahp/venue-runtime.mjs';
+import { createWorkspaceFileDispatcher } from '../modules/ahp/workspace-file-tools.mjs';
 import { openAgendaScheduler } from '../modules/gateway/agenda-scheduler.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
@@ -703,7 +704,10 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
     }
   });
 
-  async function startFixtureVenue(root, { beforeSubscribe = async () => {}, beforeClose = async () => {}, execute = async () => {}, ...options } = {}) {
+  async function startFixtureVenue(root, {
+    beforeSubscribe = async () => {}, beforeClose = async () => {}, execute = async () => {},
+    toolNames = ['view'], onToolComplete = () => {}, ...options
+  } = {}) {
     const published = [];
     const completions = [];
     const clients = [];
@@ -742,7 +746,10 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
         } };
       }
       dispatch(_channel, action) {
-        if (action.type === 'chat/toolCallComplete') completions.push(action);
+        if (action.type === 'chat/toolCallComplete') {
+          completions.push(action);
+          onToolComplete(action);
+        }
         if (action.type === 'session/activeClientSet' && action.activeClient.tools.length) {
           published.push(action);
           this.push(action);
@@ -750,7 +757,7 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
       }
     }
     class FakeCopilotClient {
-      rpc = { tools: { list: async () => ({ tools: [{ name: 'view' }] }) } };
+      rpc = { tools: { list: async () => ({ tools: toolNames.map(name => ({ name })) }) } };
       async start() {}
       async stop() {}
       async createSession() {
@@ -820,6 +827,80 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
     } finally {
       finishDetach.resolve();
       await venue.dispose();
+    }
+  });
+
+  test('queued edits recheck custody and attachment before starting', async t => {
+    for (const reason of ['custody revoked', 'attachment detached']) {
+      await t.test(`[os-boundary] ${reason} while a same-file edit is queued`, { timeout: 4_000 }, async () => {
+        const root = makeTmp('p84-queued-edit-');
+        const file = join(root, 'worktree', 'sample.txt');
+        const firstStarted = Promise.withResolvers();
+        const releaseFirst = Promise.withResolvers();
+        const secondQueued = Promise.withResolvers();
+        const secondCompleted = Promise.withResolvers();
+        const attachmentClosing = Promise.withResolvers();
+        const starts = [];
+        let held = true;
+        const { venue, clients } = await startFixtureVenue(root, {
+          toolNames: ['edit'], isCustodyValid: () => held,
+          beforeClose: () => attachmentClosing.resolve(),
+          onToolComplete(action) {
+            if (action.toolCallId === 'second') secondCompleted.resolve(action.result);
+          },
+          openWorkspaceFiles(workspace) {
+            const dispatch = createWorkspaceFileDispatcher(workspace, async (_name, [filename], args) => {
+              starts.push(args.new_str);
+              writeFileSync(join(workspace, filename), args.new_str);
+              if (args.new_str === 'first') {
+                firstStarted.resolve();
+                await releaseFirst.promise;
+              }
+              return 'Edited file';
+            });
+            return {
+              execute(...args) {
+                const pending = dispatch(...args);
+                if (args[1].new_str === 'second') secondQueued.resolve();
+                return pending;
+              },
+              close() {},
+            };
+          },
+        });
+        const attachment = { sessionId: 'live', leaseId: 'lease-live' };
+        const edit = (callId, old_str) => clients[0].push({
+          type: 'session/inputNeededSet',
+          request: {
+            kind: 'toolClientExecution', chat: 'chat', turnId: 'turn',
+            toolCall: { toolCallId: callId, toolName: 'sample_edit', toolInput: { path: 'sample.txt', old_str, new_str: callId } },
+          },
+        });
+        try {
+          writeFileSync(file, 'original');
+          await venue.attach(attachment);
+          edit('first', 'original');
+          await firstStarted.promise;
+          edit('second', 'first');
+          await secondQueued.promise;
+          assert.deepEqual(starts, ['first']);
+          let detaching;
+          if (reason === 'custody revoked') held = false;
+          else detaching = venue.detach(attachment);
+          releaseFirst.resolve();
+          const failure = await secondCompleted.promise;
+          assert.equal(failure.success, false);
+          assert.match(failure.error.message, reason === 'custody revoked' ? /custody.*revoked/u : /admissions are closed/u);
+          await attachmentClosing.promise;
+          await detaching;
+          if (reason === 'custody revoked') assert.equal(venue.processBoundary.closed, true);
+          assert.deepEqual(starts, ['first']);
+          assert.equal(readFileSync(file, 'utf8'), 'first');
+        } finally {
+          releaseFirst.resolve();
+          await venue.dispose();
+        }
+      });
     }
   });
 

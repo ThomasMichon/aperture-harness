@@ -1098,6 +1098,16 @@ export async function startVenueRuntime({
         inFlightExecutions: new Set(),
       };
 
+      const leaseExpiredMessage = `Venue "${venueId}" attachment lease "${leaseId || ''}" expired`;
+      function stopForRevokedCustody() {
+        boundary.terminateAll().catch(() => {});
+        return {
+          success: false,
+          pastTenseMessage: `Venue ${effectivePrefix} custody revoked`,
+          error: { message: `Venue "${venueId}" write custody or authority incarnation has been revoked` },
+        };
+      }
+
       async function handleExecutionRequest(execReq) {
         const callId = execReq.toolCall?.toolCallId;
         if (!callId) return;
@@ -1107,17 +1117,12 @@ export async function startVenueRuntime({
 
         if (!attRecord.admitting || !isAttachmentCurrent()) return;
         if (!isCustodyValid()) {
-          boundary.terminateAll().catch(() => {});
           try {
             ahp.dispatch(execReq.chat, {
               type: 'chat/toolCallComplete',
               turnId: execReq.turnId,
               toolCallId: callId,
-              result: {
-                success: false,
-                pastTenseMessage: `Venue ${effectivePrefix} custody revoked`,
-                error: { message: `Venue "${venueId}" write custody or authority incarnation has been revoked` },
-              },
+              result: stopForRevokedCustody(),
             });
           } finally {
             detach({ sessionId, leaseId }).catch(() => {});
@@ -1160,7 +1165,7 @@ export async function startVenueRuntime({
             result: {
               success: false,
               pastTenseMessage: `Venue ${effectivePrefix} lease expired`,
-              error: { message: `Venue "${venueId}" attachment lease "${leaseId || ''}" expired` },
+              error: { message: leaseExpiredMessage },
             },
           });
           expireLocalLease(sessionId, leaseId).catch(() => {});
@@ -1181,13 +1186,23 @@ export async function startVenueRuntime({
           }
         }
 
+        let revokedResult;
+        const assertToolAuthorized = () => {
+          if (!attRecord.admitting || !isAttachmentCurrent()) throw new Error('Venue tool admissions are closed');
+          if (!isCustodyValid()) {
+            revokedResult = stopForRevokedCustody();
+            throw new Error(revokedResult.error.message);
+          }
+          const expiry = attRecord.expiresAtMs;
+          if (expiry !== null && Date.now() >= expiry) throw new Error(leaseExpiredMessage);
+        };
         const execPromise = Promise.resolve().then(async () => {
           log({ event: 'venue-tool-executing', venueId, toolName, nativeName: mapped.nativeName, venueModelRequests });
           let finalResult;
           try {
-            if (!isCurrent() || !attRecord.admitting || !isCustodyValid()) throw new Error('Venue tool admissions are closed');
+            assertToolAuthorized();
             shellActivity.beforeToolCall(mapped.nativeName);
-            const text = await workspaceFiles.execute(mapped.nativeName, parsedArgs);
+            const text = await workspaceFiles.execute(mapped.nativeName, parsedArgs, { beforeExecute: assertToolAuthorized });
             finalResult = {
               success: true,
               pastTenseMessage: `Executed ${toolName} on venue ${effectivePrefix} (${hostname()})`,
@@ -1195,7 +1210,7 @@ export async function startVenueRuntime({
             };
             log({ event: 'venue-tool-completed', venueId, toolName, success: true, venueModelRequests });
           } catch (err) {
-            finalResult = {
+            finalResult = revokedResult ?? {
               success: false,
               pastTenseMessage: `Failed ${toolName} on venue ${effectivePrefix}`,
               error: { message: err.message },
@@ -1222,7 +1237,11 @@ export async function startVenueRuntime({
             toolCallId: callId,
             result: finalResult,
           });
-        } catch {}
+        } catch {
+          // A detached Host may no longer accept completions.
+        } finally {
+          if (revokedResult) detach({ sessionId, leaseId }).catch(() => {});
+        }
       }
 
       let confirmResolve;
