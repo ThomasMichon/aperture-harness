@@ -374,7 +374,20 @@ test('background PR reopening waits for Host teardown and cannot restore a claim
       assert.equal(registrationId, 'host-provider');
       markClosing();
       await hostClose;
-      return { ok: false, code: 'host-offline' };
+      let onData;
+      return {
+        ok: true,
+        stream: {
+          onData(callback) { onData = callback; },
+          onClose() {},
+          end() {},
+          write(buffer) {
+            const request = JSON.parse(buffer.toString('utf8'));
+            assert.equal(request.op, 'session.close');
+            queueMicrotask(() => onData(Buffer.from(`${JSON.stringify({ ok: true, closed: true, sessionId: request.sessionId })}\n`)));
+          },
+        },
+      };
     },
   });
   const dispatch = (op, params) => control.dispatch({ op, params }, actor);
@@ -394,7 +407,9 @@ test('background PR reopening waits for Host teardown and cannot restore a claim
     await new Promise(resolveTurn => setImmediate(resolveTurn));
     assert.equal(forge.getPrClaim(prId).status, 'settled');
     finishHostClose();
-    assert.equal((await closing).result.session.status, 'closed');
+    const closedSession = await closing;
+    assert.equal(closedSession.ok, true, closedSession.message);
+    assert.equal(closedSession.result.session.status, 'closed');
     const observed = await poll;
     assert.equal(observed.result.events[0].eventType, 'pr.claim_required');
     assert.equal(forge.getPrClaim(prId).status, 'settled');

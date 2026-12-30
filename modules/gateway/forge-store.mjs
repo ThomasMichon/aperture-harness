@@ -1154,11 +1154,26 @@ export function openForgeStore(dbPath = ':memory:', {
     return { pr: claim && gatewayState ? { ...pr, threadId: claim.ownerId } : pr, claim };
   }
 
-  function assertOutgoingVisibility(source, fields, linked = []) {
+  function publicationBaseUrl(repo, pr) {
+    const repository = new URL(repo.cloneUrl);
+    const repoPath = repo.forgeKind === 'ado' ? repository.pathname : repository.pathname.replace(/\.git$/u, '');
+    if (pr?.url) {
+      try {
+        const url = new URL(pr.url);
+        if (url.origin === repository.origin && url.pathname.startsWith(`${repoPath}/`)) return url;
+      } catch {}
+    }
+    // A create has no PR URL yet. Use a URL with the same path depth as the forge's PR page.
+    const route = repo.forgeKind === 'ado' ? 'pullrequest' : repo.forgeKind === 'gitea' ? 'pulls' : 'pull';
+    return new URL(`${repoPath}/${route}/${pr?.number ?? 0}`, repository);
+  }
+
+  function assertOutgoingVisibility(source, fields, linked = [], pr = null) {
+    const baseUrl = publicationBaseUrl(source, pr);
     const decodeReference = value => String(value).replace(/(?:%[0-9a-f]{2})+/giu, encoded => {
         try { return decodeURIComponent(encoded); } catch { return encoded; }
     });
-    if (fields.some(containsForgeCredential)) {
+    if (fields.some(value => containsForgeCredential(value, baseUrl))) {
       throw makeError('credential-in-content', 'Pull request content must not include credentials or credential-bearing URLs');
     }
     if (source.visibility !== 'public') return;
@@ -1168,7 +1183,7 @@ export function openForgeStore(dbPath = ':memory:', {
     }
     const canonicalizeUrls = value => value.replace(
       /(?:\b(?:https?|ssh):\/\/|(?<![A-Za-z0-9_./:-])\/\/)(?:[^\s<>"'`()[\]]|\([^\s<>"'`()[\]]*\))+/giu,
-      reference => normalizeForgeLinkUrl(reference, source.scheme) ?? reference,
+      reference => normalizeForgeLinkUrl(reference, baseUrl) ?? reference,
     );
     const content = fields.filter(value => value != null).flatMap(value => {
       const raw = String(value);
@@ -1176,7 +1191,7 @@ export function openForgeStore(dbPath = ':memory:', {
       const decoded = decodeForgeMarkdown(decodeReference(markdown));
       // Parse both the rendered link and the decoded form used to match repository aliases.
       return [
-        ...extractForgeLinkUrls(raw, source.scheme).map(decodeReference),
+        ...extractForgeLinkUrls(raw, baseUrl).map(decodeReference),
         decodeReference(canonicalizeUrls(markdown)),
         canonicalizeUrls(decoded),
         canonicalizeUrls(decodeForgeMarkdown(decoded)),
@@ -1242,7 +1257,7 @@ export function openForgeStore(dbPath = ':memory:', {
     }
   }
 
-  function withPublicationGuard(repoKey, fields, linkedRepos, write) {
+  function withPublicationGuard(repoKey, fields, linkedRepos, write, pr = null) {
     const context = getForgeRequestContext();
     return runWithForgeRequestContext({
       ...context,
@@ -1250,7 +1265,7 @@ export function openForgeStore(dbPath = ':memory:', {
         context.beforeWrite?.();
         const current = getRepo(repoKey);
         if (!current) throw makeError('repo-not-registered', 'Repository is no longer registered; refusing to publish pull request content');
-        assertOutgoingVisibility(current, fields, linkedRepos);
+        assertOutgoingVisibility(current, fields, linkedRepos, pr);
       },
     }, write);
   }
@@ -1567,7 +1582,7 @@ export function openForgeStore(dbPath = ':memory:', {
           throw makeError('repo-not-registered', `Repository "${resolvedRepo.repoKey}" must be explicitly registered via repos.upsert before modifying pull requests`);
         }
         const desc = resolvedRepo.descriptor;
-        assertOutgoingVisibility(desc, [title, body, baseRef]);
+        assertOutgoingVisibility(desc, [title, body, baseRef], [], current);
         const owningThreadId = threadId ?? getPrClaim(parsed.prId)?.ownerId ?? current.threadId;
         const update = () => applyPrUpdate(current, parsed, desc, owningThreadId);
         return owningThreadId != null && withOwningThreadLock ? await withOwningThreadLock(owningThreadId, update) : await update();
@@ -1597,7 +1612,7 @@ export function openForgeStore(dbPath = ':memory:', {
           baseRef,
           explicitBinding: explicitBinding || desc.accountBinding || null,
           prProfile: current.prProfile,
-        }));
+        }), current);
         assertPrSnapshotIdentity(remote, parsed);
         // Metadata-only update responses do not include reviews; preserve the recorded reviews and decision.
         const retainedReviews = current.reviews || [];
@@ -1715,7 +1730,7 @@ export function openForgeStore(dbPath = ':memory:', {
           throw makeError('repo-not-registered', `Repository "${resolvedRepo.repoKey}" must be explicitly registered via repos.upsert before replying to pull requests`);
         }
         const desc = resolvedRepo.descriptor;
-        assertOutgoingVisibility(desc, [body, path]);
+        assertOutgoingVisibility(desc, [body, path], [], pr);
         const existingTarget = threadId ? (pr.threads || []).find(t => t.threadId === threadId) : null;
 
         let remoteReply = null;
@@ -1730,7 +1745,7 @@ export function openForgeStore(dbPath = ':memory:', {
             commitId: pr.headSha || null,
             explicitBinding: explicitBinding || desc.accountBinding || null,
             checkpoint,
-          }));
+          }), pr);
         }
 
         const threads = (pr.threads || []).map(t => ({ ...t, comments: [...(t.comments || [])] }));
@@ -1882,7 +1897,7 @@ export function openForgeStore(dbPath = ':memory:', {
         }
         const desc = resolvedRepo.descriptor;
         const fields = [body, ...(Array.isArray(comments) ? comments.flatMap(c => [c?.body, c?.path]) : [])];
-        assertOutgoingVisibility(desc, fields);
+        assertOutgoingVisibility(desc, fields, [], pr);
         let remoteRev = null;
         if (adapterRegistry) {
           const adapter = adapterRegistry.getAdapter(desc);
@@ -1899,7 +1914,7 @@ export function openForgeStore(dbPath = ':memory:', {
             prAuthor: pr.author,
             prAuthorId: pr.authorId,
             checkpoint,
-          }));
+          }), pr);
         }
 
         const effectiveAuthor = remoteRev?.author || cleanReviewer;
@@ -2262,7 +2277,7 @@ export function openForgeStore(dbPath = ':memory:', {
           return descriptor;
         };
         const initialRepo = readRepoPolicy();
-        if (commitTitle != null) assertOutgoingVisibility(initialRepo, [commitTitle]);
+        if (commitTitle != null) assertOutgoingVisibility(initialRepo, [commitTitle], [], pr);
 
         // Refresh authoritative remote forge state BEFORE evaluating merge gates when a forge adapter is active.
         if (adapterRegistry) {
@@ -2340,7 +2355,7 @@ export function openForgeStore(dbPath = ':memory:', {
           authorizeClaim?.(getPrClaim(parsed.prId));
           const adapter = adapterRegistry.getAdapter(repoDesc);
           const mergeTitle = commitTitle || `${pr.title} (#${pr.number})`;
-          assertOutgoingVisibility(repoDesc, [mergeTitle]);
+          assertOutgoingVisibility(repoDesc, [mergeTitle], [], pr);
           const policyKey = ({ prProfile, visibility, accountBinding, scheme }) => canonicalJson({ prProfile, visibility, accountBinding, scheme });
           const evaluatedPolicy = policyKey(repoDesc);
           const beforeWrite = () => {
@@ -2349,7 +2364,7 @@ export function openForgeStore(dbPath = ':memory:', {
               throw makeError('conflict', 'Repository merge policy changed before dispatch; retry the merge with current policy');
             }
             authorizeClaim?.(getPrClaim(parsed.prId));
-            assertOutgoingVisibility(currentRepo, [mergeTitle]);
+            assertOutgoingVisibility(currentRepo, [mergeTitle], [], pr);
           };
           mergeResult = await runWithForgeRequestContext({ ...getForgeRequestContext(), beforeWrite }, () => adapter.mergePr(repoDesc, parsed.number, {
             method: chosenMethod,

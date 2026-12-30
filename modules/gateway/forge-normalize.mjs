@@ -357,12 +357,12 @@ export function decodeForgeMarkdown(value) {
   return decodeForgeHtmlReferences(value.replace(/\\([!-/:-@[-`{-~])/gu, '$1'));
 }
 
-export function normalizeForgeLinkUrl(value, scheme = 'https') {
+export function normalizeForgeLinkUrl(value, baseUrl = null, { allowRelative = true } = {}) {
   const destination = value.replace(/[\t\r\n]/gu, '').replace(/^[\u0000-\u0020]+/u, '');
   const networkPath = /^[/\\]{2}/u.test(destination);
-  if (!networkPath && !/^[a-z][a-z0-9+.-]*:/iu.test(destination)) return null;
+  if ((!baseUrl || !allowRelative) && !networkPath && !/^[a-z][a-z0-9+.-]*:/iu.test(destination)) return null;
   try {
-    const url = new URL(networkPath ? `${scheme === 'http' ? 'http' : 'https'}:${destination}` : destination);
+    const url = new URL(!baseUrl && networkPath ? `https:${destination}` : destination, baseUrl ?? undefined);
     if (url.protocol === 'ssh:' && url.port === '22') url.port = '';
     return url.href;
   } catch {
@@ -372,10 +372,10 @@ export function normalizeForgeLinkUrl(value, scheme = 'https') {
 
 const HTML_LINK_ATTRIBUTES = new Set(['href', 'src', 'action', 'formaction', 'poster', 'cite']);
 
-export function extractForgeLinkUrls(text, scheme = 'https') {
+export function extractForgeLinkUrls(text, baseUrl = null) {
   const links = new Set();
-  const add = (value, decode) => {
-    const url = normalizeForgeLinkUrl(decode(value), scheme);
+  const add = (value, decode, allowRelative = true) => {
+    const url = normalizeForgeLinkUrl(decode(value), baseUrl, { allowRelative });
     if (url) links.add(url);
   };
   // Extract destinations before decoding. A reference can turn into whitespace or a quote inside a URL.
@@ -386,28 +386,46 @@ export function extractForgeLinkUrls(text, scheme = 'https') {
     }
   }
   for (const [, angle] of text.matchAll(/<((?:\\.|[^<>\r\n\\])*)>/gu)) {
-    add(angle, decodeForgeMarkdown);
+    add(angle, decodeForgeMarkdown, false);
   }
-  for (const opening of text.matchAll(/\]\([ \t\r\n]*/gu)) {
-    const start = opening.index + opening[0].length;
-    if (text[start] === '<') continue; // Already covered by the angle-delimited form.
+
+  // Nested or unclosed destinations can overlap. Bound their combined scan rather than
+  // skipping a later link or treating an incomplete scan as safe.
+  let remaining = 2 * text.length;
+  const readDestination = start => {
+    const angle = text[start] === '<';
+    if (angle) start++;
     let end = start;
     let depth = 0;
     for (; end < text.length; end++) {
+      if (--remaining < 0) {
+        throw Object.assign(new Error('Pull request links are too complex to scan'), { code: 'invalid-input' });
+      }
       const char = text[end];
-      if (char === '\\' && /[!-/:-@[-`{-~]/u.test(text[end + 1] ?? '')) end++;
-      else if (char === '(') depth++;
+      if (char === '\\' && /[!-/:-@[-`{-~]/u.test(text[end + 1] ?? '')) {
+        end++;
+        remaining--;
+      } else if (angle) {
+        if (char === '>') return text.slice(start, end);
+        if (char === '<' || char === '\r' || char === '\n') return null;
+      } else if (char === '(') depth++;
       else if (char === ')') {
         if (depth === 0) break;
         depth--;
       } else if (/\s/u.test(char)) break;
     }
-    if (end > start) add(text.slice(start, end), decodeForgeMarkdown);
+    return !angle && depth === 0 && end > start ? text.slice(start, end) : null;
+  };
+  for (const openings of [/\]\([ \t\r\n]*/gu, /^ {0,3}\[(?:\\[^\r\n]|[^\\\]\r\n])+\]:[ \t]*(?:\r?\n[ \t]*)?/gmu]) {
+    for (const opening of text.matchAll(openings)) {
+      const destination = readDestination(opening.index + opening[0].length);
+      if (destination !== null) add(destination, decodeForgeMarkdown);
+    }
   }
   return [...links];
 }
 
-export function containsForgeCredential(text) {
+export function containsForgeCredential(text, baseUrl = null) {
   const raw = String(text ?? '');
   const hasBasicAuth = value => {
     if (/\bauthorization\s*:\s*basic\s+[A-Za-z0-9+/]+={0,2}(?![A-Za-z0-9+/=])/iu.test(value)) return true;
@@ -440,7 +458,7 @@ export function containsForgeCredential(text) {
     const decoded = decode(value);
     return scan(value) || scan(decoded) || scan(decodeForgeMarkdown(decode(decoded)));
   };
-  return containsCredential(raw) || extractForgeLinkUrls(raw).some(containsCredential);
+  return containsCredential(raw) || extractForgeLinkUrls(raw, baseUrl).some(containsCredential);
 }
 
 /**

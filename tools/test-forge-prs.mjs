@@ -11,7 +11,7 @@ import { makeSnapshotStagingPrivate, snapshotSqliteDatabase } from '../modules/g
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createForgeAdapterRegistry, runWithForgeRequestContext } from '../modules/gateway/forge-adapters.mjs';
-import { assertSafeVaultBindingId, normalizeForgeRepo, normalizePrId, strengthenPrProfile } from '../modules/gateway/forge-normalize.mjs';
+import { assertSafeVaultBindingId, extractForgeLinkUrls, normalizeForgeRepo, normalizePrId, strengthenPrProfile } from '../modules/gateway/forge-normalize.mjs';
 import { openForgeStore } from '../modules/gateway/forge-store.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateStore, restoreGatewayStateBackup } from '../modules/gateway/state-store.mjs';
@@ -512,6 +512,45 @@ test('PR guards check complete HTML and Markdown link URLs as browsers parse the
     }
     assert.equal(writes, 1);
   } finally { store.close(); }
+});
+
+test('PR guards resolve relative links and reference definitions against the publishing forge', async () => {
+  const store = openForgeStore(':memory:', { allowOfflineSimulation: true });
+  try {
+    const mounted = 'gitea:code.example.org/Forge/example/app';
+    store.upsertRepo({ ...github, visibility: 'public' });
+    store.upsertRepo({ repoKey: mounted, visibility: 'public' });
+    store.upsertRepo({ repoKey: 'github:github.com/private/service', visibility: 'private' });
+    store.upsertRepo({ repoKey: 'gitea:code.example.org/Forge/private/service', visibility: 'private' });
+    const open = (repo, body) => store.openPr({ repo, title: 'Feature', headRef: 'feature', body });
+    const { pr: { prId } } = await open(mounted, '[public](../../../public/service) and [outside mount](/private/service)');
+    const blocked = { code: 'visibility-violation' };
+    for (const body of [
+      '[private](/private/service/pull/1)',
+      '<a href="/private/service/pull/1">private</a>',
+      '[private][repo]\n\n[repo]: https://github.com/private/ser&#9;vice',
+    ]) await assert.rejects(open(github.repoKey, body), blocked);
+    for (const body of [
+      '[private](../../../private/service/pulls/1)',
+      '<a href="/Forge/private/service/pulls/1">private</a>',
+      '[private][repo]\n\n   [repo]:\n   <../../../private/ser&#9;vice>',
+    ]) {
+      await assert.rejects(open(mounted, body), blocked);
+      await assert.rejects(store.replyToPrThread({ prId, body }), blocked);
+    }
+    await assert.rejects(open(mounted, '[report][asset]\n\n[asset]: <?to&#9;ken=fixture>'), { code: 'credential-in-content' });
+  } finally { store.close(); }
+});
+
+test('malformed inline Markdown cannot exhaust the PR publication scanner', () => {
+  const body = '](a('.repeat(5000);
+  const times = [];
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const started = performance.now();
+    assert.throws(() => extractForgeLinkUrls(body), { code: 'invalid-input' });
+    times.push(performance.now() - started);
+  }
+  assert.ok(Math.min(...times) < 10, `Expected a bounded scan under 10 ms; observed ${times.join(', ')} ms`);
 });
 
 test('outgoing writes reject recognizable credentials even for private repositories', async () => {

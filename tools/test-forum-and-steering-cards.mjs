@@ -521,6 +521,7 @@ test('[os-boundary] a PR claim belongs to its Forum Thread, not its worker sessi
   const [record] = await call('claims.list', { forumThreadId: threadId });
   assert.equal(record.claimId, claim.claimId);
   assert.equal(record.sessionId, null);
+  assert.deepEqual((await call('claims.list', { threadId, ownerKind: 'thread' })).map(c => c.claimId), [claim.claimId]);
   assert.deepEqual(await call('claims.list', { sessionId: 'worker' }), []);
   assert.equal((await dispatch('claims.transfer', { claimId: claim.claimId, toSessionId: 'worker' })).code, 'invalid-state');
   assert.equal((await dispatch('prs.update', { prId, state: 'closed' }, 'other')).code, 'forbidden');
