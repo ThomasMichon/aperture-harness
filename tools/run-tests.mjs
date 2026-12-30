@@ -9,7 +9,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { run as runNodeTests } from 'node:test';
@@ -18,6 +18,23 @@ import { fileURLToPath } from 'node:url';
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const HYGIENE_SCRIPT = join(REPO_ROOT, 'tools', 'hygiene-lint.mjs');
 const CLI_ENTRY = join(REPO_ROOT, 'modules', 'gateway', 'cli.mjs');
+// Heavy OS-process/disk suites that run uncontended on Windows to avoid per-test I/O budget contention,
+// while all remaining unit suites run with bounded concurrency.
+const WINDOWS_SERIAL_UNIT_FILES = new Set([
+  join(REPO_ROOT, 'tools', 'test-whole-system-backups.mjs'),
+  join(REPO_ROOT, 'tools', 'test-fencing-and-broker.mjs'),
+  join(REPO_ROOT, 'tools', 'test-gateway.mjs'),
+  join(REPO_ROOT, 'tools', 'test-gateway-state.mjs'),
+  join(REPO_ROOT, 'tools', 'test-control-plane.mjs'),
+  join(REPO_ROOT, 'tools', 'test-projected-machine-venues.mjs'),
+  join(REPO_ROOT, 'tools', 'test-thread-custody-disposal.mjs'),
+  join(REPO_ROOT, 'tools', 'test-forge-prs.mjs'),
+  join(REPO_ROOT, 'tools', 'test-compute-pools.mjs'),
+  join(REPO_ROOT, 'tools', 'test-agenda-scheduler.mjs'),
+  join(REPO_ROOT, 'tools', 'test-forum-and-steering-cards.mjs'),
+  join(REPO_ROOT, 'tools', 'test-routines-and-inbox.mjs'),
+  join(REPO_ROOT, 'tools', 'test-session-logging.mjs'),
+]);
 const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-gateway.mjs'),
   join(REPO_ROOT, 'tools', 'test-gateway-state.mjs'),
@@ -231,53 +248,68 @@ async function main() {
     const suiteFailures = [];
     const expectedFiles = new Map(files.map(f => [relative(REPO_ROOT, f).replaceAll('\\', '/'), 0]));
     const activeStacks = new Map();
-    const stream = runNodeTests({
-      files,
-      timeout: budgets.suiteMaxMs,
-    });
+    const cpus = typeof availableParallelism === 'function' ? availableParallelism() : 1;
+    // Cap at 2 concurrent files so multi-core CI runners overlap I/O without starving per-test budgets.
+    const concurrency = Math.max(1, Math.min(2, cpus));
+    const batches = process.platform === 'win32'
+      ? [
+          { files: files.filter(f => !WINDOWS_SERIAL_UNIT_FILES.has(f)), concurrency },
+          { files: files.filter(f => WINDOWS_SERIAL_UNIT_FILES.has(f)), concurrency: 1 },
+        ].filter(b => b.files.length > 0)
+      : [{ files, concurrency }];
 
-    for await (const ev of stream) {
-      if (ev.type === 'test:start') {
-        const fKey = ev.data.file || '(unknown)';
-        const stack = activeStacks.get(fKey) || [];
-        const top = stack[stack.length - 1];
-        if (top && ev.data.nesting > top.nesting) top.hasSubtests = true;
-        stack.push({ name: ev.data.name, nesting: ev.data.nesting, hasSubtests: false });
-        activeStacks.set(fKey, stack);
-      } else if (ev.type === 'test:pass' || ev.type === 'test:fail') {
-        const fKey = ev.data.file || '(unknown)';
-        const stack = activeStacks.get(fKey) || [];
-        let entry = null;
-        for (let idx = stack.length - 1; idx >= 0; idx--) {
-          if (stack[idx].name === ev.data.name && stack[idx].nesting === ev.data.nesting) {
-            entry = stack.splice(idx, 1)[0];
-            break;
+    for (const batch of batches) {
+      const elapsed = performance.now() - startedAt;
+      const remainingTimeout = Math.max(1000, Math.ceil(budgets.suiteMaxMs - elapsed));
+      const stream = runNodeTests({
+        files: batch.files,
+        concurrency: batch.concurrency,
+        timeout: remainingTimeout,
+      });
+
+      for await (const ev of stream) {
+        if (ev.type === 'test:start') {
+          const fKey = ev.data.file || '(unknown)';
+          const stack = activeStacks.get(fKey) || [];
+          const top = stack[stack.length - 1];
+          if (top && ev.data.nesting > top.nesting) top.hasSubtests = true;
+          stack.push({ name: ev.data.name, nesting: ev.data.nesting, hasSubtests: false });
+          activeStacks.set(fKey, stack);
+        } else if (ev.type === 'test:pass' || ev.type === 'test:fail') {
+          const fKey = ev.data.file || '(unknown)';
+          const stack = activeStacks.get(fKey) || [];
+          let entry = null;
+          for (let idx = stack.length - 1; idx >= 0; idx--) {
+            if (stack[idx].name === ev.data.name && stack[idx].nesting === ev.data.nesting) {
+              entry = stack.splice(idx, 1)[0];
+              break;
+            }
           }
-        }
-        const isSuite = ev.data.details?.type === 'suite' || Boolean(entry?.hasSubtests);
-        const isFileWrapper = ev.data.file && ev.data.name === ev.data.file;
-        const ms = Number((ev.data.details?.duration_ms ?? 0).toFixed(2));
-        const fileRel = ev.data.file ? relative(REPO_ROOT, ev.data.file).replaceAll('\\', '/') : '(unknown)';
-        if (isSuite || isFileWrapper) {
-          if (ev.type === 'test:fail') {
-            suiteFailures.push({ name: ev.data.name, file: fileRel, error: ev.data.details?.error?.message || 'suite/file failed' });
+          const isSuite = ev.data.details?.type === 'suite' || Boolean(entry?.hasSubtests);
+          const isFileWrapper = ev.data.file && ev.data.name === ev.data.file;
+          const ms = Number((ev.data.details?.duration_ms ?? 0).toFixed(2));
+          const fileRel = ev.data.file ? relative(REPO_ROOT, ev.data.file).replaceAll('\\', '/') : '(unknown)';
+          if (isSuite || isFileWrapper) {
+            if (ev.type === 'test:fail') {
+              suiteFailures.push({ name: ev.data.name, file: fileRel, error: ev.data.details?.error?.message || 'suite/file failed' });
+            }
+            continue;
           }
-          continue;
+          if (!ev.data.skip && !ev.data.todo && expectedFiles.has(fileRel)) {
+            expectedFiles.set(fileRel, expectedFiles.get(fileRel) + 1);
+          }
+          const isOsBoundary = ev.data.name.startsWith('[os-boundary]');
+          leafCases.push({
+            name: ev.data.name,
+            file: fileRel,
+            tier: isOsBoundary ? 'os-boundary' : 'unit',
+            status: ev.type === 'test:pass' ? 'pass' : 'fail',
+            durationMs: ms,
+            error: ev.type === 'test:fail' ? (ev.data.details?.error?.message || 'failed') : null,
+          });
+        } else if (ev.type === 'test:stderr' && ev.data?.message) {
+          process.stderr.write(ev.data.message);
         }
-        if (!ev.data.skip && !ev.data.todo && expectedFiles.has(fileRel)) {
-          expectedFiles.set(fileRel, expectedFiles.get(fileRel) + 1);
-        }
-        const isOsBoundary = ev.data.name.startsWith('[os-boundary]');
-        leafCases.push({
-          name: ev.data.name,
-          file: fileRel,
-          tier: isOsBoundary ? 'os-boundary' : 'unit',
-          status: ev.type === 'test:pass' ? 'pass' : 'fail',
-          durationMs: ms,
-          error: ev.type === 'test:fail' ? (ev.data.details?.error?.message || 'failed') : null,
-        });
-      } else if (ev.type === 'test:stderr' && ev.data?.message) {
-        process.stderr.write(ev.data.message);
       }
     }
     for (const [fRel, count] of expectedFiles.entries()) {
