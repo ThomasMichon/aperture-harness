@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { createGatewayControlClient } from '../gateway/control-api.mjs';
 import { isGatewayStateId } from '../gateway/state-store.mjs';
-import { markSourceTerminal } from '../session-logging/ingest.mjs';
+import { clearSourceTerminal, markSourceTerminal } from '../session-logging/ingest.mjs';
 import { createGatewayStateClient } from '../gateway/state-client.mjs';
 import { mergeVersionedState, readVersionedState, SUPPORTED_STATE_SCHEMA_VERSION, writeVersionedStateAtomic } from '../state-contract.mjs';
 import { requestVaultOverGatewayStream } from '../vault/client.mjs';
@@ -1418,8 +1418,14 @@ export async function startProductionAhpHost({
     sessionCache, serialize: withSessionOpLock,
     getSessionRecord: sessionId => stateClient.getSession(sessionId),
     getSessionStatus: async sessionId => (await stateClient.getSession(sessionId))?.status,
-    resumeSession: async (sessionId, options) =>
-      resumeManagedSessionUnderLock(sessionId, { publish: true }, await sessionClose.verifyPublication(sessionId, options)),
+    resumeSession: async (sessionId, options) => {
+      const central = await sessionClose.verifyPublication(sessionId, options);
+      if (options?.recoverPendingClose && central?.retirementNeedsSettlement === true) {
+        const { spoolDir = join(absBaseDir, 'session-logging', 'spool'), scopeKey } = sessionLogging ?? {};
+        clearSourceTerminal({ spoolDir, scopeKey, sourceId: sessionId });
+      }
+      return resumeManagedSessionUnderLock(sessionId, { publish: true }, central);
+    },
     onLog: event => log({ hostId, ...event }),
   });
   const activeDecisions = new Set();
@@ -1951,7 +1957,9 @@ export async function startProductionAhpHost({
         if (req.retirementId !== undefined || req.idleOnly === true) {
           return retireIdleSession(sid, req, options);
         }
-        const terminal = req.terminal !== false && req.preserveState !== true;
+        const closesLog = req.terminal !== false;
+        // A preserved-state close can still be resumed through Agenda settlement recovery.
+        const terminal = closesLog && req.preserveState !== true;
         const preserveState = terminal || req.preserveState === true;
         try {
           await sessionClose.close(sid, {
@@ -1968,7 +1976,7 @@ export async function startProductionAhpHost({
           return { ok: false, code: err.code || 'close-failed', message: err.message };
         }
         log({ event: 'host-session-closed', hostId, sessionId: sid });
-        const terminalBoundary = terminal ? readTerminalBoundary(sid) : null;
+        const terminalBoundary = closesLog ? readTerminalBoundary(sid) : null;
         return { ok: true, sessionId: sid, closed: true, terminalBoundary };
       }
       if (req.op === 'session.state.export') {

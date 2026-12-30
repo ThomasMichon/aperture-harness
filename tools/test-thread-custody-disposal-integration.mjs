@@ -8,6 +8,7 @@ import { after, describe, test } from 'node:test';
 import { createWorktreeAllocator } from '../modules/ahp/worktree-allocator.mjs';
 import { captureHostTerminalBoundary, persistHostRetirementReply, readHostRetirementRecord, schedulePostIdleContinuation, startProductionAhpHost } from '../modules/ahp/host-runtime.mjs';
 import { startVenueRuntime } from '../modules/ahp/venue-runtime.mjs';
+import { openAgendaScheduler } from '../modules/gateway/agenda-scheduler.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
@@ -15,7 +16,7 @@ import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 import { evaluateHostStateReclamation, evaluateIdleSessionRetirement, normalizeSuspendedVenueDescriptors, normalizeThreadHandback } from '../modules/gateway/thread-custody.mjs';
 import { renderObservatoryHtml } from '../modules/gateway/web-ui.mjs';
-import { ingestSessionSourceDelta, isTerminalBoundaryAccounted, markSourceTerminal } from '../modules/session-logging/ingest.mjs';
+import { ingestSessionSourceDelta, isTerminalBoundaryAccounted, loadSourceCursor, markSourceTerminal } from '../modules/session-logging/ingest.mjs';
 import { readVersionedState, writeVersionedStateAtomic } from '../modules/state-contract.mjs';
 import { createExternalCachePool, defaultGitRunner, disposeCleanWorktree, verifyWorktreeTrueClean } from '../modules/gateway/worktree-clean-disposal.mjs';
 
@@ -863,6 +864,41 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
     }
   });
 
+  for (const [kind, leaseId] of [
+    ['sequenced', sequence => `vlease-1-${sequence}-abcdef123456`],
+    ['legacy', sequence => `legacy-${sequence}`],
+  ]) {
+    test(`[os-boundary] venue revocation eviction preserves a live ${kind} lease`, { timeout: 4_000 }, async () => {
+      const { venue } = await startFixtureVenue(makeTmp('p84-venue-live-lease-'), { maxRevokedLeases: 2 });
+      try {
+        const request = sequence => ({ sessionId: `worker-${sequence}`, leaseId: leaseId(sequence) });
+        const live = request(1);
+        const first = await venue.attach(live);
+        for (const sequence of [2, 3, 4]) {
+          const other = request(sequence);
+          await venue.attach(other);
+          await venue.detach(other);
+        }
+
+        const duplicate = await venue.attach(live);
+        assert.equal(duplicate.deduplicated, true);
+        assert.equal(duplicate.clientId, first.clientId);
+        const reconnected = await venue.reconcileAttachment(live);
+        assert.equal(reconnected.connected, true);
+        assert.notEqual(reconnected.clientId, first.clientId);
+        assert.equal((await venue.status()).connectivity[live.sessionId].reconnectCount, 1);
+        for (const sequence of [2, 3, 4]) {
+          await assert.rejects(venue.attach(request(sequence)), { code: 'venue-attach-revoked' });
+        }
+        await assert.rejects(venue.attach({ ...live, sessionId: 'other-worker' }), { code: 'venue-attach-revoked' });
+        await venue.detach(live);
+        await assert.rejects(venue.attach(live), { code: 'venue-attach-revoked' });
+      } finally {
+        await venue.dispose();
+      }
+    });
+  }
+
   test('[os-boundary] detach revokes a reconnect paused in old subscription cleanup without disturbing a replacement lease', { timeout: 4_000 }, async () => {
     const root = makeTmp('p84-venue-reconnect-detach-');
     const cleanupEntered = Promise.withResolvers();
@@ -996,14 +1032,17 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
     t.mock.timers.enable({ apis: ['setInterval'] });
     const root = makeTmp('p84-hub-host-retirement-');
     const store = createGatewayStateStore();
+    const agenda = openAgendaScheduler(':memory:');
     const actor = { principal: 'operator', machineId: 'machine', roles: ['admin'] };
     const hub = createGatewayHub({
-      verifyAuth: createStaticTokenVerifier({ token: actor }), stateStore: store, heartbeatTimeoutMs: 15_000,
+      verifyAuth: createStaticTokenVerifier({ token: actor }), stateStore: store, agendaScheduler: agenda, heartbeatTimeoutMs: 15_000,
     });
     const listeners = new Map();
     const queuedTurn = Promise.withResolvers();
     const closedSession = Promise.withResolvers();
     const disconnected = new Set();
+    const setAgendaClaim = dirtyState => store.upsertClaim({ sessionId: 'worker-agenda', resourceId: 'worktree', dirtyState });
+    let dirtyDuringAgendaClose = false;
     const worker = {
       sessionId: 'worker',
       on(event, callback) {
@@ -1033,6 +1072,7 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
       });
       host = await startProductionAhpHost({
         connector, hostId: 'host', machineId: 'machine', baseDir: join(root, 'host'), workspace: join(root, 'workspace'),
+        sessionLogging: { spoolDir: undefined },
         loadSdkPackages: async () => ({
           defineTool: (_name, definition) => definition,
           RuntimeConnection: { forDefault: () => ({}) },
@@ -1042,9 +1082,13 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
             startAhpHost() { return { url: 'ws://127.0.0.1:1', publishSession: async () => ({}) }; }
             async createSession({ sessionId }) {
               if (sessionId === 'worker') return worker;
-              return { sessionId, on() { return () => {}; }, async disconnect() { disconnected.add(sessionId); },
+              return { sessionId, on() { return () => {}; }, async disconnect() {
+                disconnected.add(sessionId);
+                if (sessionId === 'worker-agenda' && dirtyDuringAgendaClose) setAgendaClaim('dirty');
+              },
                 async destroy() { assert.fail('Close must not destroy the cached session'); } };
             }
+            async resumeSession(sessionId) { return this.createSession({ sessionId }); }
           },
         }),
       });
@@ -1082,11 +1126,57 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
         assert.equal(readFileSync(logPath, 'utf8'), content);
         assert.equal(store.getSession(sessionId).metadata.terminalBoundary?.terminalPosition, Buffer.byteLength(content));
       }
+      await t.test('[os-boundary] Agenda close records a log boundary without reclaiming preserved state', async () => {
+        const sessionId = 'worker-agenda';
+        const itemId = 'retire-worker';
+        await control.call('sessions.instantiate', { sessionId, hostId: 'host' });
+        const sourceDir = join(root, 'host', 'session-state', sessionId);
+        const spoolDir = join(root, 'host', 'session-logging', 'spool');
+        const sourcePath = join(sourceDir, 'events.jsonl');
+        const content = '{"type":"session.idle"}\n';
+        mkdirSync(sourceDir, { recursive: true });
+        writeFileSync(sourcePath, content);
+        agenda.admitAgendaItem({ itemId, threadId: 'agenda-thread' });
+        const { dispatched } = await control.call('agenda.dispatchNext', { availableWorkerIds: [sessionId] });
+        assert.equal(dispatched.item.workerId, sessionId);
+        const completion = { itemId, workerId: sessionId, assignmentId: dispatched.item.assignmentId };
+        const check = endPosition => control.call('sessions.checkStateReclamation', {
+          sessionId, accounting: { gatewayReceipt: {
+            sourceId: sessionId, scopeKey: 'default', sourceGeneration: 1, startPosition: 0, endPosition,
+          } },
+        });
+
+        setAgendaClaim('clean');
+        dirtyDuringAgendaClose = true;
+        await assert.rejects(control.call('agenda.complete', completion), { code: 'requires-settlement' });
+        assert.equal(store.getSession(sessionId).status, 'suspended');
+        assert.equal(loadSourceCursor(spoolDir, sessionId).terminalPosition, Buffer.byteLength(content));
+        assert.equal((await check(Buffer.byteLength(content))).reason, 'session-not-closed');
+
+        dirtyDuringAgendaClose = false;
+        await control.call('sessions.resume', { sessionId, recoverForSettlement: true });
+        assert.equal(store.getSession(sessionId).metadata.terminalBoundary ?? null, null);
+        assert.equal(loadSourceCursor(spoolDir, sessionId).terminalPosition, null);
+        const finalContent = content.repeat(2);
+        writeFileSync(sourcePath, finalContent);
+        setAgendaClaim('clean');
+
+        await control.call('sessions.stop', { sessionId, agendaAction: true });
+        assert.equal(loadSourceCursor(spoolDir, sessionId).terminalPosition, null);
+        const closed = await control.call('sessions.close', { sessionId, agendaAction: true });
+        assert.equal(closed.agendaItem.status, 'canceled');
+
+        assert.equal(readFileSync(sourcePath, 'utf8'), finalContent);
+        assert.equal(store.getSession(sessionId).metadata.terminalBoundary?.terminalPosition, Buffer.byteLength(finalContent));
+        assert.equal((await check(Buffer.byteLength(content))).reclaimable, false);
+        assert.equal((await check(Buffer.byteLength(finalContent))).reason, 'gateway-receipt-covered');
+      });
     } finally {
       control?.close();
       await host?.dispose();
       await connector?.close();
       await hub.close();
+      agenda.close();
     }
   });
 

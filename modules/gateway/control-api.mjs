@@ -4288,6 +4288,7 @@ export function createControlPlane({
               hostSuspended: false,
               hostCloseAcknowledged: false,
               ...(settlementRecovery && { hostClosePending: false }),
+              ...(sess.retirementNeedsSettlement === true && { terminalBoundary: null }),
               ...(migrating ? {
                 hostId: hostRec.hostId,
                 computeId: hostRec.computeId || hostRec.hostId,
