@@ -53,5 +53,5 @@ No fifth host daemon, host-side agent orchestrator, or host-side Python/npm pack
 - [Aperture AHP Hosts, Venues & Windows](ahp-hosts-and-venues.md)
 - [Aperture Service-API-First Control Plane, Web Observatory & Client Surfaces](control-plane-and-ui.md)
 - [Aperture Ownership, Claims & Fleet Topology](ownership-and-topology.md)
-- [Aperture Slow Chat: Forum, Steering Cards, Global Agenda & Automated Routines](forum-and-agenda.md) — single-operator slow-chat surface, stateless `decision.ask` routing, thread modes, prioritized inbox, and fresh-session durable routines.
+- [Aperture Forum & Tasks: Interactive Routing, Fleet-Steward Moderators, Global Agenda & Automated Routines](forum-and-agenda.md) — primary single-operator `Forum & Tasks` space, decision-engine routing with human-in-the-loop approval & tuning dataset, dedicated vs. per-agent follow-up queues, Fleet-Steward Master Agenda, and fresh-session durable routines.
 - [Aperture Multi-Forge Repositories, Working Sets & PRs-as-Conversations](forges-repos-and-pull-requests.md)
