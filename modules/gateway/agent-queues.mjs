@@ -831,6 +831,7 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease = 
     if (reason !== null) reason = text(reason, 'reason', 500);
     return transaction(() => {
       const row = checkedRow(queueItemId, expectedRevision, authorize);
+      if (row.status === 'active') throw error('invalid-state', 'Park, return, or complete active work before removing it');
       const time = at();
       db.prepare(`UPDATE agent_queue_items SET removed = 1, active_execution_revision = NULL, revision = revision + 1, updated_at = ?
         WHERE queue_item_id = ?`).run(time, queueItemId);

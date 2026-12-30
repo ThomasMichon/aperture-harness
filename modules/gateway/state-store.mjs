@@ -30,6 +30,12 @@ export function hasBridgeSatelliteBinding(session) {
     || (session?.provider === 'bridge' && session.metadata?.backend && session.metadata?.callerPrincipal));
 }
 
+export function hasVerifiedBridgeStop(session) {
+  return hasBridgeSatelliteBinding(session) && !session.pendingHostCloseIds?.length
+    && (session.bridgeExecutionEndConfirmed === true
+      || (session.bridgeSuspensionConfirmed === true && ['suspended', 'draining'].includes(session.status)));
+}
+
 export function canReclaimSessionQueue(session) {
   if (!session) return true;
   if (!hasSupportedAhpSchema(session)) return false;
@@ -1634,6 +1640,11 @@ export function createGatewayStateStore({
     } else {
       Object.assign(record, advanceQueueAwareRevision(previous, record.revision));
     }
+    if (record.bridgeSuspensionConfirmed && (reopened || !['suspended', 'draining'].includes(record.status)
+      || record.machineId !== previous?.machineId || record.generation !== previous?.generation
+      || record.metadata?.bridgeInstanceId !== previous?.metadata?.bridgeInstanceId)) {
+      record.bridgeSuspensionConfirmed = false;
+    }
     const threads = doc.threads;
     const cleared = [];
     const pendingHostClose = Array.isArray(record.pendingHostCloseIds) && record.pendingHostCloseIds.length > 0;
@@ -1678,7 +1689,8 @@ export function createGatewayStateStore({
     agendaAssignmentId = undefined,
     expectedRevision = undefined,
   }, { forumBound, hostClosed = false, pendingHostCloseIds, compensatedInstantiation = false, guidanceReloadReceipt,
-    freshQueueAdmission, closeAcceptedRevision, hostLossConfirmed, executionEndConfirmed, bridgeExecutionEndConfirmed } = {}) {
+    freshQueueAdmission, closeAcceptedRevision, hostLossConfirmed, executionEndConfirmed,
+    bridgeExecutionEndConfirmed, bridgeSuspensionConfirmed } = {}) {
     assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidEnum(status, SESSION_STATUSES, 'session status');
@@ -1696,6 +1708,7 @@ export function createGatewayStateStore({
       ...(hostLossConfirmed !== undefined ? { hostLossConfirmed: hostLossConfirmed === true }
         : existing.status === 'closed' && status !== 'closed' ? { hostLossConfirmed: false } : {}),
       ...(bridgeExecutionEndConfirmed === true ? { bridgeExecutionEndConfirmed: true } : {}),
+      ...(bridgeSuspensionConfirmed === true && status === 'suspended' ? { bridgeSuspensionConfirmed: true } : {}),
       ...(executionEndConfirmed !== undefined || hostClosed || compensatedInstantiation
         ? { executionEndConfirmed: executionEndConfirmed === true || hostClosed || compensatedInstantiation }
         : status !== existing.status && ['starting', 'active', 'idle'].includes(status) ? { executionEndConfirmed: false } : {}),

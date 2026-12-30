@@ -28,6 +28,7 @@ function statusFixture(t, close, beforeReport = () => {}, onDeregister = () => {
   const actor = { principal: 'operator@example.org', machineId: 'node-a' };
   const stateClient = {
     ...state,
+    getSession(id, options) { return worker.isMissing?.(id, options) ? null : state.getSession(id); },
     renewTaskLease(id, params) {
       worker.onRenew?.(id);
       return state.renewTaskLease(id, params);
@@ -39,6 +40,7 @@ function statusFixture(t, close, beforeReport = () => {}, onDeregister = () => {
       return state.updateSessionStatus(id, patch, {
         bridgeExecutionEndConfirmed: params.bridgeExecutionEnded === true,
         executionEndConfirmed: params.bridgeExecutionEnded === true || undefined,
+        bridgeSuspensionConfirmed: params.bridgeExecutionSuspended === true,
       });
     },
   };
@@ -88,7 +90,7 @@ test('Bridge refreshes a status conflict after Task admission, but never adopts 
   const stale = await call('sessions.stop', 'replacement');
   assert.equal(stale.code, 'conflict');
   assert.deepEqual(state.getSession('replacement'), replacement);
-  assert.equal(satellite.hostedSessionCount, 1);
+  assert.equal(satellite.hostedSessionCount, 0);
   assert.equal(revisions.length, 3);
 });
 
@@ -217,6 +219,72 @@ test('a confirmed unexpected exit retries on provider reconnect and backoff with
   assert.equal(closes, 0);
   assert.equal(state.getSession(sessionId).bridgeExecutionEndConfirmed, true);
   assert.equal(satellite.hostedSessionCount, 0);
+});
+
+test('explicit Bridge stop retries a terminal report and suspension reports quiescence rather than termination', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let providerRegistered;
+  const closes = [];
+  let reports = 0;
+  const accepted = Promise.withResolvers();
+  const { state, satellite, call } = statusFixture(t, id => { closes.push(id); }, patch => {
+    if (patch.status === 'suspended') {
+      assert.equal(patch.bridgeExecutionSuspended, true);
+      assert.equal(patch.bridgeExecutionEnded, undefined);
+      return;
+    }
+    if (++reports < 3) throw new BridgeError('stream-closed', 'Gateway did not accept the report');
+    accepted.resolve();
+  }, undefined, {
+    onRegistration(onRegistered) { providerRegistered = onRegistered; },
+    terminalReportRetryMs: 1,
+  });
+  await satellite.start();
+  assert.equal((await call('sessions.create', 'suspend-worker')).ok, true);
+  assert.equal((await call('sessions.stop', 'suspend-worker', { suspend: true })).ok, true);
+  assert.equal(state.getSession('suspend-worker').bridgeSuspensionConfirmed, true);
+  assert.notEqual(state.getSession('suspend-worker').bridgeExecutionEndConfirmed, true);
+
+  assert.equal((await call('sessions.create', 'stop-worker')).ok, true);
+  assert.equal((await call('sessions.stop', 'stop-worker')).code, 'stream-closed');
+  assert.equal(satellite.hostedSessionCount, 1);
+  await providerRegistered();
+  assert.equal(reports, 2);
+  t.mock.timers.tick(2);
+  await accepted.promise;
+  await providerRegistered();
+  assert.equal(satellite.hostedSessionCount, 0);
+  assert.deepEqual(closes, ['suspend-worker', 'stop-worker']);
+  assert.equal(state.getSession('stop-worker').bridgeExecutionEndConfirmed, true);
+});
+
+test('a retry with authoritative proof the stopped incarnation is gone clears the entry', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let missing = false;
+  let providerRegistered;
+  let reports = 0;
+  let closes = 0;
+  const { state, satellite, call } = statusFixture(t, () => { closes++; }, () => {
+    reports++;
+    throw new BridgeError(missing ? 'not-found' : 'stream-closed', 'Gateway did not accept the stop report');
+  }, undefined, {
+    isMissing: (_id, options) => missing && options?.requireWriter === true,
+    onRegistration(onRegistered) { providerRegistered = onRegistered; },
+    terminalReportRetryMs: 1,
+  });
+  await satellite.start();
+  const sessionId = 'gone-worker';
+  assert.equal((await call('sessions.create', sessionId)).ok, true);
+  assert.equal((await call('sessions.stop', sessionId)).code, 'stream-closed');
+  assert.equal(satellite.hostedSessionCount, 1);
+  missing = true;
+  await providerRegistered();
+  t.mock.timers.tick(30_000);
+  assert.equal(satellite.hostedSessionCount, 0);
+  assert.equal((await satellite.drain({ graceMs: 0 })).drained, true);
+  assert.equal(reports, 2);
+  assert.equal(closes, 1);
+  assert.equal(state.getSession(sessionId).status, 'idle');
 });
 
 test('the Bridge CLI retries incomplete drain without blocking the other sessions', async t => {

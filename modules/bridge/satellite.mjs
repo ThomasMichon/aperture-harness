@@ -428,17 +428,26 @@ export function createBridgeSatellite({
     try {
       record = await report(entry.gatewayRevision);
     } catch (err) {
-      if (!['conflict', 'stale-revision'].includes(err.code)) throw err;
-      const current = await gwState.getSession(entry.sessionId);
+      if (!['conflict', 'stale-revision', 'not-found'].includes(err.code)) throw err;
+      const verifyingStop = entry.backendStopped && (patch.bridgeExecutionEnded || patch.bridgeExecutionSuspended);
+      const current = await gwState.getSession(entry.sessionId, { requireWriter: verifyingStop === true });
       const terminal = ['closed', 'failed', 'error'].includes(patch.status);
+      if (verifyingStop && (!current || Date.parse(current.createdAt) > Date.parse(entry.createdAt))) {
+        discardHostedSession(entry);
+        throw err;
+      }
       if (!current || hostedSessions.get(entry.sessionId) !== entry || current.createdAt !== entry.createdAt
         || current.metadata?.bridgeInstanceId !== bridgeInstanceId || current.machineId !== machineId
         || current.owner !== entry.owner || current.generation !== generation) throw err;
-      const canRetry = terminal || (patch.status === 'idle' ? ['starting', 'active', 'idle'].includes(current.status)
+      const canRetry = terminal || (patch.bridgeExecutionSuspended ? current.status !== 'closed'
+        : patch.status === 'idle' ? ['starting', 'active', 'idle'].includes(current.status)
         : current.status === entry.gatewayStatus || current.status === patch.status);
+      if (patch.bridgeExecutionSuspended && current.bridgeExecutionEndConfirmed) return current;
       if (!canRetry) throw err;
-      record = terminal && patch.bridgeExecutionEnded && current.status === 'closed' && current.bridgeExecutionEndConfirmed
-        ? current : await report(current.revision);
+      const alreadyConfirmed = terminal
+        ? patch.bridgeExecutionEnded && current.status === 'closed' && current.bridgeExecutionEndConfirmed
+        : patch.bridgeExecutionSuspended && current.status === 'suspended' && current.bridgeSuspensionConfirmed;
+      record = alreadyConfirmed ? current : await report(current.revision);
     }
     entry.gatewayRevision = record.revision;
     entry.gatewayStatus = record.status;
@@ -627,20 +636,29 @@ export function createBridgeSatellite({
     entry.terminalReportTimer = null;
   }
 
+  function discardHostedSession(entry) {
+    clearTerminalReportTimer(entry);
+    entry.pendingTerminalReport = null;
+    if (hostedSessions.get(entry.sessionId) === entry) hostedSessions.delete(entry.sessionId);
+  }
+
+  function scheduleTerminalReportRetry(entry) {
+    if (closed || !entry.pendingTerminalReport || entry.terminalReportTimer || hostedSessions.get(entry.sessionId) !== entry) return;
+    const attempt = Math.min(entry.terminalReportAttempts ?? 0, 15);
+    entry.terminalReportAttempts = attempt + 1;
+    entry.terminalReportTimer = setTimeout(() => {
+      entry.terminalReportTimer = null;
+      if (connector.connected !== false) void retryTerminalReport(entry);
+    }, Math.min(maxTerminalReportRetryMs, reportRetryBase * (2 ** attempt)));
+    entry.terminalReportTimer.unref?.();
+  }
+
   function retryTerminalReport(entry) {
     if (closed || !entry.pendingTerminalReport || hostedSessions.get(entry.sessionId) !== entry) return;
     if (entry.terminalReportAttempt) return entry.terminalReportAttempt;
     clearTerminalReportTimer(entry);
-    entry.terminalReportAttempt = stopHostedSession(entry, { status: entry.pendingTerminalReport.status }).catch(() => {
-      if (closed || !entry.pendingTerminalReport || hostedSessions.get(entry.sessionId) !== entry) return;
-      const attempt = Math.min(entry.terminalReportAttempts ?? 0, 15);
-      entry.terminalReportAttempts = attempt + 1;
-      entry.terminalReportTimer = setTimeout(() => {
-        entry.terminalReportTimer = null;
-        if (connector.connected !== false) void retryTerminalReport(entry);
-      }, Math.min(maxTerminalReportRetryMs, reportRetryBase * (2 ** attempt)));
-      entry.terminalReportTimer.unref?.();
-    }).finally(() => { entry.terminalReportAttempt = null; });
+    entry.terminalReportAttempt = stopHostedSession(entry, { status: entry.pendingTerminalReport.status })
+      .catch(() => {}).finally(() => { entry.terminalReportAttempt = null; });
     return entry.terminalReportAttempt;
   }
 
@@ -664,21 +682,22 @@ export function createBridgeSatellite({
         .map(([taskId, tracker]) => releaseDrainLease(taskId, tracker)));
       if (activeTurn) await activeTurn.promise.catch(() => {});
       const patch = entry.pendingTerminalReport ?? {
-        status, activity: reason ? String(reason) : null, ...(terminal.includes(status) ? { bridgeExecutionEnded: true } : {}),
+        status, activity: reason ? String(reason) : null,
+        ...(terminal.includes(status) ? { bridgeExecutionEnded: true } : { bridgeExecutionSuspended: true }),
       };
+      if (terminal.includes(patch.status)) entry.pendingTerminalReport = patch;
       let gwRecord = await reportHostedSessionStatus(entry, patch);
       if (!terminal.includes(patch.status) && entry.pendingTerminalReport) {
         gwRecord = await reportHostedSessionStatus(entry, entry.pendingTerminalReport);
       }
-      clearTerminalReportTimer(entry);
-      entry.pendingTerminalReport = null;
-      hostedSessions.delete(entry.sessionId);
+      discardHostedSession(entry);
       return gwRecord;
     })();
     try {
       return await entry.stopPromise;
     } catch (err) {
       reportError(err, { op: 'sessions.stop', sessionId: entry.sessionId });
+      scheduleTerminalReportRetry(entry);
       throw err;
     } finally { entry.stopPromise = null; }
   }

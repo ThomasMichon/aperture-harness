@@ -279,9 +279,9 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
         throw new StateStoreError('forbidden', 'Principal is not authorized for the session machine');
       }
     };
-    const requireTerminalRevision = () => {
+    const requireStopRevision = (operation = 'Terminal session status') => {
       if (!Number.isSafeInteger(params.expectedRevision) || params.expectedRevision < 1) {
-        throw new StateStoreError('invalid-input', 'Terminal session status requires a positive expectedRevision');
+        throw new StateStoreError('invalid-input', `${operation} requires a positive expectedRevision`);
       }
     };
     const hasBridgeAuthority = (machineId, generation, bridgeInstanceId) =>
@@ -328,6 +328,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
         result = stateStore.listSessions(params.filter || params).map(projectSession);
         break;
       case 'sessions.get':
+        if (params.requireWriter === true) stateStore.assertWritable();
         result = projectSession(stateStore.getSession(params.sessionId));
         break;
       case 'sessions.upsert': {
@@ -343,7 +344,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
         assertPublicSessionMetadata(params.metadata);
         assertAhpSessionWritable(existing, params);
         if (terminal && existing) {
-          requireTerminalRevision();
+          requireStopRevision();
           if (params.expectedRevision !== existing.revision) {
             throw new StateStoreError('conflict', 'Session revision changed before termination');
           }
@@ -413,7 +414,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
           && !existing.freshQueueAdmission && !existing.queueAdmission && !existing.metadata?.queueAdmission
           && params.bridgeExecutionEnded === undefined
           && !sessionHasQueuedWork?.(existing.sessionId);
-        if (terminal && (!legacyBridgeClose || params.expectedRevision !== undefined)) requireTerminalRevision();
+        if (terminal && (!legacyBridgeClose || params.expectedRevision !== undefined)) requireStopRevision();
         if (params.metadata && Object.hasOwn(params.metadata, 'bridgeInstanceId')) {
           throw new StateStoreError('invalid-input', 'Bridge identity cannot be changed through a status report');
         }
@@ -424,10 +425,17 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
           }
         }
         const bridgeExecutionEndConfirmed = params.bridgeExecutionEnded === true;
-        if (bridgeExecutionEndConfirmed && (!terminal || !hasBridgeSatelliteBinding(existing)
+        const bridgeSuspensionConfirmed = params.bridgeExecutionSuspended === true;
+        if (bridgeSuspensionConfirmed) requireStopRevision('Bridge suspension');
+        if ((bridgeExecutionEndConfirmed || bridgeSuspensionConfirmed)
+          && ((bridgeExecutionEndConfirmed && !terminal) || (bridgeSuspensionConfirmed && params.status !== 'suspended')
+          || !hasBridgeSatelliteBinding(existing)
           || params.bridgeSessionCreatedAt !== existing.createdAt || params.bridgeInstanceId !== existing.metadata?.bridgeInstanceId
           || !hasBridgeAuthority(existing.machineId, existing.generation, existing.metadata?.bridgeInstanceId))) {
           throw new StateStoreError('forbidden', 'Only the hosting Bridge satellite can confirm its worker stopped');
+        }
+        if (bridgeSuspensionConfirmed && (existing.status === 'closed' || existing.bridgeExecutionEndConfirmed === true)) {
+          throw new StateStoreError('conflict', 'A terminated Bridge session cannot be suspended');
         }
         if (terminal && hasBridgeSatelliteBinding(existing) && !legacyBridgeClose && !bridgeExecutionEndConfirmed
           && existing.bridgeExecutionEndConfirmed !== true) {
@@ -437,7 +445,8 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
         const updated = stateStore.updateSessionStatus(params.sessionId, {
           ...params, hostCloseConfirmed: false, retirementNeedsSettlement: undefined,
           lifecycleGeneration: undefined, agendaAssignmentId: undefined, settlementRecoveryActive: undefined,
-        }, bridgeExecutionEndConfirmed ? { bridgeExecutionEndConfirmed: true, executionEndConfirmed: true } : undefined);
+        }, bridgeExecutionEndConfirmed ? { bridgeExecutionEndConfirmed: true, executionEndConfirmed: true }
+          : bridgeSuspensionConfirmed ? { bridgeSuspensionConfirmed: true } : undefined);
         if (terminal) onSessionTerminal?.(updated, actor);
         result = projectSession(updated);
         break;

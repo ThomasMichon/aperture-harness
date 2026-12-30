@@ -588,6 +588,31 @@ test('active work cannot be reassigned until the worker parks it', t => {
   assert.equal(reassign(setStatus(queue, active, 'waiting', { blockerInfo }).revision).status, 'queued');
 });
 
+test('active work cannot be removed before the worker parks it', t => {
+  const queue = fixture(t);
+  const active = setStatus(queue, add(queue), 'active');
+  const remove = item => queue.remove({ queueItemId: item.queueItemId, expectedRevision: item.revision, actor: owner });
+  assert.throws(() => remove(active), { code: 'invalid-state', message: /Park, return, or complete/ });
+  assert.deepEqual(find(queue, active), active);
+  assert.equal(remove(setStatus(queue, active, 'waiting', { blockerInfo })).removed, true);
+});
+
+test('queue assignment fails closed when a configured Forum store cannot be opened', async t => {
+  let fault = { code: 'unsupported-schema', message: 'Forum schema is newer than the Gateway' };
+  const { queue, dispatch } = controlFixture(t, { getForumStore: () => null, getForumStoreError: () => fault });
+  const item = add(queue);
+  const enqueue = () => dispatch('agents.queue.enqueue', { sessionId: 'session-d', threadId: 'task-b', title: 'Review results' });
+  const reassign = () => dispatch('agents.queue.reassign', {
+    queueItemId: item.queueItemId, expectedRevision: item.revision, toSessionId: 'session-d',
+  });
+  assert.equal((await enqueue()).code, fault.code);
+  assert.equal((await reassign()).code, fault.code);
+  assert.deepEqual(queue.list({ sessionId: 'session-d' }), []);
+  assert.deepEqual(find(queue, item), item);
+  fault = null;
+  assert.equal((await enqueue()).ok, true);
+});
+
 test('approved dedicated placement survives enqueue and reassign through either Task record', async t => {
   const forum = openForumStore(':memory:');
   const intake = openRoutingIntakeStore(':memory:');
@@ -789,6 +814,64 @@ test('Bridge queues wait for a stop report from the hosting satellite', async t 
   assert.equal(find(queue, item).status, 'queued');
   assert.equal(report('current-connection').ok, true);
   assert.equal(find(queue, item).status, 'returned');
+});
+
+test('authenticated Bridge suspension permits active handoff and later close without returning work on suspension', async t => {
+  const { state, queue, dispatch, control } = controlFixture(t);
+  const sessionId = 'bridge-worker';
+  const bridgeInstanceId = 'bridge-instance';
+  const session = state.upsertSession({ sessionId, machineId: 'node-a', owner, provider: 'bridge', status: 'idle',
+    metadata: { bridgeInstanceId } });
+  const item = add(queue, { sessionId, sessionCreatedAt: session.createdAt });
+  const lease = state.upsertThread({ threadId: item.threadId, activeSessionId: sessionId });
+  const started = queue.next({ sessionId, sessionCreatedAt: session.createdAt, currentThreadId: item.threadId, actor: owner,
+    verifyCurrent: () => lease.executionRevision });
+  assert.equal(started.status, 'active');
+  const suspend = connectionId => dispatchStateRpc(state, {
+    op: 'sessions.updateStatus', params: { sessionId, status: 'suspended', expectedRevision: state.getSession(sessionId).revision,
+      bridgeInstanceId, bridgeSessionCreatedAt: session.createdAt, bridgeExecutionSuspended: true },
+  }, { ...operator, connectionId }, {}, {
+    isAuthenticatedProviderPrincipal: identity => identity.service === 'bridge' && identity.connectionId === 'current-connection'
+      && identity.bridgeInstanceId === bridgeInstanceId,
+    onSessionTerminal: (closed, actor) => control.reclaimSessionQueue(closed, actor.principal),
+  });
+  assert.equal(suspend('unrelated-connection').code, 'forbidden');
+  assert.equal(suspend('current-connection').ok, true);
+  assert.equal(control.reclaimSessionQueue(state.getSession(sessionId), owner), null);
+  assert.equal(find(queue, item).status, 'active');
+
+  state.upsertThread({ threadId: item.threadId, activeSessionId: 'session-d', expectedRevision: lease.revision });
+  const handedOff = await dispatch('agents.queue.handoffToSuccessor', {
+    fromSessionId: sessionId, toSessionId: 'session-d', idempotencyKey: 'bridge-handoff',
+  });
+  assert.equal(handedOff.result?.activeItemId, item.queueItemId, handedOff.message);
+  const remaining = add(queue, { sessionId, sessionCreatedAt: session.createdAt });
+  const closed = await dispatch('sessions.close', { sessionId });
+  assert.equal(closed.result?.hostClosed, true, closed.message);
+  assert.equal(find(queue, remaining).status, 'returned');
+  assert.equal(find(queue, item).sessionId, 'session-d');
+});
+
+test('idle retirement does not alter a Bridge session or its claims without verified quiescence', async t => {
+  const { state, queue, dispatch } = controlFixture(t);
+  const sessionId = 'bridge-idle';
+  const session = state.upsertSession({ sessionId, machineId: 'node-a', owner, provider: 'bridge', status: 'idle',
+    metadata: { bridgeInstanceId: 'idle-instance' } });
+  const item = add(queue, { sessionId, sessionCreatedAt: session.createdAt });
+  const claim = state.upsertClaim({ sessionId, machineId: 'node-a', owner, resourceKind: 'container',
+    resourceId: 'idle-container', dirtyState: 'clean' });
+  const retire = () => dispatch('sessions.retireIdle', { sessionId, quietBoundary: { ahpIdle: true, queuedTurns: 0 } });
+  assert.equal((await retire()).code, 'bridge-stop-unconfirmed');
+  assert.deepEqual(state.getSession(sessionId), session);
+  assert.equal(state.getClaim(claim.claimId).status, 'active');
+  assert.equal(find(queue, item).status, 'queued');
+  state.updateSessionStatus(sessionId, {
+    status: 'suspended', metadata: { suspensionExpiresAt: new Date(0).toISOString() },
+  }, { bridgeSuspensionConfirmed: true });
+  const retired = await retire();
+  assert.equal(retired.result?.retired, true, retired.message);
+  assert.equal(find(queue, item).status, 'returned');
+  assert.equal(state.getClaim(claim.claimId).status, 'released');
 });
 
 test('a pre-queue Bridge can report closed during rollout only when its queue is empty', t => {

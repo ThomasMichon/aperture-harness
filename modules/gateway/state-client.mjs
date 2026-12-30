@@ -170,7 +170,9 @@ export function createGatewayStateClient({
     heartbeatMachine: (data = {}) => call('machines.heartbeat', data),
 
     listSessions: (filter = {}) => call('sessions.list', { filter }),
-    getSession: sessionId => call('sessions.get', { sessionId }),
+    getSession: (sessionId, { requireWriter = false } = {}) => call('sessions.get', {
+      sessionId, ...(requireWriter ? { requireWriter: true } : {}),
+    }),
     upsertSession: data => call('sessions.upsert', data),
     updateSessionStatus: (sessionId, patch) => call('sessions.updateStatus', { sessionId, ...patch }),
 

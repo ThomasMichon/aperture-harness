@@ -16,7 +16,8 @@ import { evaluateRoutineEvidence, MAX_ROUTINE_EXIT_CRITERIA, queryEmptyInbox } f
 import { openPipeStream } from './ssh-bridge.mjs';
 import { assertCurrentAhpSchema, assertValidVenuePrefix, hasSupportedAhpSchema, PROJECTED_VENUE_KINDS, VENUE_KINDS } from './state-ahp.mjs';
 import { assertPublicSessionMetadata, configuredMachineOwnerAllows, hasGuidanceFields, isAdminActor, redactMachineVenuePolicy, stripGuidanceFields } from './state-service.mjs';
-import { applyPagination, canReclaimSessionQueue, StateStoreError, createNdjsonLineParser, hasBridgeSatelliteBinding, isGatewayStateId } from './state-store.mjs';
+import { applyPagination, canReclaimSessionQueue, StateStoreError, createNdjsonLineParser,
+  hasBridgeSatelliteBinding, hasVerifiedBridgeStop, isGatewayStateId } from './state-store.mjs';
 import {
   evaluateHostStateReclamation,
   evaluateIdleSessionRetirement,
@@ -3016,8 +3017,15 @@ export function createControlPlane({
     return item;
   }
 
+  function getQueueForumThread(threadId) {
+    const forum = getForumStore?.();
+    const diagnostic = !forum && getForumStoreError?.();
+    if (diagnostic) throw new StateStoreError(diagnostic.code, diagnostic.message);
+    return forum?.getThread(threadId);
+  }
+
   function resolveQueueRequirements(store, target, actor, admin, { threadId, intakeId, requirements }, inheritDetails = false) {
-    const thread = getForumStore?.()?.getThread(threadId);
+    const thread = getQueueForumThread(threadId);
     const sources = [linkedQueueIntake(intakeId), linkedQueueIntake(thread?.externalOrigin?.intakeId, threadId)].filter(Boolean);
     let dedicated = thread?.metadata?.assignmentMode === 'dedicated';
     if (dedicated) assertForumThreadAccess(thread, store, actor, admin);
@@ -3055,7 +3063,7 @@ export function createControlPlane({
   }
 
   function queueTaskNeedsDedicatedAgent(store, threadId, actor, admin) {
-    const forumThread = getForumStore?.()?.getThread(threadId);
+    const forumThread = getQueueForumThread(threadId);
     const thread = forumThread ?? store.getThread(threadId);
     if (forumThread) assertForumThreadAccess(forumThread, store, actor, admin);
     else if (thread) assertOwnedOrAdmin(thread, actor, admin, 'Task');
@@ -3576,10 +3584,11 @@ export function createControlPlane({
             throw new StateStoreError('task-switch-isolation-required', 'Park or return active work from an unverified or stale Task execution revision');
           }
           if (carriesActive) {
-            const predecessorEnded = !predecessor.pendingHostCloseIds?.length
-              && (hasBridgeSatelliteBinding(predecessor) ? predecessor.bridgeExecutionEndConfirmed === true
-                : predecessor.executionEndConfirmed === true || predecessor.hostLossConfirmed === true);
-            if ((!predecessorEnded && !currentSuspensionBinding(store, predecessor))
+            const predecessorQuiescent = !predecessor.pendingHostCloseIds?.length && (hasBridgeSatelliteBinding(predecessor)
+              ? hasVerifiedBridgeStop(predecessor)
+              : (predecessor.executionEndConfirmed === true || predecessor.hostLossConfirmed === true
+                || Boolean(currentSuspensionBinding(store, predecessor))));
+            if (!predecessorQuiescent
               || admittedSessionSends.has(predecessor.sessionId) || sessionLifecycleLocks.has(predecessor.sessionId)) {
               throw new StateStoreError('task-switch-isolation-required', 'Confirm the predecessor stopped or suspended on its Host before transferring active work');
             }
@@ -4820,6 +4829,14 @@ export function createControlPlane({
   function terminalBoundaryFromCloseOutcome(session, { confirmed, remaining }) {
     const hostId = terminalLoggingHostId(session);
     return remaining.includes(hostId) ? null : confirmed.get(hostId)?.ack.terminalBoundary;
+  }
+
+  function requireBridgeStopConfirmation(session) {
+    if (!hasBridgeSatelliteBinding(session)) return false;
+    if (!hasVerifiedBridgeStop(session)) {
+      throw new StateStoreError('bridge-stop-unconfirmed', 'Stop the session on its Bridge satellite before closing it');
+    }
+    return true;
   }
 
   async function reconcileClosedHosts(store, session, actor, admin, requestedBoundary = null) {
@@ -7167,9 +7184,7 @@ export function createControlPlane({
             const continuingClose = params.expectedRevision === sess.closeAcceptedRevision
               && Number.isSafeInteger(sess.closeAcceptedRevision)
               && (['draining', 'closed'].includes(sess.status) || sess.metadata?.hostClosePending === true);
-            if ((!staleCloseRevision || continuingClose) && hasBridgeSatelliteBinding(sess) && sess.bridgeExecutionEndConfirmed !== true) {
-              throw new StateStoreError('bridge-stop-unconfirmed', 'Stop the session on its Bridge satellite before closing it');
-            }
+            if (!staleCloseRevision || continuingClose) requireBridgeStopConfirmation(sess);
             if (sess.status === 'closed' && (!requireHostConfirmation || sess.hostCloseConfirmed === true)) {
               if (staleCloseRevision && !continuingClose) {
                 return { session: sess, hostClosed: hasBridgeSatelliteBinding(sess) ? canReclaimSessionQueue(sess)
@@ -7283,8 +7298,9 @@ export function createControlPlane({
               }
               checkBlockingClaims();
               let latest = store.getSession(sid);
+              const bridgeStopped = requireBridgeStopConfirmation(latest);
               const acknowledged = !latest.pendingHostCloseIds?.length
-                && (latest.executionEndConfirmed === true || latest.hostLossConfirmed === true
+                && (bridgeStopped || latest.executionEndConfirmed === true || latest.hostLossConfirmed === true
                   || (latest.metadata?.hostCloseAcknowledged === true && latest.status === 'draining'));
               if (!acknowledged && (targetsToClose.length || requireHostAck) && latest.metadata?.hostClosePending !== true) {
                 latest = store.updateSessionStatus(sid, { status: requireHostConfirmation ? latest.status : 'draining', metadata: {
@@ -7321,7 +7337,7 @@ export function createControlPlane({
                 // refresh, which must survive recording the acknowledgment for subsequent review verification.
                 latest = store.getSession(sid);
                 latest = store.updateSessionStatus(sid, { status: latest.status, expectedRevision: latest.revision },
-                  { executionEndConfirmed: true, pendingHostCloseIds: [] });
+                  { executionEndConfirmed: true, bridgeExecutionEndConfirmed: bridgeStopped, pendingHostCloseIds: [] });
                 reclaimSessionQueue(latest, actor.principal);
               }
               try {
@@ -7360,7 +7376,8 @@ export function createControlPlane({
 
             const latestSess = store.getSession(sid) || sess;
             const { remaining, confirmed } = hostOutcome;
-            const hostClosed = remaining.length === 0 && (sess.executionEndConfirmed === true || latestSess.hostLossConfirmed === true
+            const hostClosed = remaining.length === 0 && (latestSess.bridgeExecutionEndConfirmed === true
+              || sess.executionEndConfirmed === true || latestSess.hostLossConfirmed === true
               || latestSess.metadata?.hostCloseAcknowledged === true || confirmed.size > 0);
             const terminalBoundary = terminalBoundaryForClose(latestSess, terminalBoundaryFromCloseOutcome(latestSess, hostOutcome),
               hostClosed || !closeTargetIds(latestSess).length ? params.terminalBoundary : null);
@@ -7422,6 +7439,7 @@ export function createControlPlane({
             }
             assertMachineAuthorized(sess.machineId, actor, admin);
             assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
+            const bridgeStopped = requireBridgeStopConfirmation(sess);
             if (sess.metadata?.pendingMigrationTargetHostId) {
               return { retired: false, session: sess, evaluation: { eligible: false, reason: 'session-migration-pending' } };
             }
@@ -7478,7 +7496,7 @@ export function createControlPlane({
                 const restored = pending ? sess : restore();
                 return { ...blockedByClaims(latestBlocking), session: restored };
               }
-              if (!canReclaimSessionQueue(draining)) {
+              if (!bridgeStopped && !canReclaimSessionQueue(draining)) {
                 advanceSessionLifecycle(store, draining);
                 hostClose = await closeHostSession(store.getSession(sid), actor, { required: true, idleOnly: intent.idleOnly, admin, retirementId: intent.id });
               }
@@ -7496,11 +7514,11 @@ export function createControlPlane({
             const ended = store.getSession(sid);
             const terminalBoundary = terminalBoundaryForClose(ended, hostClose?.ack.terminalBoundary ?? ended.metadata?.terminalBoundary,
               intent.fallbackBoundary);
-            if (hostClose || canReclaimSessionQueue(ended) || (!ended.metadata?.hostId && ended.provider !== 'ahp')) {
+            if (bridgeStopped || hostClose || canReclaimSessionQueue(ended) || (!ended.metadata?.hostId && ended.provider !== 'ahp')) {
               const confirmed = store.updateSessionStatus(sid, {
                 status: ended.status, expectedRevision: ended.revision,
                 ...(terminalBoundary ? { metadata: { terminalBoundary } } : {}),
-              }, { executionEndConfirmed: true });
+              }, { executionEndConfirmed: true, bridgeExecutionEndConfirmed: bridgeStopped });
               reclaimSessionQueue(confirmed, actor.principal);
             }
             const lateBlocking = getBlockingClaims();
