@@ -955,7 +955,7 @@ export function createAhpControlOps({
     assertCompatibleAhpSchema(venue, `Venue ${existing.venueId}`);
     assertMachineVenueReady(venue);
     assertPendingVenuePolicy(venue, existing);
-    if (providerTarget !== null && (!providerTarget?.registrationId || providerTarget.machineId !== venue.machineId
+    if (providerTarget !== null && (!(providerTarget?.registrationId || providerTarget?.providerInstanceId) || providerTarget.machineId !== venue.machineId
       || (providerTarget.providerVenueId && providerTarget.providerVenueId !== venue.venueId))) {
       throw new StateStoreError('conflict', 'Provider does not match the Venue attachment reservation');
     }

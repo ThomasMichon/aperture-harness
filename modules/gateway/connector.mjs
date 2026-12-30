@@ -227,6 +227,7 @@ export function createGatewayConnector({
         role: p.role,
         machineId,
         generation: p.generation,
+        providerInstanceId: p.providerInstanceId,
         capabilities: p.capabilities,
         metadata: p.metadata,
       });
@@ -431,10 +432,11 @@ export function createGatewayConnector({
 
           // Inbound stream open request from Gateway Hub (even streamId).
           if (msg.op === 'open') {
-            const providers = [...localProviders.values()];
-            const provider = (msg.registrationId
-              ? providers.find(p => p.registrationId === msg.registrationId)
-              : null) || providers.find(p => p.service === msg.service && p.role === msg.role);
+            const providers = [...localProviders.values()].filter(p => p.service === msg.service && p.role === msg.role);
+            const provider = msg.providerInstanceId
+              ? providers.find(p => p.providerInstanceId === msg.providerInstanceId && p.generation === msg.providerGeneration
+                && (!p.registrationId || p.registrationId === msg.registrationId))
+              : msg.registrationId ? providers.find(p => p.registrationId === msg.registrationId) : providers[0];
             if (!provider) {
               try { c.send(encodeControl({ op: 'open-err', streamId: msg.streamId, code: 'no-local-handler', message: 'Provider no longer active' })); } catch {}
               return;
@@ -672,6 +674,7 @@ export function createGatewayConnector({
         service,
         role,
         generation,
+        providerInstanceId: randomUUID(),
         capabilities,
         metadata,
         onStream,

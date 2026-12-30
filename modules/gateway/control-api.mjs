@@ -2797,24 +2797,41 @@ export function createControlPlane({
   // Application-level JSON-RPC exchange over a Hub-initiated provider stream.
   // Used for Vault (`{ op: "status" }`), Host session creation (`{ op: "session.create", ... }`),
   // Host readiness (`{ op: "ping" }`), and Venue readiness/attachment (`{ op: "status" | "venue.attach" }`).
-  async function requestProviderJsonRpc({ service, role = null, machineId = null, registrationId = null, providerVenueId = null, actor, request, timeoutMs = 3000, maxReplyBytes = 128 * 1024, sendUnderLock = null, beforeSend = null }) {
+  async function requestProviderJsonRpc({
+    service, role = null, machineId = null, registrationId = null, providerVenueId = null,
+    providerInstanceId = null, providerGeneration = null, providerPrincipal = null,
+    actor, request, timeoutMs = 3000, maxReplyBytes = 128 * 1024, sendUnderLock = null, beforeSend = null,
+  }) {
     if (typeof openHubStream !== 'function') {
       return { ok: false, code: 'probe-unavailable', message: 'Hub stream probing is unavailable', notSent: true };
     }
     let opened;
-    try { opened = await openHubStream({ service, role, machineId, registrationId, providerVenueId, actor, timeoutMs }); }
-    catch (err) { return { ok: false, code: err.code || 'stream-rejected', message: err.message, notSent: true }; }
+    try {
+      opened = await openHubStream({ service, role, machineId, registrationId, providerVenueId,
+        providerInstanceId, providerGeneration, providerPrincipal, actor, timeoutMs });
+    } catch (err) {
+      return { ok: false, code: err.code || 'stream-rejected', message: err.message, notSent: true };
+    }
     if (!opened?.ok) {
       return { ok: false, code: opened?.code || 'stream-rejected', message: opened?.message || 'Provider rejected stream', notSent: true };
     }
-    if (request.op === 'venue.detach' && registrationId && (opened.providerRegistrationId !== registrationId
-      || (providerVenueId && opened.providerVenueId !== providerVenueId))) {
+    const wrongIdentity = providerInstanceId
+      ? opened.providerInstanceId !== providerInstanceId || opened.providerGeneration !== providerGeneration
+        || opened.providerPrincipal !== providerPrincipal || opened.providerMachineId !== machineId
+        || opened.providerRole !== role || (opened.providerVenueId ?? null) !== providerVenueId
+      : registrationId && (opened.providerRegistrationId !== registrationId || (providerVenueId && opened.providerVenueId !== providerVenueId));
+    if (request.op === 'venue.detach' && wrongIdentity) {
       opened.stream.end(0, 'provider-mismatch');
       return { ok: false, code: 'provider-mismatch', message: 'The original Venue provider did not open the cleanup stream', notSent: true };
     }
-    const attachmentProvider = request.op === 'venue.attach' && opened.providerRegistrationId ? {
+    const stableIdentity = opened.providerInstanceId && opened.providerPrincipal && Number.isSafeInteger(opened.providerGeneration);
+    const attachmentProvider = request.op === 'venue.attach' && (stableIdentity || opened.providerRegistrationId) ? {
       service, role: opened.providerRole ?? role, machineId: opened.providerMachineId ?? machineId,
-      registrationId: opened.providerRegistrationId, providerVenueId: opened.providerVenueId ?? null,
+      providerVenueId: opened.providerVenueId ?? null,
+      ...(stableIdentity ? {
+        providerInstanceId: opened.providerInstanceId, providerGeneration: opened.providerGeneration,
+        providerPrincipal: opened.providerPrincipal,
+      } : { registrationId: opened.providerRegistrationId }),
     } : null;
     return new Promise(resolveRpc => {
       let settled = false;

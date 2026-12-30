@@ -6,6 +6,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import {
   buildMachineVenueContainerSpec, buildProjectedContext, parseApertureLoadout,
@@ -14,8 +15,11 @@ import {
   discoverKnowledgeApertureFiles, loadKnowledgeBlueprint, loadKnowledgeLoadout, reconcileBlueprintToGateway,
   saveKnowledgeBlueprint, validateKnowledgeBlueprint,
 } from '../modules/gateway/blueprint.mjs';
-import { createControlPlane } from '../modules/gateway/control-api.mjs';
+import { createGatewayConnector } from '../modules/gateway/connector.mjs';
+import { createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
+import { createLengthPrefixedParser, decodeFrame, packLengthPrefixed } from '../modules/gateway/protocol.mjs';
 import { normalizeResourceKey } from '../modules/gateway/resource-fence.mjs';
+import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 
@@ -664,6 +668,114 @@ test('Detach retries retain the original registration after failed cleanup and c
   assert.equal((await detach()).result.status, 'detached');
   assert.equal(f.state.getVenue(f.venueId).lease, null);
   assert.deepEqual(seen, Array(4).fill({ selected: registrationId, providerVenueId: f.venueId }));
+});
+
+function memoryCarrier(hub, onFrame = () => {}) {
+  const outbound = new PassThrough();
+  const inbound = new PassThrough();
+  const connection = hub.attachStdio(outbound, inbound);
+  let receive;
+  let closed;
+  let ended = false;
+  inbound.on('data', createLengthPrefixedParser(bytes => {
+    receive?.(bytes);
+    onFrame(decodeFrame(bytes));
+  }));
+  return {
+    send: bytes => outbound.write(packLengthPrefixed(bytes)),
+    onFrame: fn => { receive = fn; },
+    onClose: fn => { closed = fn; },
+    close() {
+      if (ended) return;
+      ended = true;
+      connection.teardown();
+      outbound.end();
+      inbound.end();
+      closed?.();
+    },
+  };
+}
+
+async function runtimeFixture(t) {
+  const state = createGatewayStateStore();
+  const hub = createGatewayHub({
+    stateStore: state, closeStateStore: true,
+    verifyAuth: ({ machineId }) => ({ ok: true, principal: machineId, roles: ['admin'] }),
+  });
+  let carrier;
+  let openings = 0;
+  const reconnected = Promise.withResolvers();
+  const worker = createGatewayConnector({
+    machineId: 'worker-a', auth: { scheme: 'bearer', token: 'test-runtime' }, minReconnectMs: 1,
+    openCarrier: () => {
+      const reconnect = ++openings > 1;
+      carrier = memoryCarrier(hub, frame => {
+        if (reconnect && frame.message?.op === 'register-ok') reconnected.resolve(frame.message.registrationId);
+      });
+      return carrier;
+    },
+  });
+  const operator = createGatewayConnector({
+    machineId: 'operator', auth: { scheme: 'bearer', token: 'test-operator' }, openCarrier: () => memoryCarrier(hub),
+  });
+  const control = createGatewayControlClient({ connector: operator });
+  t.after(async () => {
+    control.close();
+    await Promise.all([worker.close(), operator.close()]);
+    await hub.close();
+  });
+  state.upsertSession({ sessionId: 'session-a', machineId: 'operator', owner: 'operator' });
+  state.upsertVenue({ venueId: 'venue-a', machineId: 'worker-a', prefix: 'venue_a', owner: 'operator',
+    metadata: { standaloneProvider: true } });
+  await Promise.all([worker.start(), operator.start()]);
+  const operations = [];
+  const register = (generation = 1) => worker.registerProvider({
+    service: 'venue', role: 'provider', generation, metadata: { venueId: 'venue-a' },
+    onStream(stream) {
+      stream.onData(bytes => {
+        const request = JSON.parse(String(bytes));
+        operations.push([generation, request.op, request.leaseId]);
+        stream.write(Buffer.from('{"ok":true}\n'));
+      });
+      return { ok: true };
+    },
+  });
+  const attach = () => control.call('venues.attach', { venueId: 'venue-a', sessionId: 'session-a' });
+  const detach = attachmentId => control.call('venues.detach', { attachmentId });
+  async function reconnect() {
+    const guard = setTimeout(() => reconnected.reject(new Error('Carrier did not reconnect')), 1000);
+    try { carrier.close(); return await reconnected.promise; }
+    finally { clearTimeout(guard); }
+  }
+  return { state, operations, register, attach, detach, reconnect };
+}
+
+test('Venue cleanup survives a carrier reconnect of the same authenticated runtime', async t => {
+  const f = await runtimeFixture(t);
+  const provider = await f.register();
+  const originalRegistration = provider.registrationId;
+  const attached = await f.attach();
+  assert.ok(attached.providerTarget.providerInstanceId);
+  assert.equal(attached.providerTarget.providerPrincipal, 'worker-a');
+  assert.notEqual(await f.reconnect(), originalRegistration);
+  await f.register(2);
+  assert.equal((await f.detach(attached.attachmentId)).status, 'detached');
+  assert.deepEqual(f.operations, [[1, 'venue.attach', attached.leaseId], [1, 'venue.detach', attached.leaseId]]);
+  assert.equal(f.state.getVenue('venue-a').lease, null);
+});
+
+test('Venue cleanup rejects a replacement runtime for the same machine and Venue', async t => {
+  const f = await runtimeFixture(t);
+  const original = await f.register();
+  const attached = await f.attach();
+  await f.register();
+  await f.register(2);
+  await original.deregister();
+  await assert.rejects(() => f.detach(attached.attachmentId), { code: 'detach-unconfirmed' });
+  assert.deepEqual(f.operations, [[1, 'venue.attach', attached.leaseId]]);
+  const retained = f.state.getVenue('venue-a');
+  assert.equal(retained.state, 'draining');
+  assert.equal(retained.lease.leaseId, attached.leaseId);
 });
 
 function attachTestTransport(onOpen = () => {}, onWrite = () => {}) {

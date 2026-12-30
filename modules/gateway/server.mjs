@@ -730,11 +730,16 @@ export function createGatewayHub({
   // active connection probing, Host acknowledgement, and direct Hub AHP WebSocket proxying).
   function openHubStream({
     service, role = null, machineId = null, registrationId = null, providerVenueId = null,
+    providerInstanceId = null, providerGeneration = null, providerPrincipal = null,
     actor = null, timeoutMs = 5000, requiredCapability = null, signal = null, maxBufferedBytes = Infinity,
   }) {
     const providerReg = findProvider({
       service, role, machineId, providerVenueId,
-      predicate: reg => !registrationId || reg.registrationId === registrationId,
+      predicate: reg => providerInstanceId
+        ? reg.providerInstanceId === providerInstanceId && reg.generation === providerGeneration
+          && (reg.metadata?.venueId ?? null) === providerVenueId
+          && connections.get(reg.connId)?.principal === providerPrincipal
+        : !registrationId || reg.registrationId === registrationId,
     });
     if (!providerReg || providerReg.builtin) {
       return Promise.resolve({
@@ -835,6 +840,8 @@ export function createGatewayHub({
               providerMachineId: providerReg.machineId,
               providerRole: providerReg.role,
               providerGeneration: providerReg.generation,
+              providerInstanceId: providerReg.providerInstanceId,
+              providerPrincipal: providerConn.principal,
               providerRegistrationId: providerReg.registrationId,
               providerVenueId: providerReg.metadata?.venueId ?? null,
             });
@@ -877,6 +884,8 @@ export function createGatewayHub({
         service: providerReg.service,
         role: providerReg.role,
         registrationId: providerReg.registrationId,
+        providerInstanceId: providerReg.providerInstanceId,
+        providerGeneration: providerReg.generation,
         consumerPrincipal: actor?.principal || hubMachineId,
         consumerRoles: Array.isArray(actor?.roles) ? actor.roles : [],
         consumerMachineId: actor?.machineId ?? null,
@@ -1744,6 +1753,8 @@ export function createGatewayHub({
               throw new Error(`Provider may only register for its authenticated machineId (${conn.machineId})`);
             }
             const generation = Number.isSafeInteger(msg.generation) && msg.generation >= 1 ? msg.generation : 1;
+            const providerInstanceId = msg.providerInstanceId === undefined ? null
+              : assertValidName(msg.providerInstanceId, 'providerInstanceId');
             const registrationId = randomUUID();
             const nowMs = Date.now();
             registrations.set(registrationId, {
@@ -1753,6 +1764,7 @@ export function createGatewayHub({
               role,
               machineId,
               generation,
+              providerInstanceId,
               capabilities: Array.isArray(msg.capabilities) ? msg.capabilities.map(String) : [],
               metadata: msg.metadata && typeof msg.metadata === 'object' ? msg.metadata : {},
               registeredAt: new Date(nowMs).toISOString(),
@@ -1980,6 +1992,8 @@ export function createGatewayHub({
             service: providerReg.service,
             role: providerReg.role,
             registrationId: providerReg.registrationId,
+            providerInstanceId: providerReg.providerInstanceId,
+            providerGeneration: providerReg.generation,
             consumerPrincipal: conn.principal,
             consumerRoles: Array.isArray(conn.roles) ? conn.roles : [],
             consumerMachineId: conn.machineId,
