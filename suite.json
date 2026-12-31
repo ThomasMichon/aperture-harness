@@ -11,7 +11,7 @@
   "manifestDir": "manifest",
   "release": {
     "version": "0.4.0",
-    "promotedAt": "2026-12-31T07:17:40.911Z"
+    "promotedAt": "2026-12-31T11:09:22.918Z"
   },
   "marketplace": {
     "path": "plugins",
@@ -19,7 +19,7 @@
   },
   "budgets": {
     "maxFileCount": 500,
-    "totalBytes": 5036375,
+    "totalBytes": 5045702,
     "fileCount": 146
   },
   "resources": {
@@ -244,7 +244,8 @@
         "--auto-non-admin"
       ],
       "job": {
-        "intervalSec": 300,
+        "intervalSec": 1800,
+        "onSlotChange": "any",
         "overlap": "skip",
         "timeoutSec": 300
       }
