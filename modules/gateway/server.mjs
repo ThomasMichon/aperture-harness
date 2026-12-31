@@ -2920,12 +2920,17 @@ export function createGatewayHub({
           return;
         }
         try {
-          const result = broadcastReconcileNudge(body && typeof body === 'object' ? body : {});
+          const result = broadcastReconcileNudge({
+            ...(body && typeof body === 'object' ? body : {}),
+            actor: authRes.actor,
+          });
           res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
           res.end(JSON.stringify(result));
         } catch (err) {
-          res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-          res.end(JSON.stringify({ ok: false, code: 'invalid-nudge', message: err.message }));
+          const status = err?.status === 403 ? 403 : 400;
+          const code = err?.code || (status === 403 ? 'forbidden' : 'invalid-nudge');
+          res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code, message: err.message }));
         }
         return;
       }
@@ -3398,6 +3403,7 @@ export function createGatewayHub({
     revision = null,
     source = null,
     machines = null,
+    actor = null,
   } = {}) {
     let safeSuiteId = null;
     if (suiteId !== null && suiteId !== undefined && suiteId !== '') {
@@ -3432,7 +3438,17 @@ export function createGatewayHub({
       if (!Array.isArray(machines)) {
         throw new Error('machines must be an array of machine IDs');
       }
-      targetSet = new Set(machines.map(m => assertValidName(String(m).trim(), 'machineId')));
+      const normalized = machines.map(m => assertValidName(String(m).trim(), 'machineId'));
+      if (actor) {
+        const denied = normalized.find(m => !isProviderMachineAllowedForActor(m, actor));
+        if (denied) {
+          const err = new Error(`Actor "${actor.principal}" is not authorized to nudge machine "${denied}"`);
+          err.status = 403;
+          err.code = 'forbidden';
+          throw err;
+        }
+      }
+      targetSet = new Set(normalized);
     }
     const ts = new Date().toISOString();
     const frame = encodeControl({
@@ -3448,6 +3464,7 @@ export function createGatewayHub({
     for (const conn of connections.values()) {
       if (!conn.authenticated || !conn.machineId) continue;
       if (targetSet && !targetSet.has(conn.machineId)) continue;
+      if (actor && !isProviderMachineAllowedForActor(conn.machineId, actor)) continue;
       conn.sendFrame(frame);
       nudgedSet.add(conn.machineId);
       connectionCount++;

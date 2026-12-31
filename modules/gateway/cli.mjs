@@ -32,14 +32,21 @@ import { createCustodyReleaseVerifier, readCustodyKeyFile } from './custody-atte
 import { openPipeStream, registerDualTierSshProviders, sendLocalGatewayIpc } from './ssh-bridge.mjs';
 import { assertValidNamespace, emitSshConfigFragments, scanExternalSshAliases } from './ssh-config.mjs';
 
-export function defaultSwitchframeRootDir({
+export function defaultSwitchframeRootCandidates({
   homeDir = homedir(),
   localAppData = process.env.LOCALAPPDATA,
+  xdgDataHome = process.env.XDG_DATA_HOME,
   platform = process.platform,
 } = {}) {
-  return platform === 'win32'
-    ? join(localAppData || join(homeDir, 'AppData', 'Local'), '.aperture', 'switchframe')
-    : join(homeDir, '.local', 'share', '.aperture', 'switchframe');
+  if (platform === 'win32') {
+    return [join(localAppData || join(homeDir, 'AppData', 'Local'), '.aperture', 'switchframe')];
+  }
+  const out = [
+    join(homeDir, '.aperture', 'switchframe'),
+    join(xdgDataHome || join(homeDir, '.local', 'share'), '.aperture', 'switchframe'),
+    join(homeDir, '.local', 'share', '.aperture', 'switchframe'),
+  ];
+  return [...new Set(out)];
 }
 
 export async function nudgeLocalSwitchframeSupervisor({
@@ -48,21 +55,31 @@ export async function nudgeLocalSwitchframeSupervisor({
   switchframeRoot = null,
   timeoutMs = 2500,
 } = {}) {
-  const sfRoot = switchframeRoot ? resolve(switchframeRoot) : defaultSwitchframeRootDir();
+  const candidateRoots = switchframeRoot ? [resolve(switchframeRoot)] : defaultSwitchframeRootCandidates();
   let pipePath = null;
-  for (const name of ['supervisor.json', 'daemon.json']) {
-    const p = join(sfRoot, name);
-    if (!existsSync(p)) continue;
-    try {
-      const doc = JSON.parse(readFileSync(p, 'utf8'));
-      if (typeof doc?.pipe === 'string' && doc.pipe.trim()) {
-        pipePath = doc.pipe.trim();
-        break;
-      }
-    } catch { /* Try next candidate. */ }
+  let matchedRoot = candidateRoots[0] || null;
+  const relCandidates = [
+    join('runtime', 'supervisor.json'),
+    'supervisor.json',
+    'daemon.json',
+  ];
+  for (const sfRoot of candidateRoots) {
+    for (const rel of relCandidates) {
+      const p = join(sfRoot, rel);
+      if (!existsSync(p)) continue;
+      try {
+        const doc = JSON.parse(readFileSync(p, 'utf8'));
+        if (typeof doc?.pipe === 'string' && doc.pipe.trim()) {
+          pipePath = doc.pipe.trim();
+          matchedRoot = sfRoot;
+          break;
+        }
+      } catch { /* Try next candidate. */ }
+    }
+    if (pipePath) break;
   }
   if (!pipePath) {
-    return { ok: false, skipped: true, reason: 'supervisor-pipe-not-found', switchframeRoot: sfRoot };
+    return { ok: false, skipped: true, reason: 'supervisor-pipe-not-found', switchframeRoot: matchedRoot };
   }
   const payload = {
     cmd: 'reconcile',

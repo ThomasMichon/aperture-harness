@@ -1486,6 +1486,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
   test('POST /api/v1/fleet/reconcile-nudge enforces admin auth, fans out over WebSocket, and nudges local Switchframe IPC', async () => {
     const verify = createStaticTokenVerifier({
       'admin-tok': { principal: 'admin@example.org', roles: ['admin', 'user'] },
+      'scoped-admin-tok': { principal: 'scoped@example.org', roles: ['admin', 'user'], allowedMachines: ['nudge-node-a'] },
       'user-tok': { principal: 'user@example.org', roles: ['user'] },
     });
     const nudgeHub = createGatewayHub({ verifyAuth: verify });
@@ -1560,6 +1561,20 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       assert.equal(targetedBody.ok, true);
       assert.deepEqual(targetedBody.nudged, ['nudge-node-a']);
 
+      // Machine-scoped admin token cannot target unauthorized machines and only broadcasts within allowedMachines.
+      assert.equal((await fetch(`${base}/api/v1/fleet/reconcile-nudge`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer scoped-admin-tok', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ suiteId: 'aperture-harness', machines: ['nudge-node-b'] }),
+      })).status, 403);
+      const scopedBcast = await fetch(`${base}/api/v1/fleet/reconcile-nudge`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer scoped-admin-tok', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ suiteId: 'aperture-harness', source: 'scoped-ci' }),
+      });
+      assert.equal(scopedBcast.status, 200);
+      assert.deepEqual((await scopedBcast.json()).nudged, ['nudge-node-a']);
+
       // Broadcast nudge reaches both connected peers.
       const bcastRes = await fetch(`${base}/api/v1/fleet/reconcile-nudge`, {
         method: 'POST',
@@ -1571,10 +1586,10 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       assert.deepEqual(bcastBody.nudged, ['nudge-node-a', 'nudge-node-b']);
 
       const deadline = Date.now() + 3000;
-      while (Date.now() < deadline && (receivedA.length < 2 || receivedB.length < 1)) {
+      while (Date.now() < deadline && (receivedA.length < 3 || receivedB.length < 1)) {
         await sleep(25);
       }
-      assert.equal(receivedA.length, 2);
+      assert.equal(receivedA.length, 3);
       assert.equal(receivedA[0].suiteId, 'aperture-harness');
       assert.equal(receivedA[0].revision, 'abcdef1234567');
       assert.equal(receivedB.length, 1);
@@ -1585,9 +1600,10 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       assert.equal(missingRes.ok, false);
       assert.equal(missingRes.skipped, true);
 
-      // Live local Switchframe supervisor pipe receives { cmd: 'reconcile', suiteId, reason }.
+      // Live local Switchframe supervisor pipe under canonical runtime/supervisor.json receives { cmd: 'reconcile', suiteId, reason }.
       await new Promise(r => mockSup.listen(mockPipe, r));
-      writeFileSync(join(sfTmp, 'supervisor.json'), JSON.stringify({ pipe: mockPipe }));
+      mkdirSync(join(sfTmp, 'runtime'), { recursive: true });
+      writeFileSync(join(sfTmp, 'runtime', 'supervisor.json'), JSON.stringify({ pipe: mockPipe }));
       const ipcReply = await nudgeLocalSwitchframeSupervisor({
         switchframeRoot: sfTmp,
         suiteId: 'aperture-harness',
