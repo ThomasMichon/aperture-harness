@@ -239,6 +239,19 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
     previews.set(item.intakeId, result);
     return result;
   }
+  const definitiveAssignmentRejection = err => [400, 403, 404, 409].includes(err?.status) && [
+    'invalid-input', 'invalid-state', 'not-found', 'forbidden', 'conflict', 'revision-conflict',
+    'specialty-required', 'dedicated-agent-required', 'queue-reclaim-pending',
+  ].includes(err?.code);
+  function checksState(pr) {
+    if (typeof pr.checksState === 'string') return pr.checksState;
+    const checks = array(pr.checks);
+    if (!checks.length) return 'unknown';
+    if (checks.some(check => ['failure', 'failed', 'cancelled', 'timed_out', 'action_required', 'startup_failure', 'stale', 'error']
+      .includes(String(check.conclusion ?? check.state ?? check.status).toLowerCase()))) return 'failed';
+    return checks.every(check => ['success', 'passed', 'neutral', 'skipped', 'succeeded']
+      .includes(String(check.conclusion ?? check.state ?? check.status).toLowerCase())) ? 'passed' : 'pending';
+  }
   async function place(item, selection) {
     const { intakeId } = item;
     let pending = pendingPlacements.get(intakeId);
@@ -262,10 +275,7 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
       await rpc('steward.applyAssignment', pending.payload);
     } catch (err) {
       // Only a definitive rejection of the first attempt can rule out a prior commit.
-      if (!pending.uncertain && [400, 403, 404, 409].includes(err.status) && [
-        'invalid-input', 'invalid-state', 'not-found', 'forbidden', 'conflict',
-        'specialty-required', 'dedicated-agent-required', 'queue-reclaim-pending',
-      ].includes(err.code)) pendingPlacements.delete(intakeId);
+      if (!pending.uncertain && definitiveAssignmentRejection(err)) pendingPlacements.delete(intakeId);
       else pending.uncertain = true;
       throw err;
     }
@@ -376,11 +386,21 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
         node.dataset.queueItemId = post.queueItemId ?? post.id;
         node.dataset.queueRevision = post.revision;
       }
-      node.dataset.assignmentId = JSON.stringify([post.kind ?? 'thread', node.dataset.queueItemId ?? post.threadId]);
-      const assignment = controls(field('Agent', agentSelect()), field('Placement',
-        select('placement', [['', 'Use recommendation'], ...Object.entries(modes)])),
+      const assignmentId = JSON.stringify([post.kind ?? 'thread', node.dataset.queueItemId ?? post.threadId]);
+      node.dataset.assignmentId = assignmentId;
+      const pending = pendingAssignments.get(assignmentId);
+      const locked = Boolean(pending?.uncertain);
+      const agent = agentSelect(null, locked ? pending.payload.sessionId : null);
+      const placement = select('placement', [['', 'Use recommendation'], ...Object.entries(modes)]);
+      if (locked) {
+        if ([...placement.options].some(option => option.value === pending.payload.assignmentMode)) {
+          placement.value = pending.payload.assignmentMode;
+        }
+        agent.disabled = placement.disabled = true;
+      }
+      const assignment = controls(field('Agent', agent), field('Placement', placement),
         button('Assign / Route', 'assign', post.threadId, 'primary small'));
-      node.append(assignment, line('', 'fleet-status'));
+      node.append(assignment, line(locked ? 'Assignment not confirmed. Retry sends the same assignment.' : '', 'fleet-status'));
     }
     return node;
   }
@@ -420,6 +440,18 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
       if (!rows.length && !append) section.append(line('No items.'));
     }
   }
+  function reconcileAssignments(unattendedPosts) {
+    const active = new Map(array(unattendedPosts).map(post => [
+      JSON.stringify([post.kind ?? 'thread', post.kind === 'returned_queue_item' ? (post.queueItemId ?? post.id) : post.threadId]),
+      post,
+    ]));
+    for (const [assignmentId, pending] of pendingAssignments) {
+      const livePost = active.get(assignmentId);
+      if (!livePost || (pending.payload?.queueItemId && livePost.revision !== pending.payload.expectedRevision)) {
+        pendingAssignments.delete(assignmentId);
+      }
+    }
+  }
   async function loadForum(nextLens, append = false) {
     if (append && !continuation) return;
     lens = nextLens;
@@ -445,6 +477,7 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
         if (reply.status !== 'fulfilled') continue;
         const [group, data] = reply.value;
         if (group === 'all') {
+          if (data.nextOffsets?.unattended == null) reconcileAssignments(data.unattended);
           showAgenda(data, false);
           Object.assign(agenda, data.nextOffsets);
         } else {
@@ -455,7 +488,10 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
       continuation = Object.values(agenda).some(value => value != null) ? { agenda } : null;
     } else {
       const [state, records] = replies;
-      if (state.value && !append) posts.clear();
+      if (state.value && !append) {
+        posts.clear();
+        if (state.value.nextOffsets?.unattendedPosts == null) reconcileAssignments(state.value.unattendedPosts);
+      }
       for (const post of array(state.value?.openPosts)) if (post.kind === 'thread') posts.set(post.threadId, post);
       const unattended = new Set(array(state.value?.unattendedPosts).map(post => post.id));
       if (['all', 'automated'].includes(nextLens)) {
@@ -751,7 +787,7 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
         const prId = missing[next++];
         try {
           const { pr } = await rpc('prs.get', { prId });
-          if (pr && current()) prs.set(prId, pr);
+          if (pr && current()) prs.set(prId, { ...pr, checksState: checksState(pr) });
         } catch { /* Leave the claim visible without PR details. */ }
       }
     }));
@@ -763,7 +799,9 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
   forum.addEventListener('change', event => {
     if (['agent', 'placement'].includes(event.target.name)) {
       const card = event.target.closest('[data-assignment-id]');
-      if (card) pendingAssignments.delete(card.dataset.assignmentId);
+      if (card && !pendingAssignments.get(card.dataset.assignmentId)?.uncertain) {
+        pendingAssignments.delete(card.dataset.assignmentId);
+      }
     }
     if (event.target.name !== 'route') return;
     const scope = event.target.closest('[data-intake-id]');
@@ -833,37 +871,43 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
         let pending = pendingAssignments.get(assignmentId);
         agent.disabled = placement.disabled = true;
         try {
-          if (pending?.signature !== signature) {
+          if (!pending || (!pending.uncertain && pending.signature !== signature)) {
             const ref = queueItemId ? { queueItemId } : { threadId: id };
-            const request = (async () => {
-              const hint = target && mode ? null : await rpc('steward.proposeAssignment', { ...ref,
-                ...(mode === 'dedicated' ? { requirements: { dedicatedAgent: true } } : {}) });
-              const assignmentMode = mode || hint.assignmentMode;
-              const sessionId = target || (assignmentMode === hint.assignmentMode ? hint.targetSessionId : null);
-              if (!sessionId) throw new Error('No eligible agent. Start a dedicated session or select a compatible agent.');
-              return { ...ref, ...(queueItemId ? { expectedRevision: Number(queueRevision) } : {}),
-                sessionId, assignmentMode, idempotencyKey: key() };
-            })();
-            pending = { signature, request };
+            const hint = target && mode ? null : await rpc('steward.proposeAssignment', { ...ref,
+              ...(mode === 'dedicated' ? { requirements: { dedicatedAgent: true } } : {}) });
+            const assignmentMode = mode || hint.assignmentMode;
+            const sessionId = target || (assignmentMode === hint.assignmentMode ? hint.targetSessionId : null);
+            if (!sessionId) throw new Error('No eligible agent. Start a dedicated session or select a compatible agent.');
+            const payload = { ...ref, ...(queueItemId ? { expectedRevision: Number(queueRevision) } : {}),
+              sessionId, assignmentMode, idempotencyKey: key() };
+            pending = { signature, payload, uncertain: false };
             pendingAssignments.set(assignmentId, pending);
           }
           const clear = () => {
             if (pendingAssignments.get(assignmentId) === pending) pendingAssignments.delete(assignmentId);
           };
-          const request = await pending.request.catch(err => { clear(); throw err; });
-          try { await rpc('steward.applyAssignment', request); }
-          catch (err) {
-            if (err.code === 'revision-conflict') { clear(); throw new Error(err.message + '. Reload Snapshot before retrying.'); }
+          try {
+            await rpc('steward.applyAssignment', pending.payload);
+          } catch (err) {
+            if (!pending.uncertain && definitiveAssignmentRejection(err)) {
+              clear();
+              if (err.code === 'revision-conflict') throw new Error(err.message + '. Reload Snapshot before retrying.');
+              throw err;
+            }
+            pending.uncertain = true;
+            if ([...agent.options].some(option => option.value === pending.payload.sessionId)) agent.value = pending.payload.sessionId;
+            if ([...placement.options].some(option => option.value === pending.payload.assignmentMode)) placement.value = pending.payload.assignmentMode;
             throw err;
           }
           clear();
           if (!queueItemId && focusedTaskId === id) {
-            posts.set(id, { ...posts.get(id), assignmentStatus: request.assignmentMode, assignedSessionId: request.sessionId });
+            posts.set(id, { ...posts.get(id), assignmentStatus: pending.payload.assignmentMode, assignedSessionId: pending.payload.sessionId });
             showFocusedTask();
           }
           await loadForum(lens);
         } finally {
-          agent.disabled = placement.disabled = false;
+          const locked = Boolean(pendingAssignments.get(assignmentId)?.uncertain);
+          agent.disabled = placement.disabled = locked;
         }
       });
       return;

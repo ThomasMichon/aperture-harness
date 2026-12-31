@@ -104,7 +104,11 @@ function fleetHandler(name, next, bindings) {
 test('placement locks the resolved request after an unknown outcome but permits changes after an initial rejection', async () => {
   const requests = [];
   let recommendations = 0, keys = 0, failure;
+  const rejectionSource = installFleetUi.toString().split('  const definitiveAssignmentRejection = ')[1]
+    .split('  function checksState(')[0].trim().replace(/;$/u, '');
+  const definitiveAssignmentRejection = runInNewContext(`(${rejectionSource})`);
   const place = fleetHandler('place', '  function replaceIntakeCard', {
+    definitiveAssignmentRejection,
     intakeTask: item => item.resultRef.threadId, pendingPlacements: new Map(), key: () => `key-${++keys}`,
     suggest: async () => ({ assignmentMode: 'queued', targetSessionId: `worker-${++recommendations}` }),
     rpc: async (_op, params) => {
@@ -157,11 +161,13 @@ test('Workbench reassignment reuses a key for the same revision and target after
   assert.deepEqual(requests.map(r => r.idempotencyKey), ['key-1', 'key-2', 'key-1', 'key-3', 'key-4']);
 });
 
-test('custody projection loads all missing PRs once, without losing other records when a read fails', async () => {
+test('custody projection loads all missing PRs once and derives checksState without losing other records when a read fails', async () => {
   const preview = Array.from({ length: 5 }, (_, i) => ({ prId: `preview-${i}`, title: `Preview ${i}` }));
   const records = {
-    sixth: { prId: 'sixth', title: 'Sixth PR', reviewDecision: 'approved', checksState: 'passed' },
-    retired: { prId: 'retired', title: 'Unbound task PR', reviewDecision: 'review-required', checksState: 'pending' },
+    sixth: { prId: 'sixth', title: 'Sixth PR', reviewDecision: 'approved', checks: [{ name: 'ci', conclusion: 'success' }] },
+    retired: { prId: 'retired', title: 'Unbound task PR', reviewDecision: 'review-required', checks: [{ name: 'ci', status: 'in_progress' }] },
+    failing: { prId: 'failing', title: 'Failing PR', reviewDecision: 'changes-requested', checks: [{ name: 'ci', conclusion: 'failure' }] },
+    unchecked: { prId: 'unchecked', title: 'Unchecked PR', reviewDecision: null, checks: [] },
   };
   const fetched = [];
   const { fleet } = forumFixture(async (op, params) => {
@@ -172,12 +178,14 @@ test('custody projection loads all missing PRs once, without losing other record
     if (params.prId === 'missing') throw new Error('PR unavailable');
     return { pr: records[params.prId] };
   });
-  const ids = ['preview-0', 'sixth', 'missing', 'retired', 'sixth'];
+  const ids = ['preview-0', 'sixth', 'missing', 'retired', 'failing', 'unchecked', 'sixth'];
   const data = await fleet.topologyData(() => true, ids);
-  assert.deepEqual(fetched.sort(), ['missing', 'retired', 'sixth']);
-  assert.deepEqual(data.prs.get('sixth'), records.sixth);
-  assert.deepEqual(data.prs.get('retired'), records.retired);
-  assert.deepEqual(data.prs.get('preview-0'), preview[0]);
+  assert.deepEqual(fetched.sort(), ['failing', 'missing', 'retired', 'sixth', 'unchecked']);
+  assert.deepEqual(structuredClone(data.prs.get('sixth')), { ...records.sixth, checksState: 'passed' });
+  assert.deepEqual(structuredClone(data.prs.get('retired')), { ...records.retired, checksState: 'pending' });
+  assert.deepEqual(structuredClone(data.prs.get('failing')), { ...records.failing, checksState: 'failed' });
+  assert.deepEqual(structuredClone(data.prs.get('unchecked')), { ...records.unchecked, checksState: 'unknown' });
+  assert.deepEqual(structuredClone(data.prs.get('preview-0')), preview[0]);
   assert.equal(data.prs.has('missing'), false);
 });
 

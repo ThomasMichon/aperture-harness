@@ -375,8 +375,10 @@ async function installFleetFixture(page) {
     }))], claims: [{ resourceKind: 'worktree', resourceId: 'layout', dirtyState: 'dirty', threadId }],
     pendingSteeringCards: [{ cardId: 'card-agent', title: 'Choose a plan', threadId }] } };
   const centralPrs = new Map([
-    [SIXTH_PR, { prId: SIXTH_PR, repo: 'example/app', number: 8, title: 'Beyond agent preview', reviewDecision: 'approved', checksState: 'passed' }],
-    [RETIRED_PR, { prId: RETIRED_PR, repo: 'example/archived', number: 9, title: 'Retired worker follow-up', reviewDecision: 'review-required', checksState: 'pending' }],
+    [SIXTH_PR, { prId: SIXTH_PR, repo: 'example/app', number: 8, title: 'Beyond agent preview', reviewDecision: 'approved',
+      checks: [{ name: 'ci', conclusion: 'success' }] }],
+    [RETIRED_PR, { prId: RETIRED_PR, repo: 'example/archived', number: 9, title: 'Retired worker follow-up', reviewDecision: 'review-required',
+      checks: [{ name: 'ci', status: 'in_progress' }] }],
   ]);
   const policies = ['instant_answer', 'new_task', 'continue_task'].map(routeKind => ({
     routeKind, approvalMode: 'require_approval', minConfidence: 0.9, revision: 1,
@@ -468,7 +470,7 @@ async function installFleetFixture(page) {
         if (failure) assignmentFailure = null;
         if (failure === 'before') {
           calls.push({ op, params });
-          await route.fulfill({ json: { ok: false, message: 'Assignment did not commit' } });
+          await route.fulfill({ status: 409, json: { ok: false, code: 'invalid-state', message: 'Assignment did not commit' } });
           return;
         }
         if (!assignments.has(params.idempotencyKey)) {
@@ -975,10 +977,18 @@ async function main() {
             fleet.failAssignment('before');
             await reassign.click();
             await returned.getByText('Assignment did not commit').waitFor();
+            const expected409 = errors.findIndex(text => /status of 409/u.test(text));
+            if (expected409 >= 0) errors.splice(expected409, 1);
+            assert.equal(await returned.getByLabel('Agent').isDisabled(), false);
+            assert.equal(await returned.getByLabel('Placement').isDisabled(), false);
             await returned.getByLabel('Agent').selectOption('');
             fleet.failAssignment('after');
             await reassign.click();
             await returned.getByText('Assignment response lost').waitFor();
+            assert.equal(await returned.getByLabel('Agent').isDisabled(), true);
+            assert.equal(await returned.getByLabel('Placement').isDisabled(), true);
+            assert.equal(await returned.getByLabel('Agent').inputValue(), FIXTURE_SNAPSHOT.sessions[0].sessionId);
+            assert.equal(await returned.getByLabel('Placement').inputValue(), 'queued');
             await reassign.click();
             await returned.waitFor({ state: 'detached' });
             const requests = fleet.calls.filter(call => call.op === 'steward.applyAssignment' && call.params.queueItemId === 'queue-2')
