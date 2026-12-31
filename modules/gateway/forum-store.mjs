@@ -709,21 +709,23 @@ export function openForumStore(dbPath, {
     return record;
   }
 
-  function listThreads({ mode = null, conversationStatus = null, executionStatus = null, owner = null, limit = 100 } = {}, authorize = null) {
+  function* iterateThreads({ mode = null, conversationStatus = null, executionStatus = null, owner = null } = {}) {
     const clauses = [];
     const params = [];
     if (mode) { clauses.push('mode = ?'); params.push(mode); }
     if (conversationStatus) { clauses.push('conversation_status = ?'); params.push(conversationStatus); }
     if (executionStatus) { clauses.push('execution_status = ?'); params.push(executionStatus); }
     if (owner) { clauses.push('owner = ?'); params.push(owner); }
+    const sql = `SELECT doc_json FROM forum_threads${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY updated_at DESC, thread_id`;
+    for (const row of db.prepare(sql).iterate(...params)) yield JSON.parse(String(row.doc_json));
+  }
+
+  function listThreads({ limit = 100, ...filters } = {}, authorize = null) {
     const lim = Math.max(1, Math.min(500, Number(limit || 100)));
     if (!Number.isSafeInteger(lim)) throw makeError('invalid-input', 'Forum thread limit must be an integer');
-    const sql = `SELECT doc_json FROM forum_threads${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY updated_at DESC`;
-    if (!authorize) return db.prepare(`${sql} LIMIT ?`).all(...params, lim).map(r => JSON.parse(String(r.doc_json)));
     const visible = [];
-    for (const row of db.prepare(sql).iterate(...params)) {
-      const thread = JSON.parse(String(row.doc_json));
-      if (authorize(thread)) visible.push(thread);
+    for (const thread of iterateThreads(filters)) {
+      if (!authorize || authorize(thread)) visible.push(thread);
       if (visible.length >= lim) break;
     }
     return visible;
@@ -1812,6 +1814,7 @@ export function openForumStore(dbPath, {
     finishAgendaExecution,
     bindWriterLease,
     listThreads,
+    iterateThreads,
     listInputs,
     listAttachments,
     getAttachment,

@@ -7,6 +7,7 @@ import { isSafeMetadataDisplayName } from '../excerpt-scrubber.mjs';
 import { assertSafeDatabasePaths, makeSnapshotStagingPrivate, secureWindowsDatabasePaths, writeDatabaseSnapshot } from './forum-store.mjs';
 import { isGatewayStateId } from './gateway-state-id.mjs';
 import { NAME_RE } from './protocol.mjs';
+import { withExistingCompanionReader } from './sqlite-companion-reader.mjs';
 
 const require = createRequire(import.meta.url);
 export const AGENT_QUEUE_SCHEMA_VERSION = 1;
@@ -185,33 +186,10 @@ export function prepareRestoredAgentQueueDatabase(path) {
 }
 
 export function withAgentQueueReader(source, read) {
-  if (!source) return read(null);
-  const path = resolve(source);
-  assertStorageFiles(path);
-  const original = lstatSync(path, { throwIfNoEntry: false, bigint: true });
-  if (!original) return read(null);
-  const wal = () => lstatSync(`${path}-wal`, { throwIfNoEntry: false })?.size;
-  const journal = () => existsSync(`${path}-journal`);
-  const hasWal = Boolean(wal());
-  if (journal() || (hasWal && !existsSync(`${path}-shm`))) {
-    throw error('agent-queue-unavailable', 'Agent queues require writer recovery before they can be listed');
-  }
-  const uri = pathToFileURL(path);
-  if (!hasWal) uri.searchParams.set('immutable', '1');
-  const { DatabaseSync } = require('node:sqlite');
-  const db = new DatabaseSync(uri, { readOnly: true });
-  try {
-    checkAgentQueueSchema(db, { required: true });
-    const result = read({ list: options => listQueueItems(db, options) });
-    if (!hasWal) {
-      const current = lstatSync(path, { throwIfNoEntry: false, bigint: true });
-      if (!current || current.dev !== original.dev || current.ino !== original.ino
-        || current.mtimeNs !== original.mtimeNs || current.size !== original.size || wal() || journal()) {
-        throw error('agent-queue-unavailable', 'The agent queue changed while listing; retry the read');
-      }
-    }
-    return result;
-  } finally { db.close(); }
+  return withExistingCompanionReader(source, db => {
+    if (db) checkAgentQueueSchema(db, { required: true });
+    return read(db && { list: options => listQueueItems(db, options) });
+  }, error, 'agent-queue-unavailable');
 }
 
 function fingerprint(payload) {
@@ -357,6 +335,11 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease: w
           session_id TEXT NOT NULL, actor TEXT NOT NULL, idempotency_key TEXT NOT NULL,
           fingerprint TEXT NOT NULL, result_json TEXT NOT NULL, expires_at TEXT NOT NULL,
           PRIMARY KEY (session_id, actor, idempotency_key)
+        );
+        CREATE TABLE IF NOT EXISTS agent_queue_reassign_requests (
+          actor TEXT NOT NULL, idempotency_key TEXT NOT NULL, fingerprint TEXT NOT NULL,
+          source_json TEXT NOT NULL,
+          PRIMARY KEY (actor, idempotency_key)
         );
         CREATE TABLE IF NOT EXISTS agent_queue_session_starts (session_id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS agent_queue_session_incarnation_starts (
@@ -535,13 +518,30 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease: w
     });
   }
   function reassign({ queueItemId, toSessionId, toAgentKey = toSessionId, machineId = null, assignmentMode,
-    operatorOverride = false, expectedRevision, actor, reason = null, authorize, resolveRequirements, sessionCreatedAt = null }) {
+    operatorOverride = false, expectedRevision, actor, reason = null, authorize, resolveRequirements, sessionCreatedAt = null,
+    idempotencyKey = null, onReplay }) {
     id(toSessionId, 'toSessionId');
     id(toAgentKey, 'toAgentKey');
     if (machineId !== null) id(machineId, 'machineId');
     actor = text(actor, 'actor', 1024);
     if (reason !== null) reason = text(reason, 'reason', 500);
+    if (idempotencyKey !== null) idempotencyKey = text(idempotencyKey, 'idempotencyKey', 256);
+    const request = idempotencyKey === null ? null : fingerprint({ queueItemId, toSessionId, toAgentKey, machineId,
+      sessionCreatedAt, assignmentMode, operatorOverride, expectedRevision, reason });
     return transaction(() => {
+      if (request) {
+        const replay = db.prepare('SELECT * FROM agent_queue_reassign_requests WHERE actor = ? AND idempotency_key = ?')
+          .get(actor, idempotencyKey);
+        if (replay) {
+          if (request !== replay.fingerprint) throw error('idempotency-conflict', 'This key was already used with a different reassignment payload');
+          const current = get(queueItemId);
+          if (!current) throw error('not-found', 'Queue item not found');
+          authorize?.(current);
+          authorize?.(decode(replay.source_json));
+          onReplay?.();
+          return current;
+        }
+      }
       const row = checkedRow(queueItemId, expectedRevision, authorize);
       if (row.status === 'active') {
         throw error('invalid-state', 'Use handoffToSuccessor for active work, or stop and park or return it before reassignment');
@@ -558,6 +558,11 @@ export function openAgentQueueStore(dbPath, { now = Date.now, withWriterLease: w
         .run(toSessionId, toAgentKey, machineId, sessionCreatedAt, mode, nextPosition(toSessionId),
           queueRequirements(requirements), reason ?? row.reason, time, queueItemId);
       audit(row, 'reassigned', actor, time, toSessionId, { assignmentMode: mode, operatorOverride, reason });
+      if (request) {
+        const { sessionId, machineId, sessionCreatedAt, owner, threadId, intakeId } = project(row);
+        db.prepare('INSERT INTO agent_queue_reassign_requests (actor, idempotency_key, fingerprint, source_json) VALUES (?, ?, ?, ?)')
+          .run(actor, idempotencyKey, request, JSON.stringify({ queueItemId, sessionId, machineId, sessionCreatedAt, owner, threadId, intakeId }));
+      }
       return get(queueItemId);
     });
   }

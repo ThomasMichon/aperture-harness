@@ -1086,10 +1086,10 @@ export function openForgeStore(dbPath = ':memory:', {
     };
   }
 
-  function getPrClaim(prId) {
+  function getPrClaim(prId, resolveForum = getForumStore) {
     if (gatewayState) {
       const matches = gatewayState.listClaims({ resourceKind: 'pr', resourceId: prClaimResourceId(prId) });
-      return centralClaimView(selectForgePrClaim(prId, matches));
+      return centralClaimView(selectForgePrClaim(prId, matches, resolveForum));
     }
     const r = db.prepare('SELECT * FROM pr_claims WHERE pr_id = ?').get(prId);
     if (!r) return null;
@@ -1148,7 +1148,7 @@ export function openForgeStore(dbPath = ':memory:', {
     return `pr:${createHash('sha256').update(prId, 'utf8').digest('hex')}`;
   }
 
-  function selectForgePrClaim(prId, claims) {
+  function selectForgePrClaim(prId, claims, resolveForum = getForumStore) {
     const resourceId = prClaimResourceId(prId);
     const candidates = claims.filter(c => c.resourceId === resourceId && c.metadata?.prId === prId);
     const managed = candidates.filter(c => c.forgeManagedPr === true);
@@ -1161,7 +1161,7 @@ export function openForgeStore(dbPath = ':memory:', {
     const legacy = candidates.filter(c => c.repo === snapshot.repo_key && c.metadata?.ownerKind === 'thread');
     const byId = new Map(legacy.map(c => [c.claimId, c]));
     const forumOwned = legacy.some(c => c.forumThreadId === snapshot.thread_id)
-      || Boolean(getForumStore()?.getThread(snapshot.thread_id));
+      || Boolean(resolveForum()?.getThread(snapshot.thread_id));
     const hasSnapshotOwner = claim => {
       const seen = new Set();
       while (claim && !seen.has(claim.claimId)) {
@@ -1192,8 +1192,8 @@ export function openForgeStore(dbPath = ':memory:', {
     };
   }
 
-  function withPrClaim(pr) {
-    const claim = getPrClaim(pr.prId);
+  function withPrClaim(pr, resolveForum) {
+    const claim = getPrClaim(pr.prId, resolveForum);
     return { pr: claim && gatewayState ? { ...pr, threadId: claim.ownerId } : pr, claim };
   }
 
@@ -1754,7 +1754,7 @@ export function openForgeStore(dbPath = ':memory:', {
     }));
   }
 
-  function listPrs({ repoKey = null, forgeKind = null, state = null, threadId = null, limit = 50 } = {}) {
+  function listPrs({ repoKey = null, forgeKind = null, state = null, threadId = null, limit = 50 } = {}, { resolveForum } = {}) {
     const clauses = [];
     const params = [];
     if (repoKey) {
@@ -1774,7 +1774,7 @@ export function openForgeStore(dbPath = ':memory:', {
     params.push(Math.max(1, Number(limit || 50)));
     return db.prepare(sql).all(...params).map(r => {
       const pr = JSON.parse(String(r.doc_json));
-      const scoped = withPrClaim(pr);
+      const scoped = withPrClaim(pr, resolveForum);
       return { ...scoped.pr, claim: scoped.claim };
     });
   }

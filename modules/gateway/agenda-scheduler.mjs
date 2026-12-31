@@ -38,6 +38,13 @@ export const WORK_CLASSES = Object.freeze(new Set([
 
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:/-]{0,127}$/iu;
 const TERMINAL_STATUSES = new Set(['verified', 'failed', 'canceled', 'superseded', 'parked']);
+
+export function isIndependentAgendaWorker(worker, author) {
+  return Boolean(author?.prHeadSha && (author.authoringLineageId || author.authoringPrincipal)
+    && worker?.workerId && worker.principal && worker.principal !== author.authoringOwner
+    && (!author.authoringLineageId || worker.lineageId && worker.lineageId !== author.authoringLineageId)
+    && (!author.authoringPrincipal || worker.principal !== author.authoringPrincipal));
+}
 const INTERRUPTING_STATUSES = new Set(['canceled', 'superseded', 'parked']);
 const standaloneFence = { id: Symbol('standalone'), assert() {}, run: fn => fn() };
 
@@ -358,12 +365,13 @@ export function openAgendaScheduler(dbPath, {
     return Boolean(item);
   }
 
-  function listItems({ status = null, lineageId = null, routineId = null } = {}) {
+  function listItems({ status = null, lineageId = null, routineId = null, threadId = null } = {}) {
     const clauses = [];
     const params = [];
     if (status) { clauses.push('status = ?'); params.push(status); }
     if (lineageId) { clauses.push('lineage_id = ?'); params.push(lineageId); }
     if (routineId) { clauses.push('routine_id = ?'); params.push(routineId); }
+    if (threadId) { clauses.push('thread_id = ?'); params.push(threadId); }
     const sql = `SELECT doc_json FROM agenda_items${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY priority DESC, created_at ASC`;
     return db.prepare(sql).all(...params).map(r => JSON.parse(String(r.doc_json)));
   }
@@ -857,13 +865,7 @@ export function openAgendaScheduler(dbPath, {
           reason: 'missing-or-ambiguous-author-provenance',
         };
       }
-      const eligible = availableWorkers.filter(w => {
-        if (!w?.workerId || !w.principal || w.principal === prov.authoringOwner) return false;
-        // Must have trusted worker provenance; fresh session ID from same lineage is NOT independent!
-        if (prov.authoringLineageId && (!w.lineageId || w.lineageId === prov.authoringLineageId)) return false;
-        if (prov.authoringPrincipal && (!w.principal || w.principal === prov.authoringPrincipal)) return false;
-        return true;
-      });
+      const eligible = availableWorkers.filter(worker => isIndependentAgendaWorker(worker, prov));
       if (eligible.length === 0) return { worker: null, pauseSelfDispatch: false, reason: 'no-independent-worker-available' };
       const preferred = item.preferredWorkerId ? eligible.find(w => w.workerId === item.preferredWorkerId) : null;
       return { worker: preferred || eligible[0], pauseSelfDispatch: false, reason: null };

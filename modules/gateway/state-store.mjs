@@ -1683,6 +1683,23 @@ export function createGatewayStateStore({
     commitMutation(() => { doc.sessions[sessionId] = previous; }, { durable: true });
   }
 
+  function updateSessionMetadata(sessionId, metadata, expectedRevision) {
+    assertWritable();
+    assertValidId(sessionId, 'sessionId');
+    const previous = doc.sessions[sessionId];
+    if (!previous) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
+    assertCurrentAhpSchema(previous, `Session "${sessionId}"`, StateStoreError);
+    checkExpectedRevision(previous, expectedRevision, `sessions/${sessionId}`);
+    const revision = previous.revision + 1;
+    const record = deepMergePreservingUnknown(previous, {
+      metadata: assertBoundedJson(metadata, 'metadata'), updatedAt: currentIso(),
+      revision, ...advanceQueueAwareRevision(previous, revision),
+    });
+    doc.sessions[sessionId] = record;
+    commitMutation(() => { doc.sessions[sessionId] = previous; });
+    return structuredClone(record);
+  }
+
   function updateSessionStatus(sessionId, {
     status,
     activity = undefined,
@@ -1963,6 +1980,7 @@ export function createGatewayStateStore({
 
     upsertSession,
     updateSessionStatus,
+    updateSessionMetadata,
     markForumBound,
     clearForumBindingMarkerAfterRollback,
     migrateSessionHost,
