@@ -1,4 +1,4 @@
-import { StateStoreError, createNdjsonLineParser, deriveAssetId, isGatewayStateId } from './state-store.mjs';
+import { StateStoreError, createNdjsonLineParser, deriveAssetId, hasBridgeSatelliteBinding, isGatewayStateId } from './state-store.mjs';
 import { isInteractiveRecoveryTask } from './state-work.mjs';
 
 export const GATEWAY_STATE_SERVICE = 'gateway-state';
@@ -74,7 +74,8 @@ export function isAdminActor(actor, policy = {}) {
 }
 
 export function assertPublicSessionMetadata(metadata) {
-  for (const key of ['hostClosePending', 'hostCloseAcknowledged', 'terminalLoggingHostId', 'hostCloseForumLease', 'idleRetirement']) {
+  for (const key of ['hostClosePending', 'hostCloseAcknowledged', 'terminalLoggingHostId', 'hostCloseForumLease', 'idleRetirement',
+    'bridgeTermination', 'bridgePrincipal']) {
     if (isPlainObject(metadata) && Object.hasOwn(metadata, key)) {
       throw new StateStoreError('invalid-input', `${key} is reserved for Gateway session teardown`);
     }
@@ -253,19 +254,43 @@ function assertPublicSessionLifecycle(existing, params, machineId = existing?.ma
 
 export function dispatchStateRpc(stateStore, request, actor, policy = {}, options = {}) {
   try {
-    const { isAutonomyPaused = null, isAuthenticatedProviderPrincipal = null, ...backupOptions } =
+    const { isAutonomyPaused = null, isAuthenticatedProviderPrincipal = null, onSessionTerminal = null, onSessionReuse = null,
+      onSessionOwnerChange = null, sessionHasQueuedWork = null, ...backupOptions } =
       typeof options === 'function' ? {} : options;
     if (!isPlainObject(request)) {
       throw new StateStoreError('invalid-input', 'Request must be a JSON object');
     }
     const { op } = request;
-    const params = request.params === undefined ? {} : request.params;
+    let params = request.params === undefined ? {} : request.params;
     if (!isPlainObject(params)) {
       throw new StateStoreError('invalid-input', 'Request params must be a JSON object');
     }
 
     const { admin } = authorizeStateRequest({ op, params, actor, policy });
     const projectSession = session => redactSessionGuidance(stateStore, session, actor, policy, admin, isAuthenticatedProviderPrincipal);
+    const sessionWrite = op === 'sessions.upsert' || op === 'sessions.updateStatus';
+    const terminal = sessionWrite && ['closed', 'failed', 'error'].includes(params.status);
+    if (terminal && params.status !== 'closed') {
+      assertPublicSessionMetadata(params.metadata);
+      params = { ...params, status: 'closed', metadata: { ...params.metadata, terminalStatus: params.status } };
+    }
+    const checkSessionMachineScope = machineId => {
+      if (actor.allowedMachines?.length && !actor.allowedMachines.includes('*')
+        && !actor.allowedMachines.some(id => String(id).trim().toLowerCase() === machineId?.trim().toLowerCase())) {
+        throw new StateStoreError('forbidden', 'Principal is not authorized for the session machine');
+      }
+    };
+    const requireStopRevision = (operation = 'Terminal session status') => {
+      if (!Number.isSafeInteger(params.expectedRevision) || params.expectedRevision < 1) {
+        throw new StateStoreError('invalid-input', `${operation} requires a positive expectedRevision`);
+      }
+    };
+    const hasBridgeAuthority = (machineId, generation, bridgeInstanceId) =>
+      Number.isSafeInteger(generation) && typeof bridgeInstanceId === 'string' && bridgeInstanceId.length > 0
+      && Boolean(actor.connectionId && isAuthenticatedProviderPrincipal?.({
+        service: 'bridge', role: 'provider', machineId, generation, bridgeInstanceId,
+        principal: actor.principal, connectionId: actor.connectionId,
+      }));
     let result;
 
     switch (op) {
@@ -304,33 +329,80 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
         result = stateStore.listSessions(params.filter || params).map(projectSession);
         break;
       case 'sessions.get':
+        if (params.requireWriter === true) stateStore.assertWritable();
         result = projectSession(stateStore.getSession(params.sessionId));
         break;
       case 'sessions.upsert': {
         const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
         const existing = typeof params.sessionId === 'string' ? stateStore.getSession(params.sessionId) : null;
+        const reusesSessionId = !terminal && (!existing || existing.status === 'closed');
+        if (existing) checkSessionMachineScope(existing.machineId);
+        checkSessionMachineScope(machineId);
         if (existing && !admin && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
           throw new StateStoreError('forbidden', `Refusing overwrite of session "${params.sessionId}" owned by another machine/principal`);
         }
         assertPublicSessionLifecycle(existing, params, machineId);
         assertPublicSessionMetadata(params.metadata);
         assertAhpSessionWritable(existing, params);
+        if (terminal && existing) {
+          requireStopRevision();
+          if (params.expectedRevision !== existing.revision) {
+            throw new StateStoreError('conflict', 'Session revision changed before termination');
+          }
+          if (hasBridgeSatelliteBinding(existing) && existing.bridgeExecutionEndConfirmed !== true) {
+            throw new StateStoreError('bridge-stop-unconfirmed', 'Stop the session on its Bridge satellite before closing it');
+          }
+        }
+        const existingBridge = hasBridgeSatelliteBinding(existing) && !reusesSessionId;
+        const bridgeInstanceId = params.metadata?.bridgeInstanceId;
+        const bridgeCreateId = params.metadata?.bridgeCreateId;
+        const bridgeQueueStopVerifiable = params.metadata?.bridgeQueueStopVerifiable;
+        if (bridgeQueueStopVerifiable !== undefined && (!isGatewayStateId(bridgeInstanceId)
+          || typeof bridgeQueueStopVerifiable !== 'boolean')) {
+          throw new StateStoreError('invalid-input', 'A Bridge queue stop capability requires a valid satellite instance');
+        }
+        if (bridgeCreateId !== undefined && (!isGatewayStateId(bridgeCreateId) || !isGatewayStateId(bridgeInstanceId))) {
+          throw new StateStoreError('invalid-input', 'A Bridge creation ID requires a valid satellite instance');
+        }
+        if (existingBridge && (machineId !== existing.machineId
+          || (params.provider !== undefined && params.provider !== existing.provider)
+          || (params.generation !== undefined && params.generation !== existing.generation)
+          || (bridgeInstanceId !== undefined && bridgeInstanceId !== existing.metadata?.bridgeInstanceId)
+          || (bridgeCreateId !== undefined && bridgeCreateId !== existing.metadata?.bridgeCreateId)
+          || (bridgeQueueStopVerifiable !== undefined && bridgeQueueStopVerifiable !== existing.bridgeQueueStopVerifiable))) {
+          throw new StateStoreError('conflict', 'Cannot change the hosting Bridge identity of an existing session');
+        }
+        if (bridgeInstanceId !== undefined && !existingBridge
+          && (params.provider !== 'bridge' || !hasBridgeAuthority(machineId, params.generation, bridgeInstanceId))) {
+          throw new StateStoreError('forbidden', 'Only the registered Bridge satellite can bind a Bridge session');
+        }
         if (!admin && params.metadata?.hostId !== undefined && params.metadata.hostId !== existing?.metadata?.hostId) {
           throw new StateStoreError('forbidden', 'Session Host binding is controlled by Gateway');
         }
-        result = projectSession(stateStore.upsertSession({
+        if (reusesSessionId) {
+          onSessionReuse?.(existing ?? { sessionId: params.sessionId, machineId }, actor);
+        }
+        const owner = resolvePrincipalField(params.owner, actor, admin);
+        if (existing && existing.owner !== owner) {
+          onSessionOwnerChange?.(existing, owner);
+        }
+        const updated = stateStore.upsertSession({
           ...params,
           ...(existing?.agendaAssignmentId && { status: existing.status }),
           machineId,
-          owner: resolvePrincipalField(params.owner, actor, admin),
-        }));
+          owner,
+        }, bridgeInstanceId !== undefined && !existingBridge ? { bridgePrincipal: actor.principal, bridgeQueueStopVerifiable } : undefined);
+        if (terminal) onSessionTerminal?.(updated, actor);
+        result = projectSession(updated);
         break;
       }
       case 'sessions.updateStatus': {
+        const reportsClosed = request.params?.status === 'closed';
         if (params.agendaProvenance !== undefined && !admin) {
           throw new StateStoreError('forbidden', 'Only an admin can record Agenda session provenance');
         }
         const existing = stateStore.getSession(params.sessionId);
+        if (existing && (terminal || existing.status === 'closed')) checkSessionMachineScope(existing.machineId);
         if (existing && !admin && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
           throw new StateStoreError(
             'forbidden',
@@ -349,10 +421,84 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
           );
         }
         assertPublicSessionLifecycle(existing, params);
-        result = projectSession(stateStore.updateSessionStatus(params.sessionId, {
+        const legacyBridgeClose = reportsClosed && hasBridgeSatelliteBinding(existing)
+          && !existing.metadata?.bridgeInstanceId && !existing.metadata?.satelliteInstanceId
+          && !existing.freshQueueAdmission && !existing.queueAdmission && !existing.metadata?.queueAdmission
+          && params.bridgeExecutionEnded === undefined
+          && !sessionHasQueuedWork?.(existing.sessionId);
+        if (terminal && (!legacyBridgeClose || params.expectedRevision !== undefined)) requireStopRevision();
+        if (params.metadata && ['bridgeInstanceId', 'bridgeCreateId', 'bridgeQueueStopVerifiable']
+          .some(key => Object.hasOwn(params.metadata, key))) {
+          throw new StateStoreError('invalid-input', 'Bridge identity cannot be changed through a status report');
+        }
+        const stopCapability = params.bridgeQueueStopVerifiable;
+        if (params.bridgeInstanceId !== undefined || params.bridgeCreateId !== undefined
+          || params.bridgeSessionCreatedAt !== undefined || stopCapability !== undefined) {
+          stateStore.assertWritable();
+          if (!existing?.metadata?.bridgeInstanceId || params.bridgeInstanceId !== existing.metadata.bridgeInstanceId
+            || params.bridgeCreateId !== existing.metadata.bridgeCreateId
+            || params.bridgeSessionCreatedAt !== existing.createdAt) {
+            throw new StateStoreError('conflict', 'The Bridge session incarnation changed', { bridgeIdentityMismatch: true });
+          }
+          if (existing.bridgePrincipal && existing.bridgePrincipal !== actor.principal) {
+            throw new StateStoreError('forbidden', 'The Bridge session belongs to another authenticated provider', { bridgeIdentityMismatch: true });
+          }
+        }
+        let verifiedBinding;
+        if (stopCapability !== undefined) {
+          requireStopRevision('Bridge binding');
+          const canRepairBinding = admin && (!actor.allowedMachines?.length || actor.allowedMachines.includes('*'));
+          if (typeof stopCapability !== 'boolean'
+            || !hasBridgeAuthority(existing.machineId, existing.generation, existing.metadata.bridgeInstanceId)
+            || (!existing.bridgePrincipal && !canRepairBinding)) {
+            throw new StateStoreError('bridge-binding-unverified', 'A fleet-authorized Bridge provider must verify the legacy binding');
+          }
+          if (existing.bridgeQueueStopVerifiable !== undefined && existing.bridgeQueueStopVerifiable !== stopCapability) {
+            throw new StateStoreError('conflict', 'The Bridge stop capability cannot change within a session incarnation');
+          }
+          verifiedBinding = { bridgePrincipal: actor.principal, bridgeQueueStopVerifiable: stopCapability };
+        }
+        const boundPrincipal = verifiedBinding?.bridgePrincipal ?? existing?.bridgePrincipal;
+        const boundStopCapability = verifiedBinding?.bridgeQueueStopVerifiable ?? existing?.bridgeQueueStopVerifiable;
+        const bridgeExecutionEndConfirmed = params.bridgeExecutionEnded === true;
+        const bridgeSuspensionConfirmed = params.bridgeExecutionSuspended === true;
+        const bridgeWorkerExited = params.bridgeWorkerExited === true;
+        if (bridgeSuspensionConfirmed || bridgeWorkerExited) requireStopRevision('Bridge stop');
+        if ((bridgeExecutionEndConfirmed || bridgeSuspensionConfirmed || bridgeWorkerExited)
+          && hasBridgeSatelliteBinding(existing) && !boundPrincipal) {
+          throw new StateStoreError('bridge-binding-unverified', 'The Bridge session predates the verified provider binding');
+        }
+        if ((bridgeExecutionEndConfirmed || bridgeSuspensionConfirmed || bridgeWorkerExited)
+          && ((bridgeExecutionEndConfirmed && !terminal) || (bridgeSuspensionConfirmed && params.status !== 'suspended')
+          || !hasBridgeSatelliteBinding(existing)
+          || boundPrincipal !== actor.principal
+          || params.bridgeSessionCreatedAt !== existing.createdAt || params.bridgeInstanceId !== existing.metadata?.bridgeInstanceId
+          || !hasBridgeAuthority(existing.machineId, existing.generation, existing.metadata?.bridgeInstanceId))) {
+          throw new StateStoreError('forbidden', 'Only the hosting Bridge satellite can confirm its worker stopped');
+        }
+        if (boundStopCapability === false && (bridgeExecutionEndConfirmed || bridgeSuspensionConfirmed)) {
+          throw new StateStoreError('bridge-boundary-unverifiable', 'This Bridge backend can only report root process exit');
+        }
+        if (bridgeWorkerExited && (bridgeExecutionEndConfirmed || bridgeSuspensionConfirmed
+          || (!terminal && params.status !== 'suspended') || boundStopCapability !== false
+          || sessionHasQueuedWork?.(existing.sessionId))) {
+          throw new StateStoreError('bridge-boundary-unverifiable', 'An unverified worker exit cannot settle queued work');
+        }
+        if (bridgeSuspensionConfirmed && (existing.status === 'closed' || existing.bridgeExecutionEndConfirmed === true)) {
+          throw new StateStoreError('conflict', 'A terminated Bridge session cannot be suspended');
+        }
+        if (terminal && hasBridgeSatelliteBinding(existing) && !legacyBridgeClose && !bridgeExecutionEndConfirmed && !bridgeWorkerExited
+          && existing.bridgeExecutionEndConfirmed !== true) {
+          throw new StateStoreError('bridge-stop-unconfirmed', 'Stop the session on its Bridge satellite before closing it');
+        }
+        if (existing?.status === 'closed' && !terminal) onSessionReuse?.(existing, actor);
+        const updated = stateStore.updateSessionStatus(params.sessionId, {
           ...params, hostCloseConfirmed: false, retirementNeedsSettlement: undefined,
           lifecycleGeneration: undefined, agendaAssignmentId: undefined, settlementRecoveryActive: undefined,
-        }));
+        }, { ...verifiedBinding, ...(bridgeExecutionEndConfirmed ? { bridgeExecutionEndConfirmed: true, executionEndConfirmed: true }
+          : bridgeSuspensionConfirmed ? { bridgeSuspensionConfirmed: true } : {}) });
+        if (terminal) onSessionTerminal?.(updated, actor);
+        result = projectSession(updated);
         break;
       }
 
@@ -604,6 +750,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, option
  */
 export function createGatewayStateStreamSession({
   stateStore, actor, policy = {}, isAutonomyPaused = null, isAuthenticatedProviderPrincipal = null,
+  onSessionTerminal = null, onSessionReuse = null, onSessionOwnerChange = null, sessionHasQueuedWork = null,
   backupOptions = {}, sendData, closeStream,
 }) {
   let closed = false;
@@ -627,7 +774,9 @@ export function createGatewayStateStreamSession({
         return;
       }
       const options = typeof backupOptions === 'function' ? backupOptions() : backupOptions;
-      const reply = dispatchStateRpc(stateStore, req, actor, policy, { ...options, isAutonomyPaused, isAuthenticatedProviderPrincipal });
+      const reply = dispatchStateRpc(stateStore, req, actor, policy, {
+        ...options, isAutonomyPaused, isAuthenticatedProviderPrincipal, onSessionTerminal, onSessionReuse, onSessionOwnerChange, sessionHasQueuedWork,
+      });
       const payload = { id: req?.id ?? null, ...reply };
       const encoded = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');
       if (encoded.length > MAX_STATE_REPLY_BYTES) {

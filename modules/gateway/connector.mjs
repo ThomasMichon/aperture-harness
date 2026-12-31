@@ -254,6 +254,14 @@ export function createGatewayConnector({
       }
       throw err;
     }
+    if (p.onRegistered) {
+      const registrationId = p.registrationId;
+      void Promise.resolve().then(() => {
+        if (connected && carrier === expectedCarrier && localProviders.has(key) && p.registrationId === registrationId) {
+          return p.onRegistered();
+        }
+      }).catch(() => {});
+    }
   }
 
   async function registerAllLocalProviders() {
@@ -650,6 +658,7 @@ export function createGatewayConnector({
     get endpoint() { return activeEndpoint; },
     get pipePath() { return pipePath; },
     get activeStreamCount() { return activeStreams.size; },
+    supportsCapability(name) { return hubCapabilities.has(name); },
 
     async start() {
       if (pipePath) await startLocalIpc(pipePath);
@@ -666,7 +675,8 @@ export function createGatewayConnector({
       return api;
     },
 
-    async registerProvider({ service, role, generation = 1, capabilities = [], metadata = {}, onStream, beforeRegister = null }) {
+    async registerProvider({ service, role, generation = 1, capabilities = [], metadata = {},
+      onStream, beforeRegister = null, onRegistered = null }) {
       assertValidName(service, 'service');
       assertValidRole(role, service);
       if (typeof onStream !== 'function') throw new Error('registerProvider requires onStream handler');
@@ -680,6 +690,7 @@ export function createGatewayConnector({
         metadata,
         onStream,
         beforeRegister: typeof beforeRegister === 'function' ? beforeRegister : null,
+        onRegistered: typeof onRegistered === 'function' ? onRegistered : null,
         registrationId: null,
         lastRefusal: null,
         retryTimer: null,

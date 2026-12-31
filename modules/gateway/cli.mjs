@@ -1,7 +1,8 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  findAuthorityRecoveryState, gatewayAuthorityStorePaths, readRecoveryState, restoredAuthorityAdmission, UNREADABLE_RECOVERY_STATE,
+  findAuthorityRecoveryState, gatewayAuthorityStorePaths, readRecoveryState, resolveAgentQueueConfigPath,
+  restoredAuthorityAdmission, UNREADABLE_RECOVERY_STATE,
 } from './authority-store-paths.mjs';
 export { gatewayAuthorityStorePaths } from './authority-store-paths.mjs';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, watch, writeFileSync } from 'node:fs';
@@ -767,6 +768,7 @@ export async function main(argv) {
     const cfgPath = flags.config || (dataDir ? join(dataDir, 'gateway-hub.json') : null);
     if (!cfgPath) throw new Error('Usage: gateway serve --config <gateway-hub.json>');
     if (flags['forum-store'] !== undefined) resolveForumStorePath(flags['forum-store']);
+    resolveAgentQueueConfigPath(flags['agent-queue-store-path']);
     if (flags['routines-store-path'] !== undefined) resolveRoutinesStorePath(flags['routines-store-path']);
     if (flags['intake-store-path'] !== undefined) resolveIntakeStorePath(flags['intake-store-path']);
     if (flags['healthz-mode'] !== undefined) {
@@ -800,6 +802,7 @@ export async function main(argv) {
         validate(c) {
           if (!c || typeof c !== 'object') throw new Error('gateway-hub.json must be an object');
           resolveForumStorePath(flags['forum-store'], c.forumStorePath);
+          resolveAgentQueueConfigPath(flags['agent-queue-store-path'], c.agentQueueStorePath);
           resolveRoutinesStorePath(flags['routines-store-path'], c.routinesStorePath);
           resolveIntakeStorePath(flags['intake-store-path'] ?? c.routingIntakeStorePath);
           if (c.port !== undefined) {
@@ -883,6 +886,7 @@ export async function main(argv) {
       const wikiPath = flags['working-wiki-path'] ?? cfg.workingWikiDir;
       const workingWikiDir = wikiPath ? resolve(wikiPath.trim()) : null;
       const forumStorePath = resolveForumStorePath(flags['forum-store'], cfg.forumStorePath);
+      const agentQueueStorePath = resolveAgentQueueConfigPath(flags['agent-queue-store-path'], cfg.agentQueueStorePath);
       const routinesStorePath = resolveRoutinesStorePath(flags['routines-store-path'], cfg.routinesStorePath);
       const routingIntakeStorePath = resolveIntakeStorePath(flags['intake-store-path'] ?? cfg.routingIntakeStorePath);
       const agendaPath = flags['agenda-store-path'] ?? process.env.APERTURE_AGENDA_STORE_PATH ?? cfg.agendaStorePath;
@@ -1036,6 +1040,7 @@ export async function main(argv) {
         recoveryStatePath,
         workingWikiDir,
         forumStorePath,
+        agentQueueStorePath,
         routinesStorePath,
         routingIntakeStorePath,
         statePolicy: stateCfg?.policy || {},

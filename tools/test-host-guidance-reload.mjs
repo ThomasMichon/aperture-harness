@@ -1016,7 +1016,7 @@ test('gateway-state keeps guidance private in session reads and writes', t => {
   state.acknowledgeGuidanceNotice('host-old', sessionId, available.digest, 'routine');
   const receipt = { previousDigest: fingerprints().digest, reason: 'fixture private reason' };
   state.migrateSessionHost(sessionId, { machineId: 'machine-a', status: 'active' }, { guidanceReloadReceipt: receipt });
-  const project = (who, op, params) => {
+  const request = (who, op, params) => {
     let reply;
     const stream = createGatewayStateStreamSession({
       stateStore: state, actor: who,
@@ -1028,6 +1028,10 @@ test('gateway-state keeps guidance private in session reads and writes', t => {
     });
     stream.onData(Buffer.from(`${JSON.stringify({ op, params })}\n`));
     stream.onClose();
+    return reply;
+  };
+  const project = (who, op, params) => {
+    const reply = request(who, op, params);
     assert.equal(reply.ok, true, JSON.stringify(reply));
     return op === 'sessions.list' ? reply.result.find(session => session.sessionId === sessionId) : reply.result;
   };
@@ -1052,15 +1056,18 @@ test('gateway-state keeps guidance private in session reads and writes', t => {
       assert.deepEqual(session.guidanceReloadReceipt, receipt);
     }
   }
-  for (const [op, params] of [
-    ['sessions.upsert', { sessionId, machineId: 'machine-a', title: 'Updated session' }],
-    ['sessions.updateStatus', { sessionId, status: 'idle' }],
-  ]) {
-    const session = project({ ...actor, allowedMachines: ['machine-b'] }, op, params);
-    assert.equal(session.sessionId, sessionId);
-    assert.deepEqual(Object.keys(session).filter(key => /guidance/iu.test(key)), []);
-    assert.deepEqual(project(actor, op, params).guidanceReloadReceipt, receipt);
-  }
+  const scoped = { ...actor, allowedMachines: ['machine-b'] };
+  const upsert = { sessionId, machineId: 'machine-a', title: 'Updated session' };
+  const denied = request(scoped, 'sessions.upsert', upsert);
+  assert.equal(denied.code, 'forbidden');
+  assert.equal(denied.result, undefined);
+  assert.deepEqual(project(actor, 'sessions.upsert', upsert).guidanceReloadReceipt, receipt);
+
+  const status = { sessionId, status: 'idle' };
+  const session = project(scoped, 'sessions.updateStatus', status);
+  assert.equal(session.sessionId, sessionId);
+  assert.deepEqual(Object.keys(session).filter(key => /guidance/iu.test(key)), []);
+  assert.deepEqual(project(actor, 'sessions.updateStatus', status).guidanceReloadReceipt, receipt);
 });
 
 test('control projections omit a standalone reload receipt outside owner and machine scope', async t => {

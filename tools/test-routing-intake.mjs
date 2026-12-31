@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, before, describe, test } from 'node:test';
 import { askHostDecision } from '../modules/ahp/host-decisions.mjs';
+import { openAgentQueueStore } from '../modules/gateway/agent-queues.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { createControlMcpHandler } from '../modules/gateway/control-mcp.mjs';
 import { assertRoutingBackupCutUnchanged, createWholeSystemBackup, restoreWholeSystemBackup } from '../modules/gateway/backup-archive.mjs';
@@ -770,21 +771,32 @@ async function assertBackupIntake(path, { submission, decision, complete, answer
   } finally { store.close(); }
 }
 
-test('State backup publishes matching intake state and replay keys, and refuses a missing companion', {
+test('State backup preserves intake replay keys and linked queue items, and requires both companions', {
   skip: process.platform === 'win32' && 'Windows private SQLite snapshots use the platform helper process',
 }, async t => {
   const dir = fixtureDir(t);
   const statePath = join(dir, 'state.json');
   const state = createGatewayStateStore({ statePath });
+  const queue = openAgentQueueStore(`${statePath}.agent-queues.sqlite`);
   let original;
+  let queued;
   let backup;
   try {
     original = await createBackupIntake(statePath);
+    queued = queue.enqueue({ sessionId: 'session-a', owner: 'operator', threadId: 'task-a',
+      intakeId: original.answered.intakeId, title: 'Follow up on the answer' });
     backup = state.createBackup();
-  } finally { state.close(); }
+  } finally { queue.close(); state.close(); }
   assert.equal(backup.intakeBackupPath, `${backup.backupPath}.intake.sqlite`);
+  assert.equal(backup.agentQueueBackupPath, `${backup.backupPath}.agent-queues.sqlite`);
+  const metadata = JSON.parse(readFileSync(backup.backupPath, 'utf8')).gatewayBackup;
+  assert.equal(metadata.intakeSnapshot, true);
+  assert.equal(metadata.agentQueueSnapshot, true);
   const restored = restoreGatewayStateBackup({ backupPath: backup.backupPath, statePath: join(dir, 'restored', 'state.json') });
   await assertBackupIntake(restored.routingIntakeStorePath, original);
+  const restoredQueue = openAgentQueueStore(restored.agentQueueStorePath);
+  try { assert.deepEqual(restoredQueue.get(queued.queueItemId), queued); }
+  finally { restoredQueue.close(); }
   rmSync(backup.intakeBackupPath);
   assert.throws(() => restoreGatewayStateBackup({ backupPath: backup.backupPath, statePath: join(dir, 'missing', 'state.json') }),
     { code: 'incomplete-backup' });

@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createCommandBackend, createStdioNdjsonBackend } from '../modules/bridge/backends.mjs';
-import { main as bridgeCliMain, resolveBridgeGatewayAuth } from '../modules/bridge/cli.mjs';
+import { finishBridgeDrain, main as bridgeCliMain, resolveBridgeGatewayAuth } from '../modules/bridge/cli.mjs';
 import { BridgeClientError, createBridgeClient } from '../modules/bridge/client.mjs';
 import {
   BRIDGE_SCHEMA_VERSION, BridgeError, buildBridgeContainerSpec,
@@ -21,6 +23,901 @@ import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const FIXTURES_DIR = join(REPO_ROOT, 'fixtures', 'state-compat');
+
+function verifiedBackend(factory) {
+  return Object.assign(async options => Object.assign(await factory(options), { verifiableStopBoundary: true }),
+    { verifiableStopBoundary: true });
+}
+
+function statusFixture(t, close, beforeReport = () => {}, onDeregister = () => {}, worker = {}) {
+  const state = createGatewayStateStore({ nowMs: () => 1_800_000_000_000 });
+  t.after(() => state.close());
+  const actor = { principal: 'operator@example.org', machineId: 'node-a' };
+  const stateClient = {
+    ...state,
+    claimTask(id, params) {
+      worker.onClaim?.(id);
+      return state.claimTask(id, params);
+    },
+    async upsertSession(params) {
+      if (worker.beforeUpsert) await worker.beforeUpsert(params);
+      const record = state.upsertSession(params, { bridgePrincipal: actor.principal,
+        bridgeQueueStopVerifiable: params.metadata?.bridgeQueueStopVerifiable });
+      worker.onUpsert?.(record);
+      return record;
+    },
+    getSession(id, options) { return worker.isMissing?.(id, options) ? null : state.getSession(id); },
+    renewTaskLease(id, params) {
+      worker.onRenew?.(id);
+      return state.renewTaskLease(id, params);
+    },
+    async updateSessionStatus(id, params) {
+      await beforeReport(params, id, state);
+      const patch = ['failed', 'error'].includes(params.status)
+        ? { ...params, status: 'closed', metadata: { ...params.metadata, terminalStatus: params.status } } : params;
+      return state.updateSessionStatus(id, patch, {
+        bridgeExecutionEndConfirmed: params.bridgeExecutionEnded === true,
+        executionEndConfirmed: params.bridgeExecutionEnded === true || undefined,
+        bridgeSuspensionConfirmed: params.bridgeExecutionSuspended === true,
+      });
+    },
+  };
+  const verifiableStopBoundary = worker.verifiableStopBoundary !== false;
+  const backendFactory = Object.assign(({ sessionId, onUnexpectedExit, onExit }) => {
+    worker.onCreate?.(sessionId, onUnexpectedExit, onExit);
+    return {
+      verifiableStopBoundary,
+      async send() { return worker.send?.(sessionId) ?? { output: 'finished' }; },
+      async cancel() { worker.cancel?.(sessionId); },
+      close: () => close(sessionId),
+    };
+  }, { verifiableStopBoundary });
+  const satellite = createBridgeSatellite({
+    machineId: actor.machineId, connector: {
+      principal: actor.principal,
+      supportsCapability: worker.supportsCapability,
+      get connected() { return worker.isConnected?.() ?? true; },
+      async registerProvider({ onRegistered }) {
+        worker.onRegistration?.(onRegistered);
+        return { registrationId: 'bridge-provider', deregister: onDeregister };
+      },
+    }, stateClient,
+    terminalReportRetryMs: worker.terminalReportRetryMs,
+    onError: worker.onError,
+    backends: worker.backends,
+    backendFactories: { test: backendFactory },
+    defaultBackend: 'test',
+  });
+  const call = (op, sessionId, extra) => satellite.dispatchRpc({ op, params: { sessionId, ...extra } }, actor);
+  return { state, actor, satellite, call };
+}
+
+test('Bridge refreshes a status conflict after Task admission, but never adopts a replacement', async t => {
+  const revisions = [];
+  const { state, actor, satellite, call } = statusFixture(t, async () => {}, patch => revisions.push(patch.expectedRevision));
+  const first = await call('sessions.create', 'first-worker');
+  assert.equal(first.ok, true, first.message);
+  state.upsertThread({ threadId: 'first-task', activeSessionId: 'first-worker' });
+  const currentRevision = state.getSession('first-worker').revision;
+  assert.equal((await call('sessions.stop', 'first-worker')).ok, true);
+  assert.deepEqual(revisions, [first.result.revision, currentRevision]);
+  assert.equal(satellite.hostedSessionCount, 0);
+
+  const other = await call('sessions.create', 'replacement');
+  assert.equal(other.ok, true, other.message);
+  state.updateSessionStatus('replacement', { status: 'closed' });
+  const createReplacement = () => state.upsertSession({ sessionId: 'replacement', machineId: actor.machineId, owner: actor.principal,
+    status: 'idle', metadata: { bridgeInstanceId: other.result.metadata.bridgeInstanceId } });
+  createReplacement();
+  const replacement = createReplacement();
+  assert.notEqual(replacement.createdAt, other.result.createdAt);
+  const stale = await call('sessions.stop', 'replacement');
+  assert.equal(stale.code, 'conflict');
+  assert.deepEqual(state.getSession('replacement'), replacement);
+  assert.equal(satellite.hostedSessionCount, 0);
+  assert.equal(revisions.length, 3);
+});
+
+test('Bridge retains a failed stop and reports closed only after the backend confirms exit', async t => {
+  const exit = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  let closeAttempts = 0;
+  let reportAttempts = 0;
+  const { state, satellite, call } = statusFixture(t, async () => {
+    if (++closeAttempts === 1) throw new Error('Backend close failed');
+    started.resolve();
+    await exit.promise;
+  }, () => {
+    if (++reportAttempts === 1) throw new BridgeError('unreachable', 'Status report failed');
+  });
+  const sessionId = 'retry-worker';
+  assert.equal((await call('sessions.create', sessionId)).ok, true);
+  assert.equal((await call('sessions.stop', sessionId)).code, 'backend-stop-unconfirmed');
+  assert.equal(satellite.hostedSessionCount, 1);
+  assert.equal(state.getSession(sessionId).status, 'idle');
+  assert.equal(reportAttempts, 0);
+  const stopping = call('sessions.stop', sessionId);
+  await started.promise;
+  assert.equal(reportAttempts, 0);
+  exit.resolve();
+  assert.equal((await stopping).code, 'unreachable');
+  assert.equal(satellite.hostedSessionCount, 1);
+  assert.equal(state.getSession(sessionId).status, 'idle');
+  assert.equal((await call('sessions.stop', sessionId)).ok, true);
+  assert.equal(closeAttempts, 2);
+  assert.equal(satellite.hostedSessionCount, 0);
+  assert.equal(state.getSession(sessionId).bridgeExecutionEndConfirmed, true);
+});
+
+test('a stopped child without boundary proof does not authorize a terminal report', async t => {
+  const { state, satellite, call } = statusFixture(t, () => ({ boundaryConfirmed: false }),
+    () => assert.fail('Only a confirmed boundary can send a stop report'));
+  const sessionId = 'unconfirmed-boundary';
+  assert.equal((await call('sessions.create', sessionId)).ok, true);
+  assert.equal((await call('sessions.stop', sessionId)).code, 'backend-stop-unconfirmed');
+  assert.equal(satellite.hostedSessionCount, 1);
+  assert.equal(state.getSession(sessionId).status, 'idle');
+});
+
+test('ordinary Bridge drain finishes after an unverifiable backend reports root exit without claiming proof', async t => {
+  const reports = [];
+  const { state, satellite, call } = statusFixture(t, () => ({ boundaryConfirmed: false, rootExited: true }),
+    patch => reports.push(patch), undefined, { verifiableStopBoundary: false });
+  assert.equal((await call('sessions.create', 'ordinary-worker')).ok, true);
+  const result = await finishBridgeDrain(satellite, {
+    graceMs: 0, waitForRetry: () => assert.fail('A root-exited ordinary session must not block drain'),
+  });
+  assert.equal(result.drained, true);
+  assert.equal(reports[0].bridgeWorkerExited, true);
+  assert.equal(reports[0].bridgeExecutionEnded, undefined);
+  assert.equal(state.getSession('ordinary-worker').status, 'closed');
+  assert.notEqual(state.getSession('ordinary-worker').bridgeExecutionEndConfirmed, true);
+});
+
+test('both worker kinds start group cleanup on root exit before output closes', async () => {
+  for (const create of [createStdioNdjsonBackend, createCommandBackend]) {
+    let child;
+    let stops = 0;
+    const exited = Promise.withResolvers();
+    const backend = create({ command: 'fixture' }, {
+      sessionId: 'boundary-fixture', platform: 'linux', onExit: exited.resolve,
+      createBoundary: () => ({ registerPid() {}, terminateAll() { stops++; } }),
+      spawnFn() {
+        child = Object.assign(new EventEmitter(), {
+          pid: 42, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+        });
+        return child;
+      },
+    });
+    const turn = create === createCommandBackend ? backend.send({ prompt: 'Review' }) : null;
+    child.emit('exit', 0, null);
+    const stopsBeforeClose = stops;
+    if (turn) child.stdout.write('tail');
+    child.emit('close', 0, null);
+    if (turn) assert.equal((await turn).output, 'tail');
+    else assert.equal((await exited.promise).cleanupPending, false);
+    assert.equal(backend.verifiableStopBoundary, false);
+    assert.equal((await backend.close()).boundaryConfirmed, false);
+    assert.equal(stopsBeforeClose, 1);
+  }
+});
+
+test('an empty POSIX process group does not make an uncontained backend queue-capable', async () => {
+  let child;
+  const exits = Promise.withResolvers();
+  const backend = createStdioNdjsonBackend({ command: 'fixture' }, {
+    sessionId: 'uncontained-worker', platform: 'linux', onExit: exits.resolve,
+    createBoundary: () => ({ registerPid() {}, terminateAll() {} }),
+    spawnFn() {
+      child = Object.assign(new EventEmitter(), { pid: 42, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+      return child;
+    },
+  });
+  child.emit('exit', 0);
+  child.emit('close', 0, null);
+  assert.equal(backend.verifiableStopBoundary, false);
+  assert.equal((await exits.promise).boundaryConfirmed, false);
+  assert.deepEqual(await backend.close(), { boundaryConfirmed: false, rootExited: true, cleanupPending: false });
+});
+
+test('Windows backends drain buffered output then disconnect pipes that outlive the root', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const create of [createCommandBackend, createStdioNdjsonBackend]) {
+    let child;
+    const exited = Promise.withResolvers();
+    const backend = create({ command: 'fixture' }, {
+      sessionId: 'windows-pipe-drain', platform: 'win32', onExit: exited.resolve,
+      createBoundary: () => ({ registerPid() {} }),
+      spawnFn() {
+        child = Object.assign(new EventEmitter(), {
+          pid: 42, exitCode: 0, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+        });
+        child.stdout.once('close', () => child.emit('close', 0, null));
+        return child;
+      },
+    });
+    const command = create === createCommandBackend;
+    const turn = backend.send({ turnId: 'tail-turn', prompt: 'Review' });
+    child.emit('exit', 0, null);
+    t.mock.timers.tick(49);
+    assert.equal(child.stdout.destroyed, false);
+    child.stdout.write(command ? 'tail' : '{"id":"tail-turn","ok":true,"output":"tail"}\n');
+    t.mock.timers.tick(1);
+    assert.equal(child.stderr.destroyed, true);
+    assert.equal((await turn).output, 'tail');
+    assert.equal((await (command ? backend.close() : exited.promise)).boundaryConfirmed, false);
+  }
+});
+
+test('stdio failures stop new turns and wait for root exit and required cleanup', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const [trigger, code] of [
+    ['exit', 'backend-cleanup-unconfirmed'],
+    ['stdin', 'backend-write-error'],
+    ['oversized', 'backend-cleanup-unconfirmed'],
+  ]) {
+    let child;
+    let settled = false;
+    const cleanup = Promise.withResolvers();
+    const backend = createStdioNdjsonBackend({ command: 'fixture' }, {
+      sessionId: 'stdio-shutdown', platform: 'linux',
+      createBoundary: () => ({ registerPid() {}, terminateAll: () => cleanup.promise }),
+      spawnFn() {
+        child = Object.assign(new EventEmitter(), { pid: 42, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+        return child;
+      },
+    });
+    const result = backend.send({ turnId: 'pending', prompt: 'Review', timeoutMs: 1 })
+      .then(() => assert.fail('Unexpected stdio turn success'), err => { settled = true; return err.code; });
+    const exit = () => { child.emit('exit', 1, null); child.emit('close', 1, null); };
+    if (trigger === 'exit') child.emit('exit', 1, null);
+    if (trigger === 'stdin') child.stdin.emit('error', new Error('Prompt pipe closed'));
+    if (trigger === 'oversized') child.stdout.write(Buffer.alloc(4 * 1024 * 1024 + 1));
+    await assert.rejects(backend.send({ prompt: 'Next task' }), { code: 'backend-closed' });
+    await backend.cancel('pending');
+    t.mock.timers.tick(1);
+    await Promise.resolve();
+    assert.equal(settled, false);
+    if (trigger === 'stdin') {
+      cleanup.resolve();
+      await Promise.resolve();
+      assert.equal(settled, false);
+      exit();
+    } else {
+      cleanup.reject(new Error('Process group is still populated'));
+    }
+    assert.equal(await result, code);
+  }
+});
+
+test('zero-exit command cleanup failure is reported and an affected task lease is retained', async t => {
+  let child;
+  let canStop = false;
+  const backend = createCommandBackend({ command: 'fixture' }, {
+    sessionId: 'cleanup-worker', platform: 'linux',
+    createBoundary: () => ({ registerPid() {}, terminateAll() { if (!canStop) throw new Error('Group is populated'); } }),
+    spawnFn() {
+      child = Object.assign(new EventEmitter(), { pid: 42, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+      return child;
+    },
+  });
+  const { state, actor, satellite, call } = statusFixture(t, async () => {
+    const result = await backend.close();
+    return { ...result, boundaryConfirmed: !result.cleanupPending };
+  }, undefined, undefined, {
+    send() {
+      const turn = backend.send({ prompt: 'Review' });
+      child.emit('exit', 0);
+      child.emit('close', 0, null);
+      return turn;
+    },
+  });
+  assert.equal((await call('sessions.create', 'cleanup-worker')).ok, true);
+  const { taskId } = state.createTask({ title: 'Run the command', targetMachineId: actor.machineId,
+    createdBy: actor.principal, payload: { sessionId: 'cleanup-worker' } });
+  const poll = await satellite.pollDispatchOnce({ actor });
+  assert.equal(poll.results[0].status, 'draining');
+  assert.ok(state.getTask(taskId).claim);
+  canStop = true;
+  assert.equal((await call('sessions.stop', 'cleanup-worker')).ok, true);
+  assert.equal(state.getTask(taskId).claim, null);
+});
+
+test('dispatch cleanup retries with backoff and renews the lease until shutdown', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const failedStop = Promise.withResolvers();
+  const stopFailureRecorded = Promise.withResolvers();
+  const reported = Promise.withResolvers();
+  let renewals = 0;
+  let stops = 0;
+  let onRegistered;
+  const { state, actor, satellite, call } = statusFixture(t, () => {
+    if (++stops === 1) return failedStop.promise;
+  }, patch => {
+    if (patch.status === 'closed') reported.resolve();
+  }, undefined, {
+    terminalReportRetryMs: 1,
+    onError(error) { stopFailureRecorded.resolve(error.code); },
+    onRegistration(callback) { onRegistered = callback; },
+    onRenew() { renewals++; },
+    send() { throw new BridgeError('backend-cleanup-unconfirmed', 'Worker cleanup pending'); },
+  });
+  await satellite.start();
+  const sessionId = 'dispatch-cleanup';
+  assert.equal((await call('sessions.create', sessionId)).ok, true);
+  const { taskId } = state.createTask({ title: 'Run in existing session', createdBy: actor.principal,
+    targetMachineId: actor.machineId, payload: { sessionId } });
+  assert.equal((await satellite.pollDispatchOnce({ actor })).results[0]?.status, 'draining');
+  assert.equal(stops, 0);
+  t.mock.timers.tick(40_000);
+  assert.equal(stops, 1);
+  assert.equal(renewals, 2);
+  assert.ok(state.getTask(taskId).claim);
+  failedStop.reject(new Error('Worker is still running'));
+  assert.equal(await stopFailureRecorded.promise, 'backend-stop-unconfirmed');
+  await onRegistered();
+  t.mock.timers.tick(1);
+  assert.equal(stops, 1);
+  assert.ok(state.getTask(taskId).claim);
+  t.mock.timers.tick(1);
+  assert.equal(stops, 2);
+  await reported.promise;
+  assert.equal(state.getTask(taskId).claim, null);
+});
+
+test('terminal drain supersedes an in-flight suspension and waits for the terminal acknowledgement', async t => {
+  const suspended = Promise.withResolvers();
+  const finishSuspension = Promise.withResolvers();
+  const terminal = Promise.withResolvers();
+  const finishTerminal = Promise.withResolvers();
+  let backendCloses = 0;
+  const { state, satellite, call } = statusFixture(t, () => { backendCloses++; }, async patch => {
+    if (patch.status === 'suspended') { suspended.resolve(); await finishSuspension.promise; }
+    if (patch.status === 'closed') { terminal.resolve(); await finishTerminal.promise; }
+  });
+  const sessionId = 'superseded-suspend';
+  assert.equal((await call('sessions.create', sessionId)).ok, true);
+  const stopping = call('sessions.stop', sessionId, { suspend: true });
+  await suspended.promise;
+  const draining = satellite.drain({ graceMs: 0 });
+  finishSuspension.resolve();
+  await terminal.promise;
+  assert.equal(satellite.hostedSessionCount, 1);
+  assert.equal(state.getSession(sessionId).status, 'suspended');
+  finishTerminal.resolve();
+  assert.equal((await draining).drained, true);
+  assert.equal((await stopping).result?.status, 'closed');
+  assert.equal(backendCloses, 1);
+});
+
+test('dispatch leaves incompatible backends and session targets queued before claiming', async t => {
+  const { state, actor, satellite } = statusFixture(t, () => {});
+  const makeTask = payload => state.createTask({ title: 'Run the task', targetMachineId: actor.machineId, createdBy: actor.principal, payload });
+  const unsupported = makeTask({ backend: 'not-installed' });
+  const remoteTarget = makeTask({ sessionId: 'not-hosted-here' });
+  const compatible = makeTask({ backend: 'test' });
+  const poll = await satellite.pollDispatchOnce({ actor, limit: 1 });
+  assert.equal(poll.claimed, 1);
+  assert.equal(state.getTask(compatible.taskId).status, 'completed');
+  for (const task of [unsupported, remoteTarget]) {
+    assert.equal(state.getTask(task.taskId).status, 'queued');
+    assert.equal(state.getTask(task.taskId).claim, null);
+  }
+});
+
+test('dispatch leaves built-in work queued when the Gateway lacks Bridge stop reporting', async t => {
+  const claims = [];
+  const { state, actor, satellite } = statusFixture(t, () => {}, undefined, undefined, {
+    backends: { command: { kind: 'command', command: 'fixture' } },
+    supportsCapability: name => name !== 'bridge-boundary-v1',
+    onClaim: id => claims.push(id),
+  });
+  const task = backend => state.createTask({ title: 'Run the task', targetMachineId: actor.machineId,
+    createdBy: actor.principal, payload: { backend } });
+  const builtIn = task('command');
+  const custom = task('test');
+  assert.equal((await satellite.pollDispatchOnce({ actor })).claimed, 1);
+  assert.deepEqual(claims, [custom.taskId]);
+  assert.equal(state.getTask(builtIn.taskId).status, 'queued');
+  assert.equal(state.getTask(custom.taskId).status, 'completed');
+});
+
+test('ordinary dispatch accepts both new and existing sessions without verified containment', async t => {
+  const { state, actor, satellite, call } = statusFixture(t, () => ({ rootExited: true }),
+    undefined, undefined, { verifiableStopBoundary: false });
+  assert.equal((await call('sessions.create', 'ordinary-dispatch')).ok, true);
+  const tasks = [{ backend: 'test' }, { sessionId: 'ordinary-dispatch' }].map(payload =>
+    state.createTask({ title: 'Run the task', targetMachineId: actor.machineId, createdBy: actor.principal, payload }));
+  const { claimed, results } = await satellite.pollDispatchOnce({ actor });
+  assert.equal(claimed, 2);
+  assert.deepEqual(tasks.map(task => state.getTask(task.taskId).status), ['completed', 'completed']);
+  assert.equal(state.getSession(results[0].result.sessionId).bridgeExecutionEndConfirmed, undefined);
+  assert.equal((await satellite.drain({ graceMs: 0 })).drained, true);
+});
+
+test('root-only Bridge stop requires explicit boolean exit confirmation', async t => {
+  let proof;
+  const reports = [];
+  const { state, satellite, call } = statusFixture(t, () => proof,
+    patch => reports.push(patch), undefined, { verifiableStopBoundary: false });
+  const id = 'root-only-stop';
+  assert.equal((await call('sessions.create', id)).ok, true);
+  assert.equal((await call('sessions.stop', id)).code, 'backend-stop-unconfirmed');
+  proof = { rootExited: 'yes' };
+  assert.equal((await call('sessions.stop', id)).code, 'backend-stop-unconfirmed');
+  assert.equal(satellite.hostedSessionCount, 1);
+  assert.equal(state.getSession(id).status, 'idle');
+  assert.deepEqual(reports, []);
+  proof = { rootExited: true };
+  assert.equal((await call('sessions.stop', id)).ok, true);
+  assert.equal(reports[0].bridgeWorkerExited, true);
+  assert.equal(satellite.hostedSessionCount, 0);
+});
+
+test('dispatch preserves completed results while a worker stop report awaits retry', async t => {
+  let onRegistered;
+  let lostTaskId;
+  let dropped = false;
+  const { state, actor, satellite } = statusFixture(t, () => {}, patch => {
+    if (patch.status === 'closed' && patch.activity === `task-finished:${lostTaskId}` && !dropped) {
+      dropped = true;
+      throw new BridgeError('stream-closed', 'Gateway stop reply lost');
+    }
+  }, undefined, { onRegistration(callback) { onRegistered = callback; } });
+  await satellite.start();
+  const ids = ['First task', 'Second task'].map(title =>
+    state.createTask({ title, targetMachineId: actor.machineId, createdBy: actor.principal }).taskId);
+  [lostTaskId] = ids;
+  const poll = await satellite.pollDispatchOnce({ actor });
+  assert.equal(poll.claimed, 2);
+  assert.deepEqual(new Map(poll.results.map(({ taskId, status }) => [taskId, status])),
+    new Map(ids.map(id => [id, 'completed'])));
+  assert.equal(satellite.hostedSessionCount, 1);
+  await onRegistered();
+  assert.equal(satellite.hostedSessionCount, 0);
+});
+
+test('command cancellation does not admit a different turn before the first child exits', async () => {
+  const children = [];
+  const backend = createCommandBackend({ command: 'fixture' }, {
+    sessionId: 'serial-worker',
+    spawnFn() {
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+        kill() {}, exitCode: null, signalCode: null,
+      });
+      children.push(child);
+      return child;
+    },
+  });
+  const cancelled = assert.rejects(backend.send({ turnId: 'first', prompt: 'Review' }), { code: 'turn-cancelled' });
+  const stopping = backend.cancel('first');
+  await assert.rejects(backend.send({ turnId: 'second', prompt: 'Continue' }), { code: 'turn-in-progress' });
+  children[0].emit('close', null, 'SIGTERM');
+  await stopping;
+  await cancelled;
+  assert.equal((await backend.close()).boundaryConfirmed, true);
+  assert.equal(children.length, 1);
+});
+
+test('interrupted commands settle only after root exit and required process-group cleanup', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const [trigger, code] of [
+    ['timeout', 'backend-cleanup-unconfirmed'],
+    ['stdin', 'backend-write-error'],
+    ['cancel', 'turn-cancelled'],
+  ]) {
+    const cleanup = Promise.withResolvers();
+    let child;
+    let finished = false;
+    const backend = createCommandBackend({ command: 'fixture' }, {
+      sessionId: 'interrupt-worker', platform: 'linux',
+      createBoundary: () => ({ registerPid() {}, terminateAll: () => cleanup.promise }),
+      spawnFn() {
+        child = Object.assign(new EventEmitter(), { pid: 42, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+        return child;
+      },
+    });
+    const result = backend.send({ turnId: 'interrupted', prompt: 'Review', timeoutMs: 1 })
+      .then(() => assert.fail('Unexpected command success'), err => { finished = true; return err.code; });
+    let cancelled;
+    if (trigger === 'timeout') t.mock.timers.tick(1);
+    if (trigger === 'stdin') child.stdin.emit('error', new Error('Prompt pipe closed'));
+    if (trigger === 'cancel') cancelled = backend.cancel('interrupted');
+    if (trigger === 'stdin') cleanup.resolve();
+    await assert.rejects(backend.send({ prompt: 'Next task' }), { code: 'turn-in-progress' });
+    assert.equal(finished, false);
+    child.emit('exit', 0, null);
+    child.emit('close', 0, null);
+    if (trigger !== 'stdin') {
+      await assert.rejects(backend.send({ prompt: 'Next task' }), { code: 'turn-in-progress' });
+      assert.equal(finished, false);
+      if (trigger === 'timeout') cleanup.reject(new Error('Process group is still populated'));
+      else cleanup.resolve();
+    }
+    assert.equal(await result, code);
+    if (cancelled) await cancelled;
+  }
+});
+
+test('Bridge reconciles a committed creation after the upsert and first stop replies are lost', async t => {
+  let registered;
+  let created;
+  let closeCount = 0;
+  let reportCount = 0;
+  const { state, satellite, call } = statusFixture(t, () => { closeCount++; }, patch => {
+    assert.equal(patch.bridgeCreateId, created.metadata.bridgeCreateId);
+    if (++reportCount === 1) throw new BridgeError('stream-closed', 'Stop reply lost');
+  }, undefined, {
+    onRegistration(onRegistered) { registered = onRegistered; },
+    onUpsert(record) { created = record; throw new BridgeError('stream-closed', 'Create reply lost'); },
+  });
+  await satellite.start();
+  assert.equal((await call('sessions.create', 'uncertain-worker')).code, 'stream-closed');
+  assert.equal(state.getSession('uncertain-worker').status, 'idle');
+  assert.equal(closeCount, 1);
+  await registered();
+  assert.equal(state.getSession('uncertain-worker').bridgeExecutionEndConfirmed, true);
+  assert.equal(closeCount, 1);
+  assert.equal(reportCount, 2);
+});
+
+test('drain attempts pre-registration stop and keeps a failed stop for retry', async t => {
+  const registering = Promise.withResolvers();
+  const register = Promise.withResolvers();
+  const closing = Promise.withResolvers();
+  let canStop = false;
+  let closeCount = 0;
+  const { state, satellite, call } = statusFixture(t, () => {
+    closeCount++;
+    closing.resolve();
+    if (!canStop) throw new Error('Backend is still running');
+  }, undefined, undefined, {
+    beforeUpsert() { registering.resolve(); return register.promise; },
+  });
+  const creating = call('sessions.create', 'pending-worker');
+  await registering.promise;
+  const draining = satellite.drain({ graceMs: 0 });
+  await closing.promise;
+  assert.equal(state.getSession('pending-worker'), null);
+  register.resolve();
+  assert.equal((await creating).code, 'backend-stop-unconfirmed');
+  assert.equal((await draining).remainingSessions, 1);
+  canStop = true;
+  assert.equal((await satellite.drain({ graceMs: 0 })).drained, true);
+  assert.equal(state.getSession('pending-worker').status, 'closed');
+  assert.ok(closeCount >= 2);
+});
+
+test('Gateway proof of a replacement prevents Bridge from sending the prompt', async t => {
+  let sends = 0;
+  const { state, actor, call } = statusFixture(t, () => {}, undefined, undefined, {
+    send() { sends++; },
+  });
+  const sessionId = 'reused-slot';
+  const current = (await call('sessions.create', sessionId)).result;
+  state.updateSessionStatus(sessionId, { status: 'closed' });
+  const replacement = state.upsertSession({ sessionId, machineId: actor.machineId, owner: actor.principal, status: 'idle',
+    metadata: { bridgeInstanceId: current.metadata.bridgeInstanceId, bridgeCreateId: 'replacement-attempt' } });
+  assert.equal((await call('sessions.send', sessionId, { prompt: 'Do not send', wait: true })).code, 'bridge-session-mismatch');
+  assert.equal(sends, 0);
+  assert.deepEqual(state.getSession(sessionId), replacement);
+});
+
+test('a late exit confirms the requested terminal status after a stop timeout', async t => {
+  let notifyExit;
+  let closes = 0;
+  const { state, satellite, call } = statusFixture(t, () => {
+    closes++;
+    throw new BridgeError('backend-stop-unconfirmed', 'Close timed out');
+  }, undefined, undefined, {
+    onCreate(_id, _unexpected, onExit) { notifyExit = onExit; },
+  });
+  const sessionId = 'late-exit-worker';
+  assert.equal((await call('sessions.create', sessionId)).ok, true);
+  assert.equal((await call('sessions.stop', sessionId, { reason: 'Finish the session' })).code, 'backend-stop-unconfirmed');
+  assert.equal(state.getSession(sessionId).status, 'idle');
+  await notifyExit({ unexpected: false, boundaryConfirmed: true });
+  assert.equal(state.getSession(sessionId).status, 'closed');
+  assert.equal(state.getSession(sessionId).activity, 'Finish the session');
+  assert.equal(state.getSession(sessionId).bridgeExecutionEndConfirmed, true);
+  assert.equal(closes, 1);
+  assert.equal(satellite.hostedSessionCount, 0);
+});
+
+test('Bridge retries idle and terminal reports after a lost reply advances the cached status', async t => {
+  const { state, call } = statusFixture(t, async () => {}, (patch, id, store) => {
+    if (patch.status === 'active') {
+      store.updateSessionStatus(id, patch);
+      throw new BridgeError('unreachable', 'Gateway applied the active report but the reply was lost');
+    }
+  });
+  const sessionId = 'retry-worker';
+  assert.equal((await call('sessions.create', sessionId)).ok, true);
+  assert.equal((await call('sessions.send', sessionId, { prompt: 'Review the task', wait: true })).ok, true);
+  assert.equal(state.getSession(sessionId).status, 'idle');
+  state.updateSessionStatus(sessionId, { status: 'active' });
+  const stopped = await call('sessions.stop', sessionId);
+  assert.equal(stopped.ok, true, stopped.message);
+  assert.equal(state.getSession(sessionId).status, 'closed');
+});
+
+test('permanent Bridge drain reports a terminal stop before deregistering', async t => {
+  const calls = [];
+  const { state, satellite, call } = statusFixture(t, async () => { calls.push('exited'); },
+    patch => calls.push(patch.bridgeExecutionEnded ? patch.status : 'unconfirmed'), () => calls.push('deregister'));
+  await satellite.start();
+  assert.equal((await call('sessions.create', 'drain-worker')).ok, true);
+  assert.equal((await satellite.drain({ graceMs: 0 })).drained, true);
+  assert.deepEqual(calls, ['exited', 'closed', 'deregister']);
+  assert.equal(state.getSession('drain-worker').bridgeExecutionEndConfirmed, true);
+});
+
+test('unexpected backend exit records verified failure instead of reporting idle', async t => {
+  const prompt = Promise.withResolvers();
+  const sent = Promise.withResolvers();
+  const reports = [];
+  let notifyExit;
+  const { state, satellite, call } = statusFixture(t, () => assert.fail('The backend already exited'), patch => reports.push(patch),
+    undefined, {
+      onCreate(_id, onUnexpectedExit) { notifyExit = onUnexpectedExit; },
+      send() { sent.resolve(); return prompt.promise; },
+    });
+  const sessionId = 'crashed-worker';
+  assert.equal((await call('sessions.create', sessionId)).ok, true);
+  const sending = call('sessions.send', sessionId, { prompt: 'Review the task', wait: true });
+  await sent.promise;
+  const reported = notifyExit({ code: 1, signal: null });
+  prompt.reject(new BridgeError('backend-exited', 'Worker exited'));
+  assert.equal((await sending).code, 'backend-exited');
+  await reported;
+  assert.deepEqual(reports.map(patch => patch.status), ['active', 'failed']);
+  assert.equal(state.getSession(sessionId).metadata.terminalStatus, 'failed');
+  assert.equal(state.getSession(sessionId).bridgeExecutionEndConfirmed, true);
+  assert.equal(satellite.hostedSessionCount, 0);
+});
+
+test('a confirmed unexpected exit retries on provider reconnect and backoff without closing again', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let connected = true;
+  let notifyExit;
+  let providerRegistered;
+  let reports = 0;
+  let closes = 0;
+  const accepted = Promise.withResolvers();
+  const { state, satellite, call } = statusFixture(t, () => { closes++; }, patch => {
+    assert.equal(patch.bridgeExecutionEnded, true);
+    reports++;
+    if (reports <= 2) throw new BridgeError('stream-closed', 'Gateway did not accept the report');
+    accepted.resolve();
+  }, undefined, {
+    onCreate(_id, onUnexpectedExit) { notifyExit = onUnexpectedExit; },
+    onRegistration(onRegistered) { providerRegistered = onRegistered; },
+    isConnected: () => connected,
+    terminalReportRetryMs: 1,
+  });
+  await satellite.start();
+  const sessionId = 'retry-exit-report';
+  assert.equal((await call('sessions.create', sessionId)).ok, true);
+  connected = false;
+  await notifyExit({ code: 1, signal: null });
+  assert.equal(satellite.hostedSessionCount, 1);
+  assert.equal(state.getSession(sessionId).status, 'idle');
+  t.mock.timers.tick(1);
+  assert.equal(reports, 1);
+
+  connected = true;
+  await providerRegistered();
+  assert.equal(reports, 2);
+  t.mock.timers.tick(1);
+  assert.equal(reports, 2);
+  t.mock.timers.tick(1);
+  await accepted.promise;
+  await providerRegistered();
+  t.mock.timers.tick(30_000);
+  assert.equal(reports, 3);
+  assert.equal(closes, 0);
+  assert.equal(state.getSession(sessionId).bridgeExecutionEndConfirmed, true);
+  assert.equal(satellite.hostedSessionCount, 0);
+});
+
+test('explicit Bridge stop retries a terminal report and suspension reports quiescence rather than termination', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let providerRegistered;
+  const closes = [];
+  let reports = 0;
+  const accepted = Promise.withResolvers();
+  const { state, satellite, call } = statusFixture(t, id => { closes.push(id); }, patch => {
+    if (patch.status === 'suspended') {
+      assert.equal(patch.bridgeExecutionSuspended, true);
+      assert.equal(patch.bridgeExecutionEnded, undefined);
+      return;
+    }
+    if (++reports < 3) throw new BridgeError('stream-closed', 'Gateway did not accept the report');
+    accepted.resolve();
+  }, undefined, {
+    onRegistration(onRegistered) { providerRegistered = onRegistered; },
+    terminalReportRetryMs: 1,
+  });
+  await satellite.start();
+  assert.equal((await call('sessions.create', 'suspend-worker')).ok, true);
+  assert.equal((await call('sessions.stop', 'suspend-worker', { suspend: true })).ok, true);
+  assert.equal(state.getSession('suspend-worker').bridgeSuspensionConfirmed, true);
+  assert.notEqual(state.getSession('suspend-worker').bridgeExecutionEndConfirmed, true);
+
+  assert.equal((await call('sessions.create', 'stop-worker')).ok, true);
+  assert.equal((await call('sessions.stop', 'stop-worker')).code, 'stream-closed');
+  assert.equal(satellite.hostedSessionCount, 1);
+  await providerRegistered();
+  assert.equal(reports, 2);
+  t.mock.timers.tick(2);
+  await accepted.promise;
+  await providerRegistered();
+  assert.equal(satellite.hostedSessionCount, 0);
+  assert.deepEqual(closes, ['suspend-worker', 'stop-worker']);
+  assert.equal(state.getSession('stop-worker').bridgeExecutionEndConfirmed, true);
+});
+
+test('failed suspension reports retry on reconnect and backoff without closing the backend again', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let onRegistered;
+  let reports = 0;
+  let closes = 0;
+  const accepted = Promise.withResolvers();
+  const { state, satellite, call } = statusFixture(t, () => { closes++; }, patch => {
+    if (patch.status === 'closed') {
+      assert.equal(patch.bridgeExecutionEnded, true);
+      return;
+    }
+    assert.equal(patch.status, 'suspended');
+    assert.equal(patch.bridgeExecutionSuspended, true);
+    if (++reports !== 3) throw new BridgeError('stream-closed', 'Gateway did not accept suspension');
+    accepted.resolve();
+  }, undefined, {
+    onRegistration(callback) { onRegistered = callback; },
+    terminalReportRetryMs: 1,
+  });
+  await satellite.start();
+  const id = 'retry-suspension';
+  assert.equal((await call('sessions.create', id)).ok, true);
+  assert.equal((await call('sessions.stop', id, { suspend: true })).code, 'stream-closed');
+  await onRegistered();
+  assert.equal(reports, 2);
+  t.mock.timers.tick(1);
+  assert.equal(reports, 2);
+  t.mock.timers.tick(1);
+  await accepted.promise;
+  await onRegistered();
+  assert.equal(state.getSession(id).status, 'suspended');
+  assert.equal(state.getSession(id).bridgeSuspensionConfirmed, true);
+  assert.notEqual(state.getSession(id).bridgeExecutionEndConfirmed, true);
+  assert.equal(closes, 1);
+  assert.equal(satellite.hostedSessionCount, 0);
+
+  const superseded = 'superseded-suspension-report';
+  assert.equal((await call('sessions.create', superseded)).ok, true);
+  assert.equal((await call('sessions.stop', superseded, { suspend: true })).code, 'stream-closed');
+  assert.equal((await call('sessions.stop', superseded)).ok, true);
+  await onRegistered();
+  assert.equal(state.getSession(superseded).status, 'closed');
+  assert.equal(reports, 4);
+  assert.equal(closes, 2);
+});
+
+test('a retry with authoritative proof the stopped incarnation is gone clears the entry', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let missing = false;
+  let providerRegistered;
+  let reports = 0;
+  let closes = 0;
+  const { state, satellite, call } = statusFixture(t, () => { closes++; }, () => {
+    reports++;
+    throw new BridgeError(missing ? 'not-found' : 'stream-closed', 'Gateway did not accept the stop report');
+  }, undefined, {
+    isMissing: (_id, options) => missing && options?.requireWriter === true,
+    onRegistration(onRegistered) { providerRegistered = onRegistered; },
+    terminalReportRetryMs: 1,
+  });
+  await satellite.start();
+  const sessionId = 'gone-worker';
+  assert.equal((await call('sessions.create', sessionId)).ok, true);
+  assert.equal((await call('sessions.stop', sessionId)).code, 'stream-closed');
+  assert.equal(satellite.hostedSessionCount, 1);
+  missing = true;
+  await providerRegistered();
+  t.mock.timers.tick(30_000);
+  assert.equal(satellite.hostedSessionCount, 0);
+  assert.equal((await satellite.drain({ graceMs: 0 })).drained, true);
+  assert.equal(reports, 2);
+  assert.equal(closes, 1);
+  assert.equal(state.getSession(sessionId).status, 'idle');
+});
+
+test('the Bridge CLI retries incomplete drain without blocking the other sessions', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let canExit = false;
+  let canReport = false;
+  const closes = [];
+  const results = [];
+  const renewals = [];
+  const turn = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const sessionId = 'retry-stop';
+  const { state, actor, satellite, call } = statusFixture(t, async id => {
+    closes.push(id);
+    if (id === sessionId && !canExit) throw new Error('Backend is still running');
+  }, (patch, id) => {
+    if (patch.bridgeExecutionEnded && id === sessionId && !canReport) throw new BridgeError('unreachable', 'Gateway is unavailable');
+  }, () => closes.push('deregister'), {
+    onRenew(id) { renewals.push(id); },
+    send() { started.resolve(); return turn.promise; },
+    cancel() { turn.reject(new BridgeError('turn-cancelled', 'Drain requested cancellation')); },
+  });
+  await satellite.start();
+  assert.equal((await call('sessions.create', sessionId)).ok, true);
+  assert.equal((await call('sessions.create', 'healthy')).ok, true);
+  const { taskId } = state.createTask({ title: 'Run the task', targetMachineId: actor.machineId,
+    createdBy: actor.principal, payload: { sessionId } });
+  const polling = satellite.pollDispatchOnce({ actor });
+  await Promise.race([started.promise, polling.then(() => assert.fail('The task turn did not start'))]);
+  await finishBridgeDrain(satellite, {
+    graceMs: 0, onIncomplete: result => results.push(result),
+    async waitForRetry() {
+      assert.equal(state.getSession('healthy').status, 'closed');
+      assert.notEqual(state.getSession(sessionId).status, 'closed');
+      assert.equal(closes.includes('deregister'), false);
+      const offset = renewals.length;
+      t.mock.timers.tick(40_000);
+      if (!canExit) {
+        assert.ok(state.getTask(taskId).claim);
+        assert.deepEqual(renewals.slice(offset), [taskId]);
+        canExit = true;
+      } else {
+        assert.equal(state.getTask(taskId).claim, null);
+        assert.deepEqual(renewals.slice(offset), []);
+        canReport = true;
+      }
+    },
+  });
+  assert.deepEqual(results.map(result => [result.remainingSessions, result.pendingTaskLeases]), [[1, 1], [1, 0]]);
+  assert.equal(closes.filter(id => id === sessionId).length, 2);
+  assert.equal(closes.at(-1), 'deregister');
+  assert.equal(satellite.hostedSessionCount, 0);
+  assert.equal(state.getTask(taskId).claim, null);
+  await polling;
+});
+
+test('drain releases a confirmed worker lease without waiting for another backend', async t => {
+  const slowExit = Promise.withResolvers();
+  const fastReport = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const turn = Promise.withResolvers();
+  const { state, actor, satellite, call } = statusFixture(t, async id => {
+    if (id === 'slow-worker') await slowExit.promise;
+  }, (patch, id) => {
+    if (patch.bridgeExecutionEnded && id === 'fast-worker') fastReport.resolve();
+  }, undefined, {
+    send() { started.resolve(); return turn.promise; },
+    cancel() { turn.reject(new BridgeError('turn-cancelled', 'Drain requested cancellation')); },
+  });
+  await satellite.start();
+  for (const id of ['fast-worker', 'slow-worker']) {
+    assert.equal((await call('sessions.create', id)).ok, true);
+  }
+  const { taskId } = state.createTask({ title: 'Run the task', targetMachineId: actor.machineId,
+    createdBy: actor.principal, payload: { sessionId: 'fast-worker' } });
+  const polling = satellite.pollDispatchOnce({ actor });
+  await Promise.race([started.promise, polling.then(() => assert.fail('A task turn did not start'))]);
+  const draining = satellite.drain({ graceMs: 0 });
+  await fastReport.promise;
+  const fastLease = state.getTask(taskId).claim;
+  const slowStatus = state.getSession('slow-worker').status;
+  slowExit.resolve();
+  assert.equal((await draining).drained, true);
+  await polling;
+  assert.equal(fastLease, null);
+  assert.equal(slowStatus, 'idle');
+});
 
 function createMockBackendFactory({ delayMs = 0, failOn = null, onPrompt = null } = {}) {
   const closedSessions = [];
@@ -73,7 +970,7 @@ function createMockBackendFactory({ delayMs = 0, failOn = null, onPrompt = null 
       },
     };
   };
-  return { factory, closedSessions, cancelledTurns };
+  return { factory: verifiedBackend(factory), closedSessions, cancelledTurns };
 }
 
 async function captureConsoleLog(fn) {
@@ -688,7 +1585,7 @@ describe('bridge satellite: end-to-end sessions, peer messaging/asks, dispatch, 
 
   test('security & concurrency regressions: session hijack, dispatch injection, handoff theft, ask replay, turn TOCTOU, adminRoles, and >128 KiB output bounds', async () => {
     const slowMock = createMockBackendFactory({ delayMs: 40 });
-    const hugeFactory = async ({ sessionId }) => ({
+    const hugeFactory = verifiedBackend(async ({ sessionId }) => ({
       kind: 'custom',
       closed: false,
       async send() {
@@ -696,7 +1593,7 @@ describe('bridge satellite: end-to-end sessions, peer messaging/asks, dispatch, 
       },
       async cancel() {},
       async close() {},
-    });
+    }));
     const connA = await connectAs('ws-sec-a', 'tok-bridge-a');
     const connB = await connectAs('ws-sec-b', 'tok-bridge-b');
     const satA = createBridgeSatellite({
@@ -899,7 +1796,7 @@ describe('bridge satellite: end-to-end sessions, peer messaging/asks, dispatch, 
         connector: { principal: 'bridge-exp', async registerProvider() { return { registrationId: 'r', async deregister() {} }; } },
         stateClient: expStore,
         backendFactories: {
-          fast: async () => ({ kind: 'custom', closed: false, async send({ prompt }) { return { output: `reclaimed:${prompt}`, truncated: false, metadata: {} }; }, async cancel() {}, async close() {} }),
+          fast: verifiedBackend(async () => ({ kind: 'custom', closed: false, async send({ prompt }) { return { output: `reclaimed:${prompt}`, truncated: false, metadata: {} }; }, async cancel() {}, async close() {} })),
         },
         defaultBackend: 'fast',
         nowMs: () => fakeNow,
@@ -937,6 +1834,7 @@ describe('bridge backends: real subprocess adapters & credential-free environmen
       '  if (!line.trim()) return;',
       '  const msg = JSON.parse(line);',
       '  if (msg.op === "prompt") {',
+      '    if (msg.prompt === "exit-now") process.exit(1);',
       '    const leaked = Boolean(process.env.APERTURE_TEST_SECRET_TOKEN);',
       '    const allowed = process.env.APERTURE_TEST_ALLOWED || "";',
       '    process.stdout.write(JSON.stringify({ id: msg.id, ok: true, output: `worker:${msg.prompt}`, metadata: { leaked, allowed, sid: process.env.APERTURE_BRIDGE_SESSION_ID } }) + "\\n");',
@@ -967,18 +1865,21 @@ describe('bridge backends: real subprocess adapters & credential-free environmen
     process.env.APERTURE_TEST_SECRET_TOKEN = 'must-not-leak';
     process.env.APERTURE_TEST_ALLOWED = 'ok-val';
     try {
+      const exited = Promise.withResolvers();
       const backend = createStdioNdjsonBackend({
         kind: 'stdio-ndjson',
         command: process.execPath,
         args: [ndjsonWorkerPath],
         envAllowlist: ['APERTURE_TEST_ALLOWED'],
-      }, { sessionId: 'sess-ndjson-1' });
+      }, { sessionId: 'sess-ndjson-1', onUnexpectedExit: exited.resolve });
       try {
         const r1 = await backend.send({ prompt: 'ping-1', timeoutMs: 4000 });
         assert.equal(r1.output, 'worker:ping-1');
         assert.equal(r1.metadata.leaked, false, 'Ambient secret env must never leak to Bridge worker');
         assert.equal(r1.metadata.allowed, 'ok-val');
         assert.equal(r1.metadata.sid, 'sess-ndjson-1');
+        await assert.rejects(backend.send({ prompt: 'exit-now', timeoutMs: 4000 }), { code: 'backend-exited' });
+        assert.deepEqual(await exited.promise, { code: 1, signal: null, boundaryConfirmed: false, rootExited: true, cleanupPending: false });
       } finally {
         await backend.close();
       }
@@ -988,7 +1889,7 @@ describe('bridge backends: real subprocess adapters & credential-free environmen
     }
   });
 
-  test('[os-boundary] command backend pipes prompt over stdin with sanitized env and bounded output', async () => {
+  test('[os-boundary] command backend pipes prompt over stdin with sanitized env and bounded output', async t => {
     const prevSecret = process.env.APERTURE_TEST_SECRET_TOKEN;
     process.env.APERTURE_TEST_SECRET_TOKEN = 'must-not-leak';
     try {
@@ -1002,7 +1903,23 @@ describe('bridge backends: real subprocess adapters & credential-free environmen
         assert.equal(res.output, 'cmd[CLEAN]:hello-world-l');
         assert.equal(res.truncated, true);
       } finally {
-        await backend.close();
+        assert.equal((await backend.close()).boundaryConfirmed, false);
+      }
+      const { state, actor, satellite } = statusFixture(t, () => {}, undefined, undefined, {
+        backends: {
+          command: { kind: 'command', command: process.execPath, args: [cmdWorkerPath] },
+          stdio: { kind: 'stdio-ndjson', command: process.execPath, args: [ndjsonWorkerPath] },
+        },
+      });
+      try {
+        for (const [name, output] of [['command', 'cmd[CLEAN]:dispatch'], ['stdio', 'worker:dispatch']]) {
+          const task = state.createTask({ title: 'Dispatch to a built-in backend', targetMachineId: actor.machineId,
+            createdBy: actor.principal, payload: { backend: name, prompt: 'dispatch' } });
+          assert.equal((await satellite.pollDispatchOnce({ actor })).results[0]?.result?.output, output);
+          assert.equal(state.getTask(task.taskId).status, 'completed');
+        }
+      } finally {
+        assert.equal((await satellite.drain({ graceMs: 0 })).drained, true);
       }
     } finally {
       if (prevSecret === undefined) delete process.env.APERTURE_TEST_SECRET_TOKEN; else process.env.APERTURE_TEST_SECRET_TOKEN = prevSecret;

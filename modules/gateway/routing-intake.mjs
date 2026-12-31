@@ -377,6 +377,8 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
       );
       CREATE UNIQUE INDEX IF NOT EXISTS intake_owner_key ON intake_items (owner, idempotency_key) WHERE idempotency_key IS NOT NULL;
       CREATE INDEX IF NOT EXISTS intake_owner_status ON intake_items (owner, status);
+      CREATE INDEX IF NOT EXISTS intake_created_task ON intake_items (json_extract(result_ref_json, '$.threadId'))
+        WHERE json_extract(final_route_json, '$.routeKind') = 'new_task';
       CREATE TABLE IF NOT EXISTS routing_decisions (
         decision_id TEXT PRIMARY KEY, intake_id TEXT NOT NULL REFERENCES intake_items(intake_id),
         owner TEXT NOT NULL, source_kind TEXT NOT NULL, engine_version TEXT NOT NULL, message_excerpt TEXT NOT NULL,
@@ -446,6 +448,15 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
 
   function getIntake(intakeId) {
     return itemFromRow(db.prepare('SELECT * FROM intake_items WHERE intake_id = ?').get(id(intakeId, 'intakeId')));
+  }
+
+  function getTaskIntake(threadId) {
+    return itemFromRow(db.prepare(`SELECT * FROM intake_items
+      WHERE json_extract(result_ref_json, '$.threadId') = ?
+        AND json_extract(final_route_json, '$.routeKind') = 'new_task'
+      ORDER BY (COALESCE(json_extract(requirements_json, '$.dedicatedAgent'), 0) = 1
+        OR json_extract(final_route_json, '$.proposedAssignmentMode') = 'dedicated') DESC, created_at, intake_id LIMIT 1`)
+      .get(id(threadId, 'threadId')));
   }
 
   function requireItem(intakeId) {
@@ -682,7 +693,7 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
     });
   }
 
-  return { dbPath, bindWriterLease, submitIntake, getIntake, listIntake, decideIntake, markDispatched, completeInstantAnswer, listRoutingDecisions,
+  return { dbPath, bindWriterLease, submitIntake, getIntake, getTaskIntake, listIntake, decideIntake, markDispatched, completeInstantAnswer, listRoutingDecisions,
     getTuningSummary, exportTuningDataset, getPolicy, setPolicy, snapshot: destination => snapshot(db, destination),
     close: () => db.close() };
 }

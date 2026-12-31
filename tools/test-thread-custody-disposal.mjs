@@ -887,13 +887,14 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       const blocked = await retirement;
       assert.equal(blocked.retired, false);
       assert.equal(blocked.session.status, 'draining');
+      assert.equal(blocked.session.executionEndConfirmed, true);
       assert.deepEqual(blocked.blockingClaims.map(record => record.claimId), [claim.claimId]);
       assert.equal(store.getClaim(claim.claimId).status, 'requires-settlement');
       assert.equal(store.getClaim(stillClean.claimId).status, 'active');
       assert.equal(store.getThread('thread').activeSessionId, sessionId);
       await report('clean');
       assert.equal((await retire()).retired, true);
-      assert.deepEqual(requests, [blocked.session.metadata.idleRetirement.id, blocked.session.metadata.idleRetirement.id]);
+      assert.deepEqual(requests, [blocked.session.metadata.idleRetirement.id]);
       assert.equal(store.getClaim(claim.claimId).status, 'released');
       assert.equal(store.getThread('thread').activeSessionId, null);
     } finally {
