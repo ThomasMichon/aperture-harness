@@ -18,6 +18,7 @@ Aperture Harness is a Switchframe-managed suite of composable tools, services, a
 
 ## Workflow & validation
 
+- **Plan & self-review before opening a PR:** Before starting a non-trivial slice, verify the design against the owning `visions/*.md` and write a crisp plan with explicit invariants and acceptance boundaries. Perform a local self-review (and rubber-duck check for non-trivial changes) before pushing so PR review stays anchored and converges in **1–2 cycles** rather than burning budget on open-ended revision rounds.
 - All pull requests target **`dev`** (squash-merged). `.github/workflows/validate-and-promote.yml` promotes validated `dev` commits to **`current`** (atomically aliasing `main`), and `.github/workflows/promote-stable.yml` reflects soaked `current` releases onto **`stable`** weekly (or via explicit hotfix dispatch) with zero second build.
 - Sole Maintainer: `@ThomasMichon`. Changes under `.github/workflows/`, `.github/actions/`, and `.github/CODEOWNERS` are restricted to `@ThomasMichon`.
 - **Two-tier test isolation & host E2E rule:**

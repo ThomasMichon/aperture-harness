@@ -1,6 +1,14 @@
 # Review Guidance — Aperture Harness
 
-This file guides automated (Copilot) and human pull-request reviews for `aperture-harness`. Apply standard high-signal code-review rigor (logic bugs, concurrency races, protocol/framing defects, injection & auth flaws, resource leaks, error paths) **and** enforce the system invariants below with a strong hand.
+This file guides automated (Copilot) and human pull-request reviews for `aperture-harness`. Apply standard high-signal code-review rigor (logic bugs, concurrency races, protocol/framing defects, injection & auth flaws, resource leaks, error paths) **and** enforce the system invariants below while driving every PR toward rapid convergence.
+
+## 0. Plan-anchored convergence & bounded review cycles
+
+Keep reviews focused, concrete, and convergent (target **1–2 review cycles**):
+
+- **Anchor to the owning vision & stated plan:** Review changes against the owning `visions/*.md` contract and the PR's stated architectural scope and acceptance boundary. Do not use PR review for open-ended architecture exploration or unrequested scope expansion into unrelated files or future phases.
+- **Concrete defects only (no speculative cascades):** Flag high-confidence correctness, security, data-loss, or explicit vision-invariant defects with clear impact. Do **not** raise speculative multi-fault cascades (for example, chained transport loss + concurrent operator edit + mid-flight reload) unless the owning vision explicitly requires that invariant, and do not churn on style, naming, or optional defensive ceremony.
+- **Strict Round 2+ convergence:** On follow-up commits after the initial review, verify that prior findings are resolved and flag **only** regressions or newly introduced Critical/High defects in the fix diff. Do **not** start fresh exploratory passes over unchanged code or invent new waves of Medium/Low nitpicks; once prior issues are fixed without introducing a High/Critical regression, conclude cleanly with **0 open issues**.
 
 ## 1. Branch & governance checks
 
