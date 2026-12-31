@@ -90,6 +90,7 @@ jobs:
 
           node dev-src/tools/promote-suite.mjs "$RUNNER_TEMP/draft"
           node switchframe/runtime/cli.mjs promote "$RUNNER_TEMP/draft" "$RUNNER_TEMP/promoted"
+          node dev-src/tools/promote-suite.mjs --include-marketplace "$RUNNER_TEMP/draft" "$RUNNER_TEMP/promoted"
 
           find out -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
           cp -a "$RUNNER_TEMP/promoted/." out/

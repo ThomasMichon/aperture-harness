@@ -1,0 +1,10 @@
+{
+  "name": "aperture-harness-harness",
+  "description": "Diagnose installed Aperture Harness tools and check release and rollout status.",
+  "version": "0.0.0",
+  "runtimeScope": "none",
+  "homepage": "https://github.com/ThomasMichon/aperture-harness",
+  "repository": "https://github.com/ThomasMichon/aperture-harness",
+  "license": "MIT",
+  "skills": "skills/"
+}

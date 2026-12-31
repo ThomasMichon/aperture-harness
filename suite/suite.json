@@ -9,6 +9,10 @@
   "release": {
     "version": "0.4.0"
   },
+  "marketplace": {
+    "path": "plugins",
+    "stableId": "aperture-harness-local"
+  },
   "budgets": {
     "maxFileCount": 500
   },
