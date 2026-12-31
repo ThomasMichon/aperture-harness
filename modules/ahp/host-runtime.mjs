@@ -3205,6 +3205,7 @@ export async function startProductionAhpHost({
     hostRecord,
     ahpReg,
     controlReg,
+    pendingContinuations: hostPendingContinuations,
     async dispose() {
       hostDisposing = true;
       watcher?.close();

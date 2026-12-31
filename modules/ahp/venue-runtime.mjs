@@ -1302,6 +1302,7 @@ export async function startVenueRuntime({
           : activeNativeMap.get(toolName);
         if (direct && !mapped) throw new Error(`Tool "${direct.name}" is not muxed for this Venue attachment`);
         if (!mapped) return;
+        if (!direct && (!attRecord.admitting || !isAttachmentCurrent())) return;
 
         function complete(result) {
           if (!direct) {
