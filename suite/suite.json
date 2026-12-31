@@ -238,7 +238,8 @@
         "--auto-non-admin"
       ],
       "job": {
-        "intervalSec": 300,
+        "intervalSec": 1800,
+        "onSlotChange": "any",
         "overlap": "skip",
         "timeoutSec": 300
       }

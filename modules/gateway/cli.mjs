@@ -6,6 +6,7 @@ import {
 } from './authority-store-paths.mjs';
 export { gatewayAuthorityStorePaths } from './authority-store-paths.mjs';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, watch, writeFileSync } from 'node:fs';
+import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,6 +31,75 @@ import { createGatewayHub } from './server.mjs';
 import { createCustodyReleaseVerifier, readCustodyKeyFile } from './custody-attestation.mjs';
 import { openPipeStream, registerDualTierSshProviders, sendLocalGatewayIpc } from './ssh-bridge.mjs';
 import { assertValidNamespace, emitSshConfigFragments, scanExternalSshAliases } from './ssh-config.mjs';
+
+export function defaultSwitchframeRootDir({
+  homeDir = homedir(),
+  localAppData = process.env.LOCALAPPDATA,
+  platform = process.platform,
+} = {}) {
+  return platform === 'win32'
+    ? join(localAppData || join(homeDir, 'AppData', 'Local'), '.aperture', 'switchframe')
+    : join(homeDir, '.local', 'share', '.aperture', 'switchframe');
+}
+
+export async function nudgeLocalSwitchframeSupervisor({
+  suiteId = null,
+  reason = 'gateway-nudge',
+  switchframeRoot = null,
+  timeoutMs = 2500,
+} = {}) {
+  const sfRoot = switchframeRoot ? resolve(switchframeRoot) : defaultSwitchframeRootDir();
+  let pipePath = null;
+  for (const name of ['supervisor.json', 'daemon.json']) {
+    const p = join(sfRoot, name);
+    if (!existsSync(p)) continue;
+    try {
+      const doc = JSON.parse(readFileSync(p, 'utf8'));
+      if (typeof doc?.pipe === 'string' && doc.pipe.trim()) {
+        pipePath = doc.pipe.trim();
+        break;
+      }
+    } catch { /* Try next candidate. */ }
+  }
+  if (!pipePath) {
+    return { ok: false, skipped: true, reason: 'supervisor-pipe-not-found', switchframeRoot: sfRoot };
+  }
+  const payload = {
+    cmd: 'reconcile',
+    ...(typeof suiteId === 'string' && /^[a-z0-9][a-z0-9_-]{0,63}$/u.test(suiteId.trim()) ? { suiteId: suiteId.trim() } : {}),
+    ...(typeof reason === 'string' && reason.trim() ? { reason: reason.trim().slice(0, 128) } : {}),
+  };
+  return await new Promise(resolvePromise => {
+    let settled = false;
+    let buf = '';
+    const finish = out => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { sock.destroy(); } catch {}
+      resolvePromise(out);
+    };
+    const sock = createConnection(pipePath);
+    const timer = setTimeout(() => finish({ ok: false, skipped: true, reason: 'supervisor-ipc-timeout' }), timeoutMs);
+    timer.unref();
+    sock.setEncoding('utf8');
+    sock.once('error', err => finish({ ok: false, skipped: true, reason: err?.code || err?.message || 'supervisor-ipc-error' }));
+    sock.once('connect', () => {
+      sock.write(`${JSON.stringify(payload)}\n`);
+    });
+    sock.on('data', chunk => {
+      buf += chunk;
+      const nl = buf.indexOf('\n');
+      if (nl === -1) return;
+      try {
+        finish(JSON.parse(buf.slice(0, nl)));
+      } catch (err) {
+        finish({ ok: false, skipped: true, reason: `invalid-supervisor-reply: ${err.message}` });
+      }
+    });
+    sock.once('close', () => finish({ ok: false, skipped: true, reason: 'supervisor-ipc-closed' }));
+  });
+}
 
 export function parseArgs(argv) {
   const positional = [];
@@ -1681,6 +1751,12 @@ export async function main(argv) {
           getAuth: () => resolveAuthSpecAsync(resolveConnectorEntryAuthSpec(entry), activeAuthChildren),
           pipePath,
           allowOfflineStart: true,
+          onReconcileNudge: msg => {
+            void nudgeLocalSwitchframeSupervisor({
+              suiteId: msg?.suiteId || null,
+              reason: msg?.source || 'gateway-nudge',
+            });
+          },
         });
         startingConnectors.add(connector);
         const sessionObj = { configSig, entry, ns, pipePath, drainGraceMs, connector, genPtrFile: null };

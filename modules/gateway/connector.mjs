@@ -40,6 +40,7 @@ export function createGatewayConnector({
   minReconnectMs = 500,
   maxReconnectMs = 30_000,
   allowOfflineStart = false,
+  onReconcileNudge = null,
 } = {}) {
   assertValidName(machineId, 'machineId');
   if (headers !== null && headers !== undefined && typeof headers !== 'function') {
@@ -407,6 +408,14 @@ export function createGatewayConnector({
             return;
           }
           if (msg.op === 'pong') return;
+          if (msg.op === 'reconcile-nudge') {
+            if (typeof onReconcileNudge === 'function') {
+              try {
+                Promise.resolve(onReconcileNudge(msg)).catch(() => {});
+              } catch { /* Non-fatal nudge handler error. */ }
+            }
+            return;
+          }
 
           if (msg.reqId && pendingReqs.has(msg.reqId)) {
             const p = pendingReqs.get(msg.reqId);
