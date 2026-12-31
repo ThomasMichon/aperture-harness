@@ -565,6 +565,68 @@ describe('Fleet Steward regressions', () => {
     assert.deepEqual(new Set(agendaView.unattended.map(item => item.id)), new Set([queueIds.terminated, queueIds.returned]));
     assert.deepEqual(new Set(agendaView.blockedAndStalled.map(item => item.assignmentStatus)), new Set(['waiting_steer', 'waiting_schedule']));
   });
+
+  test('a reassignment replay uses the original binding, not a replacement session', async t => {
+    const queue = openAgentQueueStore(':memory:');
+    t.after(() => queue.close());
+    const f = smallFixture(t, { agentQueueStore: queue });
+    const source = f.session('source');
+    f.session('target');
+    f.task('task');
+    const row = queue.enqueue({ owner: actor, sessionId: source.sessionId, sessionCreatedAt: source.createdAt,
+      machineId: 'node-a', threadId: 'task', title: 'Review the plan' });
+    const request = { queueItemId: row.queueItemId, expectedRevision: row.revision, sessionId: 'target', idempotencyKey: 'move-once' };
+    const moved = await f.result('applyAssignment', request);
+    f.state.updateSessionStatus(source.sessionId, { status: 'closed' });
+    f.session(source.sessionId, { machineId: 'node-b', owner: other.principal });
+    assert.deepEqual(await f.result('applyAssignment', request), moved);
+  });
+
+  test('activity scrubbing finds a key block after a path before saving the summary', async t => {
+    const f = smallFixture(t);
+    const session = f.session('worker');
+    const body = 'synthetic-key-block-body';
+    const label = 'PRIVATE KEY';
+    await f.result('updateAgentContext', { sessionId: session.sessionId, expectedRevision: session.revision,
+      activitySummary: `Inspecting /workspace/example-key: -----BEGIN ${label}-----\n${body}\n-----END ${label}-----` });
+    const summary = f.state.getSession(session.sessionId).metadata.stewardContext.activitySummary;
+    assert.match(summary, /REDACTED_PATH/u);
+    assert.doesNotMatch(summary, /synthetic-key-block-body|\/workspace\/example-key/u);
+  });
+
+  test('new steward enqueues keep supplied extensions when overlaying inherited requirements', async t => {
+    const queue = openAgentQueueStore(':memory:');
+    t.after(() => queue.close());
+    const f = smallFixture(t, { agentQueueStore: queue });
+    f.session('worker');
+    f.task('task', { metadata: { machineId: 'node-a', requirements: { dedicatedAgent: true } } });
+    const extension = { reviewClass: 'documentation' };
+    const item = await f.result('applyAssignment', { sessionId: 'worker', threadId: 'task', assignmentMode: 'dedicated',
+      idempotencyKey: 'enqueue-extension', requirements: { dedicatedAgent: false, extension } });
+    const stored = queue.get(item.queueItemId).requirements;
+    assert.deepEqual(stored.extension, extension);
+    assert.equal(stored.dedicatedAgent, true);
+  });
+
+  test('snapshot and Master Agenda combine exit criteria even when the queue has none', async t => {
+    const duplicate = { id: 'check-review', kind: 'manual' };
+    const task = { threadId: 'task', title: 'Review the plan', owner: actor, mode: 'Plan', conversationStatus: 'open',
+      metadata: { machineId: 'node-a', requirements: { exitCriteria: ['Metadata check', duplicate] } },
+      contract: { exitCriteria: [duplicate, 'Contract check'] } };
+    const forum = { getThread: () => task, iterateThreads: () => [task], getWorkerBinding: () => null,
+      listSteeringCards: () => ({ cards: [] }) };
+    const intake = { intakeId: 'intake', owner: actor, machineId: 'node-a', status: 'dispatched',
+      resultRef: { threadId: task.threadId }, finalRoute: { routeKind: 'new_task' }, requirements: { exitCriteria: ['Intake check'] } };
+    const returned = { queueItemId: 'returned', threadId: task.threadId, owner: actor, machineId: 'node-a',
+      status: 'returned', assignmentMode: 'queued', requirements: { exitCriteria: [] } };
+    const f = smallFixture(t, { getForumStore: () => forum, routingIntakeStore: { listIntake: () => ({ items: [intake] }) },
+      agentQueueStore: { list: ({ status }) => status === 'returned' ? [returned] : [] } });
+    const expected = ['Metadata check', duplicate, 'Intake check', 'Contract check'];
+    const snapshot = await f.result('snapshot');
+    assert.deepEqual(snapshot.openPosts.find(post => post.kind === 'thread').requirements.exitCriteria, expected);
+    const agenda = await f.result('masterAgenda');
+    assert.deepEqual(agenda.unattended.find(post => post.id === 'returned').requirements.exitCriteria, expected);
+  });
 });
 
 test('all steward calls refuse standby before consulting live companion state', async t => {

@@ -48,13 +48,11 @@ function boundedText(value, max) {
 export function sanitizeActivitySummary(value) {
   if (value === null) return null;
   if (typeof value !== 'string') throw invalid('activitySummary must be a string or null');
-  // Redact before and after the canonical scrubber: it normalizes escaped separators.
-  const paths = text => text
+  const scrubbed = scrubSessionExcerpt(value, 65_536, { redactEmail: true }).text ?? '';
+  return scrubbed
     .replace(/(["'])(?:[A-Za-z](?::|%3a)|~)?(?:[\\/]|%2f|%5c)[^\r\n]*?\1/giu, '[REDACTED_PATH]')
-    .replace(/(^|[\s=:(),{[`<>])(?:[A-Za-z](?::|%3a)|~)?(?:[\\/]|%2f|%5c)[^\r\n]*/giu, '$1[REDACTED_PATH]');
-  const prepared = value.length > 65_536 ? value : paths(value);
-  const scrubbed = scrubSessionExcerpt(prepared, 65_536, { redactEmail: true }).text ?? '';
-  return paths(scrubbed).replaceAll('[REDACTED]', 'REDACTED')
+    .replace(/(^|[\s=:(),{[`<>])(?:[A-Za-z](?::|%3a)|~)?(?:[\\/]|%2f|%5c)[^\r\n]*/giu, '$1[REDACTED_PATH]')
+    .replaceAll('[REDACTED]', 'REDACTED')
     .replace(/[\p{Cc}\u2028\u2029]+/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, 240) || null;
 }
 
@@ -106,6 +104,14 @@ function group(items, key) {
 const index = (items, key) => new Map(items.map(item => [item[key], item]));
 const recentFirst = (a, b) => compareText(b.updatedAt ?? '', a.updatedAt ?? '');
 
+function combineExitCriteria(sources) {
+  const criteria = new Map();
+  for (const source of sources) {
+    for (const criterion of array(source?.exitCriteria)) criteria.set(JSON.stringify(criterion), criterion);
+  }
+  return [...criteria.values()];
+}
+
 function requirementsOf(...sources) {
   const specialties = new Map();
   for (const source of sources) {
@@ -113,7 +119,7 @@ function requirementsOf(...sources) {
       if (safeSpecialty(name)) specialties.set(name.trim().toLowerCase(), name.trim());
     }
   }
-  const criteria = sources.find(source => Array.isArray(source?.exitCriteria))?.exitCriteria ?? [];
+  const criteria = combineExitCriteria(sources);
   return {
     dedicatedAgent: sources.some(source => source?.dedicatedAgent === true),
     requiredSpecialty: [...specialties.values()].slice(0, 32),
@@ -125,7 +131,6 @@ export function resolveStewardRequirements({ thread, item, intakes = [], require
   const taskSources = [thread?.requirements, thread?.metadata?.requirements, thread?.contract];
   const sources = [requirements, item?.requirements, ...intakes.map(intake => intake.requirements), ...taskSources];
   const specialties = new Map();
-  const criteria = new Map();
   for (const source of sources) {
     const required = source?.requiredSpecialty;
     if (required !== undefined && (!Array.isArray(required) || required.length > 32 || required.some(name => !safeSpecialty(name)))) {
@@ -136,7 +141,6 @@ export function resolveStewardRequirements({ thread, item, intakes = [], require
       if (!specialties.has(key)) specialties.set(key, name.trim());
     }
     if (source?.exitCriteria !== undefined && !Array.isArray(source.exitCriteria)) throw invalid('exitCriteria must be an array');
-    for (const criterion of source?.exitCriteria ?? []) criteria.set(JSON.stringify(criterion), criterion);
   }
   if (specialties.size > 32) throw invalid('The combined specialty requirements exceed 32 names');
   const reviewerSources = [...sources, ...agendaItems.filter(item => !SETTLED_AGENDA.has(item.status)
@@ -150,7 +154,7 @@ export function resolveStewardRequirements({ thread, item, intakes = [], require
     effective: {
       dedicatedAgent: thread?.metadata?.assignmentMode === 'dedicated' || item?.assignmentMode === 'dedicated'
         || intakes.some(dedicatedIntake) || sources.some(source => source?.dedicatedAgent === true),
-      requiredSpecialty: [...specialties.values()], exitCriteria: [...criteria.values()],
+      requiredSpecialty: [...specialties.values()], exitCriteria: combineExitCriteria(sources),
       priority: Math.min(100, Math.max(0, Math.round(priorityOf(priority, requirements?.priority, item?.priority, item?.requirements?.priority,
         ...intakes.flatMap(intake => [intake.finalRoute?.proposedPriority, intake.requirements?.priority]),
         thread?.metadata?.priority, ...taskSources.map(source => source?.priority), thread?.priority)))),

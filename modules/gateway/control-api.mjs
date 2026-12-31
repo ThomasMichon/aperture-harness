@@ -5448,7 +5448,7 @@ export function createControlPlane({
     function assertWork(item) {
       if (item.machineId != null) assertMachineAuthorized(item.machineId, actor, admin);
       const bound = item.sessionId && store.getSession(item.sessionId);
-      if (bound) access.assertSession(bound);
+      if (matchesQueueIncarnation(bound, item)) access.assertSession(bound);
       const task = access.thread(item.threadId);
       if (!task) throw new StateStoreError('not-found', 'Assignment Task not found');
       access.assertThread(task);
@@ -5499,7 +5499,7 @@ export function createControlPlane({
       if (missingStewardSpecialties(target.metadata?.stewardContext?.specialties, effective.requiredSpecialty).length) {
         throw new StateStoreError('specialty-required', 'The target does not meet the Task’s required specialties');
       }
-      return item.queueItemId ? { ...item.requirements, ...effective } : effective;
+      return { ...item.requirements, ...effective };
     } };
     if (params.queueItemId !== undefined) {
       if (params.threadId !== undefined || params.intakeId !== undefined || params.requirements !== undefined
