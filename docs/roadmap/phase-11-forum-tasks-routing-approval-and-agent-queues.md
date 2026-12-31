@@ -82,6 +82,10 @@ Part of the [Aperture Harness Roadmap](../../ROADMAP.md).
   - **Specialty/Availability/Load Assignment Proposer (`steward.proposeAssignment`) & Master Agenda (`steward.masterAgenda`):** Deterministic scoring + Moderator proposal workflow producing a coherent prioritized Master Agenda spanning pending route approvals, unattended posts, pending Steering Cards, active dedicated Tasks, queued per-agent follow-ups, and blocked/stalled work.
 - Expose typed `gateway-control/1` + `gateway mcp` operations (`steward.snapshot`, `steward.masterAgenda`, `steward.auditUnattended`, `steward.proposeAssignment`, `steward.applyAssignment`, `steward.updateAgentContext`) with unit tests (`tools/test-fleet-steward.mjs`).
 
+Use `steward.masterAgenda` for the six work groups, or `steward.snapshot` to see each agent’s load and obligations. Both views use a default page size of 50 and accept up to 200 rows per group. Pass the group’s `nextOffsets` value as `offset` for its next page. For an agent’s next queue page in the Master Agenda, pass its `nextItemOffset` as `queueOffset`. A response can contain fewer rows than requested to stay within the RPC size limit. Counts and assignment decisions include authorized records outside the current page.
+
+`steward.proposeAssignment` does not start a worker or change a queue. To accept a recommendation for an existing agent, send its `sessionId`, the recommended `assignmentMode`, and a unique `idempotencyKey` to `steward.applyAssignment`. Identify new work by its `threadId` or a linked `intakeId`. For a reassignment, send the existing `queueItemId` and its `expectedRevision` instead. A `spawn_dedicated` recommendation means the operator must obtain a fresh agent first. A standby Hub refuses steward requests because its state can be older than the companion stores.
+
 ### 11.4 — Web Workbench Primary `Forum & Tasks` Space, Rich `Workspaces & Chat` & Full-Clarity `Topology`
 - **Primary `Forum & Tasks` Tab (`modules/gateway/web-ui.mjs`):**
   - Replace `"Slow-Chat Inbox"` with **`Forum & Tasks`** as the **first and default tab** (migrating stored `activeTab === 'inbox'` seamlessly to `'forum'`).

@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { isSafeMetadataIdentifier, scrubSessionExcerpt } from '../excerpt-scrubber.mjs';
 import { assertSafeDatabasePaths, FORUM_MODES, makeSnapshotStagingPrivate, secureWindowsDatabasePaths, writeDatabaseSnapshot } from './forum-store.mjs';
+import { withExistingCompanionReader } from './sqlite-companion-reader.mjs';
 
 export const ROUTING_INTAKE_SCHEMA_VERSION = 1;
 export const ROUTE_KINDS = Object.freeze(new Set(['instant_answer', 'new_task', 'continue_task']));
@@ -338,6 +339,28 @@ function where(conditions) {
 
 const DECISION_ROWS = 'FROM routing_decisions d JOIN intake_items i ON i.intake_id = d.intake_id';
 
+function listIntakeRows(options, readRows) {
+  const conditions = [];
+  const args = [];
+  itemScope(options, conditions, args);
+  if (options.status != null) { conditions.push('i.status = ?'); args.push(enumValue(INTAKE_STATUSES, options.status, 'status')); }
+  if (options.sourceKind != null) { conditions.push('i.source_kind = ?'); args.push(enumValue(SOURCE_KINDS, options.sourceKind, 'sourceKind')); }
+  const cursor = cursorRow(options.cursor);
+  if (cursor) { conditions.push('i.rowid < ?'); args.push(cursor); }
+  const limit = boundedLimit(options.limit, 25, MAX_ITEM_PAGE);
+  const rows = readRows(options, `SELECT i.rowid AS cursor, i.* FROM intake_items i ${where(conditions)} ORDER BY i.rowid DESC LIMIT ?`, [...args, limit + 1]);
+  return { items: rows.slice(0, limit).map(itemFromRow), nextCursor: rows.length > limit ? String(rows[limit - 1].cursor) : null };
+}
+
+export function withRoutingIntakeReader(source, read) {
+  return withExistingCompanionReader(source, db => {
+    if (db) checkSchema(db, { required: true });
+    return read(db && {
+      listIntake: ({ cursor, limit } = {}) => listIntakeRows({ cursor, limit }, (_options, sql, args) => db.prepare(sql).all(...args)),
+    });
+  }, makeError, 'intake-unavailable');
+}
+
 export function openRoutingIntakeStore(dbPath = ':memory:', {
   now = () => Date.now(),
   withWriterLease: writerLease,
@@ -539,17 +562,7 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
   }
 
   function listIntake(options = {}) {
-    const conditions = [];
-    const args = [];
-    itemScope(options, conditions, args);
-    if (options.status != null) { conditions.push('i.status = ?'); args.push(enumValue(INTAKE_STATUSES, options.status, 'status')); }
-    if (options.sourceKind != null) { conditions.push('i.source_kind = ?'); args.push(enumValue(SOURCE_KINDS, options.sourceKind, 'sourceKind')); }
-    const cursor = cursorRow(options.cursor);
-    if (cursor) { conditions.push('i.rowid < ?'); args.push(cursor); }
-    const limit = boundedLimit(options.limit, 25, MAX_ITEM_PAGE);
-    const rows = readRows(options, `SELECT i.rowid AS cursor, i.* FROM intake_items i ${where(conditions)} ORDER BY i.rowid DESC LIMIT ?`, [...args, limit + 1]);
-    const items = rows.slice(0, limit).map(itemFromRow);
-    return { items, nextCursor: rows.length > limit ? String(rows[limit - 1].cursor) : null };
+    return listIntakeRows(options, readRows);
   }
 
   function decideIntake({ intakeId, actorPrincipal, expectedRevision, verdict, overrideRoute = null, feedback, answerText,

@@ -29,9 +29,9 @@ import { AUTONOMOUS_OCI_ENGINES, computeWorktreeBranch, createLocalOciDriver } f
 import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
 import { AgendaSchedulerError, openAgendaScheduler } from './agenda-scheduler.mjs';
 import { openAgentQueueStore, withAgentQueueReader } from './agent-queues.mjs';
-import { openRoutinesAndInboxStore } from './routines-and-inbox.mjs';
+import { openRoutinesAndInboxStore, withStewardRoutineReader } from './routines-and-inbox.mjs';
 import { openForumStore } from './forum-store.mjs';
-import { openRoutingIntakeStore } from './routing-intake.mjs';
+import { openRoutingIntakeStore, withRoutingIntakeReader } from './routing-intake.mjs';
 import {
   createKnowledgeDistiller,
   createModeratorCoordinator,
@@ -1492,6 +1492,25 @@ export function createGatewayHub({
     queueReclaimComplete: sessionId => pendingQueueReclaims.delete(sessionId),
     getRoutingIntakeStore,
     getRoutingIntakeStoreError: () => routingIntakeStoreError,
+    readStewardCompanions: read => {
+      for (const [active, configured, diagnostic, code] of [
+        [activeForumStore, resolvedForumPath, forumStoreError, 'forum-unavailable'],
+        [activeAgendaScheduler, resolvedAgendaPath, agendaUnavailable, 'agenda-unavailable'],
+        [activeForgeStore, forgeStorePath, forgeStoreError, 'forge-unavailable'],
+        [activeRoutingIntakeStore, null, routingIntakeStoreError, 'intake-unavailable'],
+      ]) {
+        if (!active && (diagnostic || configured)) {
+          throw new StateStoreError(diagnostic?.code ?? code, diagnostic?.message ?? 'Configured companion store is unavailable');
+        }
+      }
+      const readWithIntake = routingIntakeStore => {
+        const readWithRoutines = routinesStore => read({
+          routingIntakeStore, forumStore: activeForumStore, agendaScheduler: activeAgendaScheduler, forgeStore: activeForgeStore, routinesStore,
+        });
+        return activeRoutinesStore ? readWithRoutines(activeRoutinesStore) : withStewardRoutineReader(resolvedRoutinesPath, readWithRoutines);
+      };
+      return activeRoutingIntakeStore ? readWithIntake(activeRoutingIntakeStore) : withRoutingIntakeReader(resolvedIntakePath, readWithIntake);
+    },
     getArtifactStore: () => activeArtifactStore,
     steeringDecisionHandlers,
     getStatelessRouter: () => activeStatelessRouter,
