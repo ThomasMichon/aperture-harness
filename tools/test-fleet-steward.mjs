@@ -162,10 +162,9 @@ test('a routine waiting for evidence covers its Task; an escalation appears in t
   f.state.upsertHost({ hostId: 'host-a', machineId: 'node-a', service: 'ahp-host', role: 'provider', status: 'online', owner: actor });
   for (const [id, verdict] of [['wait', 'not-yet'], ['escalation', 'cannot-verify']]) {
     f.thread(`task-${id}`);
-    f.session(`worker-${id}`, { metadata: { hostId: 'host-a' } });
     routines.registerRoutine({ routineId: id, title: id, owner: actor, machineScope: ['node-a'], sourceThreadId: `task-${id}` });
     const { occurrence } = await routines.startOccurrence({ routineId: id, scheduleSlotKey: 'example',
-      spawnFreshSessionFn: () => ({ sessionId: `worker-${id}` }) });
+      spawnFreshSessionFn: ({ occurrenceId }) => f.session(`worker-${id}`, { metadata: { hostId: 'host-a', occurrenceId } }) });
     await routines.evaluateOccurrence({ occurrenceId: occurrence.occurrenceId, executionRevision: 1, artifactRevision: 1,
       evidence: { check: 'example' }, evaluateFn: () => verdict });
   }
@@ -404,11 +403,12 @@ describe('Fleet Steward regressions', () => {
 
   test('unsettled running and evaluating routine workers are not fresh dedicated candidates', async t => {
     const routinesStore = { stewardOccurrences: () => [
-      { status: 'running', sessionId: 'busy-routine' }, { status: 'awaiting-eval', sessionId: 'waiting-routine' },
+      { occurrenceId: 'busy-occ', status: 'running', sessionId: 'busy-routine' },
+      { occurrenceId: 'wait-occ', status: 'awaiting-eval', sessionId: 'waiting-routine' },
     ] };
     const f = smallFixture(t, { readStewardCompanions: read => read({ routinesStore }) });
-    f.session('busy-routine');
-    f.session('waiting-routine');
+    f.session('busy-routine', { metadata: { occurrenceId: 'busy-occ' } });
+    f.session('waiting-routine', { metadata: { occurrenceId: 'wait-occ' } });
     f.session('fresh');
     f.task('unrelated');
     const proposal = await f.result('proposeAssignment', { threadId: 'unrelated', requirements: { dedicatedAgent: true } });
@@ -444,16 +444,126 @@ describe('Fleet Steward regressions', () => {
     const f = smallFixture(t, { readStewardCompanions: read => read({ routinesStore }) });
     f.state.upsertHost({ hostId: 'host-a', machineId: 'node-a', service: 'ahp-host', role: 'provider', status: 'online', owner: actor });
     f.task('routine-task');
-    f.session('worker', { status: 'active', metadata: { hostId: 'host-a' } });
     routinesStore.registerRoutine({ routineId: 'scheduled', title: 'Scheduled work', owner: actor,
       machineScope: ['node-a'], sourceThreadId: 'routine-task' });
     await routinesStore.startOccurrence({ routineId: 'scheduled', scheduleSlotKey: 'example',
-      spawnFreshSessionFn: () => ({ sessionId: 'worker' }) });
+      spawnFreshSessionFn: ({ occurrenceId }) => f.session('worker', { status: 'active', metadata: { hostId: 'host-a', occurrenceId } }) });
     const covering = await f.result('snapshot');
     assert.deepEqual(covering.unattendedPosts, []);
     assert.equal(covering.openPosts[0].assignedSessionId, 'worker');
     f.state.updateSessionStatus('worker', { status: 'closed' });
     assert.deepEqual((await f.result('auditUnattended')).unattendedPosts.map(item => item.id), ['routine-task']);
+  });
+
+  test('reassignment keeps compatible fields already stored in the queue requirements', async t => {
+    const queue = openAgentQueueStore(':memory:');
+    t.after(() => queue.close());
+    const f = smallFixture(t, { agentQueueStore: queue });
+    f.session('source');
+    f.session('target', { metadata: profile('CI') });
+    f.task('task', { metadata: { machineId: 'node-a', requirements: { requiredSpecialty: ['CI'] } } });
+    const extension = { reviewClass: 'documentation' };
+    const item = queue.enqueue({ owner: actor, sessionId: 'source', machineId: 'node-a', threadId: 'task',
+      title: 'Review the plan', requirements: { extension, exitCriteria: ['Review the guide'] } });
+    const moved = await f.result('applyAssignment', { queueItemId: item.queueItemId, expectedRevision: item.revision,
+      sessionId: 'target', idempotencyKey: 'move-with-extension' });
+    const stored = queue.get(moved.queueItemId).requirements;
+    assert.deepEqual(stored.extension, extension);
+    assert.deepEqual(stored.exitCriteria, ['Review the guide']);
+    assert.deepEqual(stored.requiredSpecialty, ['CI']);
+  });
+
+  test('stale or untracked queue incarnations never cover work or qualify for a proposal', async t => {
+    const queue = openAgentQueueStore(':memory:');
+    t.after(() => queue.close());
+    const f = smallFixture(t, { agentQueueStore: queue, hasPendingQueueReclaim: id => id === 'pending-reclaim' });
+    const old = f.session('reopened');
+    f.session('legacy');
+    f.session('pending-reclaim');
+    f.session('fresh');
+    const listSessions = f.state.listSessions.bind(f.state);
+    t.mock.method(f.state, 'listSessions', () => listSessions().map(row => row.sessionId === 'legacy' ? { ...row, queueAwareRevision: null } : row));
+    f.task('stale-task');
+    f.task('untracked-task');
+    const stale = queue.enqueue({ owner: actor, sessionId: old.sessionId, sessionCreatedAt: old.createdAt, machineId: 'node-a',
+      threadId: 'stale-task', title: 'Review the old branch' });
+    const untracked = queue.enqueue({ owner: actor, sessionId: 'legacy', machineId: 'node-a', threadId: 'untracked-task', title: 'Verify the build' });
+    f.state.updateSessionStatus(old.sessionId, { status: 'closed' });
+    assert.notEqual(f.session(old.sessionId).createdAt, old.createdAt);
+    const audit = await f.result('auditUnattended');
+    assert.deepEqual(new Set(audit.unattendedPosts.filter(post => post.kind === 'returned_queue_item').map(post => post.id)),
+      new Set([stale.queueItemId, untracked.queueItemId]));
+    assert.deepEqual((await f.result('proposeAssignment')).candidates.map(candidate => candidate.sessionId), ['fresh']);
+  });
+
+  test('routine load and exclusivity prevent unrelated work without breaking assignment replay', async t => {
+    const queue = openAgentQueueStore(':memory:');
+    t.after(() => queue.close());
+    const occurrences = [];
+    const f = smallFixture(t, { agentQueueStore: queue, readStewardCompanions: read => read({
+      routinesStore: { stewardOccurrences: () => occurrences },
+    }) });
+    f.session('worker', { metadata: { occurrenceId: 'occurrence' } });
+    f.session('other-worker');
+    f.task('assigned-before-routine');
+    f.task('routine-task');
+    f.task('unrelated');
+    const args = { threadId: 'assigned-before-routine', sessionId: 'worker', idempotencyKey: 'assign-first' };
+    const applied = await f.result('applyAssignment', args);
+    occurrences.push({ occurrenceId: 'occurrence', sessionId: 'worker', threadId: 'routine-task', status: 'awaiting-eval' });
+    const snapshot = await f.result('snapshot');
+    const worker = snapshot.agents.find(agent => agent.sessionId === 'worker');
+    assert.equal(worker.loadScore, 4);
+    assert.equal(worker.availability, 'busy');
+    assert.deepEqual((await f.result('proposeAssignment', { threadId: 'unrelated' })).candidates.map(candidate => candidate.sessionId), ['other-worker']);
+    assert.equal((await f.request('applyAssignment', { threadId: 'unrelated', sessionId: 'worker', idempotencyKey: 'assign-unrelated' })).code,
+      'dedicated-agent-required');
+    assert.deepEqual(await f.result('applyAssignment', args), applied);
+    const queued = queue.enqueue({ owner: actor, sessionId: 'other-worker', machineId: 'node-a', threadId: 'unrelated', title: 'Unrelated work' });
+    assert.equal((await f.request('applyAssignment', { queueItemId: queued.queueItemId, expectedRevision: queued.revision,
+      sessionId: 'worker', idempotencyKey: 'move-unrelated' })).code, 'dedicated-agent-required');
+  });
+
+  test('an authorized routine covers its Task through the verified service-owned worker binding', async t => {
+    const routinesStore = { stewardOccurrences: () => ['matched', 'mismatched'].map(id => ({
+      occurrenceId: `${id}-occ`, sessionId: `${id}-worker`, threadId: `${id}-task`, status: 'running', owner: actor, machineScope: ['node-a'],
+    })) };
+    const f = smallFixture(t, { readStewardCompanions: read => read({ routinesStore }) });
+    f.state.upsertHost({ hostId: 'host-a', machineId: 'node-a', service: 'ahp-host', role: 'provider', status: 'online', owner: actor });
+    for (const id of ['matched', 'mismatched']) {
+      f.task(`${id}-task`);
+      f.session(`${id}-worker`, { owner: 'gateway-routines', status: 'active',
+        metadata: { hostId: 'host-a', occurrenceId: id === 'matched' ? 'matched-occ' : 'different-occ' } });
+    }
+    const snapshot = await f.result('snapshot');
+    assert.deepEqual(snapshot.agents, []);
+    assert.equal(snapshot.openPosts.find(post => post.id === 'matched-task').assignedSessionId, 'matched-worker');
+    assert.deepEqual(snapshot.unattendedPosts.map(post => post.id), ['mismatched-task']);
+  });
+
+  test('suspended queue work stays attended only during a verified wait on its current worker', async t => {
+    const queue = openAgentQueueStore(':memory:');
+    t.after(() => queue.close());
+    const cardTasks = ['steer', 'terminated', 'returned'];
+    const forum = { getThread: () => null, iterateThreads: () => [], getWorkerBinding: () => null,
+      listSteeringCards: () => ({ cards: cardTasks.map(threadId => ({ threadId, cardId: `card-${threadId}`, title: 'Confirm the plan' })) }) };
+    const agenda = { listItems: () => [{ itemId: 'schedule', threadId: 'scheduled', status: 'queued', priority: 50 }] };
+    const f = smallFixture(t, { agentQueueStore: queue, getForumStore: () => forum, getAgendaScheduler: () => agenda });
+    const held = f.session('held', { status: 'suspended' });
+    const stopped = f.session('stopped', { status: 'suspended' });
+    f.state.updateSessionStatus(stopped.sessionId, { status: 'suspended' }, { executionEndConfirmed: true });
+    const queueIds = {};
+    for (const id of [...cardTasks, 'scheduled']) {
+      f.task(id);
+      const worker = id === 'terminated' ? stopped : held;
+      const item = queue.enqueue({ owner: actor, sessionId: worker.sessionId, sessionCreatedAt: worker.createdAt,
+        machineId: 'node-a', threadId: id, title: 'Review the plan' });
+      queueIds[id] = item.queueItemId;
+      if (id === 'returned') queue.updateStatus({ actor, queueItemId: item.queueItemId, expectedRevision: item.revision, status: 'returned' });
+    }
+    const agendaView = await f.result('masterAgenda');
+    assert.deepEqual(new Set(agendaView.unattended.map(item => item.id)), new Set([queueIds.terminated, queueIds.returned]));
+    assert.deepEqual(new Set(agendaView.blockedAndStalled.map(item => item.assignmentStatus)), new Set(['waiting_steer', 'waiting_schedule']));
   });
 });
 

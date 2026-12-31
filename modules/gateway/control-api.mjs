@@ -5,7 +5,8 @@ import { isNonCoreVenueTool, projectAhpNonCoreCatalog, resolveVenueResourceUri }
 import { MAX_VENUE_FILE_REQUEST_BYTES } from './venue-file-contract.mjs';
 import { AgentQueueError } from './agent-queues.mjs';
 import { auditUnattended, buildMasterAgenda, buildStewardSnapshot, collectStewardState,
-  missingStewardSpecialties, normalizeAgentContext, proposeAssignment, resolveStewardRequirements, stewardQueueItem } from './fleet-steward.mjs';
+  matchesStewardRoutineWorker, missingStewardSpecialties, normalizeAgentContext, proposeAssignment, resolveStewardRequirements,
+  routinePreventsAssignment, stewardQueueItem, stewardRoutineBindings } from './fleet-steward.mjs';
 import { AgendaSchedulerError, isIndependentAgendaWorker } from './agenda-scheduler.mjs';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
 import { runWithForgeRequestContext } from './forge-adapters.mjs';
@@ -16,7 +17,8 @@ import { isAuthorizedHostProvider, selectHostProvider } from './protocol.mjs';
 import { assertCustodyOperatorId, normalizeResourceKey } from './resource-fence.mjs';
 import { evaluateRoutineEvidence, MAX_ROUTINE_EXIT_CRITERIA, queryEmptyInbox } from './routines-and-inbox.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
-import { assertCurrentAhpSchema, assertValidVenuePrefix, hasSupportedAhpSchema, PROJECTED_VENUE_KINDS, VENUE_KINDS } from './state-ahp.mjs';
+import { assertCurrentAhpSchema, assertValidVenuePrefix, hasSupportedAhpSchema, hasTrackedQueueIncarnation,
+  matchesQueueIncarnation, PROJECTED_VENUE_KINDS, VENUE_KINDS } from './state-ahp.mjs';
 import { assertPublicSessionMetadata, configuredMachineOwnerAllows, hasGuidanceFields, isAdminActor, redactMachineVenuePolicy, stripGuidanceFields } from './state-service.mjs';
 import { applyPagination, canReclaimSessionQueue, StateStoreError, createNdjsonLineParser,
   hasBridgeSatelliteBinding, hasVerifiedBridgeStop, isGatewayStateId } from './state-store.mjs';
@@ -3175,10 +3177,6 @@ export function createControlPlane({
     }
   }
 
-  function hasTrackedQueueIncarnation(session) {
-    return Number.isSafeInteger(session?.revision) && session.queueAwareRevision === session.revision;
-  }
-
   function reclaimSessionQueue(session, principal, reason = 'session-closed', { retry = true } = {}) {
     try {
       const realSession = stateStore.getSession(session.sessionId);
@@ -3377,9 +3375,7 @@ export function createControlPlane({
 
     const authorize = (item, record = true) => {
       const current = item.sessionId && store.getSession(item.sessionId);
-      const currentBinding = current && hasTrackedQueueIncarnation(current)
-        && (item.sessionCreatedAt == null || item.sessionCreatedAt === current.createdAt);
-      const bound = currentBinding ? current : null;
+      const bound = matchesQueueIncarnation(current, item) ? current : null;
       const machineId = bound?.machineId ?? item.machineId;
       assertQueueMachine(machineId, actor, admin);
       if (bound) assertQueueOwner(bound.owner, actor, admin);
@@ -5297,13 +5293,18 @@ export function createControlPlane({
     const threadScopes = new Map();
     const session = id => id && store.getSession(id);
     const thread = id => id && (forum?.getThread(id) ?? store.getThread(id));
-    const assertSession = record => {
-      assertStewardRecord(record, actor, admin, { requireMachine: true });
+    const assertSessionMachines = record => {
+      assertQueueMachine(record.machineId, actor, admin);
+      assertMachineAuthorized(record.metadata?.machineId, actor, admin);
       for (const hostId of [record.metadata?.hostId, record.metadata?.pendingMigrationTargetHostId].filter(Boolean)) {
         const host = store.getHost(hostId);
         if (host) assertMachineAuthorized(host.machineId, actor, admin);
         else if (hasIntakeMachineScope(actor)) throw new StateStoreError('forbidden', 'Cannot authorize a session host');
       }
+    };
+    const assertSession = record => {
+      assertSessionMachines(record);
+      assertQueueOwner(record.owner, actor, admin);
     };
     const assertThread = record => {
       for (const source of [record, store.getThread(record.threadId)].filter(Boolean)) {
@@ -5331,7 +5332,8 @@ export function createControlPlane({
       if (kind === 'queue' || kind === 'claim') {
         const bound = session(record.sessionId);
         const task = kind === 'claim' && thread(record.forumThreadId ?? record.threadId);
-        const machineId = record.machineId ?? (bound && (!record.sessionCreatedAt || record.sessionCreatedAt === bound.createdAt) ? bound.machineId : null);
+        const sameBinding = kind === 'queue' ? matchesQueueIncarnation(bound, record) : Boolean(bound);
+        const machineId = record.machineId ?? (sameBinding ? bound.machineId : null);
         const taskMachines = task ? forumThreadMachines(task, store) : null;
         if (taskMachines?.length) assertThread(task);
         assertStewardRecord({ ...record, machineId }, actor, admin, { requireMachine: !taskMachines?.length });
@@ -5371,7 +5373,9 @@ export function createControlPlane({
         assertOccurrenceMachineScope(store, record, actor);
         const worker = session(record.sessionId);
         const host = record.hostId && store.getHost(record.hostId);
-        if (worker) assertSession(worker);
+        // A verified routine binding grants visibility into the occurrence, not the worker's session record.
+        if (matchesStewardRoutineWorker(record, worker)) assertSessionMachines(worker);
+        else if (worker) assertSession(worker);
         if (host) assertMachineAuthorized(host.machineId, actor, admin);
         assertStewardRecord(record, actor, admin);
         return;
@@ -5421,7 +5425,7 @@ export function createControlPlane({
         if (diagnostic) throw new StateStoreError(diagnostic.code, diagnostic.message);
         const access = stewardAuthorization(store, companions.forumStore, actor, admin);
         return collectStewardState({ stateStore: store, ...companions, agentQueueStore, now: Date.now(), maxLoad,
-          canRead: access.canRead,
+          canRead: access.canRead, hasPendingQueueReclaim,
           canAssignReview: (...args) => canAssignStewardReview(store, access, ...args) });
       });
     });
@@ -5480,11 +5484,22 @@ export function createControlPlane({
       return { task, effective };
     }
     const authority = { authorizeWork: assertWork, assign: true, resolveWorkRequirements(item) {
-      const { effective } = assertWork(item);
+      const { task, effective } = assertWork(item);
+      if (hasPendingQueueReclaim(target.sessionId)) {
+        throw new StateStoreError('queue-reclaim-pending', 'Old queue work must be returned before assigning this session');
+      }
+      readStewardCompanions(({ routinesStore }) => {
+        const occurrences = routinesStore?.stewardOccurrences({ sessionId: target.sessionId }) ?? [];
+        for (const occurrence of stewardRoutineBindings(occurrences, id => id === target.sessionId ? target : null)) {
+          if (routinePreventsAssignment(occurrence, task.threadId)) {
+            throw new StateStoreError('dedicated-agent-required', 'The target is dedicated to an unfinished routine occurrence');
+          }
+        }
+      });
       if (missingStewardSpecialties(target.metadata?.stewardContext?.specialties, effective.requiredSpecialty).length) {
         throw new StateStoreError('specialty-required', 'The target does not meet the Task’s required specialties');
       }
-      return effective;
+      return item.queueItemId ? { ...item.requirements, ...effective } : effective;
     } };
     if (params.queueItemId !== undefined) {
       if (params.threadId !== undefined || params.intakeId !== undefined || params.requirements !== undefined

@@ -64,6 +64,14 @@ export function hasSupportedAhpSchema(record) {
   return record?.schemaVersion === undefined || record.schemaVersion === 1;
 }
 
+export function hasTrackedQueueIncarnation(session) {
+  return Number.isSafeInteger(session?.revision) && session.queueAwareRevision === session.revision;
+}
+
+export function matchesQueueIncarnation(session, item) {
+  return hasTrackedQueueIncarnation(session) && (item.sessionCreatedAt == null || item.sessionCreatedAt === session.createdAt);
+}
+
 // Do not bless a revision written by an older Session writer that preserves unknown fields.
 export function advanceQueueAwareRevision(previous, revision) {
   return previous?.queueAwareRevision === previous?.revision && previous?.queueAwareRevision !== undefined

@@ -1,7 +1,7 @@
 import { isSafeMetadataDisplayName, scrubSessionExcerpt } from '../excerpt-scrubber.mjs';
 import { NONTERMINAL_QUEUE_STATUSES } from './agent-queues.mjs';
-import { hasSupportedAhpSchema } from './state-ahp.mjs';
-import { hasBridgeSatelliteBinding, StateStoreError } from './state-store.mjs';
+import { hasSupportedAhpSchema, matchesQueueIncarnation } from './state-ahp.mjs';
+import { canReclaimSessionQueue, hasBridgeSatelliteBinding, StateStoreError } from './state-store.mjs';
 
 const LIVE = new Set(['active', 'idle', 'starting']);
 const OPEN_CLAIM = new Set(['active', 'requires-settlement']);
@@ -15,8 +15,10 @@ const array = value => Array.isArray(value) ? value : [];
 const age = (value, now) => Number.isFinite(Date.parse(value)) ? Math.max(0, now - Date.parse(value)) : 0;
 const compareText = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 const byPriority = (a, b) => b.priority - a.priority || compareText(a.createdAt ?? '', b.createdAt ?? '') || compareText(a.id, b.id);
-const live = session => LIVE.has(session?.status) && !session.executionEndConfirmed && !session.hostLossConfirmed
-  && !session.metadata?.hostClosePending && !session.pendingHostCloseIds?.length;
+const retained = session => Boolean(session && !session.executionEndConfirmed && !session.hostLossConfirmed
+  && !session.bridgeExecutionEndConfirmed && !session.hostCloseConfirmed && !session.metadata?.hostClosePending
+  && !session.pendingHostCloseIds?.length && !canReclaimSessionQueue(session));
+const live = session => LIVE.has(session?.status) && retained(session);
 const openThread = thread => !['resolved', 'archived'].includes(thread.conversationStatus ?? thread.status)
   && !['verified', 'canceled', 'parked'].includes(thread.executionStatus);
 const dirty = claim => claim.resourceKind === 'worktree' && ['dirty', 'ahead'].includes(claim.dirtyState);
@@ -24,6 +26,20 @@ const priorityOf = (...values) => values.find(Number.isFinite) ?? 50;
 const intakeThread = intake => intake.resultRef?.threadId ?? intake.finalRoute?.targetThreadId ?? intake.requirements?.targetThreadId ?? null;
 const dedicatedIntake = intake => intake?.requirements?.dedicatedAgent === true
   || (intake?.finalRoute?.routeKind === 'new_task' && intake.finalRoute.proposedAssignmentMode === 'dedicated');
+
+export function matchesStewardRoutineWorker(occurrence, session) {
+  return Boolean(session && occurrence.occurrenceId && occurrence.sessionId === session.sessionId
+    && occurrence.occurrenceId === session.metadata?.occurrenceId);
+}
+
+const unfinishedRoutine = occurrence => ['running', 'awaiting-eval'].includes(occurrence.status);
+export const routinePreventsAssignment = (occurrence, threadId) => !threadId || occurrence.threadId !== threadId;
+
+export function* stewardRoutineBindings(occurrences, sessionById) {
+  for (const occurrence of occurrences) {
+    if (unfinishedRoutine(occurrence) && matchesStewardRoutineWorker(occurrence, sessionById(occurrence.sessionId))) yield occurrence;
+  }
+}
 
 function boundedText(value, max) {
   return typeof value === 'string' ? value.slice(0, max) : null;
@@ -201,7 +217,7 @@ function* readPages(read, name) {
 // Authorize the records and their links before joining, counting, or paginating.
 // The control plane supplies the same principal/machine checks as the writers.
 export function collectStewardState({ stateStore, forumStore, routingIntakeStore, agentQueueStore, agendaScheduler, forgeStore, routinesStore,
-  canRead, canAssignReview = () => false, now, maxLoad = 6 }) {
+  canRead, canAssignReview = () => false, hasPendingQueueReclaim = () => false, now, maxLoad = 6 }) {
   if (!Number.isFinite(maxLoad) || maxLoad <= 0) throw invalid('maxLoad must be positive');
   const allSessions = index(stateStore.listSessions(), 'sessionId');
   const sessions = new Map([...allSessions].filter(([, session]) => canRead('session', session)));
@@ -230,21 +246,25 @@ export function collectStewardState({ stateStore, forumStore, routingIntakeStore
       .map(item => ({ ...item.requirements, dedicatedAgent: dedicatedIntake(item) })), thread.contract,
   );
   const queue = [];
-  const opaqueAssignments = new Set();
+  const unassignableQueues = new Set();
   for (const status of [...NONTERMINAL_QUEUE_STATUSES, 'returned']) {
     for (const item of readPages(cursor => {
       const items = agentQueueStore?.list({ status, cursor, limit: 200 }) ?? [];
       return { items, nextCursor: items.length === 200 ? items.at(-1).queueItemId : null };
     }, 'items')) {
       const bound = allSessions.get(item.sessionId);
-      if (!canRead('queue', item) || (bound && !sessions.has(item.sessionId))
+      const currentBinding = matchesQueueIncarnation(bound, item);
+      const nonterminal = NONTERMINAL_QUEUE_STATUSES.has(item.status);
+      const matchingOwner = currentBinding && bound.owner === item.owner;
+      if (nonterminal && item.sessionId && !matchingOwner) unassignableQueues.add(item.sessionId);
+      if (!canRead('queue', item) || (currentBinding && !sessions.has(item.sessionId))
         || (allThreads.has(item.threadId) && !threads.has(item.threadId))
         || (item.intakeId && !intakeById.has(item.intakeId))) {
-        if (NONTERMINAL_QUEUE_STATUSES.has(item.status)) opaqueAssignments.add(item.sessionId);
+        if (nonterminal) unassignableQueues.add(item.sessionId);
         continue;
       }
-      const covered = live(bound) && bound.owner === item.owner && (item.sessionCreatedAt == null || item.sessionCreatedAt === bound.createdAt);
-      queue.push({ ...item, covered: covered && NONTERMINAL_QUEUE_STATUSES.has(item.status) });
+      queue.push({ ...item, covered: nonterminal && matchingOwner && live(bound),
+        heldSuspended: nonterminal && matchingOwner && bound.status === 'suspended' && retained(bound) });
     }
   }
   queue.sort((a, b) => b.priority - a.priority || a.position - b.position || compareText(a.queueItemId, b.queueItemId));
@@ -264,11 +284,24 @@ export function collectStewardState({ stateStore, forumStore, routingIntakeStore
   });
   const agendaByTask = group(agenda, item => item.threadId);
   const routineOccurrences = [...(routinesStore?.stewardOccurrences() ?? [])];
-  const routineWorkers = new Set(routineOccurrences.filter(item => ['running', 'awaiting-eval'].includes(item.status)).map(item => item.sessionId));
+  const routineBindings = [...stewardRoutineBindings(routineOccurrences, id => allSessions.get(id))];
+  const routinesByWorker = group(routineBindings, item => item.sessionId);
   const routines = routineOccurrences.filter(item => (!item.threadId || threads.has(item.threadId))
-    && (!item.sessionId || sessions.has(item.sessionId)) && canRead('routine', item));
-  const waitingRoutines = new Set(routines.filter(item => item.status === 'awaiting-eval').map(item => item.threadId));
-  const runningRoutines = group(routines.filter(item => item.status === 'running' && live(sessions.get(item.sessionId))), item => item.threadId);
+    && canRead('routine', item));
+  const visibleRoutines = new Set(routines);
+  const waitingRoutines = new Set(routineBindings.filter(item => item.status === 'awaiting-eval'
+    && visibleRoutines.has(item) && retained(allSessions.get(item.sessionId))).map(item => item.threadId));
+  const runningRoutines = group(routineBindings.filter(item => item.status === 'running'
+    && visibleRoutines.has(item) && live(allSessions.get(item.sessionId))), item => item.threadId);
+  const scheduleWait = thread => (agendaByTask.get(thread.threadId) ?? []).some(item => WAITING_SCHEDULE.has(item.status))
+    || waitingRoutines.has(thread.threadId) || ['awaiting-eval', 'not-yet'].includes(thread.executionStatus);
+  const heldWait = item => {
+    const thread = item.heldSuspended && threads.get(item.threadId);
+    if (!thread || !openThread(thread)) return null;
+    if (cardsByTask.get(thread.threadId)?.length) return 'waiting_steer';
+    return scheduleWait(thread) ? 'waiting_schedule' : null;
+  };
+  for (const item of queue) if (item.intakeId && heldWait(item)) intakesCovered.add(item.intakeId);
   const taskByAgent = group([...stateThreads, ...allThreads.values()].filter(openThread), thread => thread.activeSessionId);
   const claims = stateStore.listClaims().filter(claim => OPEN_CLAIM.has(claim.status) && canRead('claim', claim)
     && (!claim.sessionId || sessions.has(claim.sessionId))
@@ -312,8 +345,10 @@ export function collectStewardState({ stateStore, forumStore, routingIntakeStore
     const waitingCount = jobs.filter(item => item.status === 'waiting').length;
     const directTasks = live(session) ? boundTasks.filter(task => threads.has(task.threadId) && task.owner === session.owner
       && !activeItems.some(item => item.threadId === task.threadId)) : [];
+    const assignedRoutines = routinesByWorker.get(sessionId) ?? [];
     const activeDedicated = activeItems.some(item => item.assignmentMode === 'dedicated')
-      || directTasks.some(task => taskRequirements(task).dedicatedAgent);
+      || directTasks.some(task => taskRequirements(task).dedicatedAgent)
+      || assignedRoutines.length > 0 && retained(session);
     const attachedVenues = [];
     for (const item of attachmentsByAgent.get(sessionId) ?? []) {
       const venue = stateStore.getVenue(item.venueId);
@@ -347,15 +382,16 @@ export function collectStewardState({ stateStore, forumStore, routingIntakeStore
       // These assignment constraints are private to the coordinator, not snapshot fields.
       assignment: {
         eligible: hasSupportedAhpSchema(session) && verifiableStopBoundary && !session.taskAdmissionAmbiguous
-          && (!session.forumBound || Boolean(forumBinding)) && !opaqueAssignments.has(sessionId)
+          && (!session.forumBound || Boolean(forumBinding)) && !unassignableQueues.has(sessionId) && !hasPendingQueueReclaim(sessionId)
           && boundTasks.length <= 1 && (!forumBinding?.threadId || !session.admittedThreadId || forumBinding.threadId === session.admittedThreadId)
           && (!boundTasks.length || !admitted || boundTasks[0].threadId === admitted)
           && (!forumBinding?.threadId || !boundTasks.length || forumBinding.executionRevision === boundTasks[0].executionRevision)
           && (!admitted || threads.has(admitted) && !hiddenIntake(threads.get(admitted)))
           && boundTasks.every(task => threads.has(task.threadId) && !hiddenIntake(task)),
-        fresh: !admitted && !boundTasks.length && !jobs.length && !routineWorkers.has(sessionId)
+        fresh: !admitted && !boundTasks.length && !jobs.length && !assignedRoutines.length
           && !session.forumBound && session.freshQueueAdmission !== false,
         activeTaskIds: taskIds,
+        routines: assignedRoutines,
         exclusive: [...new Set([...jobs.filter(job => job.assignmentMode === 'dedicated' || job.requirements?.dedicatedAgent).map(job => job.threadId),
           ...taskIds.filter(id => openThread(threads.get(id)) && taskRequirements(threads.get(id)).dedicatedAgent)])],
       },
@@ -372,7 +408,7 @@ export function collectStewardState({ stateStore, forumStore, routingIntakeStore
     if (!openThread(thread)) continue;
     const req = taskRequirements(thread);
     const worker = sessions.get(thread.activeSessionId);
-    const routine = runningRoutines.get(thread.threadId)?.find(item => item.owner === thread.owner && sessions.get(item.sessionId)?.owner === thread.owner);
+    const routine = runningRoutines.get(thread.threadId)?.find(item => item.owner === thread.owner);
     const placements = queuesByTask.get(thread.threadId) ?? [];
     const scheduled = agendaByTask.get(thread.threadId) ?? [];
     const pending = cardsByTask.get(thread.threadId)?.length ?? 0;
@@ -381,8 +417,7 @@ export function collectStewardState({ stateStore, forumStore, routingIntakeStore
       : placements.length ? placements[0].assignmentMode
         : routine ? 'dedicated'
         : pending || thread.executionStatus === 'blocked-on-steer' || thread.mode === 'Discuss' && thread.conversationStatus === 'awaiting-operator' ? 'waiting_steer'
-          : scheduled.some(item => WAITING_SCHEDULE.has(item.status)) || waitingRoutines.has(thread.threadId)
-            || ['awaiting-eval', 'not-yet'].includes(thread.executionStatus) ? 'waiting_schedule' : 'unattended';
+          : scheduleWait(thread) ? 'waiting_schedule' : 'unattended';
     const entry = post(thread, 'thread', { requirements: req, assignmentStatus,
       assignedSessionId: workerLive ? worker.sessionId : placements[0]?.sessionId ?? routine?.sessionId, pendingSteeringCardCount: pending });
     const source = linkedIntakes(thread).find(item => intakeById.has(item.intakeId));
@@ -422,14 +457,16 @@ export function collectStewardState({ stateStore, forumStore, routingIntakeStore
   for (const item of queue) {
     const thread = threads.get(item.threadId);
     if (thread && !openThread(thread)) continue;
+    const wait = heldWait(item);
     const entry = { ...post(item, 'returned_queue_item', { requirements: requirementsOf(item.requirements, thread && taskRequirements(thread),
-      { dedicatedAgent: item.assignmentMode === 'dedicated' }), assignmentStatus: item.covered ? item.assignmentMode : 'unattended',
-      assignedSessionId: item.covered ? item.sessionId : null, pendingSteeringCardCount: cardsByTask.get(item.threadId)?.length ?? 0 }),
+      { dedicatedAgent: item.assignmentMode === 'dedicated' }), assignmentStatus: item.covered ? item.assignmentMode : wait ?? 'unattended',
+      assignedSessionId: item.covered || wait ? item.sessionId : null, pendingSteeringCardCount: cardsByTask.get(item.threadId)?.length ?? 0 }),
       blockerInfo: item.blockerInfo };
     const source = threadPosts.get(item.threadId);
     entry.mode = source?.mode ?? entry.mode;
     entry.sourceKind = intakeById.get(item.intakeId)?.sourceKind ?? source?.sourceKind ?? entry.sourceKind;
-    if (!item.covered) {
+    if (wait) blocked.push({ ...entry, kind: 'queue_item', status: wait });
+    else if (!item.covered) {
       openPosts.push(entry);
       unattendedPosts.push(unattended(entry, item.status === 'returned' ? 'returned_to_steward' : 'queue_session_not_live', now, item.blockerInfo));
     } else if (item.status === 'waiting') blocked.push({ ...entry, kind: 'queue_item', status: 'waiting' });
@@ -444,9 +481,10 @@ export function collectStewardState({ stateStore, forumStore, routingIntakeStore
   }
   for (const item of routines) {
     if (!item.exception && item.status !== 'escalated') continue;
-    blocked.push({ kind: 'routine_exception', id: item.id, threadId: item.threadId, title: boundedText(item.title, 300),
+    blocked.push({ kind: 'routine_exception', id: item.occurrenceId, threadId: item.threadId, title: boundedText(item.title, 300),
       sourceKind: 'routine', status: 'escalated', priority: 90, requirements: requirementsOf(item.requirements),
-      assignedSessionId: item.sessionId, createdAt: item.createdAt, updatedAt: item.updatedAt });
+      assignedSessionId: matchesStewardRoutineWorker(item, allSessions.get(item.sessionId)) ? item.sessionId : null,
+      createdAt: item.createdAt, updatedAt: item.updatedAt });
   }
   const queueById = index(queue, 'queueItemId');
   return { generatedAt: new Date(now).toISOString(), agents, queuesByAgent, openPosts: openPosts.sort(byPriority),
@@ -518,6 +556,7 @@ export function proposeAssignment(state, params = {}) {
   const eligible = state.agents.filter(agent => agent.assignment.eligible && (!owner || owner === agent.owner)
     && !['unavailable', 'saturated'].includes(agent.availability)
     && !agent.assignment.exclusive.some(id => id !== threadId)
+    && !agent.assignment.routines.some(item => routinePreventsAssignment(item, threadId))
     && authors.every(authorSessionId => state.canAssignReview(threadId, authorSessionId, agent.sessionId))
     && (!req.dedicatedAgent || agent.availability === 'idle' && agent.assignment.fresh));
   const candidates = eligible.map(agent => {
