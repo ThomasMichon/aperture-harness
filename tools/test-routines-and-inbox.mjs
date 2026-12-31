@@ -1097,7 +1097,7 @@ function makeEvidence(occurrence, evidence) {
   return { occurrenceId, executionRevision, artifactRevision, evidence };
 }
 
-describe('Phase 9.4 Automated Routines, 4-State Evaluators & Prioritized Slow-Chat Inbox UI', () => {
+describe('Phase 9.4 Automated Routines, 4-State Evaluators & Prioritized Forum Reads', () => {
   test('Automated Routines enforce stable incarnation-independent occurrence IDs, idempotency, fresh AHP session per occurrence, and graceful Forum graduation', async () => {
     const store = openRoutinesAndInboxStore(':memory:');
     try {
@@ -1303,7 +1303,7 @@ describe('Phase 9.4 Automated Routines, 4-State Evaluators & Prioritized Slow-Ch
     }
   });
 
-  test('paginated Slow-Chat Inbox enforces snapshot reload on cursor gap, sequential Steering Card triage, Forum Lenses UI, and <5ms p95 local latency at 500 items', () => {
+  test('paginated Forum reads enforce snapshot reload on cursor gap and support sequential Steering Card triage at 500 items', () => {
     const store = openRoutinesAndInboxStore(':memory:');
     try {
       // Populate 500 Inbox items across lenses (including 3 prioritized Steering Cards)
@@ -1384,13 +1384,10 @@ describe('Phase 9.4 Automated Routines, 4-State Evaluators & Prioritized Slow-Ch
       const p95 = samples[Math.floor(samples.length * 0.95)];
       assert.ok(p95 < 50, `Expected local Inbox p95 < 50ms, measured ${p95.toFixed(2)}ms`);
 
-      // Web UI exposes Slow-Chat Inbox & all 4 Forum Lenses with zero Grafana/telemetry runtime dependency!
       const html = renderObservatoryHtml();
-      assert.ok(html.includes('id="tab-inbox"'));
-      assert.ok(html.includes('data-lens="operator-inbox"'));
-      assert.ok(html.includes('data-lens="automated-routines"'));
-      assert.ok(html.includes('data-lens="global-agenda"'));
-      assert.ok(html.includes('data-lens="fleet-topology"'));
+      assert.ok(html.includes('id="tab-forum"'));
+      assert.ok(html.includes('data-lens="steering"'));
+      assert.ok(html.includes('data-lens="automated"'));
     } finally {
       store.close();
     }

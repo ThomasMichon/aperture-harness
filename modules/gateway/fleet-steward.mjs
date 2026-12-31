@@ -465,7 +465,7 @@ export function collectStewardState({ stateStore, forumStore, routingIntakeStore
     const entry = { ...post(item, 'returned_queue_item', { requirements: requirementsOf(item.requirements, thread && taskRequirements(thread),
       { dedicatedAgent: item.assignmentMode === 'dedicated' }), assignmentStatus: item.covered ? item.assignmentMode : wait ?? 'unattended',
       assignedSessionId: item.covered || wait ? item.sessionId : null, pendingSteeringCardCount: cardsByTask.get(item.threadId)?.length ?? 0 }),
-      blockerInfo: item.blockerInfo };
+      queueItemId: item.queueItemId, revision: item.revision, blockerInfo: item.blockerInfo };
     const source = threadPosts.get(item.threadId);
     entry.mode = source?.mode ?? entry.mode;
     entry.sourceKind = intakeById.get(item.intakeId)?.sourceKind ?? source?.sourceKind ?? entry.sourceKind;

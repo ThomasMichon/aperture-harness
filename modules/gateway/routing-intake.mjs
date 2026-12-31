@@ -607,6 +607,19 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
     });
   }
 
+  function getDeliveryRetry({ intakeId, expectedRevision } = {}) {
+    const item = requireItem(intakeId);
+    const delivered = item.status === 'dispatched' && Boolean(item.resultRef?.threadId);
+    // A retry can itself lose the response to the single dispatch revision.
+    if (delivered && expectedRevision === item.revision - 1) return item;
+    checkRevision(item, expectedRevision);
+    if (!delivered && (!READY.has(item.status) || !item.finalRoute || item.finalRoute.routeKind === 'instant_answer'
+      || item.resultRef?.threadId)) {
+      throw makeError('invalid-status', 'The item has no committed Task route to deliver');
+    }
+    return item;
+  }
+
   function markDispatched({ intakeId, expectedRevision, status, resultRef, binding } = {}) {
     if (!['dispatched', 'answered'].includes(status) || !isObject(resultRef)) throw invalid('Provide a dispatch status and resultRef');
     return transaction(() => {
@@ -715,7 +728,7 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
   }
 
   return { dbPath, bindWriterLease, submitIntake, getIntake, getTaskIntake,
-  listTaskIntakes, listIntake, decideIntake, markDispatched, completeInstantAnswer, listRoutingDecisions,
+  listTaskIntakes, listIntake, decideIntake, getDeliveryRetry, markDispatched, completeInstantAnswer, listRoutingDecisions,
     getTuningSummary, exportTuningDataset, getPolicy, setPolicy, snapshot: destination => snapshot(db, destination),
     close: () => db.close() };
 }

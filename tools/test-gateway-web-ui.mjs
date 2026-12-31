@@ -1,7 +1,212 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { runInNewContext } from 'node:vm';
+import { runInNewContext, Script } from 'node:vm';
 import { renderObservatoryHtml } from '../modules/gateway/web-ui.mjs';
+import { installFleetUi, workbenchTab } from '../modules/gateway/workbench-fleet-ui.mjs';
+
+test('new and legacy Workbench links select the primary Forum and preserve known tabs', () => {
+  const html = renderObservatoryHtml();
+  assert.match(html, /<nav[^>]*>\s*<button[^>]*class="tab active" id="tab-forum">Forum &amp; Tasks<\/button>/u);
+  assert.doesNotMatch(html, /Slow-Chat Inbox|id="tab-inbox"/u);
+  assert.equal(workbenchTab('inbox'), 'forum');
+  assert.equal(workbenchTab('workbench'), 'workbench');
+  assert.equal(workbenchTab('unknown'), 'forum');
+  assert.match(html, /normalizeTab\(urlTab \|\| uiGet\('activeTab', 'forum'\)\)/u);
+});
+
+function forumFixture(rpc) {
+  const nodes = new Map();
+  class Element extends EventTarget {
+    children = [];
+    dataset = {};
+    textContent = '';
+    get childElementCount() { return this.children.length; }
+    append(...children) { this.children.push(...children); }
+    replaceChildren(...children) { this.children = children; }
+    setAttribute() {}
+  }
+  const element = id => {
+    if (!nodes.has(id)) nodes.set(id, new Element());
+    return nodes.get(id);
+  };
+  const form = element('forum-composer');
+  form.elements = { message: { value: '' }, mode: { value: '' } };
+  const context = {
+    document: { getElementById: element }, crypto: { randomUUID: () => 'submission-id' },
+    bindings: {
+      rpc,
+      el(_tag, text) {
+        const node = new Element();
+        node.textContent = text ?? '';
+        return node;
+      },
+      snapshot: () => null,
+      renderTopology() {},
+    },
+  };
+  const fleet = runInNewContext(`(${installFleetUi.toString()})(bindings)`, context);
+  return {
+    element, fleet,
+    submit(message) {
+      form.elements.message.value = message;
+      form.dispatchEvent(new Event('submit', { cancelable: true }));
+    },
+  };
+}
+
+test('the composer exposes routing progress and keeps returned content as text', async () => {
+  const callbacks = [];
+  const pending = Promise.withResolvers();
+  const { element, submit } = forumFixture((op, params) => { callbacks.push({ op, ...params }); return pending.promise; });
+  const html = renderObservatoryHtml();
+  const markup = '<span data-untrusted>Question</span>';
+  submit(markup);
+  assert.equal(element('forum-status').textContent, 'Routing…');
+  assert.deepEqual(callbacks, [{ op: 'intake.submit', message: markup, sourceKind: 'operator', idempotencyKey: 'submission-id' }]);
+  pending.resolve({ intakeId: 'item-1', revision: 1, status: 'awaiting_approval', message: markup,
+    proposedRoute: { routeKind: 'instant_answer', confidence: 0.9, rationale: markup } });
+  await new Promise(resolve => setImmediate(resolve));
+  const card = element('forum-preview').children[0];
+  assert.equal(card.children[0].textContent, 'Proposed: Instant Answer');
+  assert.equal(card.children.filter(child => child.textContent === markup).length, 2);
+  assert.equal(card.children.find(child => child.children.some(node => node.dataset.fleetAction === 'approve'))
+    .children[0].dataset.recordId, 'item-1');
+  assert.doesNotMatch(html, /\son(?:click|change)\s*=|\.innerHTML\s*=/u);
+});
+
+test('a Forum snapshot replaces only an older route preview and does not add a duplicate list card', async () => {
+  let item = { intakeId: 'item-1', revision: 1, status: 'awaiting_approval', message: 'What time is it?',
+    proposedRoute: { routeKind: 'instant_answer' } };
+  const { element, fleet, submit } = forumFixture(async op => {
+    if (op === 'intake.submit') return item;
+    if (op === 'steward.snapshot') return { openPosts: [] };
+    if (op === 'intake.list') return { items: [{ ...item }] };
+    throw new Error(`Unexpected operation: ${op}`);
+  });
+  submit(item.message);
+  await new Promise(resolve => setImmediate(resolve));
+  const original = element('forum-preview').children[0];
+  await fleet.loadForum('all');
+  assert.equal(element('forum-preview').children[0], original, 'unchanged form and draft stay in place');
+  item = { ...item, revision: 2, status: 'answered', finalRoute: item.proposedRoute, resultRef: { answerText: 'Noon.' } };
+  await fleet.loadForum('all');
+  const updated = element('forum-preview').children[0];
+  assert.notEqual(updated, original);
+  assert.ok(updated.children.some(section => section.children.some(child => child.textContent === 'Noon.')));
+  assert.ok(element('forum-results').children.every(card => card.dataset.intakeId !== item.intakeId));
+});
+
+function fleetHandler(name, next, bindings) {
+  const source = installFleetUi.toString().split(`  async function ${name}(`)[1].split(next)[0];
+  return runInNewContext(`(async function ${name}(${source})`, bindings);
+}
+
+test('placement locks the resolved request after an unknown outcome but permits changes after an initial rejection', async () => {
+  const requests = [];
+  let recommendations = 0, keys = 0, failure;
+  const rejectionSource = installFleetUi.toString().split('  const definitiveAssignmentRejection = ')[1]
+    .split('  function checksState(')[0].trim().replace(/;$/u, '');
+  const definitiveAssignmentRejection = runInNewContext(`(${rejectionSource})`);
+  const place = fleetHandler('place', '  function replaceIntakeCard', {
+    definitiveAssignmentRejection,
+    intakeTask: item => item.resultRef.threadId, pendingPlacements: new Map(), key: () => `key-${++keys}`,
+    suggest: async () => ({ assignmentMode: 'queued', targetSessionId: `worker-${++recommendations}` }),
+    rpc: async (_op, params) => {
+      requests.push(structuredClone(params));
+      if (failure) throw failure;
+    },
+  });
+  const intake = { intakeId: 'intake', resultRef: { threadId: 'thread' } };
+  failure = new TypeError('Connection lost');
+  await assert.rejects(place(intake, { override: true }), failure);
+  failure = Object.assign(new Error('Agent no longer eligible'), { status: 400, code: 'specialty-required' });
+  await assert.rejects(place(intake, {}), failure);
+  failure = null;
+  assert.equal(await place(intake, { mode: 'dedicated', target: 'other' }), 'worker-1');
+  assert.equal(recommendations, 1, 'neither retry resolves a new recommendation');
+  assert.deepEqual(requests[0], { intakeId: 'intake', threadId: 'thread', sessionId: 'worker-1',
+    assignmentMode: 'queued', operatorOverride: true, idempotencyKey: 'key-1' });
+  assert.deepEqual(requests.slice(1), [requests[0], requests[0]]);
+
+  failure = Object.assign(new Error('Invalid placement'), { status: 400, code: 'invalid-input' });
+  await assert.rejects(place(intake, { mode: 'queued', target: 'rejected' }), failure);
+  failure = null;
+  assert.equal(await place(intake, { mode: 'dedicated', target: 'other' }), 'other');
+  assert.notEqual(requests[4].idempotencyKey, requests[3].idempotencyKey);
+});
+
+test('Workbench reassignment reuses a key for the same revision and target after a lost response', async () => {
+  const requests = [];
+  let keys = 0, target = 'worker-2', failure = true;
+  const item = { queueItemId: 'job', revision: 3, assignmentMode: 'queued' };
+  const control = { closest: () => ({ querySelector: () => ({ value: target }) }) };
+  const changeQueue = fleetHandler('changeQueue', '  async function topologyData', {
+    queueSession: 'worker-1', session: () => 'worker-1', queue: [item], reassignKeys: new Map(), key: () => `key-${++keys}`,
+    loadWorkspace() {},
+    rpc: async (_op, params) => {
+      requests.push(structuredClone(params));
+      if (failure) throw new TypeError('Connection lost');
+    },
+  });
+  await assert.rejects(changeQueue('reassign', 'job', control), /Connection lost/u);
+  target = 'worker-3';
+  await assert.rejects(changeQueue('reassign', 'job', control), /Connection lost/u);
+  target = 'worker-2';
+  failure = false;
+  await changeQueue('reassign', 'job', control);
+  await changeQueue('reassign', 'job', control);
+  item.revision++;
+  await changeQueue('reassign', 'job', control);
+  assert.deepEqual(requests[2], requests[0]);
+  assert.deepEqual(requests.map(r => r.idempotencyKey), ['key-1', 'key-2', 'key-1', 'key-3', 'key-4']);
+});
+
+test('custody projection loads all missing PRs once and derives checksState without losing other records when a read fails', async () => {
+  const preview = Array.from({ length: 5 }, (_, i) => ({ prId: `preview-${i}`, title: `Preview ${i}` }));
+  const records = {
+    sixth: { prId: 'sixth', title: 'Sixth PR', reviewDecision: 'approved', checks: [{ name: 'ci', conclusion: 'success' }] },
+    retired: { prId: 'retired', title: 'Unbound task PR', reviewDecision: 'review-required', checks: [{ name: 'ci', status: 'in_progress' }] },
+    failing: { prId: 'failing', title: 'Failing PR', reviewDecision: 'changes-requested', checks: [{ name: 'ci', conclusion: 'failure' }] },
+    unchecked: { prId: 'unchecked', title: 'Unchecked PR', reviewDecision: null, checks: [] },
+  };
+  const fetched = [];
+  const { fleet } = forumFixture(async (op, params) => {
+    if (op === 'steward.snapshot') return { agents: [{ sessionId: 'worker', obligations: { openPrs: preview } }] };
+    if (op === 'agents.queue.list') return { items: [] };
+    assert.equal(op, 'prs.get');
+    fetched.push(params.prId);
+    if (params.prId === 'missing') throw new Error('PR unavailable');
+    return { pr: records[params.prId] };
+  });
+  const ids = ['preview-0', 'sixth', 'missing', 'retired', 'failing', 'unchecked', 'sixth'];
+  const data = await fleet.topologyData(() => true, ids);
+  assert.deepEqual(fetched.sort(), ['failing', 'missing', 'retired', 'sixth', 'unchecked']);
+  assert.deepEqual(structuredClone(data.prs.get('sixth')), { ...records.sixth, checksState: 'passed' });
+  assert.deepEqual(structuredClone(data.prs.get('retired')), { ...records.retired, checksState: 'pending' });
+  assert.deepEqual(structuredClone(data.prs.get('failing')), { ...records.failing, checksState: 'failed' });
+  assert.deepEqual(structuredClone(data.prs.get('unchecked')), { ...records.unchecked, checksState: 'unknown' });
+  assert.deepEqual(structuredClone(data.prs.get('preview-0')), preview[0]);
+  assert.equal(data.prs.has('missing'), false);
+});
+
+test('the served browser module wires the views to the supported control-plane operations', () => {
+  const html = renderObservatoryHtml();
+  const [script] = html.split('<script type="module">')[1].split('</script>');
+  assert.doesNotThrow(() => new Script(script));
+  for (const [view, guards] of [
+    ['forum', ['All Tasks &amp; Posts', 'Pending Route Approvals', 'Master Agenda', 'Automated &amp; Routines', 'Steering Cards',
+      'Unattended', 'Dedicated agent required', 'Exit criterion:', 'intake.decide', 'intake.completeAnswer',
+      'intake.tuning.summary', 'intake.tuning.list', 'intake.tuning.export', 'intake.policy.get', 'intake.policy.set', 'steward.masterAgenda']],
+    ['workbench', ['Assigned Follow-Up Queue', 'Obligations & Claims', 'openPrs', 'pendingSteeringCards', 'steward.updateAgentContext',
+      'agents.queue.list', 'agents.queue.reorder', 'agents.queue.updateStatus', 'steward.applyAssignment']],
+    ['topology', ['Machines / Cloud → Hosts → Live Sessions', 'Machines / Cloud → Venues / Worktrees / Containers',
+      'Threads / Tasks → Durable Custody / Claims / Open PRs', 'Session ↔ Venue', 'Task ↔ Agent', 'topo-search',
+      'forum.threads.get', 'Open Session', 'Open Task']],
+  ]) {
+    assert.ok(html.includes('id="view-' + view + '"'));
+    for (const guard of guards) assert.ok(html.includes(guard), `${view}: missing ${guard}`);
+  }
+});
 
 test('Workbench reconnects a recovered session on the same Host without re-entering connection setup', async () => {
   const sockets = [];
@@ -100,6 +305,30 @@ test('an overlapping stale snapshot cannot switch Workbench back to the source H
   await first;
   assert.equal(context.activeSnap.host, 'replacement');
   assert.deepEqual(rendered, ['replacement']);
+});
+
+test('startup loads the Forum after the first snapshot and still opens the tab if refresh rejects', async () => {
+  const html = renderObservatoryHtml();
+  const snapshotSource = html.slice(html.indexOf('    async function refreshSnapshot('), html.indexOf('    function refresh()'));
+  const startup = html.split("    document.getElementById('topo-color-session').classList.toggle('active', topoColorMode === 'session');")[1]
+    .split('  </script>')[0];
+  for (const reject of [false, true]) {
+    const snapshot = Promise.withResolvers();
+    const tabs = [];
+    const initial = { sessions: [{ sessionId: 'worker', status: 'active' }] };
+    const context = {
+      activeSnap: null, activeTab: 'forum', restoredSelectionOnce: false, snapshotSequence: 0,
+      rpc: () => snapshot.promise, log() {}, uiGet: () => '', scheduleAdaptiveRefresh() {},
+      refresh: () => reject ? snapshot.promise : context.refreshSnapshot(() => {}),
+      selectTab: tab => tabs.push([tab, context.activeSnap]),
+    };
+    const done = runInNewContext(snapshotSource + startup, context);
+    assert.deepEqual(tabs, [], 'do not load the Forum before the snapshot settles');
+    if (reject) snapshot.reject(new Error('Snapshot unavailable'));
+    else snapshot.resolve(initial);
+    await done;
+    assert.deepEqual(tabs, [['forum', reject ? null : initial]]);
+  }
 });
 
 test('the PR drawer watches one conversation at a time and cancels on hide or collapse', async () => {

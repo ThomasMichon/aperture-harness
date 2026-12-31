@@ -219,6 +219,15 @@ export const CONTROL_OPERATIONS = Object.freeze([
     } },
   },
   {
+    op: 'intake.retryDelivery',
+    mcpName: 'intake_retry_delivery',
+    mutating: true,
+    description: 'Retry delivery of a committed Task route without changing the decision.',
+    inputSchema: { type: 'object', required: ['intakeId', 'expectedRevision'], properties: {
+      intakeId: { type: 'string' }, expectedRevision: intakeRevisionSchema,
+    } },
+  },
+  {
     op: 'intake.completeAnswer',
     mcpName: 'intake_complete_answer',
     mutating: true,
@@ -10371,13 +10380,16 @@ export function createControlPlane({
           if (op === 'intake.tuning.export') result = intake.exportTuningDataset({ ...scope, limit: params.limit });
           break;
         }
-        case 'intake.decide': {
+        case 'intake.decide':
+        case 'intake.retryDelivery': {
           assertIntakeWritable(store);
           const intake = requireIntakeStore();
           const item = intake.getIntake(params.intakeId);
           assertIntakeAccess(item, actor, admin, store);
           const forum = getForumStore?.();
-          result = intake.decideIntake({
+          result = op === 'intake.retryDelivery' ? intake.getDeliveryRetry({
+            intakeId: item.intakeId, expectedRevision: params.expectedRevision,
+          }) : intake.decideIntake({
             intakeId: item.intakeId, actorPrincipal: actor.principal, expectedRevision: params.expectedRevision, verdict: params.verdict,
             overrideRoute: params.overrideRoute, feedback: params.feedback, answerText: params.answerText, idempotencyKey: params.idempotencyKey,
             beforeCommit: (chosen, current) => {

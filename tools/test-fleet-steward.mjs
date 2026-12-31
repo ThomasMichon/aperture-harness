@@ -235,7 +235,9 @@ test('apply reuses queue authorization and persisted enqueue/reassign replay gua
   const denied = await f.steward('applyAssignment', { ...args, machineId: 'node-b' }, admin);
   assert.equal(denied.code, 'forbidden');
   const returned = f.status(applied, 'returned');
-  const move = { queueItemId: returned.queueItemId, sessionId: 'agent-b', expectedRevision: returned.revision,
+  const { openPosts } = await f.result('snapshot');
+  const post = openPosts.find(post => post.kind === 'returned_queue_item' && post.id === returned.queueItemId);
+  const move = { queueItemId: post.queueItemId, sessionId: 'agent-b', expectedRevision: post.revision,
     idempotencyKey: 'move-returned', assignmentMode: 'queued' };
   assert.equal((await f.steward('applyAssignment', move)).code, 'dedicated-agent-required');
   const reassigned = await f.result('applyAssignment', { ...move, operatorOverride: true }, admin);
