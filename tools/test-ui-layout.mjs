@@ -22,6 +22,8 @@ import { computeWebSocketAccept, createWsServerFrameParser, encodeWsFrame } from
 import { renderObservatoryHtml } from '../modules/gateway/web-ui.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const SIXTH_PR = 'github:github.com:example/app#8';
+const RETIRED_PR = 'github:github.com:example/archived#9';
 
 function parseArgs(argv) {
   const flags = {};
@@ -130,6 +132,8 @@ const FIXTURE_SNAPSHOT = {
     { claimId: 'clm-1', sessionId: 'sess-demo-0001-abcd-ef01', venueId: 'venue-knowledge-repo-crimson-1234', status: 'active', resourceKind: 'worktree' },
     { claimId: 'clm-thread', threadId: 'thread-layout', status: 'requires-settlement', dirtyState: 'dirty', resourceKind: 'pr',
       resourceId: 'pr:' + 'a'.repeat(64), metadata: { prId: 'example-pr' } },
+    { claimId: 'clm-sixth', threadId: 'thread-layout', status: 'active', resourceKind: 'pr', metadata: { prId: SIXTH_PR } },
+    { claimId: 'clm-retired', threadId: 'thread-retired', status: 'active', resourceKind: 'pr', resourceId: RETIRED_PR },
     { claimId: 'clm-thread-venue', threadId: 'thread-layout', status: 'active', dirtyState: 'clean', resourceKind: 'worktree',
       resourceId: 'knowledge-repo-worktree', venueId: 'venue-knowledge-repo-crimson-1234' },
   ],
@@ -358,14 +362,22 @@ async function installFleetFixture(page) {
   const post = { kind: 'thread', id: threadId, threadId, title: 'Routine follow-up',
     assignmentStatus: 'unattended', priority: 80, sourceKind: 'routine',
     requirements: { dedicatedAgent: true, requiredSpecialty: ['Testing'], exitCriteria: ['All checks pass'] } };
+  const assignedPost = { kind: 'thread', id: 'thread-assigned', threadId: 'thread-assigned', title: 'Assigned verification',
+    assignmentStatus: 'queued', assignedSessionId: sessionId };
   const queue = ['Confirm layout', 'Check fallback', 'Protect controls'].map((title, position) => ({
     queueItemId: 'queue-' + position, title, threadId, sessionId, position, priority: 50, status: 'queued',
     assignmentMode: position === 0 ? 'dedicated' : 'queued', revision: 1,
   }));
   const agent = { sessionId, availability: 'busy', specialties: ['Testing'], activitySummary: 'Checking responsive layouts',
     loadScore: 4, obligations: { openPrs: [{ prId: 'example-pr', repo: 'example/app', number: 7, title: 'Layout update',
-      checksState: 'passed', reviewDecision: 'approved' }], claims: [{ resourceKind: 'worktree', resourceId: 'layout', dirtyState: 'dirty', threadId }],
+      checksState: 'passed', reviewDecision: 'approved' }, ...Array.from({ length: 4 }, (_, i) => ({
+      prId: `preview-${i}`, repo: 'example/app', number: i + 1, title: `Open change ${i + 1}`,
+    }))], claims: [{ resourceKind: 'worktree', resourceId: 'layout', dirtyState: 'dirty', threadId }],
     pendingSteeringCards: [{ cardId: 'card-agent', title: 'Choose a plan', threadId }] } };
+  const centralPrs = new Map([
+    [SIXTH_PR, { prId: SIXTH_PR, repo: 'example/app', number: 8, title: 'Beyond agent preview', reviewDecision: 'approved', checksState: 'passed' }],
+    [RETIRED_PR, { prId: RETIRED_PR, repo: 'example/archived', number: 9, title: 'Retired worker follow-up', reviewDecision: 'review-required', checksState: 'pending' }],
+  ]);
   const policies = ['instant_answer', 'new_task', 'continue_task'].map(routeKind => ({
     routeKind, approvalMode: 'require_approval', minConfidence: 0.9, revision: 1,
   }));
@@ -374,10 +386,18 @@ async function installFleetFixture(page) {
   let intake;
   let failNext = false;
   let assignmentFailure;
+  let firstSnapshot = true;
   await page.route('**/api/v1/rpc', async route => {
     const { op, params } = route.request().postDataJSON();
     let result;
     switch (op) {
+      case 'observatory.snapshot':
+        if (firstSnapshot) {
+          firstSnapshot = false;
+          await new Promise(resolve => setTimeout(resolve, 150));
+        }
+        result = FIXTURE_SNAPSHOT;
+        break;
       case 'intake.submit': {
         if (failNext) {
           failNext = false;
@@ -387,7 +407,8 @@ async function installFleetFixture(page) {
         await new Promise(resolve => setTimeout(resolve, 120));
         const answer = params.message.startsWith('What');
         intake = { intakeId: answer ? 'intake-answer' : 'intake-task', revision: 1, title: null,
-          message: params.message, status: 'awaiting_approval', sourceKind: 'operator', requirements: {},
+          message: params.message, status: 'awaiting_approval', sourceKind: 'operator',
+          requirements: params.message.startsWith('<span') ? { dedicatedAgent: true } : {},
           proposedRoute: { routeKind: answer ? 'instant_answer' : 'new_task', confidence: 0.94,
             rationale: 'The message describes the requested work.', ...(answer ? {} : { proposedAssignmentMode: 'dedicated' }),
             candidates: [{ threadId, title: post.title, score: 0.8 }] } };
@@ -430,7 +451,7 @@ async function installFleetFixture(page) {
       case 'steward.snapshot': {
         const returned = queue.filter(job => job.status === 'returned').map(job => ({ ...job, kind: 'returned_queue_item',
           id: job.queueItemId, assignmentStatus: 'unattended' }));
-        result = { agents: [agent], openPosts: [post, ...returned],
+        result = { agents: [agent], openPosts: [post, assignedPost, ...returned],
           unattendedPosts: [...(post.assignedSessionId ? [] : [post]), ...returned], nextOffsets: {} };
         break;
       }
@@ -443,8 +464,8 @@ async function installFleetFixture(page) {
         break;
       }
       case 'steward.applyAssignment': {
-        const failure = params.queueItemId === 'queue-2' && assignmentFailure;
-        if (params.queueItemId === 'queue-2') assignmentFailure = null;
+        const failure = assignmentFailure && (params.queueItemId ?? params.intakeId) === assignmentFailure.id && assignmentFailure.when;
+        if (failure) assignmentFailure = null;
         if (failure === 'before') {
           calls.push({ op, params });
           await route.fulfill({ json: { ok: false, message: 'Assignment did not commit' } });
@@ -487,12 +508,17 @@ async function installFleetFixture(page) {
       }
       case 'forum.threads.get': result = { threadId, title: post.title, conversationStatus: 'open' }; break;
       case 'forum.threads.list': result = [{ threadId, title: post.title, conversationStatus: 'open' }]; break;
+      case 'prs.get': {
+        assert.ok(centralPrs.has(params.prId), `Unexpected central PR read: ${params.prId}`);
+        result = { pr: centralPrs.get(params.prId), claim: null };
+        break;
+      }
       default: return route.fallback();
     }
     calls.push({ op, params });
     await route.fulfill({ json: { ok: true, result } });
   });
-  return { calls, assignments, failSubmit() { failNext = true; }, failAssignment(when) { assignmentFailure = when; },
+  return { calls, assignments, failSubmit() { failNext = true; }, failAssignment(when, id = 'queue-2') { assignmentFailure = { id, when }; },
     updateIntake(fields) { intake = { ...intake, revision: intake.revision + 1, ...fields }; } };
 }
 
@@ -631,6 +657,9 @@ async function main() {
           assert.equal(await page.evaluate(() => localStorage.getItem('aperture.ui.activeTab')), 'forum');
           await page.getByText('Unattended', { exact: true }).waitFor();
           await page.getByText('Specialty: Testing', { exact: true }).waitFor();
+          await page.locator('#forum-results [data-task-id="thread-assigned"]').getByRole('button', { name: 'Open Session' }).waitFor();
+          assert.ok(await page.locator('#forum-results [data-task-id="thread-layout"] select[name="agent"]').evaluate(select =>
+            [...select.options].some(option => option.value === 'sess-demo-0002')));
           report.push(await auditPage(page, `${bName}/${vp.name}/forum`));
           const message = page.locator('#forum-composer textarea');
           const preview = page.locator('#forum-preview');
@@ -665,11 +694,31 @@ async function main() {
             assert.equal(await preview.getByLabel('Route', { exact: true }).inputValue(), 'continue_task');
             assert.equal(await page.locator('#forum-results [data-intake-id="intake-task"]').count(), 0);
             await preview.getByLabel('Placement').selectOption('queued');
+            await preview.getByLabel('Agent', { exact: true }).selectOption('sess-demo-0002');
+            await preview.getByLabel('Allow queue instead of dedicated agent').check();
+            fleet.failAssignment('after', 'intake-task');
             await preview.getByRole('button', { name: 'Apply Override' }).click();
+            const retry = preview.getByRole('button', { name: 'Retry Placement' });
+            await retry.waitFor();
+            const agentSelect = preview.getByLabel('Agent', { exact: true });
+            assert.equal(await agentSelect.inputValue(), 'sess-demo-0002');
+            assert.equal(await agentSelect.isDisabled(), true);
+            assert.equal(await preview.getByLabel('Placement').inputValue(), 'queued');
+            assert.equal(await preview.getByLabel('Allow queue instead of dedicated agent').isChecked(), true);
+            const proposals = fleet.calls.filter(call => call.op === 'steward.proposeAssignment').length;
+            await retry.click();
+            await retry.waitFor({ state: 'detached' });
             await preview.getByText('Route: Continue Task #thread-layout').waitFor();
             const decision = fleet.calls.find(call => call.op === 'intake.decide').params;
-            assert.deepEqual(decision.overrideRoute, { routeKind: 'continue_task', targetThreadId: 'thread-layout', assignmentMode: 'queued' });
+            assert.deepEqual(decision.overrideRoute, { routeKind: 'continue_task', targetThreadId: 'thread-layout',
+              assignmentMode: 'queued', operatorOverride: true });
             assert.equal(decision.feedback, 'Use the existing task');
+            const [placement, replay] = fleet.calls.filter(call => call.op === 'steward.applyAssignment'
+              && call.params.intakeId === 'intake-task').map(call => call.params);
+            assert.equal(placement.sessionId, 'sess-demo-0002');
+            assert.equal(placement.operatorOverride, true);
+            assert.deepEqual(replay, placement);
+            assert.equal(fleet.calls.filter(call => call.op === 'steward.proposeAssignment').length, proposals);
           } else {
             await preview.getByRole('button', { name: 'Approve', exact: true }).click();
             await preview.getByText('Route: New Task', { exact: true }).waitFor();
@@ -772,8 +821,15 @@ async function main() {
           await job.getByRole('button', { name: 'Park', exact: true }).click();
           await job.getByText('waiting', { exact: true }).waitFor();
           await job.getByLabel('Reassign to agent').selectOption('sess-demo-0002');
-          await job.getByRole('button', { name: 'Reassign', exact: true }).click();
+          const reassignJob = job.getByRole('button', { name: 'Reassign', exact: true });
+          fleet.failAssignment('after', 'queue-1');
+          await reassignJob.click();
+          await page.locator('#session-steward-status').getByText('Assignment response lost').waitFor();
+          await reassignJob.click();
           await job.waitFor({ state: 'detached' });
+          const reassignments = fleet.calls.filter(call => call.op === 'steward.applyAssignment' && call.params.queueItemId === 'queue-1');
+          assert.equal(reassignments.length, 2);
+          assert.deepEqual(reassignments[1].params, reassignments[0].params);
           const returningJob = queue.locator('[data-queue-id="queue-2"]');
           await returningJob.getByRole('button', { name: 'Return to Forum', exact: true }).click();
           await returningJob.waitFor({ state: 'detached' });
@@ -816,8 +872,14 @@ async function main() {
           assert.equal(await page.locator('[data-placement-tree]').count(), 3);
           await page.getByText('Task ↔ Agent:', { exact: false }).first().waitFor();
           await page.getByText('Session ↔ Venue:', { exact: false }).first().waitFor();
+          const custody = page.locator('[data-placement-tree="custody"]');
+          await page.locator('#topo-search').fill('Beyond agent preview example/app#8');
+          await custody.getByText('Open PR: example/app#8 · Beyond agent preview · approved · CI: passed', { exact: true }).waitFor();
+          await page.locator('#topo-search').fill('Retired worker follow-up 9');
+          await custody.getByText('Open PR: example/archived#9 · Retired worker follow-up · review-required · CI: pending', { exact: true }).waitFor();
+          assert.equal(await custody.getByRole('button', { name: 'Open Session' }).count(), 0);
           await page.locator('#topo-search').fill('Layout update dirty');
-          await page.getByText('Open PR: example-pr · approved · CI: passed', { exact: true }).waitFor();
+          await custody.getByText('Open PR: example/app#7 · Layout update · approved · CI: passed', { exact: true }).waitFor();
           await page.locator('[data-placement-tree="custody"]').getByRole('button', { name: 'Open Task' }).click();
           await page.locator('#forum-task-focus').getByText('Routine follow-up').waitFor();
           await page.click('#tab-topology');
@@ -843,12 +905,13 @@ async function main() {
           await assertThreadTitleFits();
           await page.waitForSelector(custodyEdge, { state: 'attached' });
           const beforeToggle = await page.locator(custodyEdge).getAttribute('d');
-          await page.locator('.topo-lanes .thread-obligation-drawer summary').click();
+          const laneObligations = page.locator(`.topo-lanes ${threadNode} .thread-obligation-drawer summary`);
+          await laneObligations.click();
           await page.waitForFunction(({ selector, before }) => {
             const after = document.querySelector(selector)?.getAttribute('d');
             return after && after !== before;
           }, { selector: custodyEdge, before: beforeToggle });
-          await page.locator('.topo-lanes .thread-obligation-drawer summary').click();
+          await laneObligations.click();
           if (shotDir && (vp.name === '1280x800' || vp.name === '390x844')) {
             await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-topology-a.png`) });
           }

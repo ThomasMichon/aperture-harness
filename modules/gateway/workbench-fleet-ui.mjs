@@ -103,7 +103,9 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
   const placementErrors = new Map(), focusedTasks = new Map();
   const pendingDecisions = new Map();
   const pendingAssignments = new Map();
-  const placementKeys = new Map();
+  const pendingPlacements = new Map();
+  const activeIntakeActions = new Set();
+  const reassignKeys = new Map();
   let lens = 'all';
   let forumRead = 0;
   let continuation;
@@ -139,15 +141,24 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
     node.value = route.targetThreadId || '';
     return node;
   }
-  function placementFields(item, hint) {
+  function placementFields(item, hint, replay) {
     const panel = controls();
     panel.dataset.placement = '';
-    panel.append(field('Placement', select('placement', [
+    const mode = select('placement', [
       ['', 'Use proposed placement'], ['dedicated', 'Dedicated Agent'], ['queued', 'Queue on Agent…'],
-    ])), field('Agent', agentSelect(null, hint?.targetSessionId)));
-    if (item.requirements?.dedicatedAgent) {
+    ]);
+    const agent = replay ? select('agent', [[replay.target, label(replay.target)]]) : agentSelect(null, hint?.targetSessionId);
+    if (replay) {
+      mode.value = replay.mode;
+      agent.value = replay.target;
+      mode.disabled = agent.disabled = true;
+    }
+    panel.append(field('Placement', mode), field('Agent', agent));
+    if (item.requirements?.dedicatedAgent || replay?.override) {
       const override = input('overrideDedicated');
       override.type = 'checkbox';
+      override.checked = Boolean(replay?.override);
+      override.disabled = Boolean(replay);
       panel.append(field('Allow queue instead of dedicated agent', override));
     }
     return panel;
@@ -210,7 +221,9 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
     } else if (item.pendingQuiescence || committed(item) && route?.routeKind !== 'instant_answer' && !threadId) {
       node.append(button('Retry Delivery', 'retry-delivery', item.intakeId));
     } else if (placementErrors.has(item.intakeId) && threadId) {
-      node.append(placementFields(item, hint), button('Retry Placement', 'retry-placement', item.intakeId));
+      const replay = pendingPlacements.get(item.intakeId)?.selection;
+      if (replay) node.append(line('Placement not confirmed. Retry sends the same assignment.'));
+      node.append(placementFields(item, hint, replay), button('Retry Placement', 'retry-placement', item.intakeId));
     }
     const out = line(placementErrors.get(item.intakeId), 'fleet-status');
     out.setAttribute('role', 'status');
@@ -227,23 +240,37 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
     return result;
   }
   async function place(item, selection) {
-    const threadId = intakeTask(item);
-    if (!threadId) return;
-    const route = item.finalRoute;
-    const mode = selection.mode || route?.proposedAssignmentMode;
-    const hint = mode && selection.target ? null : await suggest(item, mode, threadId);
-    const assignmentMode = mode || hint?.assignmentMode;
-    const target = selection.target || (hint?.assignmentMode === assignmentMode ? hint.targetSessionId : null);
-    if (!target) throw new Error('Route saved. No compatible agent was found. Select an agent when one is available.');
-    const request = JSON.stringify([item.intakeId, assignmentMode, target, Boolean(selection.override)]);
-    if (!placementKeys.has(request)) placementKeys.set(request, key());
-    await rpc('steward.applyAssignment', {
-      intakeId: item.intakeId, threadId, sessionId: target, assignmentMode,
-      ...(selection.override ? { operatorOverride: true } : {}),
-      idempotencyKey: placementKeys.get(request),
-    });
-    placementKeys.delete(request);
-    return target;
+    const { intakeId } = item;
+    let pending = pendingPlacements.get(intakeId);
+    if (!pending) {
+      const threadId = intakeTask(item);
+      if (!threadId) return;
+      const mode = selection.mode || item.finalRoute?.proposedAssignmentMode;
+      const hint = mode && selection.target ? null : await suggest(item, mode, threadId);
+      const assignmentMode = mode || hint?.assignmentMode;
+      const target = selection.target || (hint?.assignmentMode === assignmentMode ? hint.targetSessionId : null);
+      if (!target) throw new Error('Route saved. No compatible agent was found. Select an agent when one is available.');
+      const override = Boolean(selection.override);
+      pending = {
+        payload: { intakeId, threadId, sessionId: target, assignmentMode,
+          ...(override ? { operatorOverride: true } : {}), idempotencyKey: key() },
+        selection: { mode: assignmentMode, target, override },
+      };
+      pendingPlacements.set(intakeId, pending);
+    }
+    try {
+      await rpc('steward.applyAssignment', pending.payload);
+    } catch (err) {
+      // Only a definitive rejection of the first attempt can rule out a prior commit.
+      if (!pending.uncertain && [400, 403, 404, 409].includes(err.status) && [
+        'invalid-input', 'invalid-state', 'not-found', 'forbidden', 'conflict',
+        'specialty-required', 'dedicated-agent-required', 'queue-reclaim-pending',
+      ].includes(err.code)) pendingPlacements.delete(intakeId);
+      else pending.uncertain = true;
+      throw err;
+    }
+    pendingPlacements.delete(intakeId);
+    return pending.payload.sessionId;
   }
   function replaceIntakeCard(node, updated) {
     if (updated.revision < intakes.get(updated.intakeId)?.revision) return;
@@ -683,14 +710,18 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
     } else if (action === 'reassign') {
       const to = control.closest('[data-queue-id]').querySelector('[name="agent"]').value;
       if (!to) throw new Error('Select another agent.');
-      await rpc('steward.applyAssignment', { ...ref, sessionId: to, assignmentMode: item.assignmentMode, idempotencyKey: key() });
+      const signature = JSON.stringify([id, item.revision, to, item.assignmentMode]);
+      if (!reassignKeys.has(signature)) reassignKeys.set(signature, key());
+      await rpc('steward.applyAssignment', { ...ref, sessionId: to, assignmentMode: item.assignmentMode,
+        idempotencyKey: reassignKeys.get(signature) });
+      reassignKeys.delete(signature);
     } else {
       await rpc('agents.queue.updateStatus', { ...ref, status: { park: 'waiting', unpark: 'queued', return: 'returned' }[action] });
     }
     await loadWorkspace(true);
   }
 
-  async function topologyData(current) {
+  async function topologyData(current, claimPrIds) {
     const projection = (async () => {
       const posts = new Map(), agents = new Map();
       let offset = 0;
@@ -709,7 +740,22 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
     const [state, jobs] = await Promise.allSettled([
       projection, readQueue({}, current),
     ]);
-    return { posts: array(state.value?.posts), agents: array(state.value?.agents), queue: array(jobs.value),
+    const prs = new Map();
+    for (const agent of array(state.value?.agents)) {
+      for (const pr of array(agent.obligations?.openPrs)) prs.set(pr.prId, pr);
+    }
+    const missing = [...new Set(claimPrIds)].filter(id => !prs.has(id));
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(6, missing.length) }, async () => {
+      while (current() && next < missing.length) {
+        const prId = missing[next++];
+        try {
+          const { pr } = await rpc('prs.get', { prId });
+          if (pr && current()) prs.set(prId, pr);
+        } catch { /* Leave the claim visible without PR details. */ }
+      }
+    }));
+    return { posts: array(state.value?.posts), prs, queue: array(jobs.value),
       incomplete: state.status === 'rejected' || jobs.status === 'rejected' || state.value?.incomplete };
   }
 
@@ -824,7 +870,11 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
     }
     const node = btn.closest('[data-intake-id]');
     const item = findIntake(id);
-    if (node && item) void act(btn, node.querySelector('.fleet-status'), () => decide(node, action, item));
+    if (node && item && !activeIntakeActions.has(id)) void act(btn, node.querySelector('.fleet-status'), async () => {
+      activeIntakeActions.add(id);
+      try { await decide(node, action, item); }
+      finally { activeIntakeActions.delete(id); }
+    });
   });
   get('topo-search').addEventListener('input', renderTopology);
 

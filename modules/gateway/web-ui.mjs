@@ -601,7 +601,9 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         }
       }
       const data = await res.json();
-      if (!res.ok || !data.ok) throw Object.assign(new Error(data.message || ('HTTP ' + res.status)), { code: data.code });
+      if (!res.ok || data?.ok !== true) throw Object.assign(new Error(data?.message || ('HTTP ' + res.status)), {
+        status: res.status, code: data?.ok === false ? data.code : undefined,
+      });
       return data.result;
     }
 
@@ -1946,7 +1948,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         renderSelectedWorktrees(snap);
         updatePrDrawerVisibility();
         renderPrConversationsDrawer();
-        if (activeTab === 'topology') { renderTopology(); void refreshTopologyData(); }
+        if (activeTab === 'topology' && viewTopo.classList.contains('active')) { renderTopology(); void refreshTopologyData(); }
         if (activeTab === 'workbench') void fleetUi.loadWorkspace();
 
         // Observatory diagnostics tab
@@ -2127,12 +2129,13 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       renderTopology();
     });
 
+    const activeTopologyClaims = snap => (snap.claims || []).filter(c => c.status === 'active' || c.status === 'requires-settlement');
     function buildTopologyModel(snap) {
       const ahpSessions = (snap.sessions || []).filter(s => s.provider === 'ahp' && !['closed', 'failed', 'error'].includes(s.status))
         .sort((a, b) => Date.parse(b.createdAt || 0) - Date.parse(a.createdAt || 0));
       const hostsById = new Map((snap.hosts || []).map(h => [h.hostId, h]));
       const venuesById = new Map((snap.venues || []).map(v => [v.venueId, v]));
-      const claims = (snap.claims || []).filter(c => c.status === 'active' || c.status === 'requires-settlement');
+      const claims = activeTopologyClaims(snap);
       const threadsById = new Map((snap.threads || []).map(t => [t.threadId, t]));
       for (const c of claims) {
         if (c.threadId && !threadsById.has(c.threadId)) {
@@ -2447,12 +2450,14 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       return box;
     }
 
-    let topologyData = { posts: [], agents: [], queue: [] };
+    let topologyData = { posts: [], prs: new Map(), queue: [] };
     let topologyRead = 0;
     async function refreshTopologyData() {
       const read = ++topologyRead;
       const current = () => read === topologyRead && activeTab === 'topology';
-      const data = await fleetUi.topologyData(current);
+      if (!activeSnap) return;
+      const prIds = activeTopologyClaims(activeSnap).filter(c => c.threadId && c.resourceKind === 'pr').map(claimPrId).filter(Boolean);
+      const data = await fleetUi.topologyData(current, prIds);
       if (!current()) return;
       topologyData = data;
       renderTopology();
@@ -2492,11 +2497,6 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         if (!['active', 'queued', 'waiting'].includes(item.status)) continue;
         addAssignment(item.threadId, item.sessionId, item.assignmentMode + ' · ' + item.status, item.queueItemId);
         if (item.threadId && !threads.has(item.threadId)) threads.set(item.threadId, { ...item });
-      }
-      const openPrs = new Map();
-      for (const agent of topologyData.agents) {
-        const prs = agent.obligations?.openPrs ?? [];
-        for (const pr of prs) openPrs.set(pr.prId, pr);
       }
       const machineLabels = new Map((snap.machines || []).map(m => [m.machineId, m.displayName || m.label || m.machineId]));
       const machineId = value => value || 'unknown';
@@ -2571,18 +2571,23 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       }
       for (const [id, task] of threads) {
         const claims = claimsByThread.get(id) ?? [];
+        const prs = claims.filter(c => c.resourceKind === 'pr').map(claim => {
+          const prId = claimPrId(claim);
+          const pr = topologyData.prs.get(prId);
+          const repo = pr?.repo ?? pr?.repoKey ?? claim.repo;
+          return { prId, pr, repo, ref: repo && pr?.number != null ? repo + '#' + pr.number : prId };
+        });
         const edges = [...(assignments.get(id)?.values() ?? [])];
         const unattended = posts.get(id)?.assignmentStatus === 'unattended';
         if (!matches(id, task.title, task.status, unattended ? 'unattended' : '',
-          ...claims.flatMap(c => [c.repo, c.resourceKind, c.resourceId, claimPrId(c), c.dirtyState, c.status, openPrs.get(claimPrId(c))?.title]),
+          ...claims.flatMap(c => [c.repo, c.resourceKind, c.resourceId, c.dirtyState, c.status]),
+          ...prs.flatMap(({ prId, pr, repo, ref }) => [prId, pr?.title, repo, ref, pr?.number]),
           ...edges.flatMap(edge => [edge.id, bySession.get(edge.id)?.title, edge.type]))) continue;
         const node = makeThreadNode(task, claims);
         if (unattended) node.append(el('span', 'Unattended', 'pill warn'));
-        for (const c of claims.filter(c => c.resourceKind === 'pr')) {
-          const prId = claimPrId(c);
-          const pr = openPrs.get(prId);
-          node.append(el('div', 'Open PR: ' + prId + (pr ? ' · ' + (pr.reviewDecision ?? 'Review unknown')
-            + ' · CI: ' + (pr.checksState ?? 'unknown') : ''), 'ep-sub'));
+        for (const { pr, ref } of prs) {
+          node.append(el('div', 'Open PR: ' + ref + (pr?.title ? ' · ' + pr.title : '')
+            + (pr ? ' · ' + (pr.reviewDecision ?? 'Review unknown') + ' · CI: ' + (pr.checksState ?? 'unknown') : ''), 'ep-sub'));
         }
         for (const edge of edges) {
           const target = bySession.get(edge.id);
@@ -2829,9 +2834,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     document.getElementById('topo-focus-session').style.display = topoMode === 'c' ? 'inline-block' : 'none';
     document.getElementById('topo-color-repo').classList.toggle('active', topoColorMode === 'repo');
     document.getElementById('topo-color-session').classList.toggle('active', topoColorMode === 'session');
-    selectTab(activeTab);
-
-    refresh().then(() => {
+    function finishStartup() {
+      selectTab(activeTab);
       if (!restoredSelectionOnce && activeSnap) {
         restoredSelectionOnce = true;
         const savedSid = uiGet('selectedSessionId', '');
@@ -2841,7 +2845,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         }
       }
       scheduleAdaptiveRefresh();
-    });
+    }
+    refresh().then(finishStartup, finishStartup);
   </script>
 </body>
 </html>
