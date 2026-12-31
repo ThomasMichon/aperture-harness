@@ -1,7 +1,7 @@
 {
   "format": 1,
-  "fileCount": 134,
-  "totalBytes": 5026401,
+  "fileCount": 143,
+  "totalBytes": 5036375,
   "files": {
     "modules/ahp/ahp-muxer.mjs": "77c25952bd593e97c856cb5276758d2271862b18f72de82289eea13cdf4e6d78",
     "modules/ahp/cli.mjs": "b7ef7c3b6bfda5ea8da9be8e880ed13cf17553fca5d15cb9d92c3190994cc312",
@@ -136,6 +136,15 @@
     "modules/vault/mcp-proxy.mjs": "48dd92fa008e43ede0e33f80d6e4940f9c5cedebaa5134cc17482237ed85d62f",
     "modules/vault/policy.mjs": "1b52afca42782d290fe3c403a7550f5deb71ea4d67e2b67769c755c137b98473",
     "modules/vault/providers.mjs": "8ab3738085b3de9f8a984ad098e3fa7d66f8024f842676668d31d984f51df09d",
-    "modules/vault/relay.mjs": "ec2a5210448f588212fc263977649123ad831736eda586302594c30cab429e94"
+    "modules/vault/relay.mjs": "ec2a5210448f588212fc263977649123ad831736eda586302594c30cab429e94",
+    "plugins/aperture-harness-harness/README.md": "53950f7ff1daa29f0d58093ac8b7def096e08affc0128924bd05d2c218afe911",
+    "plugins/aperture-harness-harness/plugin.json": "7b1d2b696902383fdaef34ca419ba5e7c901aeeff55ec318311fdc6a84b23aad",
+    "plugins/aperture-harness-harness/references/command-index.md": "7909b9ce011337f6d1b4b7a45504048eb519d76e08bf251b8c199d72154ac1dc",
+    "plugins/aperture-harness-harness/rules/aperture-harness.mdc": "fbb207dfb3af9ee9181c2bb36eab0326650b7de48e3299e6ba9cd0599fff2c9a",
+    "plugins/aperture-harness-harness/skills/checking-aperture-release/SKILL.md": "3ecf082240fe31aece554a02e6aa741d4be20e1e80c0f0d376544be9936ad935",
+    "plugins/aperture-harness-harness/skills/diagnosing-aperture-harness/SKILL.md": "20d9b1d2ef784caa37dcf014272b6a3781c73578a9b2aaf25d7df25f9a47c0e0",
+    "plugins/.claude-plugin/marketplace.json": "f317abbe5d8774e50e03a45dd42f4c5c8035f1392e3a1a1b05d5f2d0a29b6415",
+    "plugins/aperture-harness-harness/.agent-worktrees/related.yaml": "c51620979cec2187c9e32087d046cf4f284d70969feb089024cc741ff0912252",
+    "plugins/aperture-harness-harness/.claude-plugin/plugin.json": "7b1d2b696902383fdaef34ca419ba5e7c901aeeff55ec318311fdc6a84b23aad"
   }
 }

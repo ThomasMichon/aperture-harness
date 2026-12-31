@@ -11,12 +11,16 @@
   "manifestDir": "manifest",
   "release": {
     "version": "0.4.0",
-    "promotedAt": "2026-12-31T06:28:45.591Z"
+    "promotedAt": "2026-12-31T07:17:40.911Z"
+  },
+  "marketplace": {
+    "path": "plugins",
+    "stableId": "aperture-harness-local"
   },
   "budgets": {
     "maxFileCount": 500,
-    "totalBytes": 5026401,
-    "fileCount": 137
+    "totalBytes": 5036375,
+    "fileCount": 146
   },
   "resources": {
     "stateDirs": [
