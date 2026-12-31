@@ -1,0 +1,6 @@
+---
+description: 'Use Aperture CLI commands and protect immutable Switchframe slots'
+alwaysApply: true
+---
+
+[owner: aperture-harness-harness] Prefer installed Aperture CLIs (`aperture`, `gantry`, `gateway`, `vault`, `switchframe` with `--help`) over ad-hoc scripts. Never patch files inside immutable Switchframe slots; keep diagnosis, canonical Switchframe/Gantry repair, reporting, and source work separate. Load `diagnosing-aperture-harness` for runtime/slot failures and `checking-aperture-release` for track/version status; follow `AGENTS.md`, `CONTRIBUTING.md`, and `visions/README.md` for assigned `ThomasMichon/aperture-harness` work.

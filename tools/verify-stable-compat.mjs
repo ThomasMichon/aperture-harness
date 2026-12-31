@@ -189,6 +189,9 @@ function promoteDevToBareCommit({ devDir, sfCli, suiteBareDir, workRoot, env }) 
   rmSync(stagingRepo, { recursive: true, force: true });
   runCmd(process.execPath, [join(devDir, 'tools', 'promote-suite.mjs'), draftDir], { cwd: devDir, env });
   runCmd(process.execPath, [sfCli, 'promote', draftDir, promotedDir], { cwd: workRoot, env });
+  if (existsSync(join(draftDir, 'plugins', '.claude-plugin', 'marketplace.json'))) {
+    runCmd(process.execPath, [join(devDir, 'tools', 'promote-suite.mjs'), '--include-marketplace', draftDir, promotedDir], { cwd: devDir, env });
+  }
   mkdirSync(stagingRepo, { recursive: true });
   git(stagingRepo, ['init', '-b', 'stable'], { env });
   cpSync(promotedDir, stagingRepo, { recursive: true });

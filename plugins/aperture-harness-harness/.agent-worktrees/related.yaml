@@ -1,0 +1,11 @@
+# Contributed by aperture-harness-harness at the lowest precedence.
+related:
+  aperture-harness:
+    role: tooling
+    summary: >-
+      Public, organization-neutral Aperture Harness suite (Gantry, Aperture Gateway,
+      Vault, Bridge, Chamber, Search, Chronicle, Forum & Tasks Workbench). Use a public
+      GitHub account for repository operations; keep all contributions 100% org-neutral.
+    locus:
+      preferred: local
+    delegate: { via: none }
