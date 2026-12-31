@@ -1,7 +1,85 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { runInNewContext } from 'node:vm';
+import { runInNewContext, Script } from 'node:vm';
 import { renderObservatoryHtml } from '../modules/gateway/web-ui.mjs';
+import { installFleetUi, workbenchTab } from '../modules/gateway/workbench-fleet-ui.mjs';
+
+test('new and legacy Workbench links select the primary Forum and preserve known tabs', () => {
+  const html = renderObservatoryHtml();
+  assert.match(html, /<nav[^>]*>\s*<button[^>]*class="tab active" id="tab-forum">Forum &amp; Tasks<\/button>/u);
+  assert.doesNotMatch(html, /Slow-Chat Inbox|id="tab-inbox"/u);
+  assert.equal(workbenchTab('inbox'), 'forum');
+  assert.equal(workbenchTab('workbench'), 'workbench');
+  assert.equal(workbenchTab('unknown'), 'forum');
+  assert.match(html, /normalizeTab\(urlTab \|\| uiGet\('activeTab', 'forum'\)\)/u);
+});
+
+test('the composer exposes routing progress and keeps returned content as text', async () => {
+  const nodes = new Map();
+  const callbacks = [];
+  class Element extends EventTarget {
+    children = [];
+    dataset = {};
+    textContent = '';
+    append(...children) { this.children.push(...children); }
+    replaceChildren(...children) { this.children = children; }
+    setAttribute() {}
+  }
+  const element = id => {
+    if (!nodes.has(id)) nodes.set(id, new Element());
+    return nodes.get(id);
+  };
+  const pending = Promise.withResolvers();
+  const html = renderObservatoryHtml();
+  const markup = '<span data-untrusted>Question</span>';
+  const form = element('forum-composer');
+  form.elements = { message: { value: markup }, mode: { value: '' } };
+  const context = {
+    document: { getElementById: element }, crypto: { randomUUID: () => 'submission-id' },
+    bindings: {
+      rpc: (op, params) => { callbacks.push({ op, ...params }); return pending.promise; },
+      el(_tag, text) {
+        const node = new Element();
+        node.textContent = text ?? '';
+        return node;
+      },
+      snapshot: () => null,
+      renderTopology() {},
+    },
+  };
+  runInNewContext(`(${installFleetUi.toString()})(bindings)`, context);
+  form.dispatchEvent(new Event('submit', { cancelable: true }));
+  assert.equal(element('forum-status').textContent, 'Routing…');
+  assert.deepEqual(callbacks, [{ op: 'intake.submit', message: markup, sourceKind: 'operator', idempotencyKey: 'submission-id' }]);
+  pending.resolve({ intakeId: 'item-1', revision: 1, status: 'awaiting_approval', message: markup,
+    proposedRoute: { routeKind: 'instant_answer', confidence: 0.9, rationale: markup } });
+  await new Promise(resolve => setImmediate(resolve));
+  const card = element('forum-preview').children[0];
+  assert.equal(card.children[0].textContent, 'Proposed: Instant Answer');
+  assert.equal(card.children.filter(child => child.textContent === markup).length, 2);
+  assert.equal(card.children.find(child => child.children.some(node => node.dataset.fleetAction === 'approve'))
+    .children[0].dataset.recordId, 'item-1');
+  assert.doesNotMatch(html, /\son(?:click|change)\s*=|\.innerHTML\s*=/u);
+});
+
+test('the served browser module wires the views to the supported control-plane operations', () => {
+  const html = renderObservatoryHtml();
+  const [script] = html.split('<script type="module">')[1].split('</script>');
+  assert.doesNotThrow(() => new Script(script));
+  for (const [view, guards] of [
+    ['forum', ['All Tasks &amp; Posts', 'Pending Route Approvals', 'Master Agenda', 'Automated &amp; Routines', 'Steering Cards',
+      'Unattended', 'Dedicated agent required', 'Exit criterion:', 'intake.decide', 'intake.completeAnswer',
+      'intake.tuning.summary', 'intake.tuning.list', 'intake.tuning.export', 'intake.policy.get', 'intake.policy.set', 'steward.masterAgenda']],
+    ['workbench', ['Assigned Follow-Up Queue', 'Obligations & Claims', 'openPrs', 'pendingSteeringCards', 'steward.updateAgentContext',
+      'agents.queue.list', 'agents.queue.reorder', 'agents.queue.updateStatus', 'steward.applyAssignment']],
+    ['topology', ['Machines / Cloud → Hosts → Live Sessions', 'Machines / Cloud → Venues / Worktrees / Containers',
+      'Threads / Tasks → Durable Custody / Claims / Open PRs', 'Session ↔ Venue', 'Task ↔ Agent', 'topo-search',
+      'forum.threads.get', 'Open Session', 'Open Task']],
+  ]) {
+    assert.ok(html.includes('id="view-' + view + '"'));
+    for (const guard of guards) assert.ok(html.includes(guard), `${view}: missing ${guard}`);
+  }
+});
 
 test('Workbench reconnects a recovered session on the same Host without re-entering connection setup', async () => {
   const sockets = [];

@@ -3,6 +3,7 @@ import { createServer as createHttpServer } from 'node:http';
 import { createGatewayControlClient } from './control-api.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
 import { hostProviderSelector } from './venue-projection.mjs';
+import { installFleetUi, workbenchTab } from './workbench-fleet-ui.mjs';
 
 const MAX_HTTP_BODY_BYTES = 256 * 1024;
 
@@ -103,6 +104,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       --warn: #d29922;
     }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     html, body { height: 100%; margin: 0; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); overflow-x: hidden; }
     body { display: flex; flex-direction: column; }
     header { display: flex; align-items: center; justify-content: space-between; gap: 10px 16px; flex-wrap: wrap; padding: 10px 18px; border-bottom: 1px solid var(--border); background: var(--panel); flex-shrink: 0; min-width: 0; }
@@ -163,6 +165,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     .session-card:hover { border-color: #58a6ff88; }
     .session-card.selected { border-color: var(--accent); background: #131d2b; }
     .session-card .title { font-weight: 600; font-size: 13px; color: var(--fg); display: flex; justify-content: space-between; align-items: center; gap: 6px; min-width: 0; }
+    .session-card .title > .pill { flex: 0 0 auto; white-space: nowrap; }
     .session-card .meta { font-size: 11px; color: var(--muted); display: flex; gap: 8px; flex-wrap: wrap; }
     .session-card .repos { display: flex; flex-wrap: wrap; gap: 4px; }
     .sidebar-foot { padding: 8px 14px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); display: flex; align-items: center; justify-content: space-between; min-width: 0; }
@@ -211,10 +214,29 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     /* Tab 2: Interactive Fleet Topology (Designs A, B, C) */
     #view-topology { flex: 1; min-height: 0; display: none; flex-direction: column; overflow: hidden; }
     #view-topology.active { display: flex; }
-    #view-inbox { flex: 1; min-height: 0; display: none; flex-direction: column; overflow: hidden; padding: 14px 16px; gap: 12px; }
-    #view-inbox.active { display: flex; }
+    #view-forum { flex: 1; min-height: 0; display: none; overflow: auto; padding: 14px 16px; }
+    #view-forum.active { display: block; }
+    #view-forum > :not([hidden]) { margin: 0 auto 12px; max-width: 76rem; }
+    .fleet-stack, .fleet-card { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; align-content: start; min-width: 0; }
+    .fleet-card { border: 1px solid var(--border); border-radius: 8px; background: var(--panel); padding: 10px 12px; overflow-wrap: anywhere; }
+    .fleet-card .fleet-card { background: var(--bg); }
+    .fleet-card summary, #session-steward summary { cursor: pointer; }
+    .fleet-card details[open] > summary { margin-bottom: 6px; }
+    .fleet-card .field { margin-bottom: 4px; }
+    .fleet-card [hidden] { display: none; }
+    .fleet-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .fleet-list { margin: 0; padding-inline-start: 24px; }
+    .fleet-status { color: var(--warn); overflow-wrap: anywhere; }
+    .fleet-status:empty { display: none; }
+    #forum-preview:empty, #forum-task-focus:empty, #forum-results:empty { display: none; }
+    #forum-composer textarea { resize: vertical; }
+    #forum-tuning-content { margin: 8px 0; }
+    #session-steward { flex: 0 0 auto; padding: 8px 18px; border-bottom: 1px solid var(--border); background: var(--panel2); min-width: 0; }
+    #session-steward-content { margin-top: 6px; max-height: 25vh; overflow: auto; overscroll-behavior: contain; }
+    #chat-worktrees { min-width: 0; max-width: 100%; max-height: 20vh; overflow: auto; }
+    .session-card, .machine-box, .container-box, .entity-pill, .pill { overflow-wrap: anywhere; }
     .inbox-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-    .inbox-list { flex: 1; min-height: 0; overflow: auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; align-content: start; }
+    .inbox-list { min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; align-content: start; }
     .inbox-item-title, .inbox-card-prompt { min-width: 0; overflow-wrap: anywhere; }
     .topo-bar { padding: 10px 18px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; flex-shrink: 0; min-width: 0; }
     .topo-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
@@ -237,7 +259,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     .topo-node.lit { border-color: var(--accent) !important; box-shadow: 0 0 0 1px var(--accent); }
 
     /* Design B: Split Machine Tree + Center Tendril Rail */
-    .topo-split { position: relative; z-index: 3; display: grid; grid-template-columns: minmax(0, 1fr) 150px minmax(0, 1fr); gap: 0; align-items: start; min-height: 460px; }
+    .topo-split { position: relative; z-index: 3; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; align-items: start; }
     @media (max-width: 960px) { .topo-split { grid-template-columns: minmax(0, 1fr); gap: 16px; } }
     .topo-col { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; }
     .topo-col-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); padding: 0 4px; font-weight: 600; }
@@ -294,8 +316,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     <div class="brand">
       <h1>Aperture Workbench</h1>
       <nav class="tabs" aria-label="Workbench views">
-        <button type="button" class="tab active" id="tab-workbench">Workspaces &amp; Chat</button>
-        <button type="button" class="tab" id="tab-inbox">Slow-Chat Inbox</button>
+        <button type="button" class="tab active" id="tab-forum">Forum &amp; Tasks</button>
+        <button type="button" class="tab" id="tab-workbench">Workspaces &amp; Chat</button>
         <button type="button" class="tab" id="tab-topology">Topology</button>
         <button type="button" class="tab" id="tab-observatory">Fleet Observatory</button>
       </nav>
@@ -316,7 +338,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     </div>
   </section>
 
-  <div id="view-workbench" class="active">
+  <div id="view-workbench">
     <aside class="sidebar">
       <div class="sidebar-top">
         <button type="button" class="primary" id="btn-toggle-create">+ New Worktree Session</button>
@@ -411,6 +433,12 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           <div class="alert err" id="chat-error"></div>
         </div>
 
+        <details id="session-steward">
+          <summary>Queue, Obligations &amp; Agent Context</summary>
+          <div id="session-steward-status" class="fleet-status" role="status"></div>
+          <div id="session-steward-content" class="fleet-stack"></div>
+        </details>
+
         <details class="pr-drawer" id="pr-conversations-drawer" style="border-bottom:1px solid var(--border);background:var(--panel2);padding:8px 18px;font-size:12px;">
           <summary style="cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;font-weight:500;">
             <span>Pull Requests as Conversations (GitHub · ADO · Gitea)</span>
@@ -429,19 +457,48 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     </main>
   </div>
 
-  <div id="view-inbox">
+  <div id="view-forum" class="active">
+    <form id="forum-composer" class="fleet-card">
+      <label class="field">Message
+        <textarea name="message" rows="3" maxlength="16000" required placeholder="Ask a question, start a task, or continue existing work"></textarea>
+      </label>
+      <div class="toolbar">
+        <label class="field">Task mode (optional)
+          <select name="mode">
+            <option value="">Let the router decide</option>
+            <option>Discuss</option><option>Plan</option><option>Autopilot</option>
+          </select>
+        </label>
+        <button type="submit" class="primary" id="forum-submit">Submit Message</button>
+      </div>
+      <div id="forum-status" class="fleet-status" role="status"></div>
+    </form>
+    <div id="forum-preview" aria-live="polite"></div>
+    <details id="forum-tuning" class="fleet-card">
+      <summary>Routing Tuning &amp; Accuracy</summary>
+      <div id="forum-tuning-status" class="fleet-status" role="status"></div>
+      <div id="forum-tuning-content" class="fleet-stack"></div>
+      <div class="toolbar">
+        <button type="button" class="small" data-fleet-action="export">Download JSON</button>
+        <button type="button" class="small" data-fleet-action="copy">Copy JSONL</button>
+      </div>
+    </details>
     <div class="inbox-bar">
       <div class="seg" role="group" aria-label="Forum Lenses">
-        <button type="button" id="lens-operator-inbox" class="active" data-lens="operator-inbox">Operator Inbox</button>
-        <button type="button" id="lens-automated-routines" data-lens="automated-routines">Automated / Routines</button>
-        <button type="button" id="lens-global-agenda" data-lens="global-agenda">Global Agenda</button>
-        <button type="button" id="lens-fleet-topology" data-lens="fleet-topology">Fleet Topology</button>
+        <button type="button" id="lens-all" class="active" data-lens="all">All Tasks &amp; Posts</button>
+        <button type="button" id="lens-pending" data-lens="pending">Pending Route Approvals</button>
+        <button type="button" id="lens-global-agenda" data-lens="agenda">Master Agenda</button>
+        <button type="button" id="lens-automated-routines" data-lens="automated">Automated &amp; Routines</button>
+        <button type="button" id="lens-operator-inbox" data-lens="steering">Steering Cards</button>
       </div>
       <div style="display:flex;gap:8px;align-items:center;">
         <span id="inbox-snapshot-rev" class="pill">rev 1</span>
         <button type="button" id="btn-inbox-reload" class="small">Reload Snapshot</button>
       </div>
     </div>
+    <div id="forum-task-focus"></div>
+    <div id="forum-results" class="fleet-stack"></div>
+    <button type="button" id="forum-more" class="small" hidden>Load More Tasks &amp; Posts</button>
     <div id="inbox-triage-banner" class="card" role="status" style="display:none;padding:10px 12px;"></div>
     <div id="inbox-list" class="inbox-list"></div>
     <div style="display:flex;justify-content:flex-end;">
@@ -462,6 +519,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           <button type="button" id="topo-color-session">Color by Session</button>
         </div>
         <select id="topo-focus-session" aria-label="Focused session for Orbit view" style="display:none;padding:4px 8px;font-size:12px;"></select>
+        <input id="topo-search" type="search" aria-label="Filter placement trees" placeholder="Find machine, task, PR, dirty…" />
       </div>
       <div class="topo-legend">
         <span class="leg-item"><span class="leg-line"></span>Live Venue</span>
@@ -584,6 +642,18 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       if (sec < 86400) return Math.floor(sec / 3600) + 'h ago';
       return Math.floor(sec / 86400) + 'd ago';
     }
+    function venueKindLabel(venue) {
+      switch (venue?.kind) {
+        case 'machine-harness': return 'Machine Venue · read-only';
+        case 'knowledge-ro': return 'Knowledge mirror · read-only';
+        case 'dynamic':
+        case 'worktree': return 'Worktree Venue';
+        case 'container': return 'Container Venue';
+        case 'codespace': return 'Cloud Venue';
+        case 'static': return 'Static Venue';
+        default: return venue?.kind || 'Venue';
+      }
+    }
     function showAlert(id, msg) {
       const node = document.getElementById(id);
       if (!msg) { node.classList.remove('show'); node.textContent = ''; return; }
@@ -664,20 +734,19 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
 
     // --- Tab switching ---
     const tabWb = document.getElementById('tab-workbench');
-    const tabInbox = document.getElementById('tab-inbox');
+    const tabForum = document.getElementById('tab-forum');
     const tabTopo = document.getElementById('tab-topology');
     const tabObs = document.getElementById('tab-observatory');
     const viewWb = document.getElementById('view-workbench');
-    const viewInbox = document.getElementById('view-inbox');
+    const viewForum = document.getElementById('view-forum');
     const viewTopo = document.getElementById('view-topology');
     const viewObs = document.getElementById('view-observatory');
-    let activeTab = uiGet('activeTab', 'workbench');
-    if (!['workbench', 'inbox', 'topology', 'observatory'].includes(activeTab)) activeTab = 'workbench';
-    let activeLens = uiGet('activeLens', 'operator-inbox');
-    if (!['operator-inbox', 'automated-routines', 'global-agenda'].includes(activeLens)) {
-      activeLens = 'operator-inbox';
-      uiSet('activeLens', activeLens);
-    }
+    const normalizeTab = ${workbenchTab.toString()};
+    const urlTab = hashParams.get('tab') || new URLSearchParams(window.location.search).get('tab');
+    let activeTab = normalizeTab(urlTab || uiGet('activeTab', 'forum'));
+    const savedLens = uiGet('activeLens', 'all');
+    let activeLens = ({ 'operator-inbox': 'all', 'automated-routines': 'automated', 'global-agenda': 'agenda' })[savedLens] ?? savedLens;
+    if (!['all', 'pending', 'agenda', 'automated', 'steering'].includes(activeLens)) activeLens = 'all';
     let inboxCursor = null;
     let inboxRequest = 0;
     let inboxLoading = false;
@@ -692,6 +761,10 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       top.append(el('span', item.title, 'inbox-item-title'), el('span', item.statusChip, 'pill ' + (item.escalated ? 'bad' : 'ok')));
       row.append(top, el('div', item.kind + ' · priority ' + item.priority, 'ep-sub'));
       const doc = item.doc || {};
+      const owner = doc.sessionId ?? fleetUi.assignedTo(item.threadId);
+      if (owner) row.append(fleetUi.linkSession(owner));
+      if (item.threadId) row.append(fleetUi.linkTask(item.threadId));
+      row.append(fleetUi.requirements(doc.requirements, doc.routineId ? 'routine' : doc.sourceKind, doc.routineId ?? doc.scheduleId));
       if (item.kind === 'routine-exception') {
         if (typeof doc.detail === 'string' && doc.detail) row.append(el('div', doc.detail, 'inbox-exception-detail'));
         if (typeof doc.sessionId === 'string' && doc.sessionId) row.append(el('div', 'Session: ' + doc.sessionId, 'ep-sub'));
@@ -718,7 +791,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       }
       async function advance() {
         await rpc('inbox.advanceSteeringTriage', { answeredCardId: item.cardId });
-        if (activeTab === 'inbox' && activeLens === 'operator-inbox') await loadInboxPage(true, true);
+        if (activeTab === 'forum' && activeLens === 'steering') await loadInboxPage(true, true);
       }
       const form = el('form', '', 'steering-response');
       if (typeof doc.prompt === 'string') row.append(el('div', doc.prompt, 'inbox-card-prompt'));
@@ -804,7 +877,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
             await advance();
           } catch (err) {
             status.textContent = 'Could not apply the Forum answer: ' + err.message;
-            if (activeTab === 'inbox' && activeLens === 'operator-inbox') {
+            if (activeTab === 'forum' && activeLens === 'steering') {
               document.getElementById('inbox-triage-banner').textContent = 'Reload Snapshot to check whether the Forum saved the answer.';
               document.getElementById('inbox-triage-banner').style.display = 'block';
             }
@@ -877,9 +950,11 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       const moreBtn = document.getElementById('btn-inbox-more');
       const bannerEl = document.getElementById('inbox-triage-banner');
       if (!reset && (inboxLoading || !inboxCursor)) return;
-      const lens = activeLens;
+      const view = activeLens;
+      if (!['automated', 'steering'].includes(view)) return;
+      const lens = view === 'steering' ? 'operator-inbox' : 'automated-routines';
       const request = ++inboxRequest;
-      const isCurrent = () => request === inboxRequest && lens === activeLens && activeTab === 'inbox';
+      const isCurrent = () => request === inboxRequest && view === activeLens && activeTab === 'forum';
       if (reset) {
         reloadSteeringSnapshot = restoreSteeringFocus;
         inboxCursor = null;
@@ -892,15 +967,16 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       moreBtn.disabled = true;
       let focusCardId;
       try {
-        const res = await rpc('inbox.query', { lens, limit: 25, ...(inboxCursor ? { cursor: inboxCursor } : {}) });
+        const res = await rpc('inbox.query', { lens, limit: 25, ...(view === 'steering' ? { onlySteeringCards: true } : {}),
+          ...(inboxCursor ? { cursor: inboxCursor } : {}) });
         if (!isCurrent()) return;
         if (res.reloadRequired) {
           bannerEl.style.display = 'block';
           if (!reset) {
-            bannerEl.textContent = 'Inbox changed. Reloading…';
+            bannerEl.textContent = 'Forum changed. Reloading…';
             return await loadInboxPage(true, restoreSteeringFocus);
           }
-          bannerEl.textContent = 'Reload the Inbox to get the current snapshot.';
+          bannerEl.textContent = 'Reload the Forum to get the current snapshot.';
           return;
         }
         let nextCard = null;
@@ -918,7 +994,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           if (steering && (steering.reloadRequired || steering.snapshotRev !== res.snapshotRev)) {
             if (retryDrift) return await loadInboxPage(true, true, false);
             reloadSteeringSnapshot = true;
-            bannerEl.textContent = 'The Inbox changed during triage. Reload Snapshot to continue.';
+            bannerEl.textContent = 'The Forum changed during triage. Reload Snapshot to continue.';
             bannerEl.style.display = 'block';
             return;
           }
@@ -939,7 +1015,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       } catch (err) {
         if (!isCurrent()) return;
         bannerEl.style.display = 'block';
-        bannerEl.textContent = 'Inbox unavailable: ' + err.message;
+        bannerEl.textContent = 'Forum snapshot unavailable: ' + err.message;
       } finally {
         if (isCurrent()) {
           inboxLoading = false;
@@ -952,37 +1028,50 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         }
       }
     }
-    document.querySelectorAll('[data-lens]').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.lens === activeLens);
-      btn.addEventListener('click', () => {
-        if (btn.dataset.lens === 'fleet-topology') { selectTab('topology'); return; }
-        activeLens = btn.dataset.lens;
-        uiSet('activeLens', activeLens);
-        document.querySelectorAll('[data-lens]').forEach(b => b.classList.toggle('active', b === btn));
-        loadInboxPage(true);
-      });
-    });
-    document.getElementById('btn-inbox-reload').addEventListener('click', () => loadInboxPage(true, reloadSteeringSnapshot));
+    function selectForumLens(lens, restoreSteeringFocus = false) {
+      activeLens = lens;
+      uiSet('activeLens', lens);
+      document.querySelectorAll('[data-lens]').forEach(b => b.classList.toggle('active', b.dataset.lens === lens));
+      inboxRequest++;
+      document.getElementById('inbox-list').replaceChildren();
+      document.getElementById('btn-inbox-more').style.display = 'none';
+      document.getElementById('inbox-triage-banner').style.display = 'none';
+      document.getElementById('inbox-snapshot-rev').hidden = !['automated', 'steering'].includes(lens);
+      if (['automated', 'steering'].includes(lens)) void loadInboxPage(true, restoreSteeringFocus);
+      void fleetUi.loadForum(lens);
+    }
+    document.querySelectorAll('[data-lens]').forEach(btn => btn.addEventListener('click', () => selectForumLens(btn.dataset.lens)));
+    document.getElementById('btn-inbox-reload').addEventListener('click', () => selectForumLens(activeLens, reloadSteeringSnapshot));
     document.getElementById('btn-inbox-more').addEventListener('click', () => loadInboxPage(false));
 
     function selectTab(which) {
-      if (which !== 'inbox') inboxRequest++;
+      which = normalizeTab(which);
+      if (which !== 'forum') inboxRequest++;
+      const changed = activeTab !== which;
       activeTab = which;
       uiSet('activeTab', which);
+      if (urlTab) {
+        const url = new URL(window.location.href);
+        if (url.searchParams.has('tab')) url.searchParams.set('tab', which);
+        const hash = new URLSearchParams(url.hash.slice(1));
+        if (hash.has('tab')) { hash.set('tab', which); url.hash = hash.toString(); }
+        history.replaceState(null, '', url.pathname + url.search + url.hash);
+      }
       tabWb.classList.toggle('active', which === 'workbench');
-      tabInbox.classList.toggle('active', which === 'inbox');
+      tabForum.classList.toggle('active', which === 'forum');
       tabTopo.classList.toggle('active', which === 'topology');
       tabObs.classList.toggle('active', which === 'observatory');
       viewWb.classList.toggle('active', which === 'workbench');
-      viewInbox.classList.toggle('active', which === 'inbox');
+      viewForum.classList.toggle('active', which === 'forum');
       viewTopo.classList.toggle('active', which === 'topology');
       viewObs.classList.toggle('active', which === 'observatory');
       updatePrDrawerVisibility();
-      if (which === 'topology') renderTopology();
-      if (which === 'inbox') loadInboxPage(true);
+      if (which === 'topology') { renderTopology(); void refreshTopologyData(); }
+      if (which === 'forum') selectForumLens(activeLens);
+      if (which === 'workbench' && changed) void fleetUi.loadWorkspace();
     }
     tabWb.addEventListener('click', () => selectTab('workbench'));
-    tabInbox.addEventListener('click', () => selectTab('inbox'));
+    tabForum.addEventListener('click', () => selectTab('forum'));
     tabTopo.addEventListener('click', () => selectTab('topology'));
     tabObs.addEventListener('click', () => selectTab('observatory'));
 
@@ -1192,6 +1281,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         topRow.style.flexWrap = 'wrap';
         topRow.append(
           el('span', repoLabel + (codename ? (' (' + codename + ')') : '') + branchLabel + ' [' + a.prefix + '_*]'),
+          el('span', venueKindLabel(v), 'pill'),
           el('span', health, 'pill ' + healthCls),
           makeCopyPill('venue: ' + a.venueId, a.venueId, 'Copy Venue ID'),
         );
@@ -1686,7 +1776,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       const showAll = document.getElementById('chk-show-all-sessions').checked;
       const venuesById = new Map((activeSnap.venues || []).map(v => [v.venueId, v]));
       const allSessions = [...(activeSnap.sessions || [])].sort((a, b) => Date.parse(b.createdAt || 0) - Date.parse(a.createdAt || 0));
-      const ahpVisible = allSessions.filter(s => s.provider === 'ahp' && s.status !== 'closed');
+      const ahpVisible = allSessions.filter(s => s.provider === 'ahp' && !['closed', 'failed', 'error'].includes(s.status));
       const hiddenCount = allSessions.length - ahpVisible.length;
       document.getElementById('lbl-hidden-count').textContent = hiddenCount > 0
         ? ('Show closed/non-AHP sessions (' + hiddenCount + ')')
@@ -1694,12 +1784,13 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
 
       const visible = showAll ? allSessions : ahpVisible;
       if (visible.length === 0) {
-        listEl.replaceChildren(el('div', 'No active worktree sessions yet. Click "+ New Worktree Session" above to start one.', 'pill'));
+        listEl.replaceChildren(el('div', 'No live AHP sessions. Select “+ New Worktree Session” to start one.', 'pill'));
         return;
       }
       listEl.replaceChildren(...visible.map(s => {
         const isAhp = s.provider === 'ahp';
         const card = el('div', '', 'session-card' + (s.sessionId === chatSessionId ? ' selected' : ''));
+        card.dataset.sessionId = s.sessionId;
         card.setAttribute('role', 'button');
         card.tabIndex = isAhp ? 0 : -1;
         if (!isAhp) card.style.opacity = '0.55';
@@ -1722,7 +1813,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
             const name = v?.sourceId || a.prefix;
             const h = a.connectivity?.health || (a.status === 'attached' ? 'connected' : 'reconnecting');
             const hCls = h === 'connected' ? 'ok' : (h === 'reconnecting' ? 'warn' : 'bad');
-            reposRow.append(el('span', name + (h !== 'connected' ? (' · ' + h) : ''), 'pill ' + hCls));
+            reposRow.append(el('span', name + ' · ' + venueKindLabel(v) + (h !== 'connected' ? (' · ' + h) : ''), 'pill ' + hCls));
           }
         } else if (isAhp && s.status === 'suspended') {
           const savedCnt = Array.isArray(s.metadata?.suspendedVenueIds) ? s.metadata.suspendedVenueIds.length : 0;
@@ -1741,14 +1832,25 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         );
         card.append(meta);
         if (isAhp) {
-          card.addEventListener('click', () => connectChatSession(s));
+          card.addEventListener('click', () => openWorkspace(s.sessionId));
           card.addEventListener('keydown', ev => {
             if (ev.target !== card) return;
-            if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); connectChatSession(s); }
+            if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); openWorkspace(s.sessionId); }
           });
         }
         return card;
       }));
+    }
+    function openWorkspace(sessionId) {
+      const selected = (activeSnap?.sessions || []).find(s => s.sessionId === sessionId && s.provider === 'ahp');
+      if (!selected) return;
+      if (activeTab !== 'workbench') selectTab('workbench');
+      if (chatSessionId !== sessionId || !document.getElementById('chat-shell').classList.contains('active')) {
+        void connectChatSession(selected);
+      }
+      const card = [...document.querySelectorAll('.session-card')].find(node => node.dataset.sessionId === sessionId);
+      card?.focus();
+      void fleetUi.loadWorkspace(true);
     }
     const showAllChk = document.getElementById('chk-show-all-sessions');
     showAllChk.checked = uiGet('showAllSessions', '') === '1';
@@ -1840,7 +1942,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         renderSelectedWorktrees(snap);
         updatePrDrawerVisibility();
         renderPrConversationsDrawer();
-        if (activeTab === 'topology') renderTopology();
+        if (activeTab === 'topology') { renderTopology(); void refreshTopologyData(); }
+        if (activeTab === 'workbench') void fleetUi.loadWorkspace();
 
         // Observatory diagnostics tab
         const stats = [
@@ -2021,7 +2124,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     });
 
     function buildTopologyModel(snap) {
-      const ahpSessions = (snap.sessions || []).filter(s => s.provider === 'ahp' && s.status !== 'closed')
+      const ahpSessions = (snap.sessions || []).filter(s => s.provider === 'ahp' && !['closed', 'failed', 'error'].includes(s.status))
         .sort((a, b) => Date.parse(b.createdAt || 0) - Date.parse(a.createdAt || 0));
       const hostsById = new Map((snap.hosts || []).map(h => [h.hostId, h]));
       const venuesById = new Map((snap.venues || []).map(v => [v.venueId, v]));
@@ -2047,18 +2150,17 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         else Object.assign(resources.get(id), item);
       };
       for (const v of (snap.venues || [])) {
-        const isBare = v.kind === 'static';
         addRes('venue:' + v.venueId, {
           nodeId: 'venue:' + v.venueId,
-          kind: isBare ? 'bare-venue' : 'worktree-venue',
+          kind: v.kind ?? 'venue',
           machineId: v.machineId,
-          title: (v.metadata?.repo || v.sourceId || v.prefix) + (isBare ? ' (bare)' : ''),
+          title: v.metadata?.repo || v.sourceId || v.prefix || v.venueId,
           subtitle: (v.metadata?.branch ? v.metadata.branch + ' · ' : '') + (v.workspace || v.venueId),
           repo: v.metadata?.repo || v.sourceId || v.prefix,
           prefix: v.prefix,
           venue: v,
-          dirtyState: null,
-          external: false,
+          dirtyState: v.dirtyState ?? v.metadata?.dirtyState,
+          external: ['codespace', 'external'].includes(v.kind),
         });
       }
       for (const c of claims) {
@@ -2217,7 +2319,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       node.append(top, sub);
       node.addEventListener('mouseenter', () => applyHoverIsolation('sess:' + s.sessionId));
       node.addEventListener('mouseleave', () => applyHoverIsolation(null));
-      node.addEventListener('click', () => {
+      node.addEventListener('click', event => {
+        if (event.target.closest('button')) return;
         if (topoMode === 'c') {
           topoFocusSessionId = s.sessionId;
           uiSet('topoFocusSessionId', s.sessionId);
@@ -2277,6 +2380,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         el('span', t.activeSessionId ? ('lease: ' + t.activeSessionId.slice(0, 8)) : 'idle (0 sessions)'),
       );
       node.append(top, sub);
+      node.append(fleetUi.linkTask(t.threadId));
 
       // Inline Thread Obligation Drawer (durable custody survives session retirement & Thread archival)
       const drawer = document.createElement('details');
@@ -2337,11 +2441,160 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       return box;
     }
 
+    let topologyData = { posts: [], agents: [], queue: [] };
+    let topologyRead = 0;
+    async function refreshTopologyData() {
+      const read = ++topologyRead;
+      const current = () => read === topologyRead && activeTab === 'topology';
+      const data = await fleetUi.topologyData(current);
+      if (!current()) return;
+      topologyData = data;
+      renderTopology();
+    }
+
+    function renderPlacementTrees(snap, model) {
+      const query = document.getElementById('topo-search').value.trim().toLowerCase().split(/\\s+/u).filter(Boolean);
+      const matches = (...parts) => query.every(term => parts.some(part => String(part ?? '').toLowerCase().includes(term)));
+      const tree = (name, title) => {
+        const col = el('section', '', 'topo-col');
+        col.dataset.placementTree = name;
+        col.append(el('h2', title, 'topo-col-title'));
+        return col;
+      };
+      const grid = el('div', '', 'topo-split');
+      const hosts = tree('sessions', 'Machines / Cloud → Hosts → Live Sessions');
+      const venues = tree('venues', 'Machines / Cloud → Venues / Worktrees / Containers');
+      const tasks = tree('custody', 'Threads / Tasks → Durable Custody / Claims / Open PRs');
+      grid.append(hosts, venues, tasks);
+
+      const bySession = new Map(model.ahpSessions.map(s => [s.sessionId, s]));
+      const byVenueNode = new Map(model.resources.map(r => [r.nodeId, r]));
+      const posts = new Map(topologyData.posts.filter(p => p.kind === 'thread').map(p => [p.threadId, p]));
+      const threads = new Map(model.threads.map(t => [t.threadId, t]));
+      const assignments = new Map();
+      const addAssignment = (threadId, id, type, recordId) => {
+        if (!threadId || !bySession.has(id)) return;
+        if (!assignments.has(threadId)) assignments.set(threadId, new Map());
+        assignments.get(threadId).set(id, { id, type, recordId });
+      };
+      for (const [threadId, t] of threads) addAssignment(threadId, t.activeSessionId, 'Active execution lease');
+      for (const [threadId, p] of posts) {
+        if (!threads.has(threadId)) threads.set(threadId, { ...p, status: p.assignmentStatus });
+        addAssignment(threadId, p.assignedSessionId, p.assignmentStatus);
+      }
+      for (const item of topologyData.queue) {
+        if (!['active', 'queued', 'waiting'].includes(item.status)) continue;
+        addAssignment(item.threadId, item.sessionId, item.assignmentMode + ' · ' + item.status, item.queueItemId);
+        if (item.threadId && !threads.has(item.threadId)) threads.set(item.threadId, { ...item });
+      }
+      const openPrs = new Map();
+      for (const agent of topologyData.agents) {
+        const prs = agent.obligations?.openPrs ?? [];
+        for (const pr of prs) openPrs.set(pr.prId, pr);
+      }
+      const machineLabels = new Map((snap.machines || []).map(m => [m.machineId, m.displayName || m.label || m.machineId]));
+      const machineId = value => value || 'unknown';
+      const machineLabel = mid => mid === '__cloud__' ? 'Cloud / External' : 'Machine: ' + (machineLabels.get(mid) || mid);
+      function machineGroup(column, mid, groups) {
+        if (!groups.has(mid)) {
+          const box = el('div', '', 'machine-box' + (mid === '__cloud__' ? ' external' : ''));
+          box.append(el('div', machineLabel(mid), 'machine-hdr'));
+          groups.set(mid, box);
+          column.append(box);
+        }
+        return groups.get(mid);
+      }
+      const hostGroups = new Map(), venueGroups = new Map(), hostBoxes = new Map();
+      function hostGroup(mid, id, record) {
+        const key = mid + ':' + id;
+        if (!hostBoxes.has(key)) {
+          const box = el('div', '', 'container-box');
+          const header = el('div', 'Host: ' + id, 'container-hdr');
+          header.append(el('span', record?.guidanceStatus ? 'Guidance: ' + record.guidanceStatus : 'Guidance not reported',
+            'pill ' + (record?.guidanceStatus === 'stale' ? 'warn' : '')));
+          box.append(header);
+          hostBoxes.set(key, box);
+          machineGroup(hosts, mid, hostGroups).append(box);
+        }
+        return hostBoxes.get(key);
+      }
+      const attachments = model.edges.filter(edge => edge.id.startsWith('att:'));
+      const attachmentsBySession = Map.groupBy(attachments, edge => edge.sessionId);
+      const attachmentsByVenue = Map.groupBy(attachments, edge => edge.toNodeId);
+      const claimsByThread = Map.groupBy(model.claims, claim => claim.threadId);
+      const livePaths = new Set(model.resources.filter(r => r.venue?.workspace).map(r => r.machineId + ':' + r.venue.workspace));
+      const assetList = (snap.worktrees ?? []).filter(w => !livePaths.has(w.machineId + ':' + w.path)).map(w => ({
+        nodeId: 'worktree:' + (w.assetId ?? w.path), machineId: w.machineId, kind: 'worktree',
+        title: w.repo || w.repoKey || w.path, subtitle: [w.branch, w.path].filter(Boolean).join(' · '),
+        dirtyState: w.dirtyState ?? w.metadata?.dirtyState,
+      }));
+      const resources = [...model.resources, ...assetList];
+      for (const host of (snap.hosts ?? [])) {
+        const mid = machineId(host.machineId);
+        if (matches(mid, machineLabel(mid), host.hostId, host.guidanceStatus, host.runtime)) hostGroup(mid, host.hostId, host);
+      }
+      for (const s of model.ahpSessions) {
+        const hostId = s.metadata?.hostId || 'unknown';
+        const host = model.hostsById.get(hostId);
+        const mid = machineId(s.machineId ?? host?.machineId);
+        const attached = attachmentsBySession.get(s.sessionId) ?? [];
+        if (!matches(mid, machineLabel(mid), hostId, s.sessionId, s.title, s.metadata?.codename, s.status,
+          ...attached.map(e => byVenueNode.get(e.toNodeId)?.title))) continue;
+        const node = makeSessionNode(s);
+        node.append(fleetUi.linkSession(s.sessionId));
+        for (const e of attached) node.append(el('div', 'Session ↔ Venue: ' + (byVenueNode.get(e.toNodeId)?.title || e.label)
+          + ' · ' + e.label, 'ep-sub'));
+        hostGroup(mid, hostId, host).append(node);
+      }
+      for (const r of resources) {
+        const mid = r.external ? '__cloud__' : machineId(r.machineId);
+        const attached = attachmentsByVenue.get(r.nodeId) ?? [];
+        if (!matches(mid, machineLabel(mid), r.kind, r.title, r.subtitle, r.venue?.venueId, r.dirtyState, r.claim?.status,
+          ...attached.map(e => bySession.get(e.sessionId)?.title))) continue;
+        const node = makeResourceNode(r);
+        node.append(el('div', (r.venue ? venueKindLabel(r.venue) : r.kind)
+          + (r.dirtyState ? ' · ' + r.dirtyState : ''), 'ep-sub'));
+        for (const e of attached) node.append(fleetUi.linkSession(e.sessionId));
+        machineGroup(venues, mid, venueGroups).append(node);
+      }
+      for (const role of (snap.roles ?? [])) {
+        const mid = machineId(role.machineId);
+        const name = role.metadata?.containerName ?? role.metadata?.containerId;
+        if (!name || !matches(mid, machineLabel(mid), name, role.service, 'container')) continue;
+        machineGroup(venues, mid, venueGroups).append(el('div', 'Container: ' + name, 'entity-pill'));
+      }
+      for (const [id, task] of threads) {
+        const claims = claimsByThread.get(id) ?? [];
+        const edges = [...(assignments.get(id)?.values() ?? [])];
+        const unattended = posts.get(id)?.assignmentStatus === 'unattended';
+        if (!matches(id, task.title, task.status, unattended ? 'unattended' : '',
+          ...claims.flatMap(c => [c.repo, c.resourceKind, c.resourceId, c.dirtyState, c.status, openPrs.get(c.resourceId)?.title]),
+          ...edges.flatMap(edge => [edge.id, bySession.get(edge.id)?.title, edge.type]))) continue;
+        const node = makeThreadNode(task, claims);
+        if (unattended) node.append(el('span', 'Unattended', 'pill warn'));
+        for (const c of claims.filter(c => c.resourceKind === 'pr')) {
+          const pr = openPrs.get(c.resourceId);
+          node.append(el('div', 'Open PR: ' + c.resourceId + (pr ? ' · ' + (pr.reviewDecision ?? 'Review unknown')
+            + ' · CI: ' + (pr.checksState ?? 'unknown') : ''), 'ep-sub'));
+        }
+        for (const edge of edges) {
+          const target = bySession.get(edge.id);
+          node.append(el('div', 'Task ↔ Agent: ' + (target.title || edge.id) + ' · ' + edge.type, 'ep-sub'), fleetUi.linkSession(edge.id));
+          currentTopoEdges.push({ id: 'assign:' + (edge.recordId ?? id + ':' + edge.id),
+            fromNodeId: 'thread:' + id, toNodeId: 'sess:' + edge.id, kind: 'assignment', color: '#58a6ff' });
+        }
+        tasks.append(node);
+      }
+      if (topologyData.incomplete) tasks.append(el('div', 'Some assignment data is unavailable or not in this snapshot.', 'ep-sub'));
+      for (const col of [hosts, venues, tasks]) if (col.childElementCount === 1) col.append(el('div', 'No matching records.', 'ep-sub'));
+      return grid;
+    }
+
     function renderTopology() {
       const canvas = document.getElementById('topo-canvas');
       if (!activeSnap) { canvas.replaceChildren(el('div', 'Loading fleet topology...', 'pill')); return; }
       const model = buildTopologyModel(activeSnap);
-      currentTopoEdges = model.edges;
+      currentTopoEdges = [...model.edges];
 
       // Sync Focus Orbit session picker
       const focusSel = document.getElementById('topo-focus-session');
@@ -2353,82 +2606,9 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       }
       if (topoFocusSessionId) focusSel.value = topoFocusSessionId;
 
+      document.getElementById('topo-search').hidden = topoMode !== 'b';
       if (topoMode === 'b') {
-        // DESIGN B: Split Machine Tree (Left: Host Compute) + Center Tendril Rail + (Right: Target Venues & Cloud)
-        const grid = el('div', '', 'topo-split');
-        const leftCol = el('div', '', 'topo-col');
-        leftCol.append(el('div', 'Threads (Custody Owners) & Host Compute → Sessions', 'topo-col-title'));
-
-        if (model.threads.length > 0) {
-          leftCol.append(makeThreadGroup(model, 'machine-box'));
-        }
-
-        const hostMachines = new Map();
-        for (const h of (activeSnap.hosts || [])) {
-          if (!hostMachines.has(h.machineId)) hostMachines.set(h.machineId, { hosts: [], sessions: [] });
-          hostMachines.get(h.machineId).hosts.push(h);
-        }
-        for (const s of model.ahpSessions) {
-          const mid = s.machineId || 'unknown';
-          if (!hostMachines.has(mid)) hostMachines.set(mid, { hosts: [], sessions: [] });
-          hostMachines.get(mid).sessions.push(s);
-        }
-        if (hostMachines.size === 0) {
-          leftCol.append(el('div', 'No active AHP Hosts yet.', 'pill'));
-        }
-        for (const [mid, grp] of hostMachines.entries()) {
-          const mBox = el('div', '', 'machine-box');
-          mBox.append(el('div', '🖥 Machine: ' + mid, 'machine-hdr'));
-          const hostIds = grp.hosts.length ? grp.hosts : [{ hostId: mid, runtime: 'podman', status: 'online' }];
-          for (const h of hostIds) {
-            const cBox = el('div', '', 'container-box');
-            const cHdr = el('div', '', 'container-hdr');
-            cHdr.append(el('span', '📦 Container: ' + h.hostId), el('span', h.runtime || 'podman', 'pill ok'));
-            if (h.guidanceStatus === 'stale') cHdr.append(el('span', 'Stale guidance', 'pill warn'));
-            cBox.append(cHdr);
-            const hSessions = grp.sessions.filter(s => (s.metadata?.hostId || s.machineId) === h.hostId);
-            if (hSessions.length === 0) cBox.append(el('div', 'No active sessions', 'ep-sub'));
-            for (const s of hSessions) cBox.append(makeSessionNode(s));
-            mBox.append(cBox);
-          }
-          leftCol.append(mBox);
-        }
-
-        const gutter = el('div', '');
-        const rightCol = el('div', '', 'topo-col');
-        rightCol.append(el('div', 'Target Machines & Cloud → Venues / Worktrees / Claims', 'topo-col-title'));
-
-        const resByMachine = new Map();
-        for (const r of model.resources) {
-          const key = r.external ? '__cloud__' : (r.machineId || 'unknown');
-          if (!resByMachine.has(key)) resByMachine.set(key, []);
-          resByMachine.get(key).push(r);
-        }
-        for (const src of (activeSnap.venueSources || [])) {
-          if (!resByMachine.has(src.machineId)) resByMachine.set(src.machineId, []);
-        }
-        for (const [mid, items] of resByMachine.entries()) {
-          if (mid === '__cloud__') continue;
-          const mBox = el('div', '', 'machine-box');
-          const hdr = el('div', '', 'machine-hdr');
-          hdr.append(el('span', '💻 Machine: ' + mid), el('span', items.length + ' venue(s)', 'pill'));
-          mBox.append(hdr);
-          if (items.length === 0) mBox.append(el('div', 'Declared repo sources ready for dynamic worktrees', 'ep-sub'));
-          for (const r of items) mBox.append(makeResourceNode(r));
-          rightCol.append(mBox);
-        }
-        const cloudBox = el('div', '', 'machine-box external');
-        cloudBox.append(el('div', '☁ Cloud / External (Codespaces & PRs)', 'machine-hdr'));
-        const cloudItems = resByMachine.get('__cloud__') || [];
-        if (cloudItems.length === 0) {
-          cloudBox.append(el('div', 'Codespaces and claimed pull requests outside local machines appear here.', 'ep-sub'));
-        } else {
-          for (const r of cloudItems) cloudBox.append(makeResourceNode(r));
-        }
-        rightCol.append(cloudBox);
-
-        grid.append(leftCol, gutter, rightCol);
-        canvas.replaceChildren(grid);
+        canvas.replaceChildren(renderPlacementTrees(activeSnap, model));
       } else if (topoMode === 'a') {
         // DESIGN A: Spatial Machine Swimlanes + Curved SVG Tendrils
         const lanes = el('div', '', 'topo-lanes');
@@ -2590,7 +2770,10 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     window.addEventListener('resize', () => { if (activeTab === 'topology') drawTopoTendrils(); });
     document.getElementById('topo-stage').addEventListener('scroll', () => { if (activeTab === 'topology') drawTopoTendrils(); });
 
-    document.getElementById('btn-refresh').addEventListener('click', refresh);
+    document.getElementById('btn-refresh').addEventListener('click', async () => {
+      await refresh();
+      if (activeTab === 'forum') selectForumLens(activeLens);
+    });
     document.getElementById('btn-validate').addEventListener('click', async () => {
       try {
         const firstHost = activeSnap?.hosts?.[0]?.hostId;
@@ -2628,6 +2811,11 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     });
 
     restoreCreateDraft();
+    const installFleet = ${installFleetUi.toString()};
+    const fleetUi = installFleet({
+      rpc, el, copyText, session: () => chatSessionId, snapshot: () => activeSnap, navigate: selectTab,
+      selectForumLens, selectSession: openWorkspace, renderTopology,
+    });
     document.getElementById('topo-mode-b').classList.toggle('active', topoMode === 'b');
     document.getElementById('topo-mode-a').classList.toggle('active', topoMode === 'a');
     document.getElementById('topo-mode-c').classList.toggle('active', topoMode === 'c');

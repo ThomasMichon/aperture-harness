@@ -72,7 +72,7 @@ const FIXTURE_SNAPSHOT = {
     { machineId: 'node-edge', status: 'online', generation: 4, providers: [{ service: 'ssh', role: 'user' }] },
   ],
   hosts: [
-    { hostId: 'ahp-host-primary', machineId: 'node-beta-wsl', status: 'online', harnessMode: 'ro-slot' },
+    { hostId: 'ahp-host-primary', machineId: 'node-beta-wsl', status: 'online', harnessMode: 'ro-slot', guidanceStatus: 'stale' },
   ],
   venueSources: [
     { sourceId: 'knowledge-repo', machineId: 'node-beta-wsl', kind: 'worktree-root', repo: 'example-org/knowledge-repo', path: '/srv/repos/knowledge-repo', defaultPrefix: 'knowledge_repo' },
@@ -92,8 +92,11 @@ const FIXTURE_SNAPSHOT = {
       metadata: { repo: 'example-org/knowledge-repo', codename: 'crimson-1234', branch: 'feat/ui-layout-audit' },
       tools: ['view', 'edit', 'bash'],
     },
+    { venueId: 'node-alpha', machineId: 'node-alpha', sourceId: 'machine view', kind: 'machine-harness', prefix: 'machine_view' },
+    { venueId: 'knowledge-view', machineId: 'node-alpha', sourceId: 'knowledge view', kind: 'knowledge-ro', prefix: 'knowledge_view' },
+    { venueId: 'container-view', machineId: 'node-alpha', sourceId: 'test container', kind: 'container', prefix: 'container_view' },
   ],
-  assets: [
+  worktrees: [
     { kind: 'worktree', machineId: 'node-beta-wsl', repo: 'example-org/knowledge-repo', branch: 'feat/ui-layout-audit', path: '/srv/worktrees/knowledge-repo/crimson-1234' },
   ],
   sessions: [
@@ -104,12 +107,20 @@ const FIXTURE_SNAPSHOT = {
       guidanceStatus: 'stale',
       machineId: 'node-beta-wsl',
       status: 'active',
+      revision: 3,
       updatedAt: '2026-12-29T00:00:00.000Z',
       metadata: { hostId: 'ahp-host-primary', codename: 'cobalt-hinge-1024', sessionUri: 'ahp-session:/sess-demo-0001-abcd-ef01' },
       attachments: [
         { attachmentId: 'att-1', sessionId: 'sess-demo-0001-abcd-ef01', venueId: 'venue-knowledge-repo-crimson-1234',
           prefix: 'knowledge_repo', status: 'attached', connectivity: { health: 'connected' } },
       ],
+    },
+    { sessionId: 'sess-demo-0002', provider: 'ahp', title: 'Agent for reassignment', status: 'idle',
+      machineId: 'node-beta-wsl', metadata: { hostId: 'ahp-host-primary' },
+      attachments: ['node-alpha', 'knowledge-view', 'container-view'].map((venueId, i) => ({
+        attachmentId: 'att-extra-' + i, sessionId: 'sess-demo-0002', venueId,
+        prefix: ['machine_view', 'knowledge_view', 'container_view'][i], status: 'attached',
+      })),
     },
   ],
   threads: [
@@ -153,7 +164,8 @@ async function auditPage(page, label) {
     if (drawer && drRect.width > 0 && drawer.scrollWidth > drawer.clientWidth + 1) {
       issues.push({ kind: 'drawer-horizontal-overflow', scrollWidth: drawer.scrollWidth, clientWidth: drawer.clientWidth });
     }
-    for (const el of document.querySelectorAll('#view-inbox.active .inbox-list, #view-inbox.active .inbox-item-title, #view-inbox.active .inbox-card-prompt')) {
+    for (const el of document.querySelectorAll('#view-forum.active .inbox-list, #view-forum.active .inbox-item-title, #view-forum.active .inbox-card-prompt, .fleet-card, .topo-col')) {
+      if (!el.getClientRects().length) continue;
       if (el.scrollWidth > el.clientWidth + 1) {
         issues.push({ kind: 'inbox-horizontal-overflow', target: el.className, scrollWidth: el.scrollWidth, clientWidth: el.clientWidth });
       }
@@ -163,7 +175,6 @@ async function auditPage(page, label) {
       const st = getComputedStyle(el);
       if (st.display === 'none' || st.visibility === 'hidden') continue;
       if (el.closest('details:not([open])')) continue;
-      const isInteractiveButton = el.tagName === 'BUTTON' || el.getAttribute('role') === 'button';
       let r = el.getBoundingClientRect();
       if (r.width === 0 || r.height === 0) continue;
       const id = el.id || el.className || el.tagName;
@@ -209,7 +220,7 @@ async function auditPage(page, label) {
       if (el.tagName === 'BUTTON' && el.scrollWidth > el.clientWidth + 2) {
         issues.push({ kind: 'button-text-overflow', id, text, scrollW: el.scrollWidth, clientW: el.clientWidth });
       }
-      if (isInteractiveButton) {
+      {
         if (r.bottom > vh + 1 || r.top < -1) {
           issues.push({ kind: 'viewport-y-unreachable', id, text, rect: { t: Math.round(r.top), b: Math.round(r.bottom) }, vh });
         } else if (r.left >= 0 && r.right <= vw) {
@@ -261,6 +272,7 @@ async function installInboxFixture(page) {
   let triageSnapshotDrifts = 0;
   let transientMixedFailure = false;
   let transientCardFailure = false;
+  let holdOldRequest = false;
   const oldRequest = Promise.withResolvers();
   const oldResponse = Promise.withResolvers();
   const oldDelivered = Promise.withResolvers();
@@ -275,13 +287,14 @@ async function installInboxFixture(page) {
     let result;
     let error;
     if (op === 'inbox.query') {
-      if (params.lens === 'global-agenda') {
+      if (params.lens === 'automated-routines' && holdOldRequest) {
+        holdOldRequest = false;
         oldRequest.resolve();
         await oldResponse.promise;
         result = { items: [item('old-lens', 'Old lens response')], snapshotRev: 2, nextCursor: null };
       } else if (params.lens === 'automated-routines') {
-        result = { items: [item('current-lens', 'Current routine')], snapshotRev: 3, nextCursor: null };
-      } else if (params.onlySteeringCards) {
+        result = { items: [item('current-lens', 'Current routine'), exception], snapshotRev: 3, nextCursor: null };
+      } else if (params.onlySteeringCards && params.limit === 1) {
         if (transientCardFailure) {
           transientCardFailure = false;
           error = 'Card query unavailable';
@@ -304,7 +317,7 @@ async function installInboxFixture(page) {
             kind: 'steering-card', title: 'Stale card must not render', statusChip: 'Needs answer', priority: 90 }]
           : prioritizeThreads
           ? Array.from({ length: 25 }, (_, i) => ({ ...item('priority-' + i, 'Priority item ' + i), priority: 99 }))
-          : [...cards, exception];
+          : cards;
         result = { items, snapshotRev, nextCursor: 'next' };
       }
     } else if (op === 'inbox.answerSteeringCard') {
@@ -332,9 +345,114 @@ async function installInboxFixture(page) {
       }
     }
     await route.fulfill({ json: error ? { ok: false, message: error } : { ok: true, result } });
-    if (params.lens === 'global-agenda') oldDelivered.resolve();
+    if (result?.items?.[0]?.itemId === 'old-lens') oldDelivered.resolve();
   });
-  return { oldRequest, oldResponse, oldDelivered, pageRequest, finishPage, calls };
+  return { oldRequest, oldResponse, oldDelivered, pageRequest, finishPage, calls, holdNextRoutineRead() { holdOldRequest = true; } };
+}
+
+async function installFleetFixture(page) {
+  const sessionId = FIXTURE_SNAPSHOT.sessions[0].sessionId;
+  const threadId = FIXTURE_SNAPSHOT.threads[0].threadId;
+  const post = { kind: 'thread', id: threadId, threadId, title: 'Routine follow-up',
+    assignmentStatus: 'unattended', priority: 80, sourceKind: 'routine',
+    requirements: { dedicatedAgent: true, requiredSpecialty: ['Testing'], exitCriteria: ['All checks pass'] } };
+  const queue = ['Confirm layout', 'Check fallback', 'Protect controls'].map((title, position) => ({
+    queueItemId: 'queue-' + position, title, threadId, sessionId, position, priority: 50, status: 'queued',
+    assignmentMode: position === 0 ? 'dedicated' : 'queued', revision: 1,
+  }));
+  const agent = { sessionId, availability: 'busy', specialties: ['Testing'], activitySummary: 'Checking responsive layouts',
+    loadScore: 4, obligations: { openPrs: [{ prId: 'example-pr', repo: 'example/app', number: 7, title: 'Layout update',
+      checksState: 'passed', reviewDecision: 'approved' }], claims: [{ resourceKind: 'worktree', resourceId: 'layout', dirtyState: 'dirty', threadId }],
+    pendingSteeringCards: [{ cardId: 'card-agent', title: 'Choose a plan', threadId }] } };
+  const policies = ['instant_answer', 'new_task', 'continue_task'].map(routeKind => ({
+    routeKind, approvalMode: 'require_approval', minConfidence: 0.9, revision: 1,
+  }));
+  const calls = [];
+  let intake;
+  let failNext = false;
+  await page.route('**/api/v1/rpc', async route => {
+    const { op, params } = route.request().postDataJSON();
+    let result;
+    switch (op) {
+      case 'intake.submit': {
+        if (failNext) {
+          failNext = false;
+          await route.fulfill({ json: { ok: false, message: 'Router temporarily unavailable' } });
+          return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 120));
+        const answer = params.message.startsWith('What');
+        intake = { intakeId: answer ? 'intake-answer' : 'intake-task', revision: 1, title: null,
+          message: params.message, status: 'awaiting_approval', sourceKind: 'operator', requirements: {},
+          proposedRoute: { routeKind: answer ? 'instant_answer' : 'new_task', confidence: 0.94,
+            rationale: 'The message describes the requested work.', ...(answer ? {} : { proposedAssignmentMode: 'dedicated' }),
+            candidates: [{ threadId, title: post.title, score: 0.8 }] } };
+        result = intake;
+        break;
+      }
+      case 'intake.decide':
+        assert.equal(params.expectedRevision, intake.revision);
+        intake = { ...intake, revision: 2, finalRoute: params.overrideRoute ?? intake.proposedRoute,
+          status: intake.intakeId === 'intake-answer' ? 'approved' : 'dispatched',
+          ...(intake.intakeId === 'intake-task' ? { resultRef: { threadId } } : {}) };
+        result = intake;
+        break;
+      case 'intake.completeAnswer':
+        assert.equal(params.expectedRevision, 2);
+        intake = { ...intake, status: 'answered', revision: 3, resultRef: { answerText: params.answerText, staysOutsideTasks: true } };
+        result = intake;
+        break;
+      case 'intake.list': result = { items: intake ? [intake] : [], nextCursor: null }; break;
+      case 'intake.tuning.summary': result = { totalDecisions: 3, approvalRate: 2 / 3, overrideRate: 1 / 3,
+        dismissed: 0, autoRouted: 0, confusionMatrix: { new_task: { new_task: 1, continue_task: 1 } } }; break;
+      case 'intake.tuning.list': result = { decisions: [{ proposedRouteKind: 'new_task', chosenRouteKind: 'new_task', verdict: 'approved' }] }; break;
+      case 'intake.tuning.export': result = { schemaVersion: 1, decisions: [] }; break;
+      case 'intake.policy.get': result = policies; break;
+      case 'intake.policy.set': {
+        const policy = policies.find(rule => rule.routeKind === params.routeKind);
+        assert.equal(params.expectedRevision, policy.revision);
+        Object.assign(policy, params, { revision: policy.revision + 1 });
+        result = policy;
+        break;
+      }
+      case 'steward.snapshot': result = { agents: [agent], openPosts: [post],
+        unattendedPosts: post.assignedSessionId ? [] : [post], nextOffsets: {} }; break;
+      case 'steward.masterAgenda': result = { unattended: post.assignedSessionId ? [] : [post], nextOffsets: {} }; break;
+      case 'steward.proposeAssignment': {
+        const dedicated = params.requirements?.dedicatedAgent || !params.intakeId && post.requirements.dedicatedAgent;
+        result = { targetSessionId: sessionId, assignmentMode: dedicated ? 'dedicated' : 'queued',
+          rationale: 'Matches the required specialty.', specialtyMatches: ['Testing'], candidates: [{ sessionId, loadScore: 4 }] };
+        break;
+      }
+      case 'steward.applyAssignment':
+        if (params.queueItemId) queue.find(job => job.queueItemId === params.queueItemId).sessionId = params.sessionId;
+        else Object.assign(post, { assignmentStatus: params.assignmentMode, assignedSessionId: params.sessionId });
+        result = {};
+        break;
+      case 'steward.updateAgentContext':
+        Object.assign(agent, { specialties: params.specialties, activitySummary: params.activitySummary });
+        result = { sessionId, revision: params.expectedRevision + 1, specialties: agent.specialties, activitySummary: agent.activitySummary };
+        break;
+      case 'agents.queue.list':
+        result = { items: queue.filter(job => job.status !== 'returned' && (!params.sessionId || job.sessionId === params.sessionId)), nextCursor: null };
+        break;
+      case 'agents.queue.reorder':
+        assert.deepEqual(Object.keys(params.expectedRevisions).sort(), queue.map(job => job.queueItemId).sort());
+        for (const job of queue) { job.position = params.orderedItemIds.indexOf(job.queueItemId); job.revision++; }
+        result = { items: queue };
+        break;
+      case 'agents.queue.updateStatus':
+        queue.find(job => job.queueItemId === params.queueItemId).status = params.status;
+        result = {};
+        break;
+      case 'forum.threads.get': result = { threadId, title: post.title, conversationStatus: 'open' }; break;
+      case 'forum.threads.list': result = [{ threadId, title: post.title, conversationStatus: 'open' }]; break;
+      default: return route.fallback();
+    }
+    calls.push({ op, params });
+    await route.fulfill({ json: { ok: true, result } });
+  });
+  return { calls, failSubmit() { failNext = true; } };
 }
 
 async function main() {
@@ -452,10 +570,94 @@ async function main() {
           trace(`${bName}/${vp.name}: newContext`);
           const ctx = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
           const page = await ctx.newPage();
+          const errors = [];
+          page.on('pageerror', err => errors.push(err.message));
+          page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+          const fleet = await installFleetFixture(page);
           page.setDefaultTimeout(15000);
-          await page.goto(url, { waitUntil: 'domcontentloaded' });
+          if (vp === VIEWPORTS[0]) await page.addInitScript(() => {
+            if (!localStorage.getItem('aperture.ui.activeTab')) localStorage.setItem('aperture.ui.activeTab', 'inbox');
+          });
+          await page.goto(url + (vp === VIEWPORTS[1] ? '#tab=inbox' : ''), { waitUntil: 'domcontentloaded' });
           await page.waitForFunction(() => document.querySelectorAll('#sel-source option').length > 0);
           trace(`${bName}/${vp.name}: loaded`);
+
+          await page.waitForSelector('#view-forum.active');
+          assert.equal(await page.evaluate(() => localStorage.getItem('aperture.ui.activeTab')), 'forum');
+          await page.getByText('Unattended', { exact: true }).waitFor();
+          await page.getByText('Specialty: Testing', { exact: true }).waitFor();
+          report.push(await auditPage(page, `${bName}/${vp.name}/forum`));
+          const message = page.locator('#forum-composer textarea');
+          const preview = page.locator('#forum-preview');
+          const submit = page.locator('#forum-submit');
+          const markup = '<span data-fixture-marker>Inspect the layout</span>';
+          await message.fill(markup);
+          if (vp === VIEWPORTS[0]) {
+            fleet.failSubmit();
+            await submit.click();
+            await page.getByText('Router temporarily unavailable').waitFor();
+            assert.equal(await message.inputValue(), markup);
+          }
+          await submit.click();
+          await page.getByText('Routing…', { exact: true }).waitFor();
+          await preview.getByText('Proposed: New Task', { exact: true }).waitFor();
+          await preview.getByText('94% confidence', { exact: true }).waitFor();
+          await preview.getByText(markup, { exact: true }).waitFor();
+          assert.equal(await page.locator('[data-fixture-marker]').count(), 0);
+          await preview.getByText('Override route or placement').click();
+          await preview.getByLabel('Route', { exact: true }).selectOption('continue_task');
+          await preview.getByLabel('Target Task').selectOption('thread-layout');
+          report.push(await auditPage(page, `${bName}/${vp.name}/routing-preview`));
+          if (shotDir) {
+            await preview.scrollIntoViewIfNeeded();
+            await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-forum.png`) });
+          }
+          await preview.getByLabel('Feedback (optional)').fill('Use the existing task');
+          if (vp === VIEWPORTS[0]) {
+            await preview.getByLabel('Placement').selectOption('queued');
+            await preview.getByRole('button', { name: 'Apply Override' }).click();
+            await preview.getByText('Route: Continue Task #thread-layout').waitFor();
+            const decision = fleet.calls.find(call => call.op === 'intake.decide').params;
+            assert.deepEqual(decision.overrideRoute, { routeKind: 'continue_task', targetThreadId: 'thread-layout', assignmentMode: 'queued' });
+            assert.equal(decision.feedback, 'Use the existing task');
+          } else {
+            await preview.getByRole('button', { name: 'Approve', exact: true }).click();
+            await preview.getByText('Route: New Task', { exact: true }).waitFor();
+          }
+          assert.ok(fleet.calls.some(call => call.op === 'steward.applyAssignment' && call.params.intakeId === 'intake-task'));
+          await preview.getByRole('button', { name: 'Open Session' }).click();
+          await page.waitForSelector('#view-workbench.active .session-card.selected');
+          await page.click('#tab-forum');
+          if (vp === VIEWPORTS[0]) {
+            await message.fill('What is the status?');
+            await submit.click();
+            await preview.getByText('Proposed: Instant Answer', { exact: true }).waitFor();
+            await preview.getByRole('button', { name: 'Approve', exact: true }).click();
+            await preview.getByLabel('Answer to record').fill('Layout is ready.');
+            await preview.getByRole('button', { name: 'Complete Answer' }).click();
+            await preview.getByText('Layout is ready.', { exact: true }).waitFor();
+            assert.equal(await preview.getByRole('button', { name: 'Open Task' }).count(), 0);
+          }
+          await page.locator('#forum-tuning summary').click();
+          await page.getByText('3 samples', { exact: true }).waitFor();
+          const autoRoute = page.getByLabel('Auto-route Instant Answer');
+          assert.equal(await autoRoute.isChecked(), false);
+          await autoRoute.check();
+          await page.locator('form[data-policy="instant_answer"] button').click();
+          await page.waitForSelector('form[data-policy="instant_answer"][data-revision="2"]');
+          assert.equal(fleet.calls.find(call => call.op === 'intake.policy.set').params.approvalMode, 'auto_route');
+          const download = page.waitForEvent('download');
+          await page.getByRole('button', { name: 'Download JSON' }).click();
+          assert.equal((await download).suggestedFilename(), 'routing-decisions.json');
+          report.push(await auditPage(page, `${bName}/${vp.name}/routing-tuning`));
+          if (shotDir) {
+            await page.locator('#forum-tuning > summary').scrollIntoViewIfNeeded();
+            await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-tuning.png`) });
+          }
+          await page.locator('#forum-tuning summary').click();
+          await page.click('#lens-global-agenda');
+          await page.getByText('Unattended Posts', { exact: true }).waitFor();
+          await page.click('#tab-workbench');
 
           // 1. Workbench with Create Drawer open
           await page.click('#btn-toggle-create');
@@ -472,12 +674,41 @@ async function main() {
           // 3. Active Chat Session view (unconditionally require fixture session card & live AHP WebSocket init)
           await page.click('#btn-cancel-create');
           await page.waitForSelector('.session-card');
+          await page.locator('#session-list').getByText(/Machine Venue · read-only/u).waitFor();
           await page.locator('.session-card .title').first().click();
           await page.waitForSelector('#chat-shell.active');
           await page.waitForSelector('#btn-chat-send:not([disabled])');
           await page.waitForSelector('#chat-guidance-pill:visible');
           await page.waitForSelector('#btn-reload-guidance:visible');
           await page.waitForSelector('#chat-transcript .msg.assistant');
+          await page.locator('#session-steward > summary').click();
+          const queue = page.locator('#session-steward-content');
+          await queue.getByText('Assigned Follow-Up Queue', { exact: true }).waitFor();
+          await queue.getByText('example/app#7 · Layout update · Review: approved · CI: passed').waitFor();
+          await queue.getByText('Steering Card: Choose a plan').waitFor();
+          await queue.getByText('Edit Agent Context').click();
+          report.push(await auditPage(page, `${bName}/${vp.name}/queue-obligations`));
+          if (shotDir) {
+            await queue.evaluate(node => { node.scrollTop = 0; });
+            await page.locator('#session-steward > summary').scrollIntoViewIfNeeded();
+            await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-queue.png`) });
+          }
+          const job = queue.locator('[data-queue-id="queue-1"]');
+          await job.getByRole('button', { name: 'Up', exact: true }).click();
+          await job.getByText('Order 1', { exact: true }).waitFor();
+          await job.getByRole('button', { name: 'Park', exact: true }).click();
+          await job.getByText('waiting', { exact: true }).waitFor();
+          await job.getByLabel('Reassign to agent').selectOption('sess-demo-0002');
+          await job.getByRole('button', { name: 'Reassign', exact: true }).click();
+          await job.waitFor({ state: 'detached' });
+          const returningJob = queue.locator('[data-queue-id="queue-2"]');
+          await returningJob.getByRole('button', { name: 'Return to Forum', exact: true }).click();
+          await returningJob.waitFor({ state: 'detached' });
+          await queue.getByText('Edit Agent Context').click();
+          await queue.getByLabel('Activity summary / load notes').fill('Ready for another task');
+          await queue.getByRole('button', { name: 'Save Agent Context' }).click();
+          await queue.getByText('Ready for another task', { exact: true }).waitFor();
+          await page.locator('#session-steward > summary').click();
           report.push(await auditPage(page, `${bName}/${vp.name}/workbench-chat-active`));
           if (shotDir && (vp.name === '1280x800' || vp.name === '390x844')) {
             await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-chat.png`) });
@@ -509,6 +740,18 @@ async function main() {
           // 4. Topology tab (Modes B, A, C)
           await page.click('#tab-topology');
           await page.waitForSelector('#view-topology.active');
+          assert.equal(await page.locator('[data-placement-tree]').count(), 3);
+          await page.getByText('Task ↔ Agent:', { exact: false }).first().waitFor();
+          await page.getByText('Session ↔ Venue:', { exact: false }).first().waitFor();
+          await page.locator('#topo-search').fill('example-pr dirty');
+          await page.getByText('Open PR: example-pr', { exact: false }).waitFor();
+          await page.locator('[data-placement-tree="custody"]').getByRole('button', { name: 'Open Task' }).click();
+          await page.locator('#forum-task-focus').getByText('Routine follow-up').waitFor();
+          await page.click('#tab-topology');
+          await page.locator('#topo-search').fill('');
+          await page.locator('[data-placement-tree="sessions"] [data-record-id="sess-demo-0001-abcd-ef01"]').click();
+          await page.waitForSelector('#view-workbench.active .session-card.selected');
+          await page.click('#tab-topology');
           const custodyEdge = '#topo-svg path[data-edge-id="own:clm-thread"]';
           await page.waitForSelector(custodyEdge, { state: 'attached' });
           const threadNode = '[data-topo-node="thread:thread-layout"]';
@@ -521,6 +764,7 @@ async function main() {
           };
           await assertThreadTitleFits();
           report.push(await auditPage(page, `${bName}/${vp.name}/topology-b`));
+          if (shotDir) await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-topology.png`) });
           await page.click('#topo-mode-a');
           await page.waitForSelector(`.topo-lanes ${threadNode}`, { state: 'attached' });
           await assertThreadTitleFits();
@@ -576,32 +820,34 @@ async function main() {
           }
 
           const inbox = await installInboxFixture(page);
-          await page.click('#tab-inbox');
-          await page.waitForSelector('#view-inbox .steering-response');
+          await page.click('#tab-forum');
+          await page.click('#lens-automated-routines');
           await page.getByText('Transfer claim check-output before closing.').waitFor();
           await page.getByText('Session: worker-checks').waitFor();
+          await page.click('#lens-operator-inbox');
+          await page.waitForSelector('#inbox-list .steering-response');
           report.push(await auditPage(page, `${bName}/${vp.name}/inbox-steering`));
           if (shotDir && (vp.name === '1280x800' || vp.name === '390x844')) {
             await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-inbox.png`) });
           }
           if (vp === VIEWPORTS[0]) {
-            await page.selectOption('#view-inbox select', 'plan');
-            await page.locator('#view-inbox textarea').first().fill('Try again');
+            await page.selectOption('#inbox-list select', 'plan');
+            await page.locator('#inbox-list textarea').first().fill('Try again');
             await page.getByRole('button', { name: 'Submit Response' }).first().click();
             await page.getByText('Could not submit: Answer was rejected').waitFor();
             assert.equal(inbox.calls.some(c => c.op === 'inbox.advanceSteeringTriage'), false);
-            await page.locator('#view-inbox textarea').first().fill('Proceed tomorrow');
+            await page.locator('#inbox-list textarea').first().fill('Proceed tomorrow');
             await page.getByRole('button', { name: 'Submit Response' }).first().click();
             await page.getByText('Could not advance: Advancement did not commit').waitFor();
             await page.reload({ waitUntil: 'domcontentloaded' });
             await page.getByText('Response saved.').waitFor();
-            assert.equal(await page.locator('#view-inbox textarea:visible').count(), 0);
+            assert.equal(await page.locator('#inbox-list textarea:visible').count(), 0);
             await page.getByRole('button', { name: 'Continue Triage' }).click();
-            await page.getByText('Inbox unavailable: Snapshot query unavailable').waitFor();
+            await page.getByText('Forum snapshot unavailable: Snapshot query unavailable').waitFor();
             await page.click('#btn-inbox-reload');
             await page.getByText('Could not load the next Steering Card: Card query unavailable').waitFor();
             await page.click('#btn-inbox-reload');
-            await page.getByText('The Inbox changed during triage. Reload Snapshot to continue.').waitFor();
+            await page.getByText('The Forum changed during triage. Reload Snapshot to continue.').waitFor();
             assert.equal(await page.getByText('Stale card must not render').count(), 0);
             assert.equal(await page.getByText('Confirm timing').count(), 0);
             assert.equal(await page.locator('#btn-inbox-more').isVisible(), false);
@@ -631,23 +877,26 @@ async function main() {
             await page.getByText('Next Inbox page').waitFor();
             assert.equal(inbox.calls.filter(c => c.op === 'inbox.query' && c.params.cursor).length, 1);
 
-            await page.click('#lens-global-agenda');
+            inbox.holdNextRoutineRead();
+            await page.click('#lens-automated-routines');
             await inbox.oldRequest.promise;
+            await page.click('#lens-global-agenda');
             await page.click('#lens-automated-routines');
             await page.getByText('Current routine').waitFor();
-            const staleResponse = page.waitForResponse(response => response.request().postDataJSON()?.params?.lens === 'global-agenda');
+            const staleResponse = page.waitForResponse(response => response.request().postDataJSON()?.params?.lens === 'automated-routines');
             inbox.oldResponse.resolve();
             await inbox.oldDelivered.promise;
             await (await staleResponse).finished();
             await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
             assert.equal(await page.getByText('Old lens response').count(), 0);
-            await page.click('#lens-fleet-topology');
+            await page.click('#tab-topology');
             await page.waitForSelector('#view-topology.active');
-            await page.click('#tab-inbox');
+            await page.click('#tab-forum');
             await page.getByText('Current routine').waitFor();
             assert.equal(await page.getByText('Old lens response').count(), 0);
             assert.equal(await page.locator('#lens-automated-routines.active').count(), 1);
           }
+          assert.deepEqual(errors, [], `${bName}/${vp.name}: console or page errors`);
 
           trace(`${bName}/${vp.name}: closing ctx`);
           await Promise.race([page.close().catch(() => {}), new Promise(r => setTimeout(r, 2000))]);

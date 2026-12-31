@@ -7,7 +7,7 @@ Part of the [Aperture Harness Roadmap](../../ROADMAP.md).
 ## Current Status
 
 - **Shipped baseline (Phases 5 & 7–10 shipped; Phase 6 core telemetry/logging shipped with Gantry pod deployment & automated Connector backfill remaining):** Unified Forum Threads, Steering Cards, deterministic Global Agenda DAG, stateless `decision.ask` Router & Moderators, Automated Routines with 4-state evaluators, Multi-Forge PR custody, Thread-bound ephemeral sessions, Machine Harness Venues, muxed `venue_*` tools, and immutable Host guidance reload.
-- **Next (Phase 11):** Promote the Forum out of its temporary `"Slow-Chat Inbox"` scaffold into the primary **`Forum & Tasks`** interaction space—an extension of `agent-dispatch`'s Tasks model with immediate decision-engine routing (`instant_answer`, `new_task`, `continue_task`), default operator route approval and a durable `routing_decisions` tuning dataset, flexible **dedicated-agent vs. per-agent follow-up queue** assignment, **Fleet-Steward Moderator** global awareness and zero-dropped-posts Master Agenda construction, automated post structured requirements, and rich obligation/queue/claim visibility across **`Workspaces & Chat`** and **`Topology`**.
+- **Phase 11:** `Forum & Tasks` is the primary Workbench view. It shows routing proposals and operator decisions, tracks unattended work in the Master Agenda, and links tasks to their live agents. `Workspaces & Chat` shows each agent's queue and obligations. `Topology` separates live sessions, venues, and durable custody.
 
 ---
 
