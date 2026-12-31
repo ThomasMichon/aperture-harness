@@ -35,10 +35,14 @@ async function callOp(dispatcher, op, params, actor) {
 }
 
 function mockProvider(handle) {
-  return async () => {
+  return async (route = {}) => {
     let reply;
     return {
       ok: true,
+      providerRegistrationId: route.registrationId || 'mock-provider-reg',
+      providerRole: route.role || 'provider',
+      providerMachineId: route.machineId || 'machine',
+      ...(route.providerVenueId ? { providerVenueId: route.providerVenueId } : {}),
       stream: {
         onData(callback) { reply = callback; },
         onClose() {},
@@ -234,7 +238,7 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
       status: async () => ({ attachedSessions: [] }) });
     const removed = [];
     const branches = new Map();
-    const options = { machineId: 'machine', worktreesRoot, launchVenue,
+    const options = { machineId: 'machine', worktreesRoot, hostFenceDir: join(root, 'host-fence'), launchVenue,
       async gitRunner(args) {
         const [cwd, op, sub, arg, branch, workspace] = args.slice(args.indexOf('-C') + 1);
         if (op === 'worktree' && sub === 'add') {
@@ -632,7 +636,7 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
     mkdirSync(anchor);
     const branches = new Map();
     const allocator = createWorktreeAllocator({
-      machineId: 'machine', worktreesRoot: join(root, 'worktrees'),
+      machineId: 'machine', worktreesRoot: join(root, 'worktrees'), hostFenceDir: join(root, 'host-fence'),
       sources: [{ sourceId: 'source', path: anchor, kind: 'worktree-root', baseRef: 'main' }],
       async gitRunner(args) {
         const [cwd, op, sub, arg, branch, workspace] = args.slice(args.indexOf('-C') + 1);
@@ -1342,7 +1346,7 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
       store.upsertVenue({ venueId: 'venue', machineId: 'machine', prefix: 'sample' });
       const attachment = store.attachVenue({ sessionId: 'worker', venueId: 'venue', runtimeConfirmed: true });
       for (const listener of [...listeners.get('session.idle')]) listener();
-      schedulePostIdleContinuation({ session: worker, sessionId: 'worker', prompt: 'Continue', dispatchTurn: () => queuedTurn.resolve() });
+      schedulePostIdleContinuation({ session: worker, sessionId: 'worker', prompt: 'Continue', dispatchTurn: () => queuedTurn.resolve(), pendingMap: host.pendingContinuations });
       store.detachVenue({ attachmentId: attachment.attachmentId, reason: 'operator-detach', cleanupConfirmed: true });
       const attempted = await control.call('sessions.retireIdle', { sessionId: 'worker', quietBoundary: { ahpIdle: true, queuedTurns: 0 } });
       assert.equal(attempted.retired, false);
