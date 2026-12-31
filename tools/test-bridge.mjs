@@ -83,6 +83,7 @@ function statusFixture(t, close, beforeReport = () => {}, onDeregister = () => {
       },
     }, stateClient,
     terminalReportRetryMs: worker.terminalReportRetryMs,
+    onError: worker.onError,
     backends: worker.backends,
     backendFactories: { test: backendFactory },
     defaultBackend: 'test',
@@ -319,6 +320,48 @@ test('zero-exit command cleanup failure is reported and an affected task lease i
   assert.ok(state.getTask(taskId).claim);
   canStop = true;
   assert.equal((await call('sessions.stop', 'cleanup-worker')).ok, true);
+  assert.equal(state.getTask(taskId).claim, null);
+});
+
+test('dispatch cleanup retries with backoff and renews the lease until shutdown', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const failedStop = Promise.withResolvers();
+  const stopFailureRecorded = Promise.withResolvers();
+  const reported = Promise.withResolvers();
+  let renewals = 0;
+  let stops = 0;
+  let onRegistered;
+  const { state, actor, satellite, call } = statusFixture(t, () => {
+    if (++stops === 1) return failedStop.promise;
+  }, patch => {
+    if (patch.status === 'closed') reported.resolve();
+  }, undefined, {
+    terminalReportRetryMs: 1,
+    onError(error) { stopFailureRecorded.resolve(error.code); },
+    onRegistration(callback) { onRegistered = callback; },
+    onRenew() { renewals++; },
+    send() { throw new BridgeError('backend-cleanup-unconfirmed', 'Worker cleanup pending'); },
+  });
+  await satellite.start();
+  const sessionId = 'dispatch-cleanup';
+  assert.equal((await call('sessions.create', sessionId)).ok, true);
+  const { taskId } = state.createTask({ title: 'Run in existing session', createdBy: actor.principal,
+    targetMachineId: actor.machineId, payload: { sessionId } });
+  assert.equal((await satellite.pollDispatchOnce({ actor })).results[0]?.status, 'draining');
+  assert.equal(stops, 0);
+  t.mock.timers.tick(40_000);
+  assert.equal(stops, 1);
+  assert.equal(renewals, 2);
+  assert.ok(state.getTask(taskId).claim);
+  failedStop.reject(new Error('Worker is still running'));
+  assert.equal(await stopFailureRecorded.promise, 'backend-stop-unconfirmed');
+  await onRegistered();
+  t.mock.timers.tick(1);
+  assert.equal(stops, 1);
+  assert.ok(state.getTask(taskId).claim);
+  t.mock.timers.tick(1);
+  assert.equal(stops, 2);
+  await reported.promise;
   assert.equal(state.getTask(taskId).claim, null);
 });
 

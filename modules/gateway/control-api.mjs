@@ -255,15 +255,15 @@ export const CONTROL_OPERATIONS = Object.freeze([
   {
     op: 'sessions.reportUnrecoverable',
     mutating: true,
-    description: 'Record an authenticated Host’s missing Session or a fleet operator’s verified Bridge termination.',
+    description: 'Record an authenticated Host’s missing Session or a fleet operator’s verified Bridge and worker boundary termination.',
     inputSchema: {
       type: 'object', required: ['sessionId', 'expectedRevision', 'reason'],
       properties: { sessionId: queueId, hostId: queueId, hostGeneration: queueRevision, expectedRevision: queueRevision,
         reason: { enum: ['durable-session-missing', 'bridge-instance-terminated'] }, bridgeInstanceId: queueId,
-        terminationConfirmed: { const: true }, terminationEvidence: queueReason },
+        terminationConfirmed: { const: true }, workerBoundaryStopped: { const: true }, terminationEvidence: queueReason },
       oneOf: [
         { required: ['hostId', 'hostGeneration'], properties: { reason: { const: 'durable-session-missing' } } },
-        { required: ['bridgeInstanceId', 'terminationConfirmed', 'terminationEvidence'],
+        { required: ['bridgeInstanceId', 'terminationConfirmed', 'workerBoundaryStopped', 'terminationEvidence'],
           properties: { reason: { const: 'bridge-instance-terminated' } } },
       ],
     },
@@ -5444,9 +5444,9 @@ export function createControlPlane({
             assertFleetAdmin(actor, admin, op);
             if (!isGatewayStateId(params.sessionId) || !isGatewayStateId(params.bridgeInstanceId)
               || !Number.isSafeInteger(params.expectedRevision) || params.expectedRevision < 1
-              || params.terminationConfirmed !== true || typeof params.terminationEvidence !== 'string'
+              || params.terminationConfirmed !== true || params.workerBoundaryStopped !== true || typeof params.terminationEvidence !== 'string'
               || !params.terminationEvidence.trim() || params.terminationEvidence.length > 500) {
-              throw new StateStoreError('invalid-input', 'Supply the current Session revision, Bridge instance, and evidence of verified permanent termination');
+              throw new StateStoreError('invalid-input', 'Supply the current Session revision and Bridge instance, and confirm with evidence that the satellite and entire worker boundary have stopped');
             }
             result = await withSessionLifecycleLock(params.sessionId, () => {
               const sess = store.getSession(params.sessionId);

@@ -1100,7 +1100,8 @@ test('a fleet operator can verify termination of a specific crashed Bridge insta
   const session = state.upsertSession({ sessionId: 'bridge-worker', machineId: 'node-a', owner, status: 'idle', metadata: { bridgeInstanceId } });
   const item = setStatus(queue, add(queue, { sessionId: session.sessionId }), 'waiting', { blockerInfo });
   const params = { sessionId: session.sessionId, bridgeInstanceId, reason: 'bridge-instance-terminated',
-    expectedRevision: session.revision, terminationConfirmed: true, terminationEvidence: 'supervisor-stop-record-1' };
+    expectedRevision: session.revision, terminationConfirmed: true, workerBoundaryStopped: true,
+    terminationEvidence: 'supervisor-stop-record-1' };
   const fleet = { ...admin, allowedMachines: ['*'] };
   const report = (extra, actor = fleet) => dispatch('sessions.reportUnrecoverable', { ...params, ...extra }, actor);
   assert.equal((await report({}, operator)).code, 'forbidden');
@@ -1119,13 +1120,32 @@ test('a fleet operator can verify termination of a specific crashed Bridge insta
   assert.deepEqual(find(queue, item).blockerInfo, blockerInfo);
 });
 
+test('Bridge satellite termination alone does not return follow-ups', async t => {
+  const { state, queue, dispatch } = controlFixture(t);
+  const bridgeInstanceId = 'satellite-exited';
+  const sessionId = 'worker-still-running';
+  const session = state.upsertSession({ sessionId, machineId: 'node-a', owner, status: 'idle', metadata: { bridgeInstanceId } });
+  const item = add(queue, { sessionId });
+  const params = { sessionId, bridgeInstanceId, reason: 'bridge-instance-terminated',
+    expectedRevision: session.revision, terminationConfirmed: true, terminationEvidence: 'supervisor-stop-record' };
+  const report = extra => dispatch('sessions.reportUnrecoverable', { ...params, ...extra }, { ...admin, allowedMachines: ['*'] });
+  assert.equal((await report()).code, 'invalid-input');
+  assert.equal((await report({ workerBoundaryStopped: false })).code, 'invalid-input');
+  assert.deepEqual(state.getSession(sessionId), session);
+  assert.equal(find(queue, item).status, 'queued');
+  const accepted = await report({ workerBoundaryStopped: true });
+  assert.equal(accepted.result?.executionEndConfirmed, true, accepted.message);
+  assert.equal(find(queue, item).status, 'returned');
+});
+
 test('Bridge termination replays the accepted revision but rejects a changed report or replacement', async t => {
   const { state, dispatch } = controlFixture(t);
   const bridgeInstanceId = 'terminated-satellite';
   const sessionId = 'terminated-worker';
   const session = state.upsertSession({ sessionId, machineId: 'node-a', owner, status: 'idle', metadata: { bridgeInstanceId } });
   const params = { sessionId, bridgeInstanceId, reason: 'bridge-instance-terminated',
-    expectedRevision: session.revision, terminationConfirmed: true, terminationEvidence: 'supervisor-record' };
+    expectedRevision: session.revision, terminationConfirmed: true, workerBoundaryStopped: true,
+    terminationEvidence: 'supervisor-record' };
   const report = extra => dispatch('sessions.reportUnrecoverable', { ...params, ...extra }, { ...admin, allowedMachines: ['*'] });
   const first = await report();
   assert.equal(first.ok, true, first.message);
