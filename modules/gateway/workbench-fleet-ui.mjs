@@ -102,6 +102,7 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
   const posts = new Map(), intakes = new Map(), previews = new Map();
   const placementErrors = new Map(), focusedTasks = new Map();
   const pendingDecisions = new Map();
+  const pendingAssignments = new Map();
   const placementKeys = new Map();
   let lens = 'all';
   let forumRead = 0;
@@ -122,6 +123,9 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
     return sessions().some(s => s.sessionId === id) ? id : null;
   };
   const intakeTask = item => item.resultRef?.threadId;
+  const committed = item => ['approved', 'overridden', 'auto_routed'].includes(item.status);
+  const taskCoversIntake = item => lens === 'all' && item.status === 'dispatched' && posts.has(intakeTask(item))
+    && !placementErrors.has(item.intakeId);
   const findIntake = id => intakes.get(id);
   function routeTitle(route) {
     return routes[route.routeKind] + (route.targetThreadId ? ' #' + route.targetThreadId : '');
@@ -201,9 +205,9 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
         controls(button('Apply Override', 'override', item.intakeId)));
       node.append(field('Feedback (optional)', input('feedback')), controls(
         button('Approve', 'approve', item.intakeId, 'primary small'), button('Dismiss', 'dismiss', item.intakeId)), override);
-    } else if (route?.routeKind === 'instant_answer' && ['approved', 'overridden', 'auto_routed'].includes(item.status)) {
+    } else if (route?.routeKind === 'instant_answer' && committed(item)) {
       node.append(field('Answer to record', input('answer', '', 16000, true)), button('Complete Answer', 'answer', item.intakeId));
-    } else if (item.pendingQuiescence && pendingDecisions.has(item.intakeId)) {
+    } else if (item.pendingQuiescence || committed(item) && route?.routeKind !== 'instant_answer' && !threadId) {
       node.append(button('Retry Delivery', 'retry-delivery', item.intakeId));
     } else if (placementErrors.has(item.intakeId) && threadId) {
       node.append(placementFields(item, hint), button('Retry Placement', 'retry-placement', item.intakeId));
@@ -227,8 +231,7 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
     if (!threadId) return;
     const route = item.finalRoute;
     const mode = selection.mode || route?.proposedAssignmentMode;
-    if (!mode && !selection.target && !previews.has(item.intakeId)) return;
-    const hint = selection.target ? null : await suggest(item, mode, threadId);
+    const hint = mode && selection.target ? null : await suggest(item, mode, threadId);
     const assignmentMode = mode || hint?.assignmentMode;
     const target = selection.target || (hint?.assignmentMode === assignmentMode ? hint.targetSessionId : null);
     if (!target) throw new Error('Route saved. No compatible agent was found. Select an agent when one is available.');
@@ -243,10 +246,18 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
     return target;
   }
   function replaceIntakeCard(node, updated) {
+    if (updated.revision < intakes.get(updated.intakeId)?.revision) return;
     intakes.set(updated.intakeId, updated);
-    for (const card of [node, ...latest.children, ...results.children]) {
-      if (card.dataset.intakeId === updated.intakeId) card.replaceWith(intakeCard(updated));
+    for (const card of new Set([node, ...latest.children, ...results.children])) {
+      if (card.dataset.intakeId !== updated.intakeId) continue;
+      if (card.parentNode === results && taskCoversIntake(updated)) card.remove();
+      else card.replaceWith(intakeCard(updated));
     }
+  }
+  function reconcileLatest(item) {
+    if (item.intakeId !== latestId || item.revision <= intakes.get(latestId)?.revision) return;
+    intakes.set(latestId, item);
+    latest.replaceChildren(intakeCard(item));
   }
   async function decide(node, action, item) {
     const read = name => node.querySelector('[name="' + name + '"]');
@@ -261,8 +272,8 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
       updated = await rpc('intake.completeAnswer', { ...ref, answerText: read('answer').value, idempotencyKey: key() });
     } else if (action === 'retry-delivery') {
       const pending = pendingDecisions.get(item.intakeId);
-      selected = pending.selected;
-      updated = await rpc('intake.decide', pending.params);
+      selected = pending?.selected ?? { target: item.finalRoute?.proposedSessionId, override: item.finalRoute?.operatorOverride };
+      updated = await rpc('intake.retryDelivery', ref);
     } else if (action !== 'retry-placement') {
       const verdict = { approve: 'approved', override: 'overridden', dismiss: 'dismissed' }[action];
       let overrideRoute;
@@ -334,6 +345,11 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
     if (owner) node.append(controls(linkSession(owner)));
     if (post.threadId && post.threadId !== focusedTaskId) node.append(linkTask(post.threadId));
     if (unattended && post.threadId) {
+      if (post.kind === 'returned_queue_item') {
+        node.dataset.queueItemId = post.queueItemId ?? post.id;
+        node.dataset.queueRevision = post.revision;
+      }
+      node.dataset.assignmentId = JSON.stringify([post.kind ?? 'thread', node.dataset.queueItemId ?? post.threadId]);
       const assignment = controls(field('Agent', agentSelect()), field('Placement',
         select('placement', [['', 'Use recommendation'], ...Object.entries(modes)])),
         button('Assign / Route', 'assign', post.threadId, 'primary small'));
@@ -422,15 +438,23 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
         const warnings = new Set(first.map(post => post.id));
         addPosts(results, [...first, ...selected.filter(post => !warnings.has(post.id))], warnings);
       }
-      for (const item of array(records.value?.items)) {
-        if (item.intakeId === latestId || nextLens === 'automated' && item.sourceKind === 'operator'
-          || nextLens === 'all' && item.status === 'dispatched' && posts.has(intakeTask(item))) continue;
+      const items = array(records.value?.items);
+      for (const item of items) {
+        if (item.intakeId === latestId) { reconcileLatest(item); continue; }
+        if (nextLens === 'automated' && item.sourceKind === 'operator' || taskCoversIntake(item)) continue;
         intakes.set(item.intakeId, item);
         results.append(intakeCard(item));
       }
       const nextCursor = records.value?.nextCursor;
       const nextOffset = state.value?.nextOffsets?.openPosts;
       continuation = nextCursor || nextLens !== 'pending' && nextOffset != null ? { cursor: nextCursor, offset: nextOffset } : null;
+      if (!append && latestId && !items.some(item => item.intakeId === latestId)) {
+        void rpc('intake.get', { intakeId: latestId }).then(item => {
+          if (current()) reconcileLatest(item);
+        }).catch(err => {
+          if (current()) results.append(line('Could not reload the route preview: ' + err.message, 'fleet-status'));
+        });
+      }
     }
     for (const response of replies) {
       if (response.status === 'rejected') results.append(line('Could not load Forum data: ' + response.reason.message, 'fleet-status'));
@@ -691,6 +715,10 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
 
   more.addEventListener('click', () => { void loadForum(lens, true); });
   forum.addEventListener('change', event => {
+    if (['agent', 'placement'].includes(event.target.name)) {
+      const card = event.target.closest('[data-assignment-id]');
+      if (card) pendingAssignments.delete(card.dataset.assignmentId);
+    }
     if (event.target.name !== 'route') return;
     const scope = event.target.closest('[data-intake-id]');
     scope.querySelector('[name="task"]').closest('label').hidden = event.target.value !== 'continue_task';
@@ -750,19 +778,47 @@ export function installFleetUi({ rpc, el, copyText, session, snapshot, navigate,
     if (action === 'assign') {
       const node = btn.closest('[data-task-id]');
       void act(btn, node.querySelector('.fleet-status'), async () => {
-        const target = node.querySelector('[name="agent"]').value;
-        const mode = node.querySelector('[name="placement"]').value;
-        const hint = target && mode ? null : await rpc('steward.proposeAssignment', { threadId: id,
-          ...(mode === 'dedicated' ? { requirements: { dedicatedAgent: true } } : {}) });
-        const assignmentMode = mode || hint.assignmentMode;
-        const sessionId = target || (assignmentMode === hint.assignmentMode ? hint.targetSessionId : null);
-        if (!sessionId) throw new Error('No eligible agent. Start a dedicated session or select a compatible agent.');
-        await rpc('steward.applyAssignment', { threadId: id, sessionId, assignmentMode, idempotencyKey: key() });
-        if (focusedTaskId === id) {
-          posts.set(id, { ...posts.get(id), assignmentStatus: assignmentMode, assignedSessionId: sessionId });
-          showFocusedTask();
+        const agent = node.querySelector('[name="agent"]');
+        const placement = node.querySelector('[name="placement"]');
+        const { assignmentId, queueItemId, queueRevision } = node.dataset;
+        const target = agent.value;
+        const mode = placement.value;
+        const signature = JSON.stringify([target, mode]);
+        let pending = pendingAssignments.get(assignmentId);
+        agent.disabled = placement.disabled = true;
+        try {
+          if (pending?.signature !== signature) {
+            const ref = queueItemId ? { queueItemId } : { threadId: id };
+            const request = (async () => {
+              const hint = target && mode ? null : await rpc('steward.proposeAssignment', { ...ref,
+                ...(mode === 'dedicated' ? { requirements: { dedicatedAgent: true } } : {}) });
+              const assignmentMode = mode || hint.assignmentMode;
+              const sessionId = target || (assignmentMode === hint.assignmentMode ? hint.targetSessionId : null);
+              if (!sessionId) throw new Error('No eligible agent. Start a dedicated session or select a compatible agent.');
+              return { ...ref, ...(queueItemId ? { expectedRevision: Number(queueRevision) } : {}),
+                sessionId, assignmentMode, idempotencyKey: key() };
+            })();
+            pending = { signature, request };
+            pendingAssignments.set(assignmentId, pending);
+          }
+          const clear = () => {
+            if (pendingAssignments.get(assignmentId) === pending) pendingAssignments.delete(assignmentId);
+          };
+          const request = await pending.request.catch(err => { clear(); throw err; });
+          try { await rpc('steward.applyAssignment', request); }
+          catch (err) {
+            if (err.code === 'revision-conflict') { clear(); throw new Error(err.message + '. Reload Snapshot before retrying.'); }
+            throw err;
+          }
+          clear();
+          if (!queueItemId && focusedTaskId === id) {
+            posts.set(id, { ...posts.get(id), assignmentStatus: request.assignmentMode, assignedSessionId: request.sessionId });
+            showFocusedTask();
+          }
+          await loadForum(lens);
+        } finally {
+          agent.disabled = placement.disabled = false;
         }
-        await loadForum(lens);
       });
       return;
     }

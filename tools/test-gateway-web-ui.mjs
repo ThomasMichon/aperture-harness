@@ -14,13 +14,13 @@ test('new and legacy Workbench links select the primary Forum and preserve known
   assert.match(html, /normalizeTab\(urlTab \|\| uiGet\('activeTab', 'forum'\)\)/u);
 });
 
-test('the composer exposes routing progress and keeps returned content as text', async () => {
+function forumFixture(rpc) {
   const nodes = new Map();
-  const callbacks = [];
   class Element extends EventTarget {
     children = [];
     dataset = {};
     textContent = '';
+    get childElementCount() { return this.children.length; }
     append(...children) { this.children.push(...children); }
     replaceChildren(...children) { this.children = children; }
     setAttribute() {}
@@ -29,15 +29,12 @@ test('the composer exposes routing progress and keeps returned content as text',
     if (!nodes.has(id)) nodes.set(id, new Element());
     return nodes.get(id);
   };
-  const pending = Promise.withResolvers();
-  const html = renderObservatoryHtml();
-  const markup = '<span data-untrusted>Question</span>';
   const form = element('forum-composer');
-  form.elements = { message: { value: markup }, mode: { value: '' } };
+  form.elements = { message: { value: '' }, mode: { value: '' } };
   const context = {
     document: { getElementById: element }, crypto: { randomUUID: () => 'submission-id' },
     bindings: {
-      rpc: (op, params) => { callbacks.push({ op, ...params }); return pending.promise; },
+      rpc,
       el(_tag, text) {
         const node = new Element();
         node.textContent = text ?? '';
@@ -47,8 +44,23 @@ test('the composer exposes routing progress and keeps returned content as text',
       renderTopology() {},
     },
   };
-  runInNewContext(`(${installFleetUi.toString()})(bindings)`, context);
-  form.dispatchEvent(new Event('submit', { cancelable: true }));
+  const fleet = runInNewContext(`(${installFleetUi.toString()})(bindings)`, context);
+  return {
+    element, fleet,
+    submit(message) {
+      form.elements.message.value = message;
+      form.dispatchEvent(new Event('submit', { cancelable: true }));
+    },
+  };
+}
+
+test('the composer exposes routing progress and keeps returned content as text', async () => {
+  const callbacks = [];
+  const pending = Promise.withResolvers();
+  const { element, submit } = forumFixture((op, params) => { callbacks.push({ op, ...params }); return pending.promise; });
+  const html = renderObservatoryHtml();
+  const markup = '<span data-untrusted>Question</span>';
+  submit(markup);
   assert.equal(element('forum-status').textContent, 'Routing…');
   assert.deepEqual(callbacks, [{ op: 'intake.submit', message: markup, sourceKind: 'operator', idempotencyKey: 'submission-id' }]);
   pending.resolve({ intakeId: 'item-1', revision: 1, status: 'awaiting_approval', message: markup,
@@ -60,6 +72,28 @@ test('the composer exposes routing progress and keeps returned content as text',
   assert.equal(card.children.find(child => child.children.some(node => node.dataset.fleetAction === 'approve'))
     .children[0].dataset.recordId, 'item-1');
   assert.doesNotMatch(html, /\son(?:click|change)\s*=|\.innerHTML\s*=/u);
+});
+
+test('a Forum snapshot replaces only an older route preview and does not add a duplicate list card', async () => {
+  let item = { intakeId: 'item-1', revision: 1, status: 'awaiting_approval', message: 'What time is it?',
+    proposedRoute: { routeKind: 'instant_answer' } };
+  const { element, fleet, submit } = forumFixture(async op => {
+    if (op === 'intake.submit') return item;
+    if (op === 'steward.snapshot') return { openPosts: [] };
+    if (op === 'intake.list') return { items: [{ ...item }] };
+    throw new Error(`Unexpected operation: ${op}`);
+  });
+  submit(item.message);
+  await new Promise(resolve => setImmediate(resolve));
+  const original = element('forum-preview').children[0];
+  await fleet.loadForum('all');
+  assert.equal(element('forum-preview').children[0], original, 'unchanged form and draft stay in place');
+  item = { ...item, revision: 2, status: 'answered', finalRoute: item.proposedRoute, resultRef: { answerText: 'Noon.' } };
+  await fleet.loadForum('all');
+  const updated = element('forum-preview').children[0];
+  assert.notEqual(updated, original);
+  assert.ok(updated.children.some(section => section.children.some(child => child.textContent === 'Noon.')));
+  assert.ok(element('forum-results').children.every(card => card.dataset.intakeId !== item.intakeId));
 });
 
 test('the served browser module wires the views to the supported control-plane operations', () => {

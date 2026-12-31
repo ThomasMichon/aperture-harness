@@ -497,13 +497,13 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       </div>
     </div>
     <div id="forum-task-focus"></div>
-    <div id="forum-results" class="fleet-stack"></div>
-    <button type="button" id="forum-more" class="small" hidden>Load More Tasks &amp; Posts</button>
     <div id="inbox-triage-banner" class="card" role="status" style="display:none;padding:10px 12px;"></div>
     <div id="inbox-list" class="inbox-list"></div>
     <div style="display:flex;justify-content:flex-end;">
       <button type="button" id="btn-inbox-more" class="small" style="display:none;">Load Next Page</button>
     </div>
+    <div id="forum-results" class="fleet-stack"></div>
+    <button type="button" id="forum-more" class="small" hidden>Load More Tasks &amp; Posts</button>
   </div>
 
   <div id="view-topology">
@@ -601,7 +601,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         }
       }
       const data = await res.json();
-      if (!res.ok || !data.ok) throw new Error(data.message || ('HTTP ' + res.status));
+      if (!res.ok || !data.ok) throw Object.assign(new Error(data.message || ('HTTP ' + res.status)), { code: data.code });
       return data.result;
     }
 
@@ -753,6 +753,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     let reloadSteeringSnapshot = false;
     let steeringSubmitting = false;
     const renderedInboxItems = new Map();
+    const inboxLenses = ['all', 'automated', 'steering'];
 
     function renderInboxItem(item) {
       const row = el('div', '', 'entity-pill');
@@ -791,7 +792,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       }
       async function advance() {
         await rpc('inbox.advanceSteeringTriage', { answeredCardId: item.cardId });
-        if (activeTab === 'forum' && activeLens === 'steering') await loadInboxPage(true, true);
+        if (activeTab === 'forum' && ['all', 'steering'].includes(activeLens)) await loadInboxPage(true, true);
       }
       const form = el('form', '', 'steering-response');
       if (typeof doc.prompt === 'string') row.append(el('div', doc.prompt, 'inbox-card-prompt'));
@@ -951,8 +952,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       const bannerEl = document.getElementById('inbox-triage-banner');
       if (!reset && (inboxLoading || !inboxCursor)) return;
       const view = activeLens;
-      if (!['automated', 'steering'].includes(view)) return;
-      const lens = view === 'steering' ? 'operator-inbox' : 'automated-routines';
+      if (!inboxLenses.includes(view)) return;
+      const lens = view === 'automated' ? 'automated-routines' : 'operator-inbox';
       const request = ++inboxRequest;
       const isCurrent = () => request === inboxRequest && view === activeLens && activeTab === 'forum';
       if (reset) {
@@ -1003,8 +1004,10 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           if (steering) reloadSteeringSnapshot = false;
         }
         revEl.textContent = 'rev ' + res.snapshotRev;
-        if (reset && !res.items.length && !nextCard) listEl.append(el('div', 'No items in this lens.', 'ep-sub'));
+        if (view !== 'all' && reset && !res.items.length && !nextCard) listEl.append(el('div', 'No items in this lens.', 'ep-sub'));
         for (const item of nextCard ? [nextCard, ...res.items] : res.items) {
+          // The Steward feed owns Task cards; related Steering Cards and exceptions are separate obligations.
+          if (view === 'all' && item.kind === 'thread' && item.threadId) continue;
           if (renderedInboxItems.has(item.itemId)) continue;
           const row = renderInboxItem(item);
           renderedInboxItems.set(item.itemId, row);
@@ -1036,8 +1039,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       document.getElementById('inbox-list').replaceChildren();
       document.getElementById('btn-inbox-more').style.display = 'none';
       document.getElementById('inbox-triage-banner').style.display = 'none';
-      document.getElementById('inbox-snapshot-rev').hidden = !['automated', 'steering'].includes(lens);
-      if (['automated', 'steering'].includes(lens)) void loadInboxPage(true, restoreSteeringFocus);
+      document.getElementById('inbox-snapshot-rev').hidden = !inboxLenses.includes(lens);
+      if (inboxLenses.includes(lens)) void loadInboxPage(true, restoreSteeringFocus);
       void fleetUi.loadForum(lens);
     }
     document.querySelectorAll('[data-lens]').forEach(btn => btn.addEventListener('click', () => selectForumLens(btn.dataset.lens)));
@@ -1845,7 +1848,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       const selected = (activeSnap?.sessions || []).find(s => s.sessionId === sessionId && s.provider === 'ahp');
       if (!selected) return;
       if (activeTab !== 'workbench') selectTab('workbench');
-      if (chatSessionId !== sessionId || !document.getElementById('chat-shell').classList.contains('active')) {
+      if (chatSessionId !== sessionId || !document.getElementById('chat-shell').classList.contains('active')
+        || !chatWs || chatWs.readyState === WebSocket.CLOSED || chatWs.readyState === WebSocket.CLOSING) {
         void connectChatSession(selected);
       }
       const card = [...document.querySelectorAll('.session-card')].find(node => node.dataset.sessionId === sessionId);
@@ -2359,6 +2363,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       return node;
     }
 
+    const claimPrId = claim => claim.metadata?.prId ?? claim.resourceId;
     function makeThreadNode(t, threadClaims) {
       const node = el('div', '', 'entity-pill topo-node thread-node');
       node.setAttribute('data-topo-node', 'thread:' + t.threadId);
@@ -2408,7 +2413,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           row.style.justifyContent = 'space-between';
           row.style.gap = '6px';
           row.style.marginTop = '4px';
-          const lbl = el('span', (c.repo || c.resourceId) + ' (' + c.resourceKind + ' · ' + c.dirtyState + ')');
+          const resource = c.resourceKind === 'pr' ? claimPrId(c) : c.repo || c.resourceId;
+          const lbl = el('span', resource + ' (' + c.resourceKind + ' · ' + c.dirtyState + ')');
           const relBtn = el('button', 'Release', 'small');
           relBtn.type = 'button';
           relBtn.addEventListener('click', async ev => {
@@ -2568,13 +2574,14 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         const edges = [...(assignments.get(id)?.values() ?? [])];
         const unattended = posts.get(id)?.assignmentStatus === 'unattended';
         if (!matches(id, task.title, task.status, unattended ? 'unattended' : '',
-          ...claims.flatMap(c => [c.repo, c.resourceKind, c.resourceId, c.dirtyState, c.status, openPrs.get(c.resourceId)?.title]),
+          ...claims.flatMap(c => [c.repo, c.resourceKind, c.resourceId, claimPrId(c), c.dirtyState, c.status, openPrs.get(claimPrId(c))?.title]),
           ...edges.flatMap(edge => [edge.id, bySession.get(edge.id)?.title, edge.type]))) continue;
         const node = makeThreadNode(task, claims);
         if (unattended) node.append(el('span', 'Unattended', 'pill warn'));
         for (const c of claims.filter(c => c.resourceKind === 'pr')) {
-          const pr = openPrs.get(c.resourceId);
-          node.append(el('div', 'Open PR: ' + c.resourceId + (pr ? ' · ' + (pr.reviewDecision ?? 'Review unknown')
+          const prId = claimPrId(c);
+          const pr = openPrs.get(prId);
+          node.append(el('div', 'Open PR: ' + prId + (pr ? ' · ' + (pr.reviewDecision ?? 'Review unknown')
             + ' · CI: ' + (pr.checksState ?? 'unknown') : ''), 'ep-sub'));
         }
         for (const edge of edges) {

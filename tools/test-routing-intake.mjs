@@ -243,18 +243,33 @@ test('Control dispatch creates a thread, posts replies and steers, and keeps ans
   assert.ok(events.some(event => event.type === 'intake.decided' && event.status === 'dispatched'));
 });
 
-test('Retry recovers a Forum write if the intake result was not recorded', async t => {
+test('Retry recovers a Forum write from its committed revision without the original decision key', async t => {
   let markDispatched;
+  let restricted = false;
   const store = openRoutingIntakeStore();
   t.after(() => store.close());
-  const { call, send, forum } = fixture(t, { routingIntakeStore: { ...store, markDispatched: args => markDispatched(args) } });
+  const { call, send, forum } = fixture(t, {
+    routingIntakeStore: { ...store, markDispatched: args => markDispatched(args) },
+    isAuthorityRestricted: () => restricted,
+  });
   const item = await call('intake.submit', work);
   const decision = { intakeId: item.intakeId, expectedRevision: 1, verdict: 'approved', idempotencyKey: 'retry' };
+  assert.equal((await send('intake.retryDelivery', { intakeId: item.intakeId, expectedRevision: 1 })).code, 'invalid-status');
   markDispatched = () => { throw new Error('Simulated interruption'); };
   assert.equal((await send('intake.decide', decision)).code, 'internal-error');
-  assert.equal(store.getIntake(item.intakeId).status, 'approved');
+  const committed = await call('intake.get', { intakeId: item.intakeId });
+  assert.equal(committed.status, 'approved');
+  const retry = { intakeId: committed.intakeId, expectedRevision: committed.revision };
+  assert.equal((await send('intake.retryDelivery', retry, other)).code, 'forbidden');
+  assert.equal((await send('intake.retryDelivery', decision)).code, 'revision-conflict');
   markDispatched = store.markDispatched;
-  assert.equal((await call('intake.decide', decision)).status, 'dispatched');
+  restricted = true;
+  assert.equal((await send('intake.retryDelivery', retry)).code, 'standby-writer');
+  restricted = false;
+  const result = await call('intake.retryDelivery', retry);
+  assert.equal(result.status, 'dispatched');
+  assert.deepEqual(await call('intake.retryDelivery', retry), result);
+  assert.deepEqual(await call('intake.decide', decision), result);
   assert.equal(forum.listThreads().length, 1);
   assert.equal(store.getTuningSummary().totalDecisions, 1);
 });
@@ -262,7 +277,7 @@ test('Retry recovers a Forum write if the intake result was not recorded', async
 test('A pending steer retries Host suspension without duplicating the Forum input', async t => {
   let confirmed = false;
   let stops = 0;
-  const { call, stateStore, forum, intake, events } = fixture(t, {
+  const { call, send, stateStore, forum, intake, events } = fixture(t, {
     onStopActiveWriters: () => { stops++; return { stopped: confirmed }; },
   });
   stateStore.upsertSession({ sessionId: 'worker', machineId: 'machine-a' });
@@ -277,14 +292,42 @@ test('A pending steer retries Host suspension without duplicating the Forum inpu
   assert.equal(stops, 1);
   assert.ok(events.some(event => event.type === 'intake.decided' && event.pendingQuiescence));
 
+  const refreshed = await call('intake.get', { intakeId: item.intakeId });
+  assert.equal(refreshed.pendingQuiescence, undefined);
+  const retry = { intakeId: item.intakeId, expectedRevision: refreshed.revision };
+  assert.equal((await send('intake.retryDelivery', retry, { ...owner, allowedMachines: ['machine-b'] })).code, 'forbidden');
   confirmed = true;
-  const dispatched = await call('intake.decide', approval);
+  const dispatched = await call('intake.retryDelivery', retry);
   assert.equal(dispatched.status, 'dispatched');
   assert.equal(forum.getThread(threadId).quiescenceState, 'quiescent');
   assert.deepEqual(forum.listInputs(threadId).map(input => input.inputId), [dispatched.resultRef.inputId]);
   assert.deepEqual(await call('intake.decide', approval), dispatched);
   assert.equal(stops, 2);
   assert.equal(intake.getTuningSummary().totalDecisions, 1);
+});
+
+test('Retry delivers an override or automatic Task but never completes a direct answer', async t => {
+  let available = false;
+  let forum;
+  const { call, send, intake, forum: store } = fixture(t, { getForumStore: () => available ? forum : null });
+  forum = store;
+  const original = await call('intake.submit', question);
+  const overridden = await call('intake.decide', { intakeId: original.intakeId, expectedRevision: original.revision,
+    verdict: 'overridden', overrideRoute: { routeKind: 'new_task' } });
+  intake.setPolicy({ routeKind: 'new_task', approvalMode: 'auto_route', minConfidence: 0.5,
+    actorPrincipal: owner.principal, expectedRevision: 1 });
+  const automatic = await call('intake.submit', work);
+  assert.equal(automatic.status, 'auto_routed');
+  const pendingAnswer = await call('intake.submit', { message: 'What is the current time?' });
+  const answer = await call('intake.decide', { intakeId: pendingAnswer.intakeId, expectedRevision: pendingAnswer.revision, verdict: 'approved' });
+  available = true;
+  for (const item of [overridden, automatic]) {
+    const retried = await call('intake.retryDelivery', { intakeId: item.intakeId, expectedRevision: item.revision });
+    assert.equal(retried.status, 'dispatched');
+    assert.equal(forum.getThread(retried.resultRef.threadId).externalOrigin.intakeId, item.intakeId);
+  }
+  assert.equal((await send('intake.retryDelivery', { intakeId: answer.intakeId, expectedRevision: answer.revision })).code, 'invalid-status');
+  assert.equal(forum.listThreads().length, 2);
 });
 
 test('The Hub fences injected intake writes after its writer lease is lost during Forum dispatch', async t => {
@@ -667,7 +710,7 @@ test('MCP lists and invokes intake operations from the same control schemas', as
   const listed = await mcp({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
   const tools = listed.result.tools.filter(tool => tool.name.startsWith('intake_'));
   assert.deepEqual(tools.map(tool => tool.name).sort(), [
-    'intake_complete_answer', 'intake_decide', 'intake_get', 'intake_list', 'intake_policy_get', 'intake_policy_set', 'intake_submit',
+    'intake_complete_answer', 'intake_decide', 'intake_get', 'intake_list', 'intake_policy_get', 'intake_policy_set', 'intake_retry_delivery', 'intake_submit',
     'intake_tuning_export', 'intake_tuning_list', 'intake_tuning_summary',
   ]);
   const result = await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'intake_submit', arguments: question } });

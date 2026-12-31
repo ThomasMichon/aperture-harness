@@ -128,7 +128,8 @@ const FIXTURE_SNAPSHOT = {
   ],
   claims: [
     { claimId: 'clm-1', sessionId: 'sess-demo-0001-abcd-ef01', venueId: 'venue-knowledge-repo-crimson-1234', status: 'active', resourceKind: 'worktree' },
-    { claimId: 'clm-thread', threadId: 'thread-layout', status: 'requires-settlement', dirtyState: 'dirty', resourceKind: 'pr', resourceId: 'example-pr' },
+    { claimId: 'clm-thread', threadId: 'thread-layout', status: 'requires-settlement', dirtyState: 'dirty', resourceKind: 'pr',
+      resourceId: 'pr:' + 'a'.repeat(64), metadata: { prId: 'example-pr' } },
     { claimId: 'clm-thread-venue', threadId: 'thread-layout', status: 'active', dirtyState: 'clean', resourceKind: 'worktree',
       resourceId: 'knowledge-repo-worktree', venueId: 'venue-knowledge-repo-crimson-1234' },
   ],
@@ -317,7 +318,8 @@ async function installInboxFixture(page) {
             kind: 'steering-card', title: 'Stale card must not render', statusChip: 'Needs answer', priority: 90 }]
           : prioritizeThreads
           ? Array.from({ length: 25 }, (_, i) => ({ ...item('priority-' + i, 'Priority item ' + i), priority: 99 }))
-          : cards;
+          : params.onlySteeringCards ? cards : [...cards, exception,
+            { ...item('thread-projection', 'Routine follow-up'), threadId: 'thread-layout' }];
         result = { items, snapshotRev, nextCursor: 'next' };
       }
     } else if (op === 'inbox.answerSteeringCard') {
@@ -368,8 +370,10 @@ async function installFleetFixture(page) {
     routeKind, approvalMode: 'require_approval', minConfidence: 0.9, revision: 1,
   }));
   const calls = [];
+  const assignments = new Map();
   let intake;
   let failNext = false;
+  let assignmentFailure;
   await page.route('**/api/v1/rpc', async route => {
     const { op, params } = route.request().postDataJSON();
     let result;
@@ -390,18 +394,26 @@ async function installFleetFixture(page) {
         result = intake;
         break;
       }
-      case 'intake.decide':
+      case 'intake.decide': {
         assert.equal(params.expectedRevision, intake.revision);
-        intake = { ...intake, revision: 2, finalRoute: params.overrideRoute ?? intake.proposedRoute,
-          status: intake.intakeId === 'intake-answer' ? 'approved' : 'dispatched',
-          ...(intake.intakeId === 'intake-task' ? { resultRef: { threadId } } : {}) };
+        const finalRoute = params.overrideRoute ?? intake.proposedRoute;
+        const task = finalRoute.routeKind !== 'instant_answer';
+        intake = { ...intake, revision: 2, finalRoute, status: task ? 'dispatched' : 'approved',
+          ...(task ? { resultRef: { threadId } } : {}) };
         result = intake;
         break;
+      }
       case 'intake.completeAnswer':
-        assert.equal(params.expectedRevision, 2);
+        assert.equal(params.expectedRevision, intake.revision);
         intake = { ...intake, status: 'answered', revision: 3, resultRef: { answerText: params.answerText, staysOutsideTasks: true } };
         result = intake;
         break;
+      case 'intake.retryDelivery':
+        assert.deepEqual(params, { intakeId: intake.intakeId, expectedRevision: intake.revision });
+        intake = { ...intake, status: 'dispatched', revision: intake.revision + 1, resultRef: { threadId } };
+        result = intake;
+        break;
+      case 'intake.get': result = intake; break;
       case 'intake.list': result = { items: intake ? [intake] : [], nextCursor: null }; break;
       case 'intake.tuning.summary': result = { totalDecisions: 3, approvalRate: 2 / 3, overrideRate: 1 / 3,
         dismissed: 0, autoRouted: 0, confusionMatrix: { new_task: { new_task: 1, continue_task: 1 } } }; break;
@@ -415,20 +427,46 @@ async function installFleetFixture(page) {
         result = policy;
         break;
       }
-      case 'steward.snapshot': result = { agents: [agent], openPosts: [post],
-        unattendedPosts: post.assignedSessionId ? [] : [post], nextOffsets: {} }; break;
+      case 'steward.snapshot': {
+        const returned = queue.filter(job => job.status === 'returned').map(job => ({ ...job, kind: 'returned_queue_item',
+          id: job.queueItemId, assignmentStatus: 'unattended' }));
+        result = { agents: [agent], openPosts: [post, ...returned],
+          unattendedPosts: [...(post.assignedSessionId ? [] : [post]), ...returned], nextOffsets: {} };
+        break;
+      }
       case 'steward.masterAgenda': result = { unattended: post.assignedSessionId ? [] : [post], nextOffsets: {} }; break;
       case 'steward.proposeAssignment': {
-        const dedicated = params.requirements?.dedicatedAgent || !params.intakeId && post.requirements.dedicatedAgent;
-        result = { targetSessionId: sessionId, assignmentMode: dedicated ? 'dedicated' : 'queued',
+        const dedicated = params.requirements?.dedicatedAgent || !params.queueItemId && params.threadId && post.requirements.dedicatedAgent;
+        result = { targetSessionId: sessionId, assignmentMode: (params.intakeId && intake.finalRoute?.assignmentMode)
+          || (dedicated ? 'dedicated' : 'queued'),
           rationale: 'Matches the required specialty.', specialtyMatches: ['Testing'], candidates: [{ sessionId, loadScore: 4 }] };
         break;
       }
-      case 'steward.applyAssignment':
-        if (params.queueItemId) queue.find(job => job.queueItemId === params.queueItemId).sessionId = params.sessionId;
-        else Object.assign(post, { assignmentStatus: params.assignmentMode, assignedSessionId: params.sessionId });
+      case 'steward.applyAssignment': {
+        const failure = params.queueItemId === 'queue-2' && assignmentFailure;
+        if (params.queueItemId === 'queue-2') assignmentFailure = null;
+        if (failure === 'before') {
+          calls.push({ op, params });
+          await route.fulfill({ json: { ok: false, message: 'Assignment did not commit' } });
+          return;
+        }
+        if (!assignments.has(params.idempotencyKey)) {
+          if (params.queueItemId) {
+            const job = queue.find(job => job.queueItemId === params.queueItemId);
+            assert.equal(params.expectedRevision, job.revision);
+            assert.equal(params.threadId, undefined);
+            Object.assign(job, { sessionId: params.sessionId, status: 'queued', revision: job.revision + 1 });
+          } else Object.assign(post, { assignmentStatus: params.assignmentMode, assignedSessionId: params.sessionId });
+          assignments.set(params.idempotencyKey, params);
+        }
+        if (failure === 'after') {
+          calls.push({ op, params });
+          await route.fulfill({ json: { ok: false, message: 'Assignment response lost' } });
+          return;
+        }
         result = {};
         break;
+      }
       case 'steward.updateAgentContext':
         Object.assign(agent, { specialties: params.specialties, activitySummary: params.activitySummary });
         result = { sessionId, revision: params.expectedRevision + 1, specialties: agent.specialties, activitySummary: agent.activitySummary };
@@ -441,10 +479,12 @@ async function installFleetFixture(page) {
         for (const job of queue) { job.position = params.orderedItemIds.indexOf(job.queueItemId); job.revision++; }
         result = { items: queue };
         break;
-      case 'agents.queue.updateStatus':
-        queue.find(job => job.queueItemId === params.queueItemId).status = params.status;
+      case 'agents.queue.updateStatus': {
+        const job = queue.find(job => job.queueItemId === params.queueItemId);
+        Object.assign(job, { status: params.status, revision: job.revision + 1 });
         result = {};
         break;
+      }
       case 'forum.threads.get': result = { threadId, title: post.title, conversationStatus: 'open' }; break;
       case 'forum.threads.list': result = [{ threadId, title: post.title, conversationStatus: 'open' }]; break;
       default: return route.fallback();
@@ -452,7 +492,8 @@ async function installFleetFixture(page) {
     calls.push({ op, params });
     await route.fulfill({ json: { ok: true, result } });
   });
-  return { calls, failSubmit() { failNext = true; } };
+  return { calls, assignments, failSubmit() { failNext = true; }, failAssignment(when) { assignmentFailure = when; },
+    updateIntake(fields) { intake = { ...intake, revision: intake.revision + 1, ...fields }; } };
 }
 
 async function main() {
@@ -478,6 +519,7 @@ async function main() {
         const parsed = JSON.parse(body || '{}');
         res.writeHead(200, { 'content-type': 'application/json' });
         if (parsed.op === 'observatory.snapshot') res.end(JSON.stringify({ ok: true, result: FIXTURE_SNAPSHOT }));
+        else if (parsed.op === 'inbox.query') res.end(JSON.stringify({ ok: true, result: { items: [], snapshotRev: 1 } }));
         else if (parsed.op === 'prs.list') res.end(JSON.stringify({ ok: true, result: {
           prs: Array.from({ length: 25 }, (_, index) => ({
             prId: `github:github.com:example/app#${index + 1}`, number: index + 1,
@@ -493,6 +535,7 @@ async function main() {
     res.end();
   });
 
+  const chatSockets = new Set();
   srv.on('upgrade', (req, socket, head) => {
     const key = req.headers['sec-websocket-key'];
     if (!key || !req.url?.startsWith('/api/v1/hosts/')) {
@@ -501,6 +544,8 @@ async function main() {
       return;
     }
     const accept = computeWebSocketAccept(key);
+    chatSockets.add(socket);
+    socket.once('close', () => chatSockets.delete(socket));
     socket.write(
       'HTTP/1.1 101 Switching Protocols\r\n'
       + 'Upgrade: websocket\r\n'
@@ -571,7 +616,7 @@ async function main() {
           const ctx = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
           const page = await ctx.newPage();
           const errors = [];
-          page.on('pageerror', err => errors.push(err.message));
+          page.on('pageerror', err => { errors.push(err.message); trace(err.stack); });
           page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
           const fleet = await installFleetFixture(page);
           page.setDefaultTimeout(15000);
@@ -614,6 +659,11 @@ async function main() {
           }
           await preview.getByLabel('Feedback (optional)').fill('Use the existing task');
           if (vp === VIEWPORTS[0]) {
+            await page.click('#btn-inbox-reload');
+            await page.locator('#forum-results [data-task-id="thread-layout"]').waitFor();
+            assert.equal(await preview.getByLabel('Feedback (optional)').inputValue(), 'Use the existing task');
+            assert.equal(await preview.getByLabel('Route', { exact: true }).inputValue(), 'continue_task');
+            assert.equal(await page.locator('#forum-results [data-intake-id="intake-task"]').count(), 0);
             await preview.getByLabel('Placement').selectOption('queued');
             await preview.getByRole('button', { name: 'Apply Override' }).click();
             await preview.getByText('Route: Continue Task #thread-layout').waitFor();
@@ -632,11 +682,27 @@ async function main() {
             await message.fill('What is the status?');
             await submit.click();
             await preview.getByText('Proposed: Instant Answer', { exact: true }).waitFor();
-            await preview.getByRole('button', { name: 'Approve', exact: true }).click();
+            fleet.updateIntake({ status: 'approved', finalRoute: { routeKind: 'instant_answer' } });
+            const refreshed = page.waitForResponse(response => response.request().postDataJSON()?.op === 'intake.list');
+            await page.click('#btn-inbox-reload');
+            await (await refreshed).finished();
             await preview.getByLabel('Answer to record').fill('Layout is ready.');
             await preview.getByRole('button', { name: 'Complete Answer' }).click();
             await preview.getByText('Layout is ready.', { exact: true }).waitFor();
             assert.equal(await preview.getByRole('button', { name: 'Open Task' }).count(), 0);
+
+            await message.fill('What changes does this task need?');
+            await submit.click();
+            await preview.getByText('Proposed: Instant Answer', { exact: true }).waitFor();
+            await preview.getByText('Override route or placement').click();
+            await preview.getByLabel('Route', { exact: true }).selectOption('continue_task');
+            await preview.getByLabel('Target Task').selectOption('thread-layout');
+            await preview.getByLabel('Agent', { exact: true }).selectOption('sess-demo-0002');
+            await preview.getByRole('button', { name: 'Apply Override' }).click();
+            await preview.getByText('Route: Continue Task #thread-layout').waitFor();
+            const placement = fleet.calls.filter(call => call.op === 'steward.applyAssignment').at(-1).params;
+            assert.equal(placement.sessionId, 'sess-demo-0002');
+            assert.equal(placement.assignmentMode, 'dedicated');
           }
           await page.locator('#forum-tuning summary').click();
           await page.getByText('3 samples', { exact: true }).waitFor();
@@ -681,6 +747,13 @@ async function main() {
           await page.waitForSelector('#chat-guidance-pill:visible');
           await page.waitForSelector('#btn-reload-guidance:visible');
           await page.waitForSelector('#chat-transcript .msg.assistant');
+          if (vp === VIEWPORTS[0]) {
+            for (const socket of chatSockets) socket.write(encodeWsFrame(0x8, Buffer.from([0x03, 0xe9])));
+            await page.waitForFunction(() => document.getElementById('chat-ws-status').textContent === 'Disconnected');
+            await page.locator('.session-card.selected .title').click();
+            await page.waitForSelector('#btn-chat-send:not([disabled])');
+            await page.waitForSelector('#chat-transcript .msg.assistant');
+          }
           await page.locator('#session-steward > summary').click();
           const queue = page.locator('#session-steward-content');
           await queue.getByText('Assigned Follow-Up Queue', { exact: true }).waitFor();
@@ -743,8 +816,8 @@ async function main() {
           assert.equal(await page.locator('[data-placement-tree]').count(), 3);
           await page.getByText('Task ↔ Agent:', { exact: false }).first().waitFor();
           await page.getByText('Session ↔ Venue:', { exact: false }).first().waitFor();
-          await page.locator('#topo-search').fill('example-pr dirty');
-          await page.getByText('Open PR: example-pr', { exact: false }).waitFor();
+          await page.locator('#topo-search').fill('Layout update dirty');
+          await page.getByText('Open PR: example-pr · approved · CI: passed', { exact: true }).waitFor();
           await page.locator('[data-placement-tree="custody"]').getByRole('button', { name: 'Open Task' }).click();
           await page.locator('#forum-task-focus').getByText('Routine follow-up').waitFor();
           await page.click('#tab-topology');
@@ -821,6 +894,51 @@ async function main() {
 
           const inbox = await installInboxFixture(page);
           await page.click('#tab-forum');
+          const waitingStatus = ['approved', 'overridden', 'auto_routed', 'approved'][VIEWPORTS.indexOf(vp)];
+          fleet.updateIntake({ status: waitingStatus, finalRoute: { routeKind: 'new_task', proposedAssignmentMode: 'dedicated' }, resultRef: null });
+          await page.reload({ waitUntil: 'domcontentloaded' });
+          const retryDelivery = page.getByRole('button', { name: 'Retry Delivery', exact: true });
+          await retryDelivery.click();
+          await retryDelivery.waitFor({ state: 'detached' });
+          assert.ok(fleet.calls.some(call => call.op === 'intake.retryDelivery'));
+          assert.equal(await page.locator('#forum-results [data-intake-id]').count(), 0);
+          const returned = page.locator('#forum-results [data-queue-item-id="queue-2"]');
+          const reassign = returned.getByRole('button', { name: 'Assign / Route' });
+          await reassign.waitFor();
+          if (vp === VIEWPORTS[0]) {
+            await page.waitForFunction(() => document.querySelectorAll('#sel-source option').length > 0);
+            await page.click('#btn-inbox-reload');
+            await returned.getByLabel('Agent').selectOption('sess-demo-0002');
+            fleet.failAssignment('before');
+            await reassign.click();
+            await returned.getByText('Assignment did not commit').waitFor();
+            await returned.getByLabel('Agent').selectOption('');
+            fleet.failAssignment('after');
+            await reassign.click();
+            await returned.getByText('Assignment response lost').waitFor();
+            await reassign.click();
+            await returned.waitFor({ state: 'detached' });
+            const requests = fleet.calls.filter(call => call.op === 'steward.applyAssignment' && call.params.queueItemId === 'queue-2')
+              .map(call => call.params);
+            assert.equal(requests.length, 3);
+            assert.notEqual(requests[0].idempotencyKey, requests[1].idempotencyKey);
+            assert.equal(requests[0].sessionId, 'sess-demo-0002');
+            assert.equal(requests[1].sessionId, FIXTURE_SNAPSHOT.sessions[0].sessionId);
+            assert.equal(requests[1].expectedRevision, 3);
+            assert.deepEqual(requests[2], requests[1]);
+            assert.equal([...fleet.assignments.values()].filter(request => request.queueItemId === 'queue-2').length, 1);
+            assert.equal(fleet.calls.filter(call => call.op === 'steward.proposeAssignment' && call.params.queueItemId === 'queue-2').length, 2);
+          }
+          await page.waitForSelector('#inbox-list .steering-response');
+          await page.getByText('Transfer claim check-output before closing.').waitFor();
+          assert.equal(await page.locator('#inbox-list').getByText('Routine follow-up', { exact: true }).count(), 0);
+          assert.equal(await page.locator('#forum-results').getByText('Routine follow-up', { exact: true }).count(), 1);
+          assert.equal(await page.locator('#inbox-list .steering-response').count(), 2);
+          report.push(await auditPage(page, `${bName}/${vp.name}/all-inbox`));
+          if (shotDir) {
+            await page.locator('#inbox-list > :first-child').scrollIntoViewIfNeeded();
+            await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-all-inbox.png`) });
+          }
           await page.click('#lens-automated-routines');
           await page.getByText('Transfer claim check-output before closing.').waitFor();
           await page.getByText('Session: worker-checks').waitFor();
@@ -831,6 +949,7 @@ async function main() {
             await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-inbox.png`) });
           }
           if (vp === VIEWPORTS[0]) {
+            await page.click('#lens-all');
             await page.selectOption('#inbox-list select', 'plan');
             await page.locator('#inbox-list textarea').first().fill('Try again');
             await page.getByRole('button', { name: 'Submit Response' }).first().click();

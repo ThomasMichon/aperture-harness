@@ -64,7 +64,7 @@ Part of the [Aperture Harness Roadmap](../../ROADMAP.md).
   - `routing_decisions` (append-only durable tuning dataset recording sanitized proposal features, candidate scores, engine version, operator verdict `approved | overridden | dismissed`, chosen route/target/assignment mode, and optional feedback);
   - `routing_policy` (per-route-category approval mode: `require_approval` by default, with explicit operator graduation to `auto_route` + minimum confidence threshold).
 - Implement deterministic fast-path + stateless `decision.ask` routing orchestration (`proposeRoute`) classifying into `instant_answer`, `new_task`, or `continue_task` against open Forum Threads/Tasks.
-- Expose typed `gateway-control/1` + `gateway mcp` operations (`intake.submit`, `intake.get`, `intake.list`, `intake.decide`, `intake.tuning.list`, `intake.tuning.summary`, `intake.tuning.export`, `intake.policy.get`, `intake.policy.set`) with strict principal/machine authorization, idempotency keys, and revision-checked decisions.
+- Expose typed `gateway-control/1` + `gateway mcp` operations (`intake.submit`, `intake.get`, `intake.list`, `intake.decide`, `intake.retryDelivery`, `intake.tuning.list`, `intake.tuning.summary`, `intake.tuning.export`, `intake.policy.get`, `intake.policy.set`) with strict principal/machine authorization, idempotency keys, and revision checks.
 - Pure unit tests (`tools/test-routing-intake.mjs`, `< 250 ms` per test, zero real sockets/child processes, `tmpdir()` only) covering all 3 route types, approval/override transitions, idempotent retries, tuning confusion-matrix summary, policy graduation, and schema compatibility.
 
 ### 11.2 — Per-Agent Follow-Up Queues, Dedicated vs. Queued Assignment & Automated Post Requirements
@@ -94,6 +94,7 @@ An eligible agent must meet every required specialty. For work that excludes the
   - Add top-level **Message Composer** showing immediate live routing status (*Routing…* → *Proposed: Instant Answer / New Task / Continue Task #X* with confidence, rationale, and proposed Dedicated vs. Queue assignment) and inline **Approve / Override** controls (*Just Answer*, *New Task*, *Route to Task…*, *Dedicated Agent* vs. *Queue on Agent…*, *Dismiss*).
   - Add **Routing Tuning & Accuracy** panel (sample count, approval vs. override rate, per-route breakdown, recent decisions log, and per-category auto-route graduation toggles).
   - Upgrade lenses (`All Tasks & Posts`, `Pending Route Approvals`, `Master Agenda`, `Automated & Routines`, `Steering Cards`) with unattended-post alerts, automated requirement badges, and 1-click jump to the owning live session.
+  - Answer pending Steering Cards and find routine exceptions in **All Tasks & Posts**, without switching lenses. If a Task route has been saved but its delivery did not finish, open the intake card and select **Retry Delivery**. This works after a reload and does not repeat the routing decision.
 - **Richer `Workspaces & Chat` Tab:**
   - Always show all real live sessions and their attached Venues, plus per-session **Assigned Follow-Up Queue** (with reorder/reassign actions), **Obligations & Claims** (owned open PRs with live review/CI status, dirty worktrees & leases, pending Steering Cards), and rough activity/specialty/load badges.
 - **Full-Clarity `Topology` Map:**
