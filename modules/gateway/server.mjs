@@ -2919,9 +2919,14 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err.message }));
           return;
         }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'invalid-nudge', message: 'Reconcile nudge body must be a JSON object' }));
+          return;
+        }
         try {
           const result = broadcastReconcileNudge({
-            ...(body && typeof body === 'object' ? body : {}),
+            ...body,
             actor: authRes.actor,
           });
           res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });

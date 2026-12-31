@@ -45,6 +45,8 @@ export function defaultSwitchframeRootCandidates({
     join(homeDir, '.aperture', 'switchframe'),
     join(xdgDataHome || join(homeDir, '.local', 'share'), '.aperture', 'switchframe'),
     join(homeDir, '.local', 'share', '.aperture', 'switchframe'),
+    join(xdgDataHome || join(homeDir, '.local', 'share'), 'aperture', 'switchframe'),
+    join(homeDir, '.local', 'share', 'aperture', 'switchframe'),
   ];
   return [...new Set(out)];
 }

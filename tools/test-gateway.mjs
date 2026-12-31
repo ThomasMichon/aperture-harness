@@ -1537,11 +1537,16 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
         body: JSON.stringify({ suiteId: 'aperture-harness' }),
       })).status, 403);
 
-      // Invalid suiteId fails closed with 400.
+      // Invalid suiteId or non-object body fails closed with 400.
       assert.equal((await fetch(`${base}/api/v1/fleet/reconcile-nudge`, {
         method: 'POST',
         headers: { Authorization: 'Bearer admin-tok', 'Content-Type': 'application/json' },
         body: JSON.stringify({ suiteId: '../bad' }),
+      })).status, 400);
+      assert.equal((await fetch(`${base}/api/v1/fleet/reconcile-nudge`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer admin-tok', 'Content-Type': 'application/json' },
+        body: '["nudge-node-a"]',
       })).status, 400);
 
       // Targeted nudge delivers only to selected machine.
