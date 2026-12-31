@@ -2,13 +2,13 @@
 
 This file guides automated (Copilot) and human pull-request reviews for `aperture-harness`. Apply standard high-signal code-review rigor (logic bugs, concurrency races, protocol/framing defects, injection & auth flaws, resource leaks, error paths) **and** enforce the system invariants below while driving every PR toward rapid convergence.
 
-## 0. Plan-anchored convergence & bounded review cycles
+## 0. Plan-anchored, scope-bounded review convergence
 
-Keep reviews focused, concrete, and convergent (target **1–2 review cycles**):
+Keep reviews concrete, architectural, and focused so PRs converge without suppressing real defects:
 
 - **Anchor to the owning vision & stated plan:** Review changes against the owning `visions/*.md` contract and the PR's stated architectural scope and acceptance boundary. Do not use PR review for open-ended architecture exploration or unrequested scope expansion into unrelated files or future phases.
 - **Concrete defects only (no speculative cascades):** Flag high-confidence correctness, security, data-loss, or explicit vision-invariant defects with clear impact. Do **not** raise speculative multi-fault cascades (for example, chained transport loss + concurrent operator edit + mid-flight reload) unless the owning vision explicitly requires that invariant, and do not churn on style, naming, or optional defensive ceremony.
-- **Strict Round 2+ convergence:** On follow-up commits after the initial review, verify that prior findings are resolved and flag **only** regressions or newly introduced Critical/High defects in the fix diff. Do **not** start fresh exploratory passes over unchanged code or invent new waves of Medium/Low nitpicks; once prior issues are fixed without introducing a High/Critical regression, conclude cleanly with **0 open issues**.
+- **Focused follow-up rounds (never suppress real bugs):** Aim to surface all concrete in-scope defects in the first pass rather than drip-feeding them across rounds. On follow-up commits, verify prior fixes and still report any real in-scope defect—whether a regression or a previously missed bug—with exact impact; do not expand scope, invent style nitpicks, or force a zero-issue verdict when a genuine defect remains.
 
 ## 1. Branch & governance checks
 
