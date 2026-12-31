@@ -5,6 +5,19 @@ import { basename, dirname, join, resolve } from 'node:path';
 export const RECOVERY_STATE_SCHEMA_VERSION = 1;
 export const UNREADABLE_RECOVERY_STATE = Symbol('unreadable recovery state');
 
+export function resolveAgentQueueStorePath(statePath, configuredPath) {
+  return configuredPath ? resolve(configuredPath) : statePath ? `${resolve(statePath)}.agent-queues.sqlite` : null;
+}
+
+export function resolveAgentQueueConfigPath(override, configured) {
+  const path = override === undefined ? configured : override;
+  if (path === undefined) return null;
+  if (typeof path !== 'string' || !path.trim() || path.includes('\0') || path.trim() === ':memory:') {
+    throw new Error('--agent-queue-store-path or agentQueueStorePath must be a non-empty file path');
+  }
+  return resolveAgentQueueStorePath(null, path.trim());
+}
+
 export const AUTHORITY_STORES = [
   { key: 'resourceFence', option: 'resourceFencePath', flag: 'resource-fence-db', file: 'resource-fence.sqlite' },
   { key: 'writeBroker', option: 'writeBrokerPath', flag: 'write-broker-db', file: 'write-broker.sqlite' },

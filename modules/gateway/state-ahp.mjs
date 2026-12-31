@@ -60,8 +60,26 @@ function incompatibleAhpSchemaError(record, label, StateStoreError) {
   );
 }
 
+export function hasSupportedAhpSchema(record) {
+  return record?.schemaVersion === undefined || record.schemaVersion === 1;
+}
+
+export function hasTrackedQueueIncarnation(session) {
+  return Number.isSafeInteger(session?.revision) && session.queueAwareRevision === session.revision;
+}
+
+export function matchesQueueIncarnation(session, item) {
+  return hasTrackedQueueIncarnation(session) && (item.sessionCreatedAt == null || item.sessionCreatedAt === session.createdAt);
+}
+
+// Do not bless a revision written by an older Session writer that preserves unknown fields.
+export function advanceQueueAwareRevision(previous, revision) {
+  return previous?.queueAwareRevision === previous?.revision && previous?.queueAwareRevision !== undefined
+    ? { queueAwareRevision: revision } : {};
+}
+
 export function assertCurrentAhpSchema(record, label, StateStoreError) {
-  if (record?.schemaVersion !== undefined && record.schemaVersion !== 1) {
+  if (!hasSupportedAhpSchema(record)) {
     throw incompatibleAhpSchemaError(record, label, StateStoreError);
   }
 }
@@ -165,6 +183,7 @@ export function createAhpControlOps({
       previous.push([id, session]);
       doc.sessions[id] = {
         ...session, ...guidanceProjection(loaded, available, severity), loadedGuidanceFingerprint: loaded ?? null,
+        ...advanceQueueAwareRevision(session, session.revision + 1),
         updatedAt: now, revision: session.revision + 1,
       };
     }
@@ -1386,6 +1405,55 @@ export function createAhpControlOps({
     return normalizeThreadHandback(handback, { updatedBySessionId: sessionId, nowIso });
   }
 
+  function prepareThreadAdmissions(threads, sessionIds, nowIso, incomingId, incomingThreadId) {
+    const sessions = ensureCollection('sessions');
+    const changes = [];
+    for (const sessionId of new Set(sessionIds.filter(Boolean))) {
+      const before = sessions[sessionId];
+      if (!before || before.admittedThreadId || before.taskAdmissionAmbiguous) continue;
+      const records = Object.values(threads);
+      const live = records.filter(thread => thread.activeSessionId === sessionId && thread.status !== 'archived');
+      const prior = live.length || before.admittedThreadId === null ? live
+        : records.filter(thread => thread.previousActiveSessionId === sessionId);
+      const admittedThreadId = prior[0]?.threadId ?? (sessionId === incomingId ? incomingThreadId : null);
+      if (!admittedThreadId && prior.length < 2) continue;
+      assertCurrentAhpSchema(before, `Session "${sessionId}"`, StateStoreError);
+      const after = {
+        ...before, ...(prior.length > 1 ? { taskAdmissionAmbiguous: true } : { admittedThreadId }),
+        ...advanceQueueAwareRevision(before, (before.revision ?? 0) + 1),
+        updatedAt: nowIso, revision: (before.revision ?? 0) + 1,
+      };
+      changes.push({ sessionId, before, after });
+    }
+    return {
+      apply: () => { for (const change of changes) sessions[change.sessionId] = change.after; },
+      rollback: () => { for (const change of changes) sessions[change.sessionId] = change.before; },
+    };
+  }
+
+  function recordVerifiedTaskAdmission(sessionId, threadId, expectedRevision) {
+    assertWritable();
+    assertValidId(sessionId, 'sessionId');
+    assertValidId(threadId, 'threadId');
+    const sessions = ensureCollection('sessions');
+    const before = sessions[sessionId];
+    if (!before) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
+    assertCurrentAhpSchema(before, `Session "${sessionId}"`, StateStoreError);
+    checkExpectedRevision(before, expectedRevision, `sessions/${sessionId}`);
+    if (before.taskAdmissionAmbiguous || (before.admittedThreadId != null && before.admittedThreadId !== threadId)
+      || (before.admittedThreadId === undefined && Object.values(ensureCollection('threads')).some(thread =>
+        thread?.previousActiveSessionId === sessionId && thread.threadId !== threadId))) {
+      throw new StateStoreError('task-switch-isolation-required', 'The original Task admission is ambiguous');
+    }
+    if (before.admittedThreadId === threadId) return structuredClone(before);
+    const revision = (before.revision ?? 0) + 1;
+    const after = { ...before, ...advanceQueueAwareRevision(before, revision), admittedThreadId: threadId,
+      revision, updatedAt: currentIso() };
+    sessions[sessionId] = after;
+    commitMutation(() => { sessions[sessionId] = before; }, { durable: true });
+    return structuredClone(after);
+  }
+
   function upsertThread({
     threadId = null,
     title = null,
@@ -1464,6 +1532,8 @@ export function createAhpControlOps({
       ...(status !== undefined ? { status } : {}),
       executionRevision: nextExecRev,
       ...(activeSessionId !== undefined ? { activeSessionId: activeSessionId ?? null } : {}),
+      ...(activeSessionId !== undefined && existing?.activeSessionId && activeSessionId !== existing.activeSessionId
+        ? { previousActiveSessionId: existing.activeSessionId, previousActiveExecutionRevision: existing.executionRevision ?? 1 } : {}),
       ...(owner !== null ? { owner: String(owner) } : {}),
       ...(normalizedHandback !== undefined ? { handback: normalizedHandback } : {}),
       ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
@@ -1471,10 +1541,14 @@ export function createAhpControlOps({
       revision: (existing?.revision ?? 0) + 1,
     };
 
+    const admissions = activeSessionId === undefined ? null
+      : prepareThreadAdmissions(threads, [existing?.activeSessionId, activeSessionId], nowIso, activeSessionId, id);
     threads[id] = deepMergePreservingUnknown(base, patch);
+    admissions?.apply();
     commitMutation(() => {
       if (existing) threads[id] = existing;
       else delete threads[id];
+      admissions?.rollback();
     });
     return structuredClone(threads[id]);
   }
@@ -1514,15 +1588,22 @@ export function createAhpControlOps({
     checkExpectedRevision(existing, expectedRevision, `threads/${threadId}`);
     const nowIso = currentIso();
     const openClaims = listClaims({ threadId }).filter(c => c.status === 'active' || c.status === 'requires-settlement');
+    const admissions = prepareThreadAdmissions(threads, [existing.activeSessionId], nowIso);
     threads[threadId] = deepMergePreservingUnknown(existing, {
       status: 'archived',
       activeSessionId: null,
+      ...(existing.activeSessionId
+        ? { previousActiveSessionId: existing.activeSessionId, previousActiveExecutionRevision: existing.executionRevision ?? 1 } : {}),
       archivedAt: nowIso,
       ...(reason ? { archiveReason: String(reason).slice(0, 256) } : {}),
       updatedAt: nowIso,
       revision: existing.revision + 1,
     });
-    commitMutation(() => { threads[threadId] = existing; });
+    admissions.apply();
+    commitMutation(() => {
+      threads[threadId] = existing;
+      admissions.rollback();
+    });
     return {
       thread: structuredClone(threads[threadId]),
       preservedClaims: openClaims,
@@ -1963,6 +2044,7 @@ export function createAhpControlOps({
     detachVenue,
     listAttachments,
     upsertThread,
+    recordVerifiedTaskAdmission,
     getThread,
     listThreads,
     archiveThread,

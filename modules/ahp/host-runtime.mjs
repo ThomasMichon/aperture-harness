@@ -17,6 +17,7 @@ import { mergeVersionedState, readVersionedState, SUPPORTED_STATE_SCHEMA_VERSION
 import { requestVaultOverGatewayStream } from '../vault/client.mjs';
 import { askHostDecision } from './host-decisions.mjs';
 import { loadAhpSdkPackages } from './venue-runtime.mjs';
+import { createQueueTurnAdmission, fenceQueueSessionSends } from './queue-turn-admission.mjs';
 
 const SAFE_SESSION_DIR_RE = /^[A-Za-z0-9._-]{1,128}$/u;
 const MAX_STATE_BUNDLE_BYTES = 16 * 1024 * 1024;
@@ -27,7 +28,85 @@ function assertSafeSessionDirId(sessionId) {
   if (!SAFE_SESSION_DIR_RE.test(sid) || sid === '.' || sid === '..' || sid.includes('..')) {
     throw new Error(`Invalid sessionId for state transfer: "${String(sessionId)}"`);
   }
+
   return sid;
+}
+
+export async function confirmMissingHostSession(baseDir, sessionId, listSessions) {
+  try {
+    const sid = assertSafeSessionDirId(sessionId);
+    const root = resolve(baseDir, 'session-state');
+    const stat = lstatSync(root);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+    const sessions = await listSessions();
+    return Array.isArray(sessions) && sessions.every(entry => typeof entry?.sessionId === 'string' && entry.sessionId !== sid)
+      && !lstatSync(join(root, sid), { throwIfNoEntry: false });
+  } catch { return false; }
+}
+
+export function createSessionLossReconciler(scan, onError = () => {}) {
+  let running;
+  let rescanNeeded = false;
+  return function schedule() {
+    rescanNeeded = true;
+    running ??= Promise.resolve().then(async () => {
+      try {
+        while (rescanNeeded) {
+          rescanNeeded = false;
+          try { await scan(); } catch (err) { onError(err); }
+        }
+      } finally { running = null; }
+    });
+    return running;
+  };
+}
+
+export async function reportMissingHostSession({
+  session, hostId, hostGeneration, getSession, confirmMissing, report,
+  canReport = () => true, retryDelaysMs = [100, 300, 900], delay = ms => sleep(ms, undefined, { ref: false }),
+}) {
+  const { sessionId, revision } = session;
+  if (!Number.isSafeInteger(revision) || revision < 1) return false;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      if (!canReport()) return false;
+      const current = await getSession(sessionId);
+      if (current?.revision !== revision || current.provider !== 'ahp'
+        || !['active', 'idle', 'starting'].includes(current.status) || current.metadata?.hostId !== hostId
+        || current.metadata.hostClosePending === true || current.metadata.pendingMigrationTargetHostId
+        || !canReport() || !await confirmMissing(sessionId) || !canReport()) return false;
+      await report({
+        hostId, hostGeneration, sessionId, expectedRevision: revision, reason: 'durable-session-missing',
+      });
+      return true;
+    } catch (err) {
+      const transient = !err?.code || [
+        'standby-writer', 'concurrent-writer', 'store-unavailable', 'unavailable', 'server-closing',
+        'connection-closed', 'stream-closed', 'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'internal-error',
+      ].includes(err.code);
+      if (!transient || attempt >= retryDelaysMs.length) throw err;
+    }
+    if (!canReport()) return false;
+    await delay(retryDelaysMs[attempt]);
+  }
+}
+
+export async function rehydrateHostSession(sessionId, {
+  rehydrate, getSession, isActiveOnHost, assertRestoreAuthority, onRestoreFailure,
+}) {
+  let checkedSession;
+  try {
+    return await rehydrate(sessionId, async sid => {
+      const current = await getSession(sid);
+      if (!isActiveOnHost(current)) return false;
+      checkedSession = current;
+      await assertRestoreAuthority(sid);
+      return true;
+    });
+  } catch (err) {
+    if (checkedSession && err?.code !== 'recovery-paused') await onRestoreFailure(checkedSession);
+    throw err;
+  }
 }
 
 function assertNotSymlinkIfExists(targetPath, label) {
@@ -1731,6 +1810,7 @@ export async function startProductionAhpHost({
   let tokenExpiresAtMs = 0;
   let hostStatus = 'starting';
   let initPromise = null;
+  let providersReady = false;
 
   const controlClient = createGatewayControlClient({ connector });
   const muxer = createVenueToolMuxer({
@@ -1784,6 +1864,7 @@ export async function startProductionAhpHost({
   const effectiveHarnessMode = harnessMode || (pluginDir ? 'ro-slot' : 'checkout-free');
   const approveAll = async () => ({ kind: 'approved' });
   const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session, published }
+  const queueAdmissionInstanceId = randomUUID();
   let hostDisposing = false;
   const { refresh: refreshVenueProjection, close: closeVenueProjection, closeAll: closeVenueProjections } = createHostVenueProjectionLifecycle({
     canRefresh: sessionId => !hostDisposing && Boolean(host?.url) && sessionCache.has(sessionId) && !closingSessions.has(sessionId),
@@ -2079,8 +2160,14 @@ export async function startProductionAhpHost({
       pendingContinuationsMap: hostPendingContinuations,
       onContinuationSettled: notifyIdleWaiters,
     });
+    const admission = createQueueTurnAdmission();
+    const configured = withGuidanceNotice(config, () => boundSessionId);
     const session = await client.createSession({
-      ...withGuidanceNotice(config, () => boundSessionId),
+      ...configured,
+      hooks: { ...configured.hooks, onUserPromptSubmitted(input, invocation) {
+        admission.admitTurn();
+        return configured.hooks?.onUserPromptSubmitted?.(input, invocation);
+      } },
       ...(sessionId ? { sessionId } : {}),
       ...(title ? { name: title.slice(0, 96) } : {}),
       model: modelOverride || config.model || model,
@@ -2101,9 +2188,11 @@ export async function startProductionAhpHost({
     }
     boundSession = session;
     boundSessionId = session.sessionId;
+    const guarded = fenceQueueSessionSends(session, admission);
     activities.set(session, trackHostSessionActivity(session, hostPendingContinuations, { initiallyIdle: true }));
     if (!sessionCache.has(session.sessionId)) {
-      sessionCache.set(session.sessionId, { sessionId: session.sessionId, sessionUri: `ahp-session:/${session.sessionId}`, session, published: false });
+      sessionCache.set(session.sessionId, { sessionId: session.sessionId, sessionUri: `ahp-session:/${session.sessionId}`,
+        session, published: false, ...(guarded && { queueAdmission: admission }) });
       attachSessionActivity(session.sessionId, session);
     }
     return session;
@@ -2182,8 +2271,11 @@ export async function startProductionAhpHost({
     return entry;
   }
 
+  const scheduleSessionReconciliation = createSessionLossReconciler(reconcileActiveSessions,
+    err => log({ event: 'host-reconcile-failed', hostId, error: err?.message || String(err) }));
+
   async function reconcileActiveSessions() {
-    if (!host || !client) return;
+    if (!host || !client || hostDisposing) return;
     let sessions = [];
     try {
       sessions = await controlClient.call('sessions.list', { machineId });
@@ -2202,11 +2294,28 @@ export async function startProductionAhpHost({
     const candidates = (Array.isArray(sessions) ? sessions : []).filter(isActiveOnHost);
     let restored = 0;
     for (const s of candidates) {
+      if (hostDisposing) return;
       try {
-        const record = await sessionLifecycle.rehydrate(s.sessionId, async sid => {
-          if (!isActiveOnHost(await stateClient.getSession(sid))) return false;
-          await assertRawRestoreAuthority(sid);
-          return true;
+        const record = await rehydrateHostSession(s.sessionId, {
+          rehydrate: sessionLifecycle.rehydrate,
+          getSession: sid => stateClient.getSession(sid),
+          isActiveOnHost,
+          assertRestoreAuthority: assertRawRestoreAuthority,
+          async onRestoreFailure(checkedSession) {
+            const rehydratingClient = client;
+            try {
+              await reportMissingHostSession({
+                session: checkedSession, hostId, hostGeneration: generation,
+                getSession: sid => stateClient.getSession(sid),
+                confirmMissing: sid => confirmMissingHostSession(absBaseDir, sid, () => rehydratingClient.listSessions()),
+                canReport: () => !hostDisposing && Boolean(rehydratingClient)
+                  && client === rehydratingClient && !sessionCache.has(s.sessionId),
+                report: params => lifecycleAuthorityClient.call('sessions.reportUnrecoverable', params),
+              });
+            } catch (reportError) {
+              log({ event: 'host-session-loss-report-failed', hostId, sessionId: s.sessionId, code: reportError.code || 'report-failed' });
+            }
+          },
         });
         if (!record) continue;
         restored += 1;
@@ -2249,7 +2358,7 @@ export async function startProductionAhpHost({
     if (authority?.allowed !== true) throw new Error('Gateway did not authorize the Session lifecycle command');
   }
 
-  async function upsertHostRecord(statusVal) {
+  async function upsertHostRecord(statusVal, { queueAdmissionRetired = false } = {}) {
     hostStatus = statusVal;
     return controlClient.call('hosts.upsert', {
       hostId,
@@ -2267,6 +2376,8 @@ export async function startProductionAhpHost({
       metadata: {
         controlService,
         hostGeneration: generation,
+        queueAdmissionInstanceId,
+        queueAdmissionRetired,
         venueCoreSchemas: CORE_VENUE_TOOL_SCHEMAS,
         model,
         hostname: hostname(),
@@ -2382,9 +2493,7 @@ export async function startProductionAhpHost({
         model,
       });
       // Rehydrate any previously active durable sessions from /state on every successful Host boot (including dormant recovery).
-      reconcileActiveSessions().catch(err => {
-        log({ event: 'host-reconcile-failed', hostId, error: err?.message || String(err) });
-      });
+      if (providersReady) void scheduleSessionReconciliation();
     })();
 
     try { await initPromise; }
@@ -2405,7 +2514,7 @@ export async function startProductionAhpHost({
     role,
     generation,
     capabilities: ['ahp/1.0', 'copilot-sdk', 'control-tools'],
-    metadata: { hostId, computeId: computeId || hostId, hostname: hostname(), pluginDir: Boolean(pluginDir) },
+    metadata: { hostId, computeId: computeId || hostId, hostname: hostname(), pluginDir: Boolean(pluginDir), queueAdmissionInstanceId },
     async onStream(gwStream) {
       try {
         await ensureHostReady();
@@ -2447,6 +2556,24 @@ export async function startProductionAhpHost({
         // The notification carries no authority: the Gateway roster authenticates every refresh.
         refreshVenueProjection(req.sessionId)?.catch(() => {});
         return { ok: true };
+      }
+      if (req.op === 'session.claimQueueAdmission' || req.op === 'session.finishQueueAdmission') {
+        if (typeof req.sessionId !== 'string' || typeof req.claimId !== 'string' || !/^[a-f0-9]{64}$/u.test(req.claimId)) {
+          return { ok: false, code: 'invalid-input', message: 'Queue admission requires a Session and claim ID' };
+        }
+        const rec = sessionCache.get(req.sessionId);
+        if (req.op === 'session.finishQueueAdmission') {
+          if (typeof req.committed !== 'boolean') return { ok: false, code: 'invalid-input', message: 'Queue settlement requires a commit outcome' };
+          rec?.queueAdmission?.finish(req.claimId, req.committed);
+          return { ok: true, sessionId: req.sessionId, claimId: req.claimId, committed: req.committed };
+        }
+        const claimed = !hostDraining && !hostDisposing && !closingSessions.has(req.sessionId)
+          && rec?.queueAdmission?.claim(req.claimId, () => {
+            const quiet = sessionQuietBoundary(req.sessionId, rec);
+            return quiet?.ahpIdle === true && quiet.queuedTurns === 0;
+          });
+        return claimed ? { ok: true, sessionId: req.sessionId, claimId: req.claimId }
+          : { ok: false, code: 'task-switch-isolation-required', message: 'Host cannot verify a fresh, unused successor Session' };
       }
       if (req.op === 'ping') {
         if (!host) {
@@ -2777,7 +2904,8 @@ export async function startProductionAhpHost({
           }
           sessionClose.assertCanPublish(sid);
           log({ event: 'host-session-created', hostId, sessionId: sid, sessionUri: rec.sessionUri });
-          return { ok: true, sessionId: sid, sessionUri: rec.sessionUri, deduplicated };
+          return { ok: true, sessionId: sid, sessionUri: rec.sessionUri, deduplicated,
+            fresh: rec.queueAdmission?.isFresh() === true };
         }, false, req.recreateCompensated === true);
         return result || { ok: false, code: 'session-suspended', message: 'Session is suspended; resume it through Gateway' };
       }
@@ -3011,8 +3139,9 @@ export async function startProductionAhpHost({
     service: controlService,
     role,
     generation,
-    capabilities: ['ahp-host-control/1', 'ahp-host-decision/1'],
-    metadata: { hostId, ahpService: service },
+    capabilities: ['ahp-host-control/1', 'ahp-host-decision/1', 'ahp-host-queue-admission/1'],
+    metadata: { hostId, ahpService: service, queueAdmissionInstanceId },
+    onRegistered: () => providersReady && !hostDisposing ? scheduleSessionReconciliation() : undefined,
     async onStream(gwStream, streamMeta) {
       if (streamMeta?.metadata?.via !== 'hub-control') {
         return { ok: false, code: 'forbidden', message: 'Host control provider requires Hub gateway-control/1 mediation' };
@@ -3066,6 +3195,8 @@ export async function startProductionAhpHost({
   }) : null;
   void watcher?.refresh();
 
+  providersReady = true;
+  void scheduleSessionReconciliation();
   return {
     hostId,
     machineId,
@@ -3084,11 +3215,15 @@ export async function startProductionAhpHost({
       await closeVenueProjections();
       sessionLifecycle.dispose();
       try { await upsertHostRecord('offline'); } catch {}
+      let retired = (!host || typeof host.dispose === 'function') && (!client || typeof client.stop === 'function');
+      try { await host?.dispose?.(); } catch { retired = false; }
+      try { await client?.stop?.(); } catch { retired = false; }
+      if (retired) {
+        try { await upsertHostRecord('offline', { queueAdmissionRetired: true }); } catch {}
+      }
       controlClient.close();
       stateClient.close();
       lifecycleAuthorityClient.close();
-      try { await host?.dispose?.(); } catch {}
-      try { await client?.stop?.(); } catch {}
     },
   };
 }

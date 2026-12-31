@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { assertSafeDatabasePaths, makeSnapshotStagingPrivate } from './forum-store.mjs';
+import { withExistingCompanionReader } from './sqlite-companion-reader.mjs';
 
 let cachedDatabaseSync = null;
 function loadDatabaseSync() {
@@ -256,6 +257,30 @@ export function snapshotRoutinesDatabase(source, destination) {
   } finally {
     db.close();
   }
+}
+
+function* stewardOccurrences(db, { sessionId } = {}) {
+  for (const row of db.prepare(`SELECT o.occurrence_id, o.state, o.session_id, o.doc_json AS occurrence_json,
+    o.created_at, o.updated_at, r.doc_json AS routine_json, i.item_id AS exception_id
+    FROM routine_occurrences o JOIN routines r USING (routine_id)
+    LEFT JOIN inbox_items i ON i.item_id = 'esc:' || o.occurrence_id AND i.escalated = 1
+    WHERE (o.state IN ('running', 'awaiting-eval', 'escalated') OR i.item_id IS NOT NULL)
+      ${sessionId === undefined ? '' : 'AND o.session_id = ?'}
+    ORDER BY o.created_at, o.occurrence_id`).iterate(...(sessionId === undefined ? [] : [sessionId]))) {
+    const occurrence = JSON.parse(row.occurrence_json);
+    const routine = JSON.parse(row.routine_json);
+    yield { occurrenceId: row.occurrence_id, status: row.state, sessionId: row.session_id || null, hostId: occurrence.hostId,
+      threadId: routine.sourceThreadId, owner: routine.owner, machineScope: routine.machineScope, title: routine.title,
+      requirements: { dedicatedAgent: true, exitCriteria: routine.exitCriteria },
+      exception: Boolean(row.exception_id), createdAt: row.created_at, updatedAt: row.updated_at };
+  }
+}
+
+export function withStewardRoutineReader(path, read) {
+  return withExistingCompanionReader(path, db => {
+    if (db) checkSchema(db);
+    return read(db && { stewardOccurrences: options => stewardOccurrences(db, options) });
+  }, makeError, 'routines-store-unavailable');
 }
 
 export function openRoutinesAndInboxStore(dbPath, {
@@ -1472,6 +1497,7 @@ export function openRoutinesAndInboxStore(dbPath, {
       writeSqliteSnapshot(db, destination);
     },
     registerRoutine,
+    stewardOccurrences: options => stewardOccurrences(db, options),
     graduateThreadToRoutine,
     getRoutine,
     getOccurrence,

@@ -72,7 +72,14 @@ function decodeSupportedEscapes(text) {
 const METADATA_CREDENTIAL_RE = /(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{8,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.|bearer[\s:_-]|basic[\s:_-]|password|passwd|secret|apikey|api_key|access_token|private_key)/iu;
 
 export function isSafeMetadataIdentifier(val) {
-  if (typeof val !== 'string' || !SAFE_ID_RE.test(val)) return false;
+  return typeof val === 'string' && SAFE_ID_RE.test(val) && isSafeMetadataText(val);
+}
+
+export function isSafeMetadataDisplayName(val) {
+  return typeof val === 'string' && Boolean(val.trim()) && val.length <= 128 && !val.includes('\0') && isSafeMetadataText(val);
+}
+
+function isSafeMetadataText(val) {
   if (METADATA_CREDENTIAL_RE.test(val)) return false;
   if (scrubSessionExcerpt(val).redacted) return false;
   for (const re of SCRUB_PATTERNS) {

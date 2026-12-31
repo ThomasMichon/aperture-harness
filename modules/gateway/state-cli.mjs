@@ -1,8 +1,10 @@
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { openAgentQueueStore } from './agent-queues.mjs';
 import { createGatewayStateClient } from './state-client.mjs';
 import { assertPublicSessionMetadata } from './state-service.mjs';
-import { createGatewayStateStore, restoreGatewayStateBackup } from './state-store.mjs';
+import { assertNoInterruptedRestore, canReclaimSessionQueue, createGatewayStateStore, restoreGatewayStateBackup, StateStoreError } from './state-store.mjs';
+import { resolveAgentQueueConfigPath, resolveAgentQueueStorePath } from './authority-store-paths.mjs';
 
 function parseOptionalJson(raw, flagName) {
   if (raw === undefined || raw === null) return undefined;
@@ -11,6 +13,39 @@ function parseOptionalJson(raw, flagName) {
   } catch (err) {
     throw new Error(`Invalid JSON for --${flagName}: ${err.message}`);
   }
+}
+
+function openOfflineQueue(path, required, withWriterLease) {
+  if (!path) return null;
+  assertNoInterruptedRestore(path);
+  if (lstatSync(path, { throwIfNoEntry: false })) return openAgentQueueStore(path, { withWriterLease });
+  if (required) throw new Error('Configured agent queue SQLite database not found');
+  return null;
+}
+
+export function upsertOfflineSession(store, params, configuredQueuePath, openQueue = openOfflineQueue) {
+  return store.withWriterLease(() => store.upsertSession(params, { beforeWrite(previous) {
+    const terminal = ['closed', 'failed', 'error'].includes(previous?.status);
+    const ownerChanges = previous && params.owner != null && params.owner !== previous.owner;
+    if (!previous || terminal || ownerChanges) {
+      const path = resolveAgentQueueStorePath(store.statePath, configuredQueuePath);
+      let queue;
+      try {
+        queue = openQueue(path, Boolean(configuredQueuePath), store.withWriterLease);
+        if (queue?.hasNonterminalItems(params.sessionId)) {
+          if (previous && !terminal) {
+            throw new StateStoreError('queue-owner-conflict', 'Return or reassign the session’s outstanding queue work before changing its owner');
+          }
+          if (!canReclaimSessionQueue(previous)) throw new Error('Prior session execution end is not confirmed');
+          queue.reclaimOrphaned({ sessionId: params.sessionId,
+            actor: previous?.owner || 'offline-state-cli', reason: 'session-reused-offline' });
+        }
+      } catch (err) {
+        if (err.code === 'queue-owner-conflict') throw err;
+        throw new StateStoreError('queue-reclaim-pending', `Cannot verify or return the old queue offline; use the live Gateway. ${err.message}`);
+      } finally { queue?.close(); }
+    }
+  } }));
 }
 
 function parseOptionalInt(raw, flagName) {
@@ -41,11 +76,13 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
   if (sub === 'restore') {
     const backupPath = flags['backup-file'] ?? subArgs[1];
     if (typeof flags['state-file'] !== 'string' || typeof backupPath !== 'string') {
-      throw new Error('Usage: gateway state restore <backup.json> --state-file <new-state.json> [--agenda-store-path <path>] [--forum-store-path <path>] [--routines-store-path <path>] [--forge-store-path <path>] [--compute-pool-db <path>]');
+      throw new Error('Usage: gateway state restore <backup.json> --state-file <new-state.json> [--agenda-store-path <path>] [--forum-store-path <path>] [--agent-queue-store-path <path>] [--routines-store-path <path>] [--intake-store-path <path>] [--forge-store-path <path>] [--compute-pool-db <path>]');
     }
     const output = restoreGatewayStateBackup({
       statePath: flags['state-file'], backupPath, agendaStorePath, forumStorePath: flags['forum-store-path'],
+      agentQueueStorePath: resolveAgentQueueConfigPath(flags['agent-queue-store-path']),
       routinesStorePath: flags['routines-store-path'],
+      routingIntakeStorePath: flags['intake-store-path'],
       forgeStorePath: flags['forge-store-path'],
       computePoolStorePath: flags['compute-pool-db'],
     });
@@ -63,8 +100,17 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
 
   let client = null;
   let localStore = null;
+  let requiredAgentQueuePath;
+  const reuseQueuePath = flags['state-file'] && sub === 'session-upsert'
+    ? resolveAgentQueueConfigPath(flags['agent-queue-store-path']) : null;
 
   if (flags['state-file']) {
+    if (sub === 'backup' && flags['agent-queue-store-path'] !== undefined) {
+      requiredAgentQueuePath = resolveAgentQueueConfigPath(flags['agent-queue-store-path']);
+      if (!statSync(requiredAgentQueuePath, { throwIfNoEntry: false })?.isFile()) {
+        throw new Error('Configured agent queue SQLite database not found');
+      }
+    }
     localStore = createGatewayStateStore({
       statePath: resolve(flags['state-file']),
       backupDir: flags['backup-dir'] ? resolve(flags['backup-dir']) : null,
@@ -93,7 +139,9 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
         output = localStore
           ? localStore.createBackup(flags.reason || 'cli', {
             agendaStorePath: agendaStorePath ? resolve(agendaStorePath) : undefined, forumStorePath: flags['forum-store-path'],
+            agentQueueStorePath: requiredAgentQueuePath, requireAgentQueueSnapshot: Boolean(requiredAgentQueuePath),
             routinesStorePath: flags['routines-store-path'] ? resolve(flags['routines-store-path']) : undefined,
+            routingIntakeStorePath: flags['intake-store-path'],
             forgeStorePath: flags['forge-store-path'],
             computePoolStorePath: flags['compute-pool-db'] ? resolve(flags['compute-pool-db']) : undefined,
           })
@@ -123,7 +171,7 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
       case 'session-upsert': {
         const metadata = flags['metadata-json'] ? parseOptionalJson(flags['metadata-json'], 'metadata-json') : undefined;
         assertPublicSessionMetadata(metadata);
-        output = await target.upsertSession({
+        const session = {
           sessionId: flags.id || subArgs[1],
           machineId: flags.machine,
           owner: flags.owner ?? null,
@@ -135,7 +183,8 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
           ...(flags['container-id'] !== undefined ? { containerId: flags['container-id'] } : {}),
           ...(metadata !== undefined ? { metadata } : {}),
           ...(flags['expected-revision'] !== undefined ? { expectedRevision: parseOptionalInt(flags['expected-revision'], 'expected-revision') } : {}),
-        });
+        };
+        output = localStore ? upsertOfflineSession(localStore, session, reuseQueuePath) : await target.upsertSession(session);
         break;
       }
 
