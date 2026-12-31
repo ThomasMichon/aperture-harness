@@ -4330,7 +4330,7 @@ export function createControlPlane({
       ...current, machineId: host.machineId, metadata: { hostId },
     });
     const target = resolveTarget(session);
-    if (!target && !findHostProvider(host)) {
+    if (!target && listLiveProviders && !findHostProvider(host)) {
       throw new StateStoreError('host-close-failed', `AHP Host "${hostId}" is offline`, { explicitRejection: true });
     }
     const ack = await requestSessionLifecycle(stateStore, session.sessionId, host, actor, 'session.close', 4000,
@@ -4845,7 +4845,7 @@ export function createControlPlane({
     });
     try {
       const provider = registrationId ? null : findHostProvider(host);
-      if (!registrationId && !provider) return { ok: false, code: 'host-unreachable', message: 'No matching Host provider is registered', notSent: true };
+      if (!registrationId && listLiveProviders && !provider) return { ok: false, code: 'host-unreachable', message: 'No matching Host provider is registered', notSent: true };
       return await requestProviderJsonRpc({
         ...hostRpcRoute(host), registrationId: registrationId ?? provider?.registrationId, actor, timeoutMs,
         request: { op: operation, sessionId, authorityToken, ...options },
