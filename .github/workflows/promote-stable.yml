@@ -61,7 +61,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Reflect soaked current release onto stable after rate-limit, fleet squawk, and real-world gauntlet (zero rebuild)
+      - id: promote_stable
+        name: Reflect soaked current release onto stable after rate-limit, fleet squawk, and real-world gauntlet (zero rebuild)
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
@@ -309,3 +310,29 @@ jobs:
 
           git push --atomic origin "$CANDIDATE:refs/heads/stable" "refs/tags/$STABLE_TAG"
           echo "Reflected $CANDIDATE ($CANDIDATE_TAG) -> stable ($STABLE_TAG) with zero rebuild."
+          echo "promoted_sha=$CANDIDATE" >> "$GITHUB_OUTPUT"
+      - name: Notify fleet Gateway of stable release (optional)
+        if: vars.APERTURE_RECONCILE_NUDGE_URL != ''
+        env:
+          NUDGE_URL: ${{ vars.APERTURE_RECONCILE_NUDGE_URL }}
+          NUDGE_TOKEN: ${{ secrets.APERTURE_RECONCILE_NUDGE_TOKEN }}
+          CF_CLIENT_ID: ${{ secrets.APERTURE_RECONCILE_CF_CLIENT_ID }}
+          CF_CLIENT_SECRET: ${{ secrets.APERTURE_RECONCILE_CF_CLIENT_SECRET }}
+          PROMOTED_SHA: ${{ steps.promote_stable.outputs.promoted_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PROMOTED_SHA:-}" ] || [ -z "${NUDGE_TOKEN:-}" ]; then
+            echo "Skipping fleet reconcile nudge (no stable cut or missing APERTURE_RECONCILE_NUDGE_TOKEN)."
+            exit 0
+          fi
+          PAYLOAD=$(printf '{"suiteId":"aperture-harness","branch":"stable","revision":"%s","source":"github-actions"}' "$PROMOTED_SHA")
+          CURL_ARGS=(-fsS --max-time 15 -X POST -H "Content-Type: application/json" -H "Authorization: Bearer ${NUDGE_TOKEN}")
+          if [ -n "${CF_CLIENT_ID:-}" ] && [ -n "${CF_CLIENT_SECRET:-}" ]; then
+            CURL_ARGS+=(-H "CF-Access-Client-Id: ${CF_CLIENT_ID}" -H "CF-Access-Client-Secret: ${CF_CLIENT_SECRET}")
+          fi
+          if curl "${CURL_ARGS[@]}" -d "$PAYLOAD" "$NUDGE_URL"; then
+            echo ""
+            echo "Fleet reconcile nudge delivered for aperture-harness stable ($PROMOTED_SHA)."
+          else
+            echo "::warning::Fleet reconcile nudge failed (non-fatal; Switchframe backstop cadence will reconcile)."
+          fi

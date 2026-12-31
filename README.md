@@ -22,7 +22,7 @@ The suite declares these OCI containers: `aperture-gateway` (tunnel hub and cent
 
 - **`gateway-connector`** — service running `gateway connect`, paired with the host-native connector. Uses peer-restart switchover with a 15s drain and heartbeat-file readiness.
 - **`vault-relay`** — service running `vault serve`. Uses peer-restart switchover with a 10s drain and heartbeat-file readiness.
-- **`gantry-maintain-auto`** — job running `gantry maintain --auto-non-admin` every 300s, with overlap skipped and a 120s timeout.
+- **`gantry-maintain-auto`** — job running `gantry maintain --auto-non-admin` immediately on any Switchframe slot-diff event (`onSlotChange: "any"`), with an 1800s backstop interval, overlap skipped, and a 300s timeout.
 
 ## Design principles
 

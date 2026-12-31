@@ -14,7 +14,7 @@ import {
   createMultiVerifier, createStaticTokenVerifier, generateAdminKeyPair, signAdminGrant,
 } from '../modules/gateway/auth.mjs';
 import { mergeUpgradeHeaders, normalizeUpgradeHeaders } from '../modules/gateway/carriers.mjs';
-import { parseArgs, resolveWsHeadersSpecAsync, watchSwitchframeGeneration } from '../modules/gateway/cli.mjs';
+import { nudgeLocalSwitchframeSupervisor, parseArgs, resolveWsHeadersSpecAsync, watchSwitchframeGeneration } from '../modules/gateway/cli.mjs';
 import { createGatewayConnector, defaultConnectorPipe } from '../modules/gateway/connector.mjs';
 import {
   loadGatewayConnectorEntries, openSshTransportWithFallback, resolveConnectorEntryAuthSpec,
@@ -1480,6 +1480,149 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       if (edgeHub) await edgeHub.close();
       if (oidcIdp) await new Promise(r => oidcIdp.close(r));
       if (tmpState) rmSync(tmpState, { recursive: true, force: true });
+    }
+  });
+
+  test('POST /api/v1/fleet/reconcile-nudge enforces admin auth, fans out over WebSocket, and nudges local Switchframe IPC', async () => {
+    const verify = createStaticTokenVerifier({
+      'admin-tok': { principal: 'admin@example.org', roles: ['admin', 'user'] },
+      'scoped-admin-tok': { principal: 'scoped@example.org', roles: ['admin', 'user'], allowedMachines: ['nudge-node-a'] },
+      'user-tok': { principal: 'user@example.org', roles: ['user'] },
+    });
+    const nudgeHub = createGatewayHub({ verifyAuth: verify });
+    const addr = await nudgeHub.listen(0, '127.0.0.1');
+    const base = `http://127.0.0.1:${addr.port}`;
+    const receivedA = [];
+    const receivedB = [];
+    const connA = createGatewayConnector({
+      machineId: 'nudge-node-a',
+      endpoints: [`ws://127.0.0.1:${addr.port}/gw`],
+      auth: { scheme: 'bearer', token: 'user-tok' },
+      onReconcileNudge: msg => receivedA.push(msg),
+    });
+    const connB = createGatewayConnector({
+      machineId: 'nudge-node-b',
+      endpoints: [`ws://127.0.0.1:${addr.port}/gw`],
+      auth: { scheme: 'bearer', token: 'user-tok' },
+      onReconcileNudge: msg => receivedB.push(msg),
+    });
+
+    const sfTmp = mkdtempSync(join(tmpdir(), 'gw-sf-nudge-'));
+    const mockPipe = process.platform === 'win32'
+      ? `\\\\.\\pipe\\gw-sf-nudge-${process.pid}-${Date.now()}`
+      : join(sfTmp, 'sf-mock.sock');
+    const receivedIpc = [];
+    const mockSup = createTcpServer(sock => {
+      let buf = '';
+      sock.setEncoding('utf8');
+      sock.on('data', chunk => {
+        buf += chunk;
+        const nl = buf.indexOf('\n');
+        if (nl === -1) return;
+        const req = JSON.parse(buf.slice(0, nl));
+        receivedIpc.push(req);
+        sock.end(`${JSON.stringify({ ok: true, accepted: true, suiteId: req.suiteId || null })}\n`);
+      });
+    });
+
+    try {
+      await connA.start();
+      await connB.start();
+
+      // Unauthenticated and non-admin callers fail closed.
+      assert.equal((await fetch(`${base}/api/v1/fleet/reconcile-nudge`, { method: 'POST' })).status, 401);
+      assert.equal((await fetch(`${base}/api/v1/fleet/reconcile-nudge`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer user-tok', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ suiteId: 'aperture-harness' }),
+      })).status, 403);
+
+      // Invalid suiteId or non-object body fails closed with 400.
+      assert.equal((await fetch(`${base}/api/v1/fleet/reconcile-nudge`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer admin-tok', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ suiteId: '../bad' }),
+      })).status, 400);
+      assert.equal((await fetch(`${base}/api/v1/fleet/reconcile-nudge`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer admin-tok', 'Content-Type': 'application/json' },
+        body: '["nudge-node-a"]',
+      })).status, 400);
+
+      // Targeted nudge delivers only to selected machine.
+      const targetedRes = await fetch(`${base}/api/v1/fleet/reconcile-nudge`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer admin-tok', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          suiteId: 'aperture-harness',
+          branch: 'current',
+          revision: 'abcdef1234567',
+          source: 'unit-test',
+          machines: ['nudge-node-a'],
+        }),
+      });
+      assert.equal(targetedRes.status, 200);
+      const targetedBody = await targetedRes.json();
+      assert.equal(targetedBody.ok, true);
+      assert.deepEqual(targetedBody.nudged, ['nudge-node-a']);
+
+      // Machine-scoped admin token cannot target unauthorized machines and only broadcasts within allowedMachines.
+      assert.equal((await fetch(`${base}/api/v1/fleet/reconcile-nudge`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer scoped-admin-tok', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ suiteId: 'aperture-harness', machines: ['nudge-node-b'] }),
+      })).status, 403);
+      const scopedBcast = await fetch(`${base}/api/v1/fleet/reconcile-nudge`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer scoped-admin-tok', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ suiteId: 'aperture-harness', source: 'scoped-ci' }),
+      });
+      assert.equal(scopedBcast.status, 200);
+      assert.deepEqual((await scopedBcast.json()).nudged, ['nudge-node-a']);
+
+      // Broadcast nudge reaches both connected peers.
+      const bcastRes = await fetch(`${base}/api/v1/fleet/reconcile-nudge`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer admin-tok', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ suiteId: 'overlay-suite', branch: 'stable', source: 'ci' }),
+      });
+      assert.equal(bcastRes.status, 200);
+      const bcastBody = await bcastRes.json();
+      assert.deepEqual(bcastBody.nudged, ['nudge-node-a', 'nudge-node-b']);
+
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline && (receivedA.length < 3 || receivedB.length < 1)) {
+        await sleep(25);
+      }
+      assert.equal(receivedA.length, 3);
+      assert.equal(receivedA[0].suiteId, 'aperture-harness');
+      assert.equal(receivedA[0].revision, 'abcdef1234567');
+      assert.equal(receivedB.length, 1);
+      assert.equal(receivedB[0].suiteId, 'overlay-suite');
+
+      // Missing supervisor.json skips cleanly without throwing.
+      const missingRes = await nudgeLocalSwitchframeSupervisor({ switchframeRoot: sfTmp, suiteId: 'aperture-harness' });
+      assert.equal(missingRes.ok, false);
+      assert.equal(missingRes.skipped, true);
+
+      // Live local Switchframe supervisor pipe under canonical runtime/supervisor.json receives { cmd: 'reconcile', suiteId, reason }.
+      await new Promise(r => mockSup.listen(mockPipe, r));
+      mkdirSync(join(sfTmp, 'runtime'), { recursive: true });
+      writeFileSync(join(sfTmp, 'runtime', 'supervisor.json'), JSON.stringify({ pipe: mockPipe }));
+      const ipcReply = await nudgeLocalSwitchframeSupervisor({
+        switchframeRoot: sfTmp,
+        suiteId: 'aperture-harness',
+        reason: 'gateway-nudge',
+      });
+      assert.equal(ipcReply.ok, true);
+      assert.equal(ipcReply.accepted, true);
+      assert.deepEqual(receivedIpc[0], { cmd: 'reconcile', suiteId: 'aperture-harness', reason: 'gateway-nudge' });
+    } finally {
+      await new Promise(r => mockSup.close(() => r()));
+      await connA.close();
+      await connB.close();
+      await nudgeHub.close();
+      rmSync(sfTmp, { recursive: true, force: true });
     }
   });
 });

@@ -2894,6 +2894,51 @@ export function createGatewayHub({
         res.end(JSON.stringify({ ok: true, authorityIncarnation: activeWriteBroker.authorityIncarnation, intents }));
         return;
       }
+      if (reqPath === '/api/v1/fleet/reconcile-nudge' && req.method === 'POST') {
+        const authRes = await authenticateHttpActor(req, { requireCsrf: true, requireSameOrigin: true });
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: authRes.status === 403 ? 'forbidden' : 'unauthorized', message: authRes.message }));
+          return;
+        }
+        if (!isAllowedPrincipal(authRes.actor)) {
+          res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Principal is not permitted to nudge fleet reconciliation' }));
+          return;
+        }
+        if (!isAdminActor(authRes.actor, statePolicy)) {
+          res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Fleet reconcile nudge requires admin role' }));
+          return;
+        }
+        let body = {};
+        try {
+          body = await readHttpJsonBody(req, { maxBytes: 16 * 1024, trim: true });
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err.message }));
+          return;
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'invalid-nudge', message: 'Reconcile nudge body must be a JSON object' }));
+          return;
+        }
+        try {
+          const result = broadcastReconcileNudge({
+            ...body,
+            actor: authRes.actor,
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify(result));
+        } catch (err) {
+          const status = err?.status === 403 ? 403 : 400;
+          const code = err?.code || (status === 403 ? 'forbidden' : 'invalid-nudge');
+          res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code, message: err.message }));
+        }
+        return;
+      }
       if (browserAuthHandler?.hasOidc && reqPath === '/auth/login' && req.method === 'GET') {
         try {
           await browserAuthHandler.handleOidcLogin(req, res);
@@ -3357,6 +3402,90 @@ export function createGatewayHub({
     }
   }
 
+  function broadcastReconcileNudge({
+    suiteId = null,
+    branch = null,
+    revision = null,
+    source = null,
+    machines = null,
+    actor = null,
+  } = {}) {
+    let safeSuiteId = null;
+    if (suiteId !== null && suiteId !== undefined && suiteId !== '') {
+      if (typeof suiteId !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/u.test(suiteId.trim())) {
+        throw new Error(`Invalid suiteId: "${suiteId}"`);
+      }
+      safeSuiteId = suiteId.trim();
+    }
+    let safeBranch = null;
+    if (branch !== null && branch !== undefined && branch !== '') {
+      if (typeof branch !== 'string' || branch.trim().length > 128 || /[\r\n\0]/u.test(branch)) {
+        throw new Error(`Invalid branch: "${branch}"`);
+      }
+      safeBranch = branch.trim();
+    }
+    let safeRevision = null;
+    if (revision !== null && revision !== undefined && revision !== '') {
+      if (typeof revision !== 'string' || !/^[a-f0-9]{7,64}$/iu.test(revision.trim())) {
+        throw new Error(`Invalid revision: "${revision}"`);
+      }
+      safeRevision = revision.trim().toLowerCase();
+    }
+    let safeSource = null;
+    if (source !== null && source !== undefined && source !== '') {
+      if (typeof source !== 'string' || source.trim().length > 128 || /[\r\n\0]/u.test(source)) {
+        throw new Error(`Invalid source: "${source}"`);
+      }
+      safeSource = source.trim();
+    }
+    let targetSet = null;
+    if (machines !== null && machines !== undefined) {
+      if (!Array.isArray(machines)) {
+        throw new Error('machines must be an array of machine IDs');
+      }
+      const normalized = machines.map(m => assertValidName(String(m).trim(), 'machineId'));
+      if (actor) {
+        const denied = normalized.find(m => !isProviderMachineAllowedForActor(m, actor));
+        if (denied) {
+          const err = new Error(`Actor "${actor.principal}" is not authorized to nudge machine "${denied}"`);
+          err.status = 403;
+          err.code = 'forbidden';
+          throw err;
+        }
+      }
+      targetSet = new Set(normalized);
+    }
+    const ts = new Date().toISOString();
+    const frame = encodeControl({
+      op: 'reconcile-nudge',
+      ...(safeSuiteId ? { suiteId: safeSuiteId } : {}),
+      ...(safeBranch ? { branch: safeBranch } : {}),
+      ...(safeRevision ? { revision: safeRevision } : {}),
+      ...(safeSource ? { source: safeSource } : {}),
+      ts,
+    });
+    const nudgedSet = new Set();
+    let connectionCount = 0;
+    for (const conn of connections.values()) {
+      if (!conn.authenticated || !conn.machineId) continue;
+      if (targetSet && !targetSet.has(conn.machineId)) continue;
+      if (actor && !isProviderMachineAllowedForActor(conn.machineId, actor)) continue;
+      conn.sendFrame(frame);
+      nudgedSet.add(conn.machineId);
+      connectionCount++;
+    }
+    return {
+      ok: true,
+      nudged: [...nudgedSet].sort(),
+      connectionCount,
+      suiteId: safeSuiteId,
+      branch: safeBranch,
+      revision: safeRevision,
+      source: safeSource,
+      ts,
+    };
+  }
+
   async function sweepIdleSessions() {
     await controlPlane?.sweepIdleSessions();
   }
@@ -3393,6 +3522,7 @@ export function createGatewayHub({
     moderatorCoordinator: activeModeratorCoordinator,
     get knowledgeDistiller() { return getEffectiveKnowledgeDistiller(); },
     reconcileLivePresence,
+    broadcastReconcileNudge,
     sweepIdleSessions,
     listProviders,
     attachStdio(readable, writable) {
