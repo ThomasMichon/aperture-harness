@@ -473,13 +473,21 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
     return itemFromRow(db.prepare('SELECT * FROM intake_items WHERE intake_id = ?').get(id(intakeId, 'intakeId')));
   }
 
-  function getTaskIntake(threadId) {
-    return itemFromRow(db.prepare(`SELECT * FROM intake_items
+  function taskIntakes(threadId) {
+    return db.prepare(`SELECT * FROM intake_items
       WHERE json_extract(result_ref_json, '$.threadId') = ?
         AND json_extract(final_route_json, '$.routeKind') = 'new_task'
       ORDER BY (COALESCE(json_extract(requirements_json, '$.dedicatedAgent'), 0) = 1
-        OR json_extract(final_route_json, '$.proposedAssignmentMode') = 'dedicated') DESC, created_at, intake_id LIMIT 1`)
-      .get(id(threadId, 'threadId')));
+        OR json_extract(final_route_json, '$.proposedAssignmentMode') = 'dedicated') DESC, created_at, intake_id`).iterate(id(threadId, 'threadId'));
+  }
+
+  function getTaskIntake(threadId) {
+    for (const row of taskIntakes(threadId)) return itemFromRow(row);
+    return null;
+  }
+
+  function listTaskIntakes(threadId) {
+    return Array.from(taskIntakes(threadId), itemFromRow);
   }
 
   function requireItem(intakeId) {
@@ -706,7 +714,8 @@ export function openRoutingIntakeStore(dbPath = ':memory:', {
     });
   }
 
-  return { dbPath, bindWriterLease, submitIntake, getIntake, getTaskIntake, listIntake, decideIntake, markDispatched, completeInstantAnswer, listRoutingDecisions,
+  return { dbPath, bindWriterLease, submitIntake, getIntake, getTaskIntake,
+  listTaskIntakes, listIntake, decideIntake, markDispatched, completeInstantAnswer, listRoutingDecisions,
     getTuningSummary, exportTuningDataset, getPolicy, setPolicy, snapshot: destination => snapshot(db, destination),
     close: () => db.close() };
 }

@@ -264,7 +264,8 @@ function* stewardOccurrences(db) {
     o.created_at, o.updated_at, r.doc_json AS routine_json, i.item_id AS exception_id
     FROM routine_occurrences o JOIN routines r USING (routine_id)
     LEFT JOIN inbox_items i ON i.item_id = 'esc:' || o.occurrence_id AND i.escalated = 1
-    WHERE o.state IN ('awaiting-eval', 'escalated') OR i.item_id IS NOT NULL`).iterate()) {
+    WHERE o.state IN ('running', 'awaiting-eval', 'escalated') OR i.item_id IS NOT NULL
+    ORDER BY o.created_at, o.occurrence_id`).iterate()) {
     const occurrence = JSON.parse(row.occurrence_json);
     const routine = JSON.parse(row.routine_json);
     yield { id: row.occurrence_id, status: row.state, sessionId: row.session_id || null, hostId: occurrence.hostId,

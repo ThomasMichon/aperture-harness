@@ -5,8 +5,8 @@ import { isNonCoreVenueTool, projectAhpNonCoreCatalog, resolveVenueResourceUri }
 import { MAX_VENUE_FILE_REQUEST_BYTES } from './venue-file-contract.mjs';
 import { AgentQueueError } from './agent-queues.mjs';
 import { auditUnattended, buildMasterAgenda, buildStewardSnapshot, collectStewardState,
-  normalizeAgentContext, proposeAssignment, stewardQueueItem } from './fleet-steward.mjs';
-import { AgendaSchedulerError } from './agenda-scheduler.mjs';
+  missingStewardSpecialties, normalizeAgentContext, proposeAssignment, resolveStewardRequirements, stewardQueueItem } from './fleet-steward.mjs';
+import { AgendaSchedulerError, isIndependentAgendaWorker } from './agenda-scheduler.mjs';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
 import { runWithForgeRequestContext } from './forge-adapters.mjs';
 import { assertValidBranchName, normalizeForgeRepo } from './forge-normalize.mjs';
@@ -98,7 +98,7 @@ const stewardPage = { limit: { type: 'integer', minimum: 1, maximum: 200 }, offs
 const stewardRequirements = { type: 'object', properties: {
   dedicatedAgent: { type: 'boolean' }, requiredSpecialty: { type: 'array', maxItems: 32, items: { type: 'string', minLength: 1, maxLength: 128 } },
   exitCriteria: { type: 'array', maxItems: 50 }, priority: queuePriority, excludeAuthor: { type: 'boolean' },
-  authorSessionId: queueId, authorPrincipal: { type: 'string' },
+  authorSessionId: queueId,
 } };
 const stewardSource = {
   threadId: queueId, intakeId: queueId, queueItemId: queueId,
@@ -3352,7 +3352,7 @@ export function createControlPlane({
     return sweep;
   }
 
-  async function runQueueOperation(op, store, params, actor, admin, { authorizeWork, assign = false } = {}) {
+  async function runQueueOperation(op, store, params, actor, admin, { authorizeWork, resolveWorkRequirements, assign = false } = {}) {
     const write = op !== 'agents.queue.list';
     if (!write && (store.standby || store.readOnly)) {
       throw new StateStoreError('standby-writer', 'Agent queues can only be listed on the current Gateway writer');
@@ -3431,7 +3431,9 @@ export function createControlPlane({
         const item = queue.enqueue({ ...args, owner, machineId: target.machineId ?? null,
           sessionCreatedAt: target.createdAt, onReplay: () => { replayed = true; },
           requestMachineId: params.machineId ?? null,
-          resolveRequirements: requirements => resolveQueueRequirements(store, target, actor, admin, { ...params, requirements }, true),
+          resolveRequirements: requirements => resolveWorkRequirements
+            ? resolveWorkRequirements({ ...params, requirements })
+            : resolveQueueRequirements(store, target, actor, admin, { ...params, requirements }, true),
           verifyNew: requirements => {
             assertQueueAssignable(target);
             if (assign) assertQueueCanExecute(target);
@@ -3471,8 +3473,8 @@ export function createControlPlane({
             assertQueueAssignable(target);
             assertQueueCanExecute(target);
           }
-          const requirements = resolveQueueRequirements(store, target, actor, admin, assign && item.assignmentMode === 'dedicated'
-            ? { ...item, requirements: { ...item.requirements, dedicatedAgent: true } } : item);
+          const requirements = resolveWorkRequirements
+            ? resolveWorkRequirements(item) : resolveQueueRequirements(store, target, actor, admin, item);
           assertQueueAssignmentTask(store, target, actor, admin, {
             ...item, assignmentMode, requirements, operatorOverride: params.operatorOverride,
           });
@@ -5399,6 +5401,13 @@ export function createControlPlane({
     if (store.standby || store.readOnly) throw new StateStoreError('standby-writer', 'Fleet Steward requires the current Gateway writer');
   }
 
+  function canAssignStewardReview(store, access, threadId, authorSessionId, targetSessionId) {
+    if (!threadId || !authorSessionId || authorSessionId === targetSessionId) return false;
+    const author = store.getSession(authorSessionId);
+    if (!author || !hasSupportedAhpSchema(author) || !access.canRead('session', author)) return false;
+    return isIndependentAgendaWorker(agendaWorker(store, targetSessionId), agendaAuthor(store, { threadId, authorSessionId }));
+  }
+
   function stewardState(store, actor, admin, maxLoad) {
     return readStewardCompanions(companions => {
       for (const [companion, diagnostic] of [
@@ -5410,8 +5419,10 @@ export function createControlPlane({
       return readAgentQueueStore(agentQueueStore => {
         const diagnostic = !agentQueueStore && getAgentQueueStoreError?.();
         if (diagnostic) throw new StateStoreError(diagnostic.code, diagnostic.message);
+        const access = stewardAuthorization(store, companions.forumStore, actor, admin);
         return collectStewardState({ stateStore: store, ...companions, agentQueueStore, now: Date.now(), maxLoad,
-          canRead: stewardAuthorization(store, companions.forumStore, actor, admin).canRead });
+          canRead: access.canRead,
+          canAssignReview: (...args) => canAssignStewardReview(store, access, ...args) });
       });
     });
   }
@@ -5424,8 +5435,12 @@ export function createControlPlane({
     const forum = getForumStore?.();
     const forumError = !forum && getForumStoreError?.();
     if (forumError) throw new StateStoreError(forumError.code, forumError.message);
+    const intakeStore = getRoutingIntakeStore?.();
+    const intakeError = !intakeStore && getRoutingIntakeStoreError?.();
+    if (intakeError) throw new StateStoreError(intakeError.code, intakeError.message);
     const access = stewardAuthorization(store, forum, actor, admin);
     access.assertSession(target);
+    const agendaByTask = new Map();
     function assertWork(item) {
       if (item.machineId != null) assertMachineAuthorized(item.machineId, actor, admin);
       const bound = item.sessionId && store.getSession(item.sessionId);
@@ -5434,21 +5449,14 @@ export function createControlPlane({
       if (!task) throw new StateStoreError('not-found', 'Assignment Task not found');
       access.assertThread(task);
       assertQueueTargetOwner(task.owner, target);
-      if (task.metadata?.requirements?.excludeAuthor || task.contract?.excludeAuthor) {
-        const requirements = task.metadata?.requirements?.excludeAuthor ? task.metadata.requirements : task.contract;
-        const authorSessionId = requirements.authorProvenance?.sessionId ?? requirements.authorSessionId;
-        const authorPrincipal = requirements.authorProvenance?.agentPrincipal ?? requirements.authorPrincipal;
-        if ((!authorSessionId && !authorPrincipal) || target.sessionId === authorSessionId || target.owner === authorPrincipal) {
-          throw new StateStoreError('forbidden', 'The target does not meet the Task’s separation-of-duties rule');
-        }
-      }
-      const requestIntake = linkedQueueIntake(item.intakeId);
+      const requestIntake = item.intakeId && intakeStore?.getIntake(item.intakeId);
       const originId = task.externalOrigin?.intakeId;
-      const originIntake = linkedQueueIntake(originId);
+      const originIntake = originId && intakeStore?.getIntake(originId);
       if (item.intakeId && !requestIntake || originId && !originIntake) {
         throw new StateStoreError('intake-unavailable', 'Cannot verify the Task’s linked intake requirements');
       }
-      const linked = [requestIntake, originIntake, linkedQueueIntake(null, task.threadId)].filter(Boolean);
+      const linked = [...new Map([requestIntake, originIntake, ...(intakeStore?.listTaskIntakes(task.threadId) ?? [])]
+        .filter(Boolean).map(intake => [intake.intakeId, intake])).values()];
       for (const intake of linked) {
         access.assertRecord('intake', intake);
         assertQueueTargetOwner(intake.owner, target);
@@ -5458,9 +5466,26 @@ export function createControlPlane({
           throw new StateStoreError('invalid-state', 'Linked intake has not approved a Task assignment');
         }
       }
-      return task;
+      if (!agendaByTask.has(task.threadId)) {
+        agendaByTask.set(task.threadId, readStewardCompanions(({ agendaScheduler }) => agendaScheduler?.listItems({ threadId: task.threadId }) ?? []));
+      }
+      const { effective, authors } = resolveStewardRequirements({
+        thread: task, item: item.queueItemId ? item : undefined, intakes: linked,
+        requirements: item.queueItemId ? undefined : item.requirements, priority: item.queueItemId ? undefined : item.priority,
+        agendaItems: agendaByTask.get(task.threadId),
+      });
+      if (!authors.every(author => canAssignStewardReview(store, access, task.threadId, author, target.sessionId))) {
+        throw new StateStoreError('forbidden', 'The target’s independence from the Task author could not be verified');
+      }
+      return { task, effective };
     }
-    const authority = { authorizeWork: assertWork, assign: true };
+    const authority = { authorizeWork: assertWork, assign: true, resolveWorkRequirements(item) {
+      const { effective } = assertWork(item);
+      if (missingStewardSpecialties(target.metadata?.stewardContext?.specialties, effective.requiredSpecialty).length) {
+        throw new StateStoreError('specialty-required', 'The target does not meet the Task’s required specialties');
+      }
+      return effective;
+    } };
     if (params.queueItemId !== undefined) {
       if (params.threadId !== undefined || params.intakeId !== undefined || params.requirements !== undefined
         || params.title !== undefined || params.priority !== undefined) {
@@ -5475,9 +5500,9 @@ export function createControlPlane({
         machineId: params.machineId, idempotencyKey,
       }, actor, admin, authority));
     }
-    const explicit = linkedQueueIntake(params.intakeId);
+    const explicit = params.intakeId && intakeStore?.getIntake(params.intakeId);
     const threadId = params.threadId ?? explicit?.resultRef?.threadId ?? explicit?.finalRoute?.targetThreadId;
-    const task = assertWork({ threadId, intakeId: params.intakeId });
+    const { task } = assertWork({ ...params, threadId });
     return stewardQueueItem(await runQueueOperation('agents.queue.enqueue', store, {
       sessionId: target.sessionId, threadId, intakeId: params.intakeId, title: params.title ?? task.title,
       assignmentMode: params.assignmentMode, requirements: params.requirements, operatorOverride: params.operatorOverride,

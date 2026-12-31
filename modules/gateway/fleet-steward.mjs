@@ -6,6 +6,7 @@ import { hasBridgeSatelliteBinding, StateStoreError } from './state-store.mjs';
 const LIVE = new Set(['active', 'idle', 'starting']);
 const OPEN_CLAIM = new Set(['active', 'requires-settlement']);
 const WAITING_SCHEDULE = new Set(['queued', 'blocked-on-dep', 'not-yet', 'awaiting-eval']);
+const SETTLED_AGENDA = new Set(['verified', 'failed', 'canceled', 'superseded', 'parked']);
 const PREVIEW = 5;
 const RECENT_MS = 24 * 60 * 60 * 1000;
 const MAX_REPLY_BYTES = 8 * 1024 * 1024;
@@ -104,6 +105,50 @@ function requirementsOf(...sources) {
   };
 }
 
+export function resolveStewardRequirements({ thread, item, intakes = [], requirements, priority, agendaItems = [] }) {
+  const taskSources = [thread?.requirements, thread?.metadata?.requirements, thread?.contract];
+  const sources = [requirements, item?.requirements, ...intakes.map(intake => intake.requirements), ...taskSources];
+  const specialties = new Map();
+  const criteria = new Map();
+  for (const source of sources) {
+    const required = source?.requiredSpecialty;
+    if (required !== undefined && (!Array.isArray(required) || required.length > 32 || required.some(name => !safeSpecialty(name)))) {
+      throw invalid('requirements.requiredSpecialty must contain up to 32 safe specialty names');
+    }
+    for (const name of required ?? []) {
+      const key = name.trim().toLowerCase();
+      if (!specialties.has(key)) specialties.set(key, name.trim());
+    }
+    if (source?.exitCriteria !== undefined && !Array.isArray(source.exitCriteria)) throw invalid('exitCriteria must be an array');
+    for (const criterion of source?.exitCriteria ?? []) criteria.set(JSON.stringify(criterion), criterion);
+  }
+  if (specialties.size > 32) throw invalid('The combined specialty requirements exceed 32 names');
+  const reviewerSources = [...sources, ...agendaItems.filter(item => !SETTLED_AGENDA.has(item.status)
+    && (item.executionRevision == null || item.executionRevision === thread?.executionRevision))];
+  const authors = [...new Set(reviewerSources.filter(source => source?.excludeAuthor === true).flatMap(source => {
+    const ids = [source.authorSessionId, ...array(source.authorSessionIds)].filter(Boolean);
+    return ids.length ? ids : [null];
+  }))];
+  return {
+    authors,
+    effective: {
+      dedicatedAgent: thread?.metadata?.assignmentMode === 'dedicated' || item?.assignmentMode === 'dedicated'
+        || intakes.some(dedicatedIntake) || sources.some(source => source?.dedicatedAgent === true),
+      requiredSpecialty: [...specialties.values()], exitCriteria: [...criteria.values()],
+      priority: Math.min(100, Math.max(0, Math.round(priorityOf(priority, requirements?.priority, item?.priority, item?.requirements?.priority,
+        ...intakes.flatMap(intake => [intake.finalRoute?.proposedPriority, intake.requirements?.priority]),
+        thread?.metadata?.priority, ...taskSources.map(source => source?.priority), thread?.priority)))),
+      ...(authors.length && { excludeAuthor: true, authorSessionIds: authors }),
+    },
+  };
+}
+
+export function missingStewardSpecialties(names, required) {
+  const available = new Set(array(names).filter(name => safeSpecialty(name) && name.length <= 64).slice(0, 16)
+    .map(name => name.trim().toLowerCase()));
+  return required.filter(name => !available.has(name.toLowerCase()));
+}
+
 export function stewardQueueItem(item) {
   const { queueItemId, sessionId, threadId, intakeId, priority, position, status, assignmentMode, blockerInfo, revision, createdAt, updatedAt } = item;
   return { queueItemId, sessionId, threadId, intakeId, title: boundedText(item.title, 300),
@@ -125,12 +170,12 @@ function unattended(post, reason, now, blockerInfo = null) {
   return { ...post, reason, blockerInfo, ageMs: age(post.createdAt, now) };
 }
 
-export function computeAgentLoad({ status, activeDedicated = false, activeCount = 0, queuedCount = 0,
+export function computeAgentLoad({ status, activeDedicated = false, activeDirect = false, activeCount = 0, queuedCount = 0,
   waitingCount = 0, obligationCount = 0, maxLoad = 6 }) {
-  const loadScore = (activeDedicated ? 3 : activeCount ? 2 : 0) + queuedCount + 0.5 * waitingCount + obligationCount;
+  const loadScore = (activeDedicated ? 3 : activeCount || activeDirect ? 2 : 0) + queuedCount + 0.5 * waitingCount + obligationCount;
   const availability = !['idle', 'active'].includes(status) ? 'unavailable'
     : loadScore >= maxLoad ? 'saturated'
-      : status === 'active' || activeDedicated || activeCount ? 'busy' : 'idle';
+      : status === 'active' || activeDedicated || activeCount || activeDirect ? 'busy' : 'idle';
   return { loadScore, availability };
 }
 
@@ -156,7 +201,7 @@ function* readPages(read, name) {
 // Authorize the records and their links before joining, counting, or paginating.
 // The control plane supplies the same principal/machine checks as the writers.
 export function collectStewardState({ stateStore, forumStore, routingIntakeStore, agentQueueStore, agendaScheduler, forgeStore, routinesStore,
-  canRead, now, maxLoad = 6 }) {
+  canRead, canAssignReview = () => false, now, maxLoad = 6 }) {
   if (!Number.isFinite(maxLoad) || maxLoad <= 0) throw invalid('maxLoad must be positive');
   const allSessions = index(stateStore.listSessions(), 'sessionId');
   const sessions = new Map([...allSessions].filter(([, session]) => canRead('session', session)));
@@ -173,7 +218,10 @@ export function collectStewardState({ stateStore, forumStore, routingIntakeStore
   ].filter(Boolean))].every(id => !allThreads.has(id) || threads.has(id)));
   const intakeById = index(visibleIntakes, 'intakeId');
   const taskIntakes = group(intakes.filter(item => item.finalRoute?.routeKind === 'new_task' && item.resultRef?.threadId), item => item.resultRef.threadId);
-  const linkedIntakes = thread => [...(taskIntakes.get(thread.threadId) ?? []), allIntakes.get(thread.externalOrigin?.intakeId)].filter(Boolean);
+  for (const items of taskIntakes.values()) items.sort((a, b) => Number(dedicatedIntake(b)) - Number(dedicatedIntake(a))
+    || compareText(a.createdAt, b.createdAt) || compareText(a.intakeId, b.intakeId));
+  const linkedIntakes = thread => [...new Set([allIntakes.get(thread.externalOrigin?.intakeId),
+    ...(taskIntakes.get(thread.threadId) ?? [])].filter(Boolean))];
   const hiddenIntake = thread => linkedIntakes(thread).some(item => !intakeById.has(item.intakeId))
     || Boolean(thread.externalOrigin?.intakeId && !allIntakes.has(thread.externalOrigin.intakeId));
   const taskRequirements = thread => requirementsOf(
@@ -208,15 +256,19 @@ export function collectStewardState({ stateStore, forumStore, routingIntakeStore
     ?? { cards: [] }, 'cards')].filter(card => threads.has(card.threadId) && canRead('steering', card))
     .map(card => ({ cardId: card.cardId, threadId: card.threadId, title: boundedText(card.title, 300), createdAt: card.createdAt }));
   const cardsByTask = group(cards, card => card.threadId);
-  const agenda = (agendaScheduler?.listItems() ?? []).filter(item => {
+  const agendaRecords = agendaScheduler?.listItems() ?? [];
+  const agenda = agendaRecords.filter(item => {
     const thread = threads.get(item.threadId);
     return thread && canRead('agenda', item)
       && (item.executionRevision == null || item.executionRevision === thread.executionRevision);
   });
   const agendaByTask = group(agenda, item => item.threadId);
-  const routines = [...(routinesStore?.stewardOccurrences() ?? [])].filter(item => (!item.threadId || threads.has(item.threadId))
+  const routineOccurrences = [...(routinesStore?.stewardOccurrences() ?? [])];
+  const routineWorkers = new Set(routineOccurrences.filter(item => ['running', 'awaiting-eval'].includes(item.status)).map(item => item.sessionId));
+  const routines = routineOccurrences.filter(item => (!item.threadId || threads.has(item.threadId))
     && (!item.sessionId || sessions.has(item.sessionId)) && canRead('routine', item));
   const waitingRoutines = new Set(routines.filter(item => item.status === 'awaiting-eval').map(item => item.threadId));
+  const runningRoutines = group(routines.filter(item => item.status === 'running' && live(sessions.get(item.sessionId))), item => item.threadId);
   const taskByAgent = group([...stateThreads, ...allThreads.values()].filter(openThread), thread => thread.activeSessionId);
   const claims = stateStore.listClaims().filter(claim => OPEN_CLAIM.has(claim.status) && canRead('claim', claim)
     && (!claim.sessionId || sessions.has(claim.sessionId))
@@ -254,11 +306,14 @@ export function collectStewardState({ stateStore, forumStore, routingIntakeStore
     const countedPrClaims = new Set(agentPrs.map(pr => pr.claim?.claimId));
     const claimLoad = agentClaims.filter(claim => dirty(claim) || claim.resourceKind === 'pr' && !countedPrClaims.has(claim.claimId)).length;
     const pending = taskIds.flatMap(id => cardsByTask.get(id) ?? []);
-    const activeCount = jobs.filter(item => item.status === 'active').length;
+    const activeItems = jobs.filter(item => item.status === 'active');
+    const activeCount = activeItems.length;
     const queuedCount = jobs.filter(item => item.status === 'queued').length;
     const waitingCount = jobs.filter(item => item.status === 'waiting').length;
-    const activeDedicated = jobs.some(item => item.status === 'active' && item.assignmentMode === 'dedicated')
-      || (live(session) && boundTasks.some(task => threads.has(task.threadId) && taskRequirements(task).dedicatedAgent));
+    const directTasks = live(session) ? boundTasks.filter(task => threads.has(task.threadId) && task.owner === session.owner
+      && !activeItems.some(item => item.threadId === task.threadId)) : [];
+    const activeDedicated = activeItems.some(item => item.assignmentMode === 'dedicated')
+      || directTasks.some(task => taskRequirements(task).dedicatedAgent);
     const attachedVenues = [];
     for (const item of attachmentsByAgent.get(sessionId) ?? []) {
       const venue = stateStore.getVenue(item.venueId);
@@ -286,7 +341,8 @@ export function collectStewardState({ stateStore, forumStore, routingIntakeStore
           resourceId: boundedText(claim.resourceId, 512), dirtyState: claim.dirtyState, threadId: claim.forumThreadId ?? claim.threadId ?? null })),
         pendingSteeringCards: pending.slice(0, PREVIEW),
       },
-      ...computeAgentLoad({ status: live(session) ? session.status : 'unavailable', activeDedicated, activeCount, queuedCount, waitingCount,
+      ...computeAgentLoad({ status: live(session) ? session.status : 'unavailable', activeDedicated, activeDirect: directTasks.length > 0,
+        activeCount, queuedCount, waitingCount,
         obligationCount: agentPrs.length + claimLoad, maxLoad }),
       // These assignment constraints are private to the coordinator, not snapshot fields.
       assignment: {
@@ -297,10 +353,9 @@ export function collectStewardState({ stateStore, forumStore, routingIntakeStore
           && (!forumBinding?.threadId || !boundTasks.length || forumBinding.executionRevision === boundTasks[0].executionRevision)
           && (!admitted || threads.has(admitted) && !hiddenIntake(threads.get(admitted)))
           && boundTasks.every(task => threads.has(task.threadId) && !hiddenIntake(task)),
-        fresh: !admitted && !boundTasks.length && !jobs.length && !session.forumBound && session.freshQueueAdmission !== false,
+        fresh: !admitted && !boundTasks.length && !jobs.length && !routineWorkers.has(sessionId)
+          && !session.forumBound && session.freshQueueAdmission !== false,
         activeTaskIds: taskIds,
-        principal: session.agendaProvenance?.agentPrincipal ?? session.bridgePrincipal ?? session.owner,
-        lineageId: session.agendaProvenance?.lineageId ?? null,
         exclusive: [...new Set([...jobs.filter(job => job.assignmentMode === 'dedicated' || job.requirements?.dedicatedAgent).map(job => job.threadId),
           ...taskIds.filter(id => openThread(threads.get(id)) && taskRequirements(threads.get(id)).dedicatedAgent)])],
       },
@@ -317,17 +372,19 @@ export function collectStewardState({ stateStore, forumStore, routingIntakeStore
     if (!openThread(thread)) continue;
     const req = taskRequirements(thread);
     const worker = sessions.get(thread.activeSessionId);
+    const routine = runningRoutines.get(thread.threadId)?.find(item => item.owner === thread.owner && sessions.get(item.sessionId)?.owner === thread.owner);
     const placements = queuesByTask.get(thread.threadId) ?? [];
     const scheduled = agendaByTask.get(thread.threadId) ?? [];
     const pending = cardsByTask.get(thread.threadId)?.length ?? 0;
     const workerLive = live(worker) && worker.owner === thread.owner;
     const assignmentStatus = workerLive ? (req.dedicatedAgent ? 'dedicated' : 'queued')
       : placements.length ? placements[0].assignmentMode
+        : routine ? 'dedicated'
         : pending || thread.executionStatus === 'blocked-on-steer' || thread.mode === 'Discuss' && thread.conversationStatus === 'awaiting-operator' ? 'waiting_steer'
           : scheduled.some(item => WAITING_SCHEDULE.has(item.status)) || waitingRoutines.has(thread.threadId)
             || ['awaiting-eval', 'not-yet'].includes(thread.executionStatus) ? 'waiting_schedule' : 'unattended';
     const entry = post(thread, 'thread', { requirements: req, assignmentStatus,
-      assignedSessionId: workerLive ? worker.sessionId : placements[0]?.sessionId, pendingSteeringCardCount: pending });
+      assignedSessionId: workerLive ? worker.sessionId : placements[0]?.sessionId ?? routine?.sessionId, pendingSteeringCardCount: pending });
     const source = linkedIntakes(thread).find(item => intakeById.has(item.intakeId));
     entry.sourceKind = source?.sourceKind ?? entry.sourceKind;
     entry.priority = priorityOf(thread.priority, thread.metadata?.priority, scheduled[0]?.priority, entry.priority);
@@ -338,7 +395,7 @@ export function collectStewardState({ stateStore, forumStore, routingIntakeStore
       || thread.mode === 'Discuss' && (thread.conversationStatus ?? thread.status) === 'open')) {
       unattendedPosts.push(unattended(entry, 'no_live_coverage', now));
     }
-    if (assignmentStatus === 'dedicated' && (workerLive || placements.some(item => item.status === 'active'))) activeDedicated.push(entry);
+    if (assignmentStatus === 'dedicated' && (workerLive || routine || placements.some(item => item.status === 'active'))) activeDedicated.push(entry);
     if (thread.mode === 'Autopilot' && (thread.stalled === true || thread.metadata?.stalled === true
       || age(thread.updatedAt, now) >= RECENT_MS)) {
       blocked.push({ ...entry, status: 'stalled' });
@@ -353,7 +410,7 @@ export function collectStewardState({ stateStore, forumStore, routingIntakeStore
     const delivered = item.resultRef?.threadId === target && Boolean(target)
       || threads.get(target)?.externalOrigin?.intakeId === item.intakeId;
     const covered = intakesCovered.has(item.intakeId) || delivered && Boolean(targetPost?.assignedSessionId);
-    const settled = item.resultRef?.answer || delivered && threads.has(target)
+    const settled = Boolean(item.resultRef?.answerText) || delivered && threads.has(target)
       && (item.resultRef?.inputId || !openThread(threads.get(target)));
     if (!pending && (settled || (item.status === 'dispatched' && targetPost) || covered)) continue;
     const entry = post(item, 'intake', { requirements: requirementsOf(item.requirements, { dedicatedAgent: dedicatedIntake(item) }),
@@ -396,7 +453,7 @@ export function collectStewardState({ stateStore, forumStore, routingIntakeStore
     unattendedPosts: unattendedPosts.sort(byPriority), approvals: approvals.sort((a, b) => b.priority - a.priority || recentFirst(a, b) || compareText(a.id, b.id)),
     cards: cards.sort((a, b) => compareText(a.createdAt ?? '', b.createdAt ?? '') || compareText(a.cardId, b.cardId)),
     activeDedicated: activeDedicated.sort(byPriority), blocked: blocked.sort(byPriority),
-    threads, intakeById, queueById, taskRequirements, hiddenIntake, agendaByTask,
+    threads, intakeById, queueById, linkedIntakes, hiddenIntake, canAssignReview, agendaRecordsByTask: group(agendaRecords, item => item.threadId),
     counts: { totalAgents: agents.length, idleAgents: agents.filter(agent => agent.availability === 'idle').length,
       busyAgents: agents.filter(agent => ['busy', 'saturated'].includes(agent.availability)).length,
       openPosts: openPosts.length, pendingApprovals: approvals.length, pendingSteeringCards: cards.length,
@@ -451,54 +508,37 @@ export function proposeAssignment(state, params = {}) {
     throw new StateStoreError('not-found', 'Assignment source not found or outside the caller’s scope');
   }
   if (item && (params.threadId && params.threadId !== item.threadId || params.intakeId && params.intakeId !== item.intakeId)
-    || intake?.resultRef?.threadId && threadId !== intake.resultRef.threadId) throw invalid('Assignment sources do not refer to the same Task');
+    || intake && intakeThread(intake) && threadId !== intakeThread(intake)) throw invalid('Assignment sources do not refer to the same Task');
   if (thread && state.hiddenIntake(thread)) throw new StateStoreError('forbidden', 'Cannot verify the Task’s linked intake requirements');
-  const required = params.requirements?.requiredSpecialty;
-  if (required !== undefined && (!Array.isArray(required) || required.length > 32 || required.some(name => !safeSpecialty(name)))) {
-    throw invalid('requirements.requiredSpecialty must contain up to 32 safe specialty names');
-  }
-  const req = requirementsOf(params.requirements, item?.requirements, intake?.requirements, thread && state.taskRequirements(thread),
-    { dedicatedAgent: item?.assignmentMode === 'dedicated' || dedicatedIntake(intake) });
-  const constraints = [params.requirements, item?.requirements, intake?.requirements, thread?.metadata?.requirements,
-    thread?.contract, ...(state.agendaByTask.get(threadId) ?? [])].filter(source => source?.excludeAuthor);
+  const intakes = [...new Set([intake, ...(thread ? state.linkedIntakes(thread) : [])].filter(Boolean))];
+  const { effective: req, authors } = resolveStewardRequirements({
+    thread, item, intakes, requirements: params.requirements, agendaItems: state.agendaRecordsByTask.get(threadId),
+  });
   const owner = item?.owner ?? intake?.owner ?? thread?.owner;
   const eligible = state.agents.filter(agent => agent.assignment.eligible && (!owner || owner === agent.owner)
     && !['unavailable', 'saturated'].includes(agent.availability)
     && !agent.assignment.exclusive.some(id => id !== threadId)
-    && constraints.every(source => {
-      const provenance = source.authorProvenance;
-      const author = provenance?.sessionId ?? source.authorSessionId;
-      const principal = provenance?.authoringPrincipal ?? provenance?.agentPrincipal ?? source.authorPrincipal;
-      const lineage = provenance?.authoringLineageId;
-      const owner = provenance?.authoringOwner;
-      return (author || principal || lineage || owner) && agent.sessionId !== author
-        && (!principal || agent.assignment.principal !== principal && agent.owner !== principal)
-        && (!lineage || agent.assignment.lineageId && agent.assignment.lineageId !== lineage)
-        && (!owner || agent.assignment.principal !== owner && agent.owner !== owner);
-    })
+    && authors.every(authorSessionId => state.canAssignReview(threadId, authorSessionId, agent.sessionId))
     && (!req.dedicatedAgent || agent.availability === 'idle' && agent.assignment.fresh));
   const candidates = eligible.map(agent => {
-    const names = new Set(agent.specialties.map(name => name.trim().toLowerCase()));
-    const specialtyMatches = req.requiredSpecialty.filter(name => names.has(name.toLowerCase()));
-    const missingSpecialties = req.requiredSpecialty.filter(name => !names.has(name.toLowerCase()));
+    const missingSpecialties = missingStewardSpecialties(agent.specialties, req.requiredSpecialty);
+    if (missingSpecialties.length) return null;
+    const specialtyMatches = req.requiredSpecialty;
     const sameTask = Boolean(threadId && agent.assignment.activeTaskIds.includes(threadId));
     const score = (agent.availability === 'idle' ? 100 : 0) + specialtyMatches.length * 20
       + (sameTask && !req.dedicatedAgent ? 35 : 0) + (agent.sessionId === params.preferredSessionId ? 5 : 0) - agent.loadScore;
     return { sessionId: agent.sessionId, availability: agent.availability, loadScore: agent.loadScore, score, specialtyMatches, missingSpecialties, sameTask };
-  }).sort((a, b) => Number(b.availability === 'idle') - Number(a.availability === 'idle')
+  }).filter(Boolean).sort((a, b) => Number(b.availability === 'idle') - Number(a.availability === 'idle')
     || b.score - a.score || compareText(a.sessionId, b.sessionId));
-  const specialists = candidates.filter(candidate => !candidate.missingSpecialties.length);
-  const ranked = specialists.length || req.dedicatedAgent ? specialists : candidates;
-  const target = ranked[0];
+  const target = candidates[0];
   const specialtyMatches = target?.specialtyMatches ?? [];
   const missingSpecialties = target?.missingSpecialties ?? req.requiredSpecialty;
-  const candidatePage = page(ranked, bounds);
+  const candidatePage = page(candidates, bounds);
   return {
     recommendedAction: target ? req.dedicatedAgent ? 'assign_dedicated' : 'enqueue_existing' : 'spawn_dedicated',
     assignmentMode: !target || req.dedicatedAgent ? 'dedicated' : 'queued', targetSessionId: target?.sessionId ?? null,
     score: target?.score ?? null, rationale: target
-      ? missingSpecialties.length ? 'No eligible agent meets every specialty; selected the best available fallback.'
-        : target.sameTask ? 'Selected an eligible agent with same-Task affinity.' : 'Selected an eligible agent by availability, specialty and load.'
+      ? target.sameTask ? 'Selected an eligible agent with same-Task affinity.' : 'Selected an eligible agent by availability, specialty and load.'
       : 'No eligible existing agent meets the assignment requirements.',
     specialtyMatches, missingSpecialties, specialtyGap: missingSpecialties.length > 0,
     candidates: candidatePage.items, nextOffset: candidatePage.nextOffset,

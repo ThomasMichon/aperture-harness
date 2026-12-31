@@ -86,6 +86,8 @@ Use `steward.masterAgenda` for the six work groups, or `steward.snapshot` to see
 
 `steward.proposeAssignment` does not start a worker or change a queue. To accept a recommendation for an existing agent, send its `sessionId`, the recommended `assignmentMode`, and a unique `idempotencyKey` to `steward.applyAssignment`. Identify new work by its `threadId` or a linked `intakeId`. For a reassignment, send the existing `queueItemId` and its `expectedRevision` instead. A `spawn_dedicated` recommendation means the operator must obtain a fresh agent first. A standby Hub refuses steward requests because its state can be older than the companion stores.
 
+An eligible agent must meet every required specialty. For work that excludes the author, both proposal and application use Agenda provenance to verify the reviewer’s independence. An active routine worker covers its Task, and the steward does not treat workers still running or waiting for evaluation as fresh agents.
+
 ### 11.4 — Web Workbench Primary `Forum & Tasks` Space, Rich `Workspaces & Chat` & Full-Clarity `Topology`
 - **Primary `Forum & Tasks` Tab (`modules/gateway/web-ui.mjs`):**
   - Replace `"Slow-Chat Inbox"` with **`Forum & Tasks`** as the **first and default tab** (migrating stored `activeTab === 'inbox'` seamlessly to `'forum'`).

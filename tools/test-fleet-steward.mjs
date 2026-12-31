@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { describe, test } from 'node:test';
 import { openAgendaScheduler } from '../modules/gateway/agenda-scheduler.mjs';
 import { openAgentQueueStore, withAgentQueueReader } from '../modules/gateway/agent-queues.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
@@ -18,6 +19,34 @@ const admin = { ...other, roles: ['admin'] };
 const remote = { ...admin, allowedMachines: ['node-b'] };
 const actor = owner.principal;
 const blockerInfo = { kind: 'awaiting-review', detail: { check: 'build' } };
+const profile = (...specialties) => ({ stewardContext: { specialties } });
+
+function probeDirectory(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'fleet-steward-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function smallFixture(t, options = {}) {
+  const state = createGatewayStateStore();
+  t.after(() => state.close());
+  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], ...options });
+  const request = (name, params) => control.dispatch({ op: `steward.${name}`, params }, owner);
+  const result = async (name, params) => {
+    const reply = await request(name, params);
+    assert.equal(reply.ok, true, reply.message);
+    return reply.result;
+  };
+  const session = (sessionId, extras = {}) => state.upsertSession({ sessionId, machineId: 'node-a', owner: actor,
+    status: 'idle', provider: 'ahp', ...extras });
+  const task = (threadId, extras = {}) => state.upsertThread({ threadId, owner: actor, metadata: { machineId: 'node-a' }, ...extras });
+  return { state, request, result, session, task };
+}
+
+function attest(state, session, threadId, principal, lineageId) {
+  state.updateSessionStatus(session.sessionId, { status: session.status,
+    agendaProvenance: { threadId, agentPrincipal: principal, lineageId, prHeadSha: 'a'.repeat(40) } });
+}
 
 function fixture(t) {
   const state = createGatewayStateStore();
@@ -152,18 +181,19 @@ test('a routine waiting for evidence covers its Task; an escalation appears in t
 
 test('proposal enforces inherited dedication and specialties before ranking load and Task affinity', async t => {
   const f = fixture(t);
-  const profile = (...specialties) => ({ stewardContext: { specialties } });
   f.session('agent-heavy', { status: 'active', metadata: profile('C++') });
   f.session('agent-fresh', { metadata: profile('c++') });
   f.session('agent-general', { metadata: profile('CI') });
   f.session('agent-offline', { status: 'suspended', metadata: profile('C++') });
   const affinity = f.session('agent-affinity', { status: 'active', metadata: profile('TypeScript') });
-  f.session('agent-other', { status: 'active', metadata: profile('TypeScript') });
+  const independent = f.session('agent-other', { status: 'active', metadata: profile('TypeScript') });
   f.session('agent-exclusive', { status: 'active', metadata: profile('TypeScript') });
   f.session('agent-saturated', { status: 'idle', metadata: profile('TypeScript') });
   f.thread('dedicated', { metadata: { machineId: 'node-a', requirements: { dedicatedAgent: true, requiredSpecialty: ['C++'] } } });
   f.thread('follow-up');
-  f.state.recordVerifiedTaskAdmission(affinity.sessionId, 'follow-up', affinity.revision);
+  attest(f.state, affinity, 'follow-up', 'author-agent', 'lineage-a');
+  attest(f.state, independent, 'follow-up', 'review-agent', 'lineage-b');
+  f.state.recordVerifiedTaskAdmission(affinity.sessionId, 'follow-up', f.state.getSession(affinity.sessionId).revision);
   f.thread('exclusive');
   f.enqueue('agent-exclusive', 'exclusive', { assignmentMode: 'dedicated' });
   for (let i = 0; i < 6; i++) f.enqueue('agent-saturated', 'follow-up');
@@ -272,9 +302,9 @@ test('snapshot and Master Agenda join only authorized sessions, custody and work
 });
 
 test('read-only probes create no companion files and fail closed on invalid configured storage', async t => {
-  const dir = mkdtempSync('steward-test-');
+  const dir = probeDirectory(t);
   const state = createGatewayStateStore();
-  t.after(() => { state.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => state.close());
   const queuePath = join(dir, 'queue.sqlite');
   const intakePath = join(dir, 'intake.sqlite');
   const guarded = createControlPlane({ stateStore: state, listLiveProviders: () => [],
@@ -297,6 +327,134 @@ test('read-only probes create no companion files and fail closed on invalid conf
   });
   assert.equal((await unavailable.dispatch({ op: 'steward.proposeAssignment' }, owner)).code, 'unsafe-path');
   assert.deepEqual(readdirSync(dir), []);
+});
+
+describe('Fleet Steward regressions', () => {
+  test('proposal and application require trusted Agenda author and reviewer provenance', async t => {
+    const agenda = { listItems: () => [{ threadId: 'review-task', status: 'queued', excludeAuthor: true, authorSessionId: 'author' }] };
+    const queue = openAgentQueueStore(':memory:');
+    t.after(() => queue.close());
+    const f = smallFixture(t, { getAgendaScheduler: () => agenda, agentQueueStore: queue });
+    f.task('review-task');
+    attest(f.state, f.session('author'), 'review-task', 'author-agent', 'lineage-a');
+    attest(f.state, f.session('same-lineage'), 'review-task', 'successor-agent', 'lineage-a');
+    attest(f.state, f.session('same-principal'), 'review-task', 'author-agent', 'lineage-b');
+    attest(f.state, f.session('independent'), 'review-task', 'review-agent', 'lineage-b');
+    f.session('unproven');
+    const proposal = await f.result('proposeAssignment', { threadId: 'review-task', preferredSessionId: 'same-lineage' });
+    assert.deepEqual(proposal.candidates.map(item => item.sessionId), ['independent']);
+    const args = { threadId: 'review-task', idempotencyKey: 'assign-review' };
+    for (const sessionId of ['same-lineage', 'unproven']) {
+      assert.equal((await f.request('applyAssignment', { ...args, sessionId })).code, 'forbidden');
+    }
+    assert.equal((await f.result('applyAssignment', { ...args, sessionId: 'independent' })).sessionId, 'independent');
+  });
+
+  test('a configured non-file companion under the temporary root is not rewritten by a probe', t => {
+    const dir = probeDirectory(t);
+    assert.throws(() => withAgentQueueReader(dir, () => assert.fail('A directory reached the SQLite reader')), { code: 'unsafe-path' });
+    assert.deepEqual(readdirSync(dir), []);
+  });
+
+  test('applying a proposal persists specialties, exit criteria, dedication and priority from every source', async t => {
+    const queue = openAgentQueueStore(':memory:');
+    const intake = openRoutingIntakeStore();
+    t.after(() => { queue.close(); intake.close(); });
+    const incoming = await intake.submitIntake({ owner: actor, message: 'Implement the example', machineId: 'node-a',
+      requirements: { dedicatedAgent: true, requiredSpecialty: ['CI'], exitCriteria: ['Checks pass'], priority: 83 } });
+    const approved = intake.decideIntake({ intakeId: incoming.intakeId, actorPrincipal: actor, expectedRevision: incoming.revision, verdict: 'approved' });
+    const task = {
+      threadId: 'task', title: 'Review the sample', owner: actor, mode: 'Autopilot', conversationStatus: 'open',
+      externalOrigin: { intakeId: incoming.intakeId }, metadata: { machineId: 'node-a', requirements: { requiredSpecialty: ['Node.js'] } },
+      contract: { requiredSpecialty: ['C++'], exitCriteria: ['Build the sample'] },
+    };
+    const forum = { getThread: () => task, iterateThreads: () => [task], getWorkerBinding: () => null,
+      listSteeringCards: () => ({ cards: [], nextCursor: null }) };
+    intake.markDispatched({ intakeId: incoming.intakeId, expectedRevision: approved.revision, status: 'dispatched', resultRef: { threadId: task.threadId } });
+    const f = smallFixture(t, { agentQueueStore: queue, routingIntakeStore: intake, getForumStore: () => forum });
+    f.session('partial', { metadata: profile('Node.js', 'CI', 'Playwright') });
+    f.session('specialist', { metadata: profile('Node.js', 'CI', 'Playwright', 'C++') });
+    const request = { threadId: task.threadId, requirements: { requiredSpecialty: ['Playwright'], exitCriteria: ['Run browser tests'] } };
+    const proposal = await f.result('proposeAssignment', request);
+    assert.equal(proposal.targetSessionId, 'specialist');
+    const result = await f.result('applyAssignment', {
+      ...request, sessionId: proposal.targetSessionId, assignmentMode: proposal.assignmentMode, idempotencyKey: 'apply-requirements',
+    });
+    assert.deepEqual(new Set(result.requirements.requiredSpecialty), new Set(['Node.js', 'CI', 'Playwright', 'C++']));
+    assert.deepEqual(new Set(result.requirements.exitCriteria), new Set(['Run browser tests', 'Checks pass', 'Build the sample']));
+    assert.equal(result.requirements.dedicatedAgent, true);
+    assert.equal(result.priority, approved.finalRoute.proposedPriority);
+  });
+
+  test('a live direct Task consumes an active slice without doubling an active queue item', async t => {
+    const queue = openAgentQueueStore(':memory:');
+    t.after(() => queue.close());
+    const f = smallFixture(t, { agentQueueStore: queue });
+    f.session('worker');
+    f.task('direct', { activeSessionId: 'worker' });
+    const load = async () => {
+      const [agent] = (await f.result('snapshot')).agents;
+      return [agent.loadScore, agent.availability, agent.queue.activeCount];
+    };
+    assert.deepEqual(await load(), [2, 'busy', 0]);
+    const item = queue.enqueue({ owner: actor, sessionId: 'worker', machineId: 'node-a', threadId: 'direct', title: 'Direct task' });
+    queue.updateStatus({ actor, queueItemId: item.queueItemId, expectedRevision: item.revision, status: 'active' });
+    assert.deepEqual(await load(), [2, 'busy', 1]);
+  });
+
+  test('unsettled running and evaluating routine workers are not fresh dedicated candidates', async t => {
+    const routinesStore = { stewardOccurrences: () => [
+      { status: 'running', sessionId: 'busy-routine' }, { status: 'awaiting-eval', sessionId: 'waiting-routine' },
+    ] };
+    const f = smallFixture(t, { readStewardCompanions: read => read({ routinesStore }) });
+    f.session('busy-routine');
+    f.session('waiting-routine');
+    f.session('fresh');
+    f.task('unrelated');
+    const proposal = await f.result('proposeAssignment', { threadId: 'unrelated', requirements: { dedicatedAgent: true } });
+    assert.deepEqual(proposal.candidates.map(item => item.sessionId), ['fresh']);
+  });
+
+  test('an auto-routed answer is settled before dispatch acknowledges it', async t => {
+    const routingIntakeStore = openRoutingIntakeStore();
+    t.after(() => routingIntakeStore.close());
+    routingIntakeStore.setPolicy({ routeKind: 'instant_answer', approvalMode: 'auto_route', minConfidence: 0.1, expectedRevision: 1, actorPrincipal: actor });
+    const args = { owner: actor, machineId: 'node-a', message: 'What is the current status?' };
+    const answered = await routingIntakeStore.submitIntake({ ...args, answerText: 'The build is ready.' });
+    const missing = await routingIntakeStore.submitIntake(args);
+    assert.equal(answered.status, 'auto_routed');
+    const f = smallFixture(t, { routingIntakeStore });
+    assert.deepEqual((await f.result('auditUnattended')).unattendedPosts.map(item => item.id), [missing.intakeId]);
+  });
+
+  test('partial specialty matches never receive an assignment recommendation', async t => {
+    const f = smallFixture(t);
+    f.session('only-ci', { metadata: profile('CI') });
+    f.session('only-playwright', { metadata: profile('Playwright') });
+    const result = await f.result('proposeAssignment', { requirements: { requiredSpecialty: ['CI', 'Playwright'] } });
+    assert.equal(result.recommendedAction, 'spawn_dedicated');
+    assert.equal(result.targetSessionId, null);
+    assert.deepEqual(result.candidates, []);
+    assert.deepEqual(result.missingSpecialties, ['CI', 'Playwright']);
+  });
+
+  test('a running routine covers its Task only while its authorized worker is live', async t => {
+    const routinesStore = openRoutinesAndInboxStore(':memory:');
+    t.after(() => routinesStore.close());
+    const f = smallFixture(t, { readStewardCompanions: read => read({ routinesStore }) });
+    f.state.upsertHost({ hostId: 'host-a', machineId: 'node-a', service: 'ahp-host', role: 'provider', status: 'online', owner: actor });
+    f.task('routine-task');
+    f.session('worker', { status: 'active', metadata: { hostId: 'host-a' } });
+    routinesStore.registerRoutine({ routineId: 'scheduled', title: 'Scheduled work', owner: actor,
+      machineScope: ['node-a'], sourceThreadId: 'routine-task' });
+    await routinesStore.startOccurrence({ routineId: 'scheduled', scheduleSlotKey: 'example',
+      spawnFreshSessionFn: () => ({ sessionId: 'worker' }) });
+    const covering = await f.result('snapshot');
+    assert.deepEqual(covering.unattendedPosts, []);
+    assert.equal(covering.openPosts[0].assignedSessionId, 'worker');
+    f.state.updateSessionStatus('worker', { status: 'closed' });
+    assert.deepEqual((await f.result('auditUnattended')).unattendedPosts.map(item => item.id), ['routine-task']);
+  });
 });
 
 test('all steward calls refuse standby before consulting live companion state', async t => {
