@@ -51,13 +51,28 @@ export function defaultSwitchframeRootCandidates({
   return [...new Set(out)];
 }
 
+export function resolveSwitchframeRootFromFlags(flags = {}) {
+  if (typeof flags['switchframe-root'] === 'string' && flags['switchframe-root'].trim()) {
+    return resolve(flags['switchframe-root'].trim());
+  }
+  if (typeof flags['loadout-file'] === 'string' && flags['loadout-file'].trim()) {
+    const loDir = dirname(resolve(flags['loadout-file'].trim()));
+    if (basename(loDir).toLowerCase() === 'loadout') {
+      return dirname(loDir);
+    }
+  }
+  return null;
+}
+
 export async function nudgeLocalSwitchframeSupervisor({
   suiteId = null,
   reason = 'gateway-nudge',
   switchframeRoot = null,
   timeoutMs = 2500,
 } = {}) {
-  const candidateRoots = switchframeRoot ? [resolve(switchframeRoot)] : defaultSwitchframeRootCandidates();
+  const candidateRoots = switchframeRoot
+    ? [resolve(switchframeRoot)]
+    : defaultSwitchframeRootCandidates();
   let pipePath = null;
   let matchedRoot = candidateRoots[0] || null;
   const relCandidates = [
@@ -1760,6 +1775,7 @@ export async function main(argv) {
             return c;
           };
         }
+        const switchframeRoot = resolveSwitchframeRootFromFlags(flags);
         const connector = createGatewayConnector({
           machineId: entry.machineId,
           endpoints: entry.endpoints,
@@ -1774,6 +1790,7 @@ export async function main(argv) {
             void nudgeLocalSwitchframeSupervisor({
               suiteId: msg?.suiteId || null,
               reason: msg?.source || 'gateway-nudge',
+              switchframeRoot,
             });
           },
         });
