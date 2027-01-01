@@ -14,7 +14,7 @@ import {
   createMultiVerifier, createStaticTokenVerifier, generateAdminKeyPair, signAdminGrant,
 } from '../modules/gateway/auth.mjs';
 import { mergeUpgradeHeaders, normalizeUpgradeHeaders } from '../modules/gateway/carriers.mjs';
-import { nudgeLocalSwitchframeSupervisor, parseArgs, resolveWsHeadersSpecAsync, watchSwitchframeGeneration } from '../modules/gateway/cli.mjs';
+import { nudgeLocalSwitchframeSupervisor, parseArgs, resolveSwitchframeRootFromFlags, resolveWsHeadersSpecAsync, watchSwitchframeGeneration } from '../modules/gateway/cli.mjs';
 import { createGatewayConnector, defaultConnectorPipe } from '../modules/gateway/connector.mjs';
 import {
   loadGatewayConnectorEntries, openSshTransportWithFallback, resolveConnectorEntryAuthSpec,
@@ -1606,6 +1606,9 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       assert.equal(missingRes.skipped, true);
 
       // Live local Switchframe supervisor pipe under canonical runtime/supervisor.json receives { cmd: 'reconcile', suiteId, reason }.
+      assert.equal(resolveSwitchframeRootFromFlags({ 'loadout-file': join(sfTmp, 'loadout', 'current.json') }), sfTmp);
+      assert.equal(resolveSwitchframeRootFromFlags({ 'switchframe-root': sfTmp }), sfTmp);
+      assert.equal(resolveSwitchframeRootFromFlags({}), null);
       await new Promise(r => mockSup.listen(mockPipe, r));
       mkdirSync(join(sfTmp, 'runtime'), { recursive: true });
       writeFileSync(join(sfTmp, 'runtime', 'supervisor.json'), JSON.stringify({ pipe: mockPipe }));
