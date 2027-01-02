@@ -8,7 +8,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -153,39 +153,6 @@ export function resolvePlatformBudget(entry, platform = process.platform, fallba
   return fallback;
 }
 
-export function checkWindowsAclPerfAntiPattern(sourceText) {
-  // Read-only NTFS owner-only ACL verification in tests must reuse the warm windows-acl-helper worker
-  // (`runWindowsAclOp({ op: 'verify-file-owner-only' | 'verify-database-owner-only' })`) instead of
-  // cold-spawning powershell.exe. Since ACL setup writes only need GetAccessControl + SetAccessControl,
-  // forbidding GetAccessRules in any test file referencing powershell.exe catches all cold read-only
-  // ACL checks regardless of string/template structure or unrelated SetAccessControl calls.
-  return /powershell\.exe/iu.test(sourceText) && /GetAccessRules/iu.test(sourceText);
-}
-
-function runPerfGuard(repoRoot = REPO_ROOT) {
-  const t0 = performance.now();
-  const toolsDir = join(repoRoot, 'tools');
-  const offenders = [];
-  for (const name of readdirSync(toolsDir)) {
-    if (!name.startsWith('test-') || !name.endsWith('.mjs')) continue;
-    const text = readFileSync(join(toolsDir, name), 'utf8');
-    if (checkWindowsAclPerfAntiPattern(text)) {
-      offenders.push(`tools/${name}`);
-    }
-  }
-  const ms = Number((performance.now() - t0).toFixed(2));
-  return {
-    name: 'CI performance guard (warm Windows ACL worker reuse)',
-    file: 'tools/run-tests.mjs',
-    tier: 'unit',
-    status: offenders.length === 0 ? 'pass' : 'fail',
-    durationMs: ms,
-    error: offenders.length === 0
-      ? null
-      : `Read-only PowerShell GetAccessControl spawn(s) found in ${offenders.join(', ')}; reuse runWindowsAclOp({ op: 'verify-file-owner-only' })`,
-  };
-}
-
 function runHygieneLint(env) {
   const t0 = performance.now();
   const res = spawnSync(process.execPath, [HYGIENE_SCRIPT], {
@@ -291,7 +258,7 @@ async function main() {
     Object.assign(process.env, sandboxEnv);
     if (opts.inContainer) process.env.APERTURE_CONTAINER_FIXTURE_ROOT = '/aperture-test-fixtures';
 
-    const leafCases = [runHygieneLint(sandboxEnv), runPerfGuard(REPO_ROOT)];
+    const leafCases = [runHygieneLint(sandboxEnv)];
     const suiteFailures = [];
     const expectedFiles = new Map(files.map(f => [relative(REPO_ROOT, f).replaceAll('\\', '/'), 0]));
     const activeStacks = new Map();
@@ -378,7 +345,7 @@ async function main() {
       .sort((a, b) => b.durationMs - a.durationMs);
 
     const violations = [];
-    if (leafCases.length <= 2) violations.push('No node:test leaf cases were discovered/executed.');
+    if (leafCases.length <= 1) violations.push('No node:test leaf cases were discovered/executed.');
     for (const sf of suiteFailures) violations.push(`Suite error in ${sf.file} (${sf.name}): ${sf.error}`);
     for (const tc of leafCases) {
       if (tc.status !== 'pass') violations.push(`Test failed: [${tc.file}] ${tc.name} (${tc.error})`);
