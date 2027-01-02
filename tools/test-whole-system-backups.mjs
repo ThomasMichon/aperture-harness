@@ -28,6 +28,7 @@ import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { openRelationalGatewayStore } from '../modules/gateway/pg-state-store.mjs';
 import { openResourceFence } from '../modules/gateway/resource-fence.mjs';
 import { openWriteBroker } from '../modules/gateway/write-broker.mjs';
+import { runWindowsAclOp } from '../modules/gateway/windows-acl-helper.mjs';
 import { openSessionLogCatalog } from '../modules/session-logging/catalog.mjs';
 import { ingestSessionSourceDelta, isTerminalBoundaryAccounted, loadSourceCursor, markSourceTerminal } from '../modules/session-logging/ingest.mjs';
 import { main as runGantry } from '../modules/gantry/cli.mjs';
@@ -1064,24 +1065,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     }
     assert.equal(backup.computeBackupPath, `${backup.backupPath}.compute-pools.sqlite`);
     if (process.platform === 'win32') {
-      const sysRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
-      const script = `
-        $ErrorActionPreference = 'Stop'
-        $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
-        $acl = [IO.File]::GetAccessControl($env:COMPUTE_SNAPSHOT_TEST_PATH)
-        $permissions = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
-        if (!$permissions.Count) { throw 'Expected an owner access rule' }
-        foreach ($entry in $permissions) {
-          if ($entry.IdentityReference -ne $user) {
-            throw 'Snapshot has an access rule for another principal'
-          }
-        }
-      `;
-      const acl = spawnSync(join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-        ['-NoProfile', '-NonInteractive', '-Command', script], {
-          env: { ...process.env, COMPUTE_SNAPSHOT_TEST_PATH: backup.computeBackupPath }, encoding: 'utf8', windowsHide: true,
-        });
-      assert.equal(acl.status, 0, acl.stderr || acl.error?.message);
+      assert.equal(runWindowsAclOp({ op: 'verify-file-owner-only', path: backup.computeBackupPath }), true, 'Compute snapshot ACL must be owner-only');
     } else {
       assert.equal(statSync(backup.computeBackupPath).mode & 0o777, 0o600);
     }

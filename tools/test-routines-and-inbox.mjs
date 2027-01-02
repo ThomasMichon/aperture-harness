@@ -18,6 +18,7 @@ import {
   snapshotRoutinesDatabase,
 } from '../modules/gateway/routines-and-inbox.mjs';
 import { renderObservatoryHtml } from '../modules/gateway/web-ui.mjs';
+import { runWindowsAclOp } from '../modules/gateway/windows-acl-helper.mjs';
 
 function fixtureDb(t) {
   const dir = mkdtempSync(join(tmpdir(), 'ap-routines-'));
@@ -74,17 +75,7 @@ describe('Routine and Inbox regression cases', () => {
       store.registerRoutine({ routineId: 'snapshotted', title: 'Private routine' });
       store.snapshot(path);
       if (process.platform !== 'win32') assert.equal(statSync(path).mode & 0o777, 0o600);
-      else {
-        const powershell = join(process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows',
-          'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-        const result = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', `
-          $ErrorActionPreference = 'Stop'
-          $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
-          $rules = [IO.File]::GetAccessControl($env:APERTURE_TEST_SNAPSHOT).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
-          if (!$rules.Count -or ($rules | Where-Object { $_.IdentityReference -ne $user })) { exit 1 }
-        `], { env: { ...process.env, APERTURE_TEST_SNAPSHOT: path }, windowsHide: true, timeout: 5000, encoding: 'utf8' });
-        assert.equal(result.status, 0, result.stderr);
-      }
+      else assert.equal(runWindowsAclOp({ op: 'verify-file-owner-only', path }), true, 'Snapshot ACL must be owner-only');
       const saved = readFileSync(path);
       assert.throws(() => store.snapshot(path), { code: 'EEXIST' });
       assert.deepEqual(readFileSync(path), saved);
@@ -721,7 +712,7 @@ describe('Routine and Inbox regression cases', () => {
     }
   });
 
-  test('newer routine schemas are rejected without altering the database', t => {
+  test('[os-boundary] newer routine schemas are rejected without altering the database', t => {
     const path = fixtureDb(t);
     const db = new DatabaseSync(path);
     db.exec("CREATE TABLE routines_meta (key TEXT PRIMARY KEY, value TEXT); INSERT INTO routines_meta VALUES ('schemaVersion', '99');");
@@ -731,7 +722,7 @@ describe('Routine and Inbox regression cases', () => {
     assert.deepEqual(readFileSync(path), bytes);
   });
 
-  test('competing starts claim before spawning, and registration preserves the active routine', async t => {
+  test('[os-boundary] competing starts claim before spawning, and registration preserves the active routine', async t => {
     const path = fixtureDb(t);
     let now = Date.UTC(2026, 0, 1);
     const store = openRoutinesAndInboxStore(path, { nowMs: () => now });
@@ -904,7 +895,7 @@ describe('Routine and Inbox regression cases', () => {
     }
   });
 
-  test('routine capacity excludes competing starts and skips scheduled slots until the session retires', async t => {
+  test('[os-boundary] routine capacity excludes competing starts and skips scheduled slots until the session retires', async t => {
     const path = fixtureDb(t);
     let now = Date.UTC(2026, 0, 1, 9);
     const store = openRoutinesAndInboxStore(path, { nowMs: () => now });
@@ -1065,7 +1056,7 @@ describe('Routine and Inbox regression cases', () => {
     }
   });
 
-  test('Gateway retries a transient routines database open failure after backoff', async t => {
+  test('[os-boundary] Gateway retries a transient routines database open failure after backoff', async t => {
     const path = fixtureDb(t);
     let now = Date.now();
     t.mock.method(Date, 'now', () => now);

@@ -229,7 +229,7 @@ describe('Phase 6.3 incremental compressed session logging (Zstd + SQLite/FTS5)'
     assert.equal(del.json.deleted, true);
   });
 
-  test('regression: long private keys, redaction preservation, cursor collisions, equal-size rotation, oversized lines, gap-only batches, and spool eviction retirement safety', () => {
+  test('[os-boundary] regression: long private keys, redaction preservation, cursor collisions, equal-size rotation, oversized lines, gap-only batches, and spool eviction retirement safety', () => {
     // 1. Long private key exceeding MAX_EXCERPT_CHARS never leaks key body bytes.
     const keyHeader = ['-----BEGIN', ' RSA PRIVATE KEY-----'].join('');
     const keyFooter = ['-----END', ' RSA PRIVATE KEY-----'].join('');

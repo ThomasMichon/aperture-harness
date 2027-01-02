@@ -18,6 +18,7 @@ import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
 import { createGatewayStateStore, restoreGatewayStateBackup, StateStoreError } from '../modules/gateway/state-store.mjs';
+import { runWindowsAclOp } from '../modules/gateway/windows-acl-helper.mjs';
 
 const worker = workerId => ({ workerId });
 const asWorker = (...ids) => ({ availableWorkers: ids.map(worker) });
@@ -2412,15 +2413,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
       sched.close();
     }
     if (process.platform === 'win32') {
-      const powershell = join(process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows',
-        'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-      const acl = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', `
-        $ErrorActionPreference = 'Stop'
-        $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
-        $rules = [IO.File]::GetAccessControl($env:AGENDA_TEST_SNAPSHOT).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
-        if (!$rules.Count -or @($rules | Where-Object { $_.IdentityReference -ne $user }).Count) { exit 1 }
-      `], { env: { ...process.env, AGENDA_TEST_SNAPSHOT: dest }, encoding: 'utf8', timeout: 5000 });
-      assert.equal(acl.status, 0, acl.error?.message ?? acl.stderr);
+      assert.equal(runWindowsAclOp({ op: 'verify-file-owner-only', path: dest }), true, 'Agenda snapshot ACL must be owner-only');
     } else {
       assert.equal(statSync(dest).mode & 0o777, 0o600);
     }
