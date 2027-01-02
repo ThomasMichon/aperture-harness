@@ -153,15 +153,82 @@ export function resolvePlatformBudget(entry, platform = process.platform, fallba
   return fallback;
 }
 
+function extractStringAndTemplateLiterals(sourceText) {
+  const literals = [];
+  const n = sourceText.length;
+  let i = 0;
+
+  function scanQuoted(quote) {
+    const start = i++;
+    while (i < n) {
+      const ch = sourceText[i];
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === quote || ch === '\n' || ch === '\r') {
+        if (ch === quote) i++;
+        break;
+      }
+      i++;
+    }
+    return sourceText.slice(start, i);
+  }
+
+  function scanTemplate() {
+    const start = i++;
+    while (i < n) {
+      const ch = sourceText[i];
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === '`') { i++; break; }
+      if (ch === '$' && sourceText[i + 1] === '{') {
+        i += 2;
+        let depth = 1;
+        while (i < n && depth > 0) {
+          const c = sourceText[i];
+          if (c === "'" || c === '"') { scanQuoted(c); continue; }
+          if (c === '`') { scanTemplate(); continue; }
+          if (c === '{') depth++;
+          else if (c === '}') depth--;
+          i++;
+        }
+        continue;
+      }
+      i++;
+    }
+    return sourceText.slice(start, i);
+  }
+
+  while (i < n) {
+    const ch = sourceText[i];
+    if (ch === '/' && sourceText[i + 1] === '/') {
+      i += 2;
+      while (i < n && sourceText[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && sourceText[i + 1] === '*') {
+      i += 2;
+      while (i < n && !(sourceText[i] === '*' && sourceText[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      literals.push(scanQuoted(ch));
+      continue;
+    }
+    if (ch === '`') {
+      literals.push(scanTemplate());
+      continue;
+    }
+    i++;
+  }
+  return literals;
+}
+
 export function checkWindowsAclPerfAntiPattern(sourceText) {
   // Read-only NTFS owner-only ACL verification scripts in tests must reuse the warm windows-acl-helper worker
   // (`runWindowsAclOp({ op: 'verify-file-owner-only' | 'verify-database-owner-only' })`) instead of cold-spawning
-  // powershell.exe. Inspect each string/template literal independently so unrelated SetAccessControl calls
-  // elsewhere in the same file cannot mask a read-only cold PowerShell ACL verification script.
+  // powershell.exe. Scan complete top-level string/template literals (including nested ${...} interpolations)
+  // independently so unrelated SetAccessControl calls elsewhere in a file cannot mask a read-only cold check.
   if (!/powershell\.exe/iu.test(sourceText)) return false;
-  const literalRe = /`(?:\\.|[^`\\])*`|'(?:\\.|[^'\\\r\n])*'|"(?:\\.|[^"\\\r\n])*"/gu;
-  for (const match of sourceText.matchAll(literalRe)) {
-    const snippet = match[0];
+  for (const snippet of extractStringAndTemplateLiterals(sourceText)) {
     if (/GetAccessControl/u.test(snippet) && /GetAccessRules/u.test(snippet) && !/SetAccessControl/u.test(snippet)) {
       return true;
     }

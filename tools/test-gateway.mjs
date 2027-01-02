@@ -1640,6 +1640,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       const sac = ['Set', 'AccessControl'].join('');
       const psExe = ['powershell', '.exe'].join('');
       assert.equal(checkWindowsAclPerfAntiPattern(`spawnSync('${psExe}', ['[IO.File]::${gac}($p).${gar}($true,$true,$t)'])`), true);
+      assert.equal(checkWindowsAclPerfAntiPattern(`spawnSync('${psExe}', [\`$a = [IO.File]::${gac}($p); \${\`$a.${gar}($true,$true,$t)\`}\`])`), true);
       assert.equal(checkWindowsAclPerfAntiPattern(`// ${psExe}\nwindowsAcl(p, \`${sac}($p,$a)\`); windowsAcl(p, \`${gac}($p).${gar}($t)\`)`), true);
       assert.equal(checkWindowsAclPerfAntiPattern(`spawnSync('${psExe}', ['${gac}($p); ${sac}($p, $acl)'])`), false);
       assert.equal(checkWindowsAclPerfAntiPattern("runWindowsAclOp({ op: 'verify-file-owner-only', path })"), false);
