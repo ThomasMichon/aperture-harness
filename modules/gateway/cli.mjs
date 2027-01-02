@@ -64,6 +64,18 @@ export function resolveSwitchframeRootFromFlags(flags = {}) {
   return null;
 }
 
+export function formatReconcileNudgeOutcome(msg, res) {
+  return {
+    event: res?.ok ? 'gateway-connector-reconcile-nudge-delivered' : 'gateway-connector-reconcile-nudge-skipped',
+    suiteId: typeof msg?.suiteId === 'string' ? msg.suiteId : null,
+    branch: typeof msg?.branch === 'string' ? msg.branch : null,
+    revision: typeof msg?.revision === 'string' ? msg.revision.slice(0, 12) : null,
+    source: typeof msg?.source === 'string' ? msg.source : null,
+    ok: Boolean(res?.ok),
+    ...(res?.ok ? {} : { reason: typeof res?.reason === 'string' ? res.reason : 'unknown' }),
+  };
+}
+
 export async function nudgeLocalSwitchframeSupervisor({
   suiteId = null,
   reason = 'gateway-nudge',
@@ -1791,6 +1803,10 @@ export async function main(argv) {
               suiteId: msg?.suiteId || null,
               reason: msg?.source || 'gateway-nudge',
               switchframeRoot,
+            }).then(res => {
+              console.error(JSON.stringify(formatReconcileNudgeOutcome(msg, res)));
+            }).catch(err => {
+              console.error(JSON.stringify(formatReconcileNudgeOutcome(msg, { ok: false, reason: err?.message || String(err) })));
             });
           },
         });

@@ -14,7 +14,7 @@ import {
   createMultiVerifier, createStaticTokenVerifier, generateAdminKeyPair, signAdminGrant,
 } from '../modules/gateway/auth.mjs';
 import { mergeUpgradeHeaders, normalizeUpgradeHeaders } from '../modules/gateway/carriers.mjs';
-import { nudgeLocalSwitchframeSupervisor, parseArgs, resolveSwitchframeRootFromFlags, resolveWsHeadersSpecAsync, watchSwitchframeGeneration } from '../modules/gateway/cli.mjs';
+import { formatReconcileNudgeOutcome, nudgeLocalSwitchframeSupervisor, parseArgs, resolveSwitchframeRootFromFlags, resolveWsHeadersSpecAsync, watchSwitchframeGeneration } from '../modules/gateway/cli.mjs';
 import { createGatewayConnector, defaultConnectorPipe } from '../modules/gateway/connector.mjs';
 import {
   loadGatewayConnectorEntries, openSshTransportWithFallback, resolveConnectorEntryAuthSpec,
@@ -1620,6 +1620,14 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       assert.equal(ipcReply.ok, true);
       assert.equal(ipcReply.accepted, true);
       assert.deepEqual(receivedIpc[0], { cmd: 'reconcile', suiteId: 'aperture-harness', reason: 'gateway-nudge' });
+      assert.deepEqual(
+        formatReconcileNudgeOutcome({ suiteId: 'aperture-harness', branch: 'current', revision: 'abcdef0123456789', source: 'github-actions' }, ipcReply),
+        { event: 'gateway-connector-reconcile-nudge-delivered', suiteId: 'aperture-harness', branch: 'current', revision: 'abcdef012345', source: 'github-actions', ok: true },
+      );
+      assert.deepEqual(
+        formatReconcileNudgeOutcome({ suiteId: 'aperture-harness' }, missingRes),
+        { event: 'gateway-connector-reconcile-nudge-skipped', suiteId: 'aperture-harness', branch: null, revision: null, source: null, ok: false, reason: 'supervisor-pipe-not-found' },
+      );
     } finally {
       await new Promise(r => mockSup.close(() => r()));
       await connA.close();
