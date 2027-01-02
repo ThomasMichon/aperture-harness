@@ -19,7 +19,7 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const HYGIENE_SCRIPT = join(REPO_ROOT, 'tools', 'hygiene-lint.mjs');
 const CLI_ENTRY = join(REPO_ROOT, 'modules', 'gateway', 'cli.mjs');
 // Heavy OS-process/disk suites (synchronous=FULL SQLite, Git, PowerShell ACLs, Named Pipes) that run uncontended
-// on Windows to prevent storage-flush contention, while the 29 remaining suites run with bounded concurrency.
+// on Windows to prevent storage-flush contention, while the 28 remaining suites run with bounded concurrency.
 const WINDOWS_SERIAL_UNIT_FILES = new Set([
   join(REPO_ROOT, 'tools', 'test-whole-system-backups.mjs'),
   join(REPO_ROOT, 'tools', 'test-fencing-and-broker.mjs'),
