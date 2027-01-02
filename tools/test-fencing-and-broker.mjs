@@ -561,7 +561,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     } finally { broker.close(); }
   });
 
-  test('broker sanitizes every provider diagnostic before storing or returning it', async () => {
+  test('[os-boundary] broker sanitizes every provider diagnostic before storing or returning it', async () => {
     const dbPath = join(makeTmp('broker-diagnostics-'), 'broker.sqlite');
     const broker = openWriteBroker(dbPath);
     const { grantId } = broker.issueGrant({ actor: 'worker-a', repo: 'example/repo', allowedOperations: ['pr.comment'] });
