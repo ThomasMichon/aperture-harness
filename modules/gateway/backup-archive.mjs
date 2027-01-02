@@ -1602,12 +1602,15 @@ export async function createWholeSystemBackup({
       let currentBranch = null;
       if (!existsSync(join(absWikiDir, 'commondir'))) {
         const headPath = join(absWikiDir, 'HEAD');
-        const headRaw = existsSync(headPath) ? readFileSync(headPath, 'utf8').trim() : '';
+        const headStat = lstatSync(headPath, { throwIfNoEntry: false });
+        const headRaw = headStat && !headStat.isSymbolicLink() && headStat.isFile()
+          ? readFileSync(headPath, 'utf8').trim() : '';
         if (headRaw.startsWith('ref: ')) {
           const candidate = headRaw.slice(5).trim();
           if (candidate.startsWith('refs/heads/') && !candidate.includes('..')) {
             const targetPath = join(absWikiDir, ...candidate.split('/'));
-            if (existsSync(targetPath) && /^[0-9a-f]{40}$/u.test(readFileSync(targetPath, 'utf8').trim())) {
+            const targetStat = lstatSync(targetPath, { throwIfNoEntry: false });
+            if (targetStat && !targetStat.isSymbolicLink() && targetStat.isFile() && /^[0-9a-f]{40}$/u.test(readFileSync(targetPath, 'utf8').trim())) {
               currentBranch = candidate;
             }
           }

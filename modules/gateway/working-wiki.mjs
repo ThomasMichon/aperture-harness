@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
 // Tier 3 Internal Working Wiki for Aperture Gateway:
@@ -82,13 +82,14 @@ export function openWorkingWiki(repoDir, {
   if (branch == null) {
     if (hasHead) {
       let fastBranch = null;
-      if (!existsSync(join(absRepoDir, 'commondir'))) {
+      if (!existsSync(join(absRepoDir, 'commondir')) && !lstatSync(headPath).isSymbolicLink()) {
         const headRaw = readFileSync(headPath, 'utf8').trim();
         if (headRaw.startsWith('ref: ')) {
           const candidate = headRaw.slice(5).trim();
           if (candidate.startsWith('refs/heads/') && !candidate.includes('..') && /^refs\/heads\/[A-Za-z0-9._/-]{1,64}$/u.test(candidate)) {
             const targetPath = join(absRepoDir, ...candidate.split('/'));
-            if (!existsSync(targetPath) || OID_RE.test(readFileSync(targetPath, 'utf8').trim())) {
+            const targetStat = lstatSync(targetPath, { throwIfNoEntry: false });
+            if (!targetStat || (!targetStat.isSymbolicLink() && targetStat.isFile() && OID_RE.test(readFileSync(targetPath, 'utf8').trim()))) {
               fastBranch = candidate;
             }
           }
