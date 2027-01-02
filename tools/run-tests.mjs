@@ -28,6 +28,7 @@ const WINDOWS_SERIAL_UNIT_FILES = new Set([
   join(REPO_ROOT, 'tools', 'test-compute-pools.mjs'),
   join(REPO_ROOT, 'tools', 'test-forum-and-steering-cards.mjs'),
   join(REPO_ROOT, 'tools', 'test-forge-prs.mjs'),
+  join(REPO_ROOT, 'tools', 'test-multiforge-prs.mjs'),
   join(REPO_ROOT, 'tools', 'test-gateway.mjs'),
   join(REPO_ROOT, 'tools', 'test-gateway-state.mjs'),
   join(REPO_ROOT, 'tools', 'test-routines-and-inbox.mjs'),
