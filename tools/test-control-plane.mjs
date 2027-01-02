@@ -1909,7 +1909,7 @@ test('[os-boundary] venues.provision + createWorktreeAllocator: creates real mul
   mkdirSync(hooksDir);
   writeFileSync(join(hooksDir, 'post-checkout'), '#!/bin/sh\nprintf ran > hook-ran.txt\n', { mode: 0o755 });
 
-  const { hub, wsUrl } = await startFixtureHub(tmp);
+  const { hub, wsUrl } = await startFixtureHub(null, { stateStore: createGatewayStateStore({ statePath: null }), closeStateStore: true });
   const hostConn = createGatewayConnector({
     machineId: 'ahp-host-box',
     endpoints: [wsUrl],
@@ -2164,7 +2164,7 @@ test('[os-boundary] venues.provision + createWorktreeAllocator: creates real mul
   }
 });
 
-test('venues.provision guards: clean Git env, scoped idempotency, routing names, invalid branches, and zero-inference', async () => {
+test('[os-boundary] venues.provision guards: clean Git env, scoped idempotency, routing names, invalid branches, and zero-inference', async () => {
   const cleanEnv = buildCleanGitEnv({ PATH: '/usr/bin', GIT_DIR: '/evil/.git', GIT_WORK_TREE: '/evil' });
   assert.equal(cleanEnv.GIT_DIR, undefined);
   assert.equal(cleanEnv.GIT_WORK_TREE, undefined);
@@ -2646,9 +2646,8 @@ test('AHP chat send bounds retained reply text and part count while streaming', 
   assert.equal(manyParts.truncated, true);
 });
 
-test('[os-boundary] Session lifecycle (stop/resume/close with claim gate), fuzzy venueSources.list, and allocator restart continuity', async () => {
-
-  // Full Gateway integration: fuzzy venueSources.list, Stop -> Resume -> Close claim gate, and Allocator restart continuity
+test('[os-boundary] Session lifecycle (stop/resume/close with claim gate) and fuzzy venueSources.list', async () => {
+  // Full Gateway integration: fuzzy venueSources.list and Stop -> Resume -> Close claim gate
   const tmp = makeTempDir('ap-ctrl-lifecycle-');
   const repoAnchor = join(tmp, 'repo-demo');
   const repoKey = 'github:github.com/org/demo-repo';
@@ -2656,12 +2655,10 @@ test('[os-boundary] Session lifecycle (stop/resume/close with claim gate), fuzzy
   mkdirSync(repoAnchor, { recursive: true });
   mkdirSync(worktreesRoot, { recursive: true });
 
-  const { hub, wsUrl } = await startFixtureHub(tmp);
+  const { hub, wsUrl } = await startFixtureHub(null, { stateStore: createGatewayStateStore({ statePath: null }), closeStateStore: true });
   const hostConn = createGatewayConnector({ machineId: 'host-lc', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' } });
   const allocConn1 = createGatewayConnector({ machineId: 'alloc-lc', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' } });
-  let allocConn2 = null;
   let alloc1 = null;
-  let alloc2 = null;
   const hostEvents = [];
 
   try {
@@ -2782,9 +2779,89 @@ test('[os-boundary] Session lifecycle (stop/resume/close with claim gate), fuzzy
       err => err.code === 'conflict',
     );
 
+    // Web UI includes 1-click Copy IDs, Debug JSON, Stop/Resume/Close controls, F5 draft cache, and adaptive health refresh
+    const uiHtml = renderObservatoryHtml({ title: 'Lifecycle UI', namespace: 'demo' });
+    assert.match(uiHtml, /btn-copy-debug/u);
+    assert.match(uiHtml, /chat-id-strip/u);
+    assert.match(uiHtml, /btn-stop-session/u);
+    assert.match(uiHtml, /btn-resume-session/u);
+    assert.match(uiHtml, /btn-close-session/u);
+    assert.match(uiHtml, /aperture\.ui\./u);
+    assert.match(uiHtml, /scheduleAdaptiveRefresh/u);
+
+    ctrl.close();
+  } finally {
+    if (alloc1) await alloc1.disposeAll();
+    await Promise.all([
+      hostConn.close().catch(() => {}),
+      allocConn1.close().catch(() => {}),
+    ]);
+    await hub.close().catch(() => {});
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[os-boundary] Worktree allocator restart continuity preserves draining lease and rejects path escape', async () => {
+  const tmp = makeTempDir('ap-ctrl-alloc-restart-');
+  const repoAnchor = join(tmp, 'repo-demo');
+  const repoKey = 'github:github.com/org/demo-repo';
+  const worktreesRoot = join(tmp, 'worktrees');
+  mkdirSync(repoAnchor, { recursive: true });
+  mkdirSync(worktreesRoot, { recursive: true });
+
+  const { hub, wsUrl } = await startFixtureHub(null, { stateStore: createGatewayStateStore({ statePath: null }), closeStateStore: true });
+  const hostConn = createGatewayConnector({ machineId: 'host-lc', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' } });
+  const allocConn1 = createGatewayConnector({ machineId: 'alloc-lc', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' } });
+  let allocConn2 = null;
+  let alloc1 = null;
+  let alloc2 = null;
+
+  try {
+    await Promise.all([hostConn.start(), allocConn1.start()]);
+    await hostConn.registerProvider({
+      service: 'ahp-host',
+      role: 'provider',
+      generation: 1,
+      capabilities: ['ahp/1.0'],
+      onStream: makeJsonRpcProviderHandler(req => {
+        if (req.op === 'ping') return { ok: true };
+        if (req.op === 'session.create') return { ok: true, sessionId: req.sessionId || 'sess-lc-restart', sessionUri: `ahp-session:/${req.sessionId || 'sess-lc-restart'}` };
+        if (req.op === 'session.suspend') return { ok: true, sessionId: req.sessionId, suspended: true, resumable: true };
+        return { ok: false, message: `Unsupported: ${req.op}` };
+      }),
+    });
+
+    const ctrl = createGatewayControlClient({ connector: hostConn });
+    await ctrl.call('hosts.upsert', { hostId: 'host-lc-1', machineId: 'host-lc', service: 'ahp-host', harnessMode: 'checkout-free' });
+
+    const fakeGit = async args => {
+      const dst = args[args.length - 2];
+      if (args.includes('add') && dst) mkdirSync(dst, { recursive: true });
+      return { status: 0, stdout: '', stderr: '' };
+    };
+    const makeFakeVenue = async ({ venueId, prefix, workspace }) => ({
+      tools: [`${prefix}_view`, `${prefix}_powershell`],
+      async status() { return { ok: true, venueId, prefix, workspace, tools: [`${prefix}_view`, `${prefix}_powershell`], venueModelRequests: 0 }; },
+      async attach(req) { return { sessionUri: req.sessionUri }; },
+      async reconcileAttachment(req) { return { ok: true, connected: true, sessionUri: req.sessionUri }; },
+      async detach() {},
+      async dispose() {},
+    });
+
+    alloc1 = createWorktreeAllocator({
+      machineId: 'alloc-lc',
+      worktreesRoot,
+      hostFenceDir: join(worktreesRoot, '.host-locks'),
+      sources: [{ sourceId: 'demo-repo', repo: 'org/demo-repo', repoKey, path: repoAnchor, kind: 'worktree-root', defaultPrefix: 'demo_repo' }],
+      gitRunner: fakeGit,
+      launchVenue: makeFakeVenue,
+    });
+    await registerWorktreeAllocatorOnGateway({ connector: allocConn1, allocator: alloc1, controlClient: ctrl, generation: 1 });
+
     // A replacement allocator can restore a workspace, but its response cannot settle the old runtime's lease.
     await ctrl.call('sessions.instantiate', { hostId: 'host-lc-1', sessionId: 'sess-lc-restart' });
-    const active = await ctrl.call('venues.attach', { venueId: prov.venue.venueId, sessionId: 'sess-lc-restart' });
+    const prov = await ctrl.call('venues.provision', { repo: 'demo-repo', sessionId: 'sess-lc-restart', prefix: 'custom_demo' });
+    const active = prov.attachment;
     assert.equal(active.status, 'attached');
     await alloc1.disposeAll();
     await allocConn1.close();
@@ -2812,16 +2889,6 @@ test('[os-boundary] Session lifecycle (stop/resume/close with claim gate), fuzzy
     assert.equal(escapedRes.ok, false);
     const anchorRes = await alloc2.handleVenueRpc({ op: 'status', venueId: 'venue-anchor', sourceId: 'demo-repo', workspace: repoAnchor, prefix: 'demo_repo' });
     assert.equal(anchorRes.ok, false);
-
-    // Web UI includes 1-click Copy IDs, Debug JSON, Stop/Resume/Close controls, F5 draft cache, and adaptive health refresh
-    const uiHtml = renderObservatoryHtml({ title: 'Lifecycle UI', namespace: 'demo' });
-    assert.match(uiHtml, /btn-copy-debug/u);
-    assert.match(uiHtml, /chat-id-strip/u);
-    assert.match(uiHtml, /btn-stop-session/u);
-    assert.match(uiHtml, /btn-resume-session/u);
-    assert.match(uiHtml, /btn-close-session/u);
-    assert.match(uiHtml, /aperture\.ui\./u);
-    assert.match(uiHtml, /scheduleAdaptiveRefresh/u);
 
     ctrl.close();
   } finally {

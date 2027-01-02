@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -314,7 +314,13 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
     assert.equal(bundled.bundled, true);
     assert.equal(existsSync(bundleOut), true);
 
-    // Guardrail: adding an external Git remote must fail closed (local-only, never pushed to GitHub).
+    // Guardrail: adding an external Git remote (direct or via [include] config) must fail closed.
+    const includeDir = makeTmp('tier3-wiki-include-');
+    const incWiki = openWorkingWiki(join(includeDir, 'wiki.git'));
+    writeFileSync(join(includeDir, 'extra.gitconfig'), '[remote "sneaky"]\n\turl = https://example.invalid/sneaky.git\n');
+    writeFileSync(join(incWiki.repoDir, 'config'), `${readFileSync(join(incWiki.repoDir, 'config'), 'utf8')}\n[include]\n\tpath = ${join(includeDir, 'extra.gitconfig').replaceAll('\\', '/')}\n`);
+    assert.throws(() => incWiki.putPage('topics/other.md', 'nope'), /zero Git remotes/iu);
+
     spawnSync('git', ['--git-dir', sharedWiki.repoDir, 'remote', 'add', 'origin', 'https://example.invalid/forbidden.git'], { windowsHide: true });
     assert.throws(() => sharedWiki.putPage('topics/other.md', 'nope'), /zero Git remotes/iu);
   });

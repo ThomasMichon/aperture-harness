@@ -22,22 +22,9 @@ const CLI_ENTRY = join(REPO_ROOT, 'modules', 'gateway', 'cli.mjs');
 // while all remaining unit suites run with bounded concurrency.
 const WINDOWS_SERIAL_UNIT_FILES = new Set([
   join(REPO_ROOT, 'tools', 'test-whole-system-backups.mjs'),
-  join(REPO_ROOT, 'tools', 'test-fencing-and-broker.mjs'),
+  join(REPO_ROOT, 'tools', 'test-control-plane.mjs'),
   join(REPO_ROOT, 'tools', 'test-gateway.mjs'),
   join(REPO_ROOT, 'tools', 'test-gateway-state.mjs'),
-  join(REPO_ROOT, 'tools', 'test-control-plane.mjs'),
-  join(REPO_ROOT, 'tools', 'test-projected-machine-venues.mjs'),
-  join(REPO_ROOT, 'tools', 'test-thread-custody-disposal.mjs'),
-  join(REPO_ROOT, 'tools', 'test-forge-prs.mjs'),
-  join(REPO_ROOT, 'tools', 'test-multiforge-prs.mjs'),
-  join(REPO_ROOT, 'tools', 'test-compute-pools.mjs'),
-  join(REPO_ROOT, 'tools', 'test-agenda-scheduler.mjs'),
-  join(REPO_ROOT, 'tools', 'test-agent-queues.mjs'),
-  join(REPO_ROOT, 'tools', 'test-fleet-steward.mjs'),
-  join(REPO_ROOT, 'tools', 'test-forum-and-steering-cards.mjs'),
-  join(REPO_ROOT, 'tools', 'test-routing-intake.mjs'),
-  join(REPO_ROOT, 'tools', 'test-routines-and-inbox.mjs'),
-  join(REPO_ROOT, 'tools', 'test-session-logging.mjs'),
 ]);
 const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-gateway.mjs'),

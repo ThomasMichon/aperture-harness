@@ -1598,9 +1598,16 @@ export async function createWholeSystemBackup({
 
     // Recheck the Wiki after all catalog cuts: the bundle pins bytes, not the live branch tip.
     if (capturedWiki) {
-      const branch = runGit(['symbolic-ref', 'HEAD'], { cwd: resolve(wikiRepoDir), allowFailure: true });
-      if (branch.status !== 0 || branch.stdout.trim() !== tier3Meta.branch
-        || capturedWiki.headOid() !== tier3Meta.headOid) {
+      const headPath = join(resolve(wikiRepoDir), 'HEAD');
+      const headRaw = existsSync(headPath) ? readFileSync(headPath, 'utf8').trim() : '';
+      let currentBranch = null;
+      if (headRaw.startsWith('ref: ')) {
+        currentBranch = headRaw.slice(5).trim();
+      } else {
+        const branch = runGit(['symbolic-ref', 'HEAD'], { cwd: resolve(wikiRepoDir), allowFailure: true });
+        if (branch.status === 0) currentBranch = branch.stdout.trim();
+      }
+      if (currentBranch !== tier3Meta.branch || capturedWiki.headOid() !== tier3Meta.headOid) {
         throw new Error('Consistent cross-tier backup cut aborted: Working Wiki HEAD changed during snapshot; retry with a quiesced Wiki');
       }
     }
