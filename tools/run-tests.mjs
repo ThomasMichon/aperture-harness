@@ -229,7 +229,7 @@ export function checkWindowsAclPerfAntiPattern(sourceText) {
   // independently so unrelated SetAccessControl calls elsewhere in a file cannot mask a read-only cold check.
   if (!/powershell\.exe/iu.test(sourceText)) return false;
   for (const snippet of extractStringAndTemplateLiterals(sourceText)) {
-    if (/GetAccessControl/u.test(snippet) && /GetAccessRules/u.test(snippet) && !/SetAccessControl/u.test(snippet)) {
+    if (/GetAccessControl/iu.test(snippet) && /GetAccessRules/iu.test(snippet) && !/SetAccessControl/iu.test(snippet)) {
       return true;
     }
   }
