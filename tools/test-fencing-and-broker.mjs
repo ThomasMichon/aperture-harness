@@ -2174,7 +2174,8 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     });
     const hub = createGatewayHub({
       resourceFence: fence,
-      statePath: join(makeTmp('fence-provider-case-'), 'state.json'),
+      stateStore: createGatewayStateStore({ statePath: null }),
+      closeStateStore: true,
       async verifyAuth({ auth }) {
         return auth.token === 'provider'
           ? { ok: true, principal: 'provider-a', roles: ['provider'] }
@@ -2217,7 +2218,8 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     }
     const hub = createGatewayHub({
       resourceFence: fence,
-      statePath: join(makeTmp('fence-admin-scope-'), 'state.json'),
+      stateStore: createGatewayStateStore({ statePath: null }),
+      closeStateStore: true,
       async verifyAuth({ auth }) {
         return {
           ok: true, principal: 'operator-a', roles: ['admin'],
@@ -2249,7 +2251,8 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     const fence = openResourceFence();
     const hub = createGatewayHub({
       resourceFence: fence,
-      statePath: join(makeTmp('fence-machine-policy-'), 'state.json'),
+      stateStore: createGatewayStateStore({ statePath: null }),
+      closeStateStore: true,
       statePolicy: {
         machineOwners: { 'Box-A': ['alice', 'carol'], 'box-a': ['bob', 'carol'] },
       },
@@ -2573,7 +2576,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     assert.equal(activeClose(), reload);
   });
 
-  test('promoting a state writer reconciles stale presence even with no authority databases', async () => {
+  test('[os-boundary] promoting a state writer reconciles stale presence even with no authority databases', async () => {
     const statePath = join(makeTmp('presence-promotion-'), 'gateway.json');
     const oldWriter = createGatewayStateStore({ statePath });
     oldWriter.upsertMachine({ machineId: 'stale-machine', status: 'online' });
@@ -2593,9 +2596,9 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     }
   });
 
-  test('[os-boundary] Gateway authority paths isolate state files and relational standby cannot advance authority', async () => {
+  test('[os-boundary] Gateway authority paths isolate state files and reject unscoped legacy fences', () => {
     assert.deepEqual(gatewayAuthorityStorePaths(), { resourceFencePath: null, writeBrokerPath: null });
-    const dir = makeTmp('relational-fence-');
+    const dir = makeTmp('relational-fence-paths-');
     const pathsA = gatewayAuthorityStorePaths({ statePath: join(dir, 'hub-a.json') });
     const pathsB = gatewayAuthorityStorePaths({ statePath: join(dir, 'hub-b.json') });
     assert.notEqual(pathsA.resourceFencePath, pathsB.resourceFencePath);
@@ -2615,6 +2618,10 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     assert.equal(gatewayAuthorityStorePaths({
       statePath: join(dir, 'hub-c.json'), cfg: { resourceFencePath: legacyFence },
     }).resourceFencePath, legacyFence);
+  });
+
+  test('[os-boundary] relational standby cannot advance authority until promoted to writer', async () => {
+    const dir = makeTmp('relational-fence-standby-');
     const sqlitePath = join(dir, 'relational.sqlite');
     const primary = await openRelationalGatewayStore({ sqlitePath, generation: 1, writerId: 'writer-a' });
     const successor = await openRelationalGatewayStore({ sqlitePath, generation: 2, writerId: 'writer-b', standby: true });
