@@ -11,7 +11,7 @@
   "manifestDir": "manifest",
   "release": {
     "version": "0.4.0",
-    "promotedAt": "2027-01-02T04:59:59.163Z"
+    "promotedAt": "2027-01-02T06:42:37.599Z"
   },
   "marketplace": {
     "path": "plugins",
@@ -19,7 +19,7 @@
   },
   "budgets": {
     "maxFileCount": 500,
-    "totalBytes": 5049851,
+    "totalBytes": 5050716,
     "fileCount": 146
   },
   "resources": {
