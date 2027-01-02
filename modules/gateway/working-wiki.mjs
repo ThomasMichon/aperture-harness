@@ -82,18 +82,22 @@ export function openWorkingWiki(repoDir, {
   if (branch == null) {
     if (hasHead) {
       let fastBranch = null;
-      if (!existsSync(join(absRepoDir, 'commondir')) && !lstatSync(headPath).isSymbolicLink()) {
-        const headRaw = readFileSync(headPath, 'utf8').trim();
-        if (headRaw.startsWith('ref: ')) {
-          const candidate = headRaw.slice(5).trim();
-          if (candidate.startsWith('refs/heads/') && !candidate.includes('..') && /^refs\/heads\/[A-Za-z0-9._/-]{1,64}$/u.test(candidate)) {
-            const targetPath = join(absRepoDir, ...candidate.split('/'));
-            const targetStat = lstatSync(targetPath, { throwIfNoEntry: false });
-            if (!targetStat || (!targetStat.isSymbolicLink() && targetStat.isFile() && OID_RE.test(readFileSync(targetPath, 'utf8').trim()))) {
-              fastBranch = candidate;
+      try {
+        if (!existsSync(join(absRepoDir, 'commondir')) && !existsSync(join(absRepoDir, 'reftable')) && !lstatSync(headPath).isSymbolicLink()) {
+          const headRaw = readFileSync(headPath, 'utf8').trim();
+          if (headRaw.startsWith('ref: ')) {
+            const candidate = headRaw.slice(5).trim();
+            if (candidate.startsWith('refs/heads/') && !candidate.includes('..') && /^refs\/heads\/[A-Za-z0-9._/-]{1,64}$/u.test(candidate)) {
+              const targetPath = join(absRepoDir, ...candidate.split('/'));
+              const targetStat = lstatSync(targetPath, { throwIfNoEntry: false });
+              if (!targetStat || (!targetStat.isSymbolicLink() && targetStat.isFile() && OID_RE.test(readFileSync(targetPath, 'utf8').trim()))) {
+                fastBranch = candidate;
+              }
             }
           }
         }
+      } catch {
+        fastBranch = null;
       }
       branch = fastBranch ?? runGit(absRepoDir, ['symbolic-ref', 'HEAD']).stdout.trim();
     } else {

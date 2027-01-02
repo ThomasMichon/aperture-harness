@@ -1600,21 +1600,25 @@ export async function createWholeSystemBackup({
     if (capturedWiki) {
       const absWikiDir = resolve(wikiRepoDir);
       let currentBranch = null;
-      if (!existsSync(join(absWikiDir, 'commondir'))) {
-        const headPath = join(absWikiDir, 'HEAD');
-        const headStat = lstatSync(headPath, { throwIfNoEntry: false });
-        const headRaw = headStat && !headStat.isSymbolicLink() && headStat.isFile()
-          ? readFileSync(headPath, 'utf8').trim() : '';
-        if (headRaw.startsWith('ref: ')) {
-          const candidate = headRaw.slice(5).trim();
-          if (candidate.startsWith('refs/heads/') && !candidate.includes('..')) {
-            const targetPath = join(absWikiDir, ...candidate.split('/'));
-            const targetStat = lstatSync(targetPath, { throwIfNoEntry: false });
-            if (targetStat && !targetStat.isSymbolicLink() && targetStat.isFile() && /^[0-9a-f]{40}$/u.test(readFileSync(targetPath, 'utf8').trim())) {
-              currentBranch = candidate;
+      try {
+        if (!existsSync(join(absWikiDir, 'commondir')) && !existsSync(join(absWikiDir, 'reftable'))) {
+          const headPath = join(absWikiDir, 'HEAD');
+          const headStat = lstatSync(headPath, { throwIfNoEntry: false });
+          const headRaw = headStat && !headStat.isSymbolicLink() && headStat.isFile()
+            ? readFileSync(headPath, 'utf8').trim() : '';
+          if (headRaw.startsWith('ref: ')) {
+            const candidate = headRaw.slice(5).trim();
+            if (candidate.startsWith('refs/heads/') && !candidate.includes('..')) {
+              const targetPath = join(absWikiDir, ...candidate.split('/'));
+              const targetStat = lstatSync(targetPath, { throwIfNoEntry: false });
+              if (targetStat && !targetStat.isSymbolicLink() && targetStat.isFile() && /^[0-9a-f]{40}$/u.test(readFileSync(targetPath, 'utf8').trim())) {
+                currentBranch = candidate;
+              }
             }
           }
         }
+      } catch {
+        currentBranch = null;
       }
       if (currentBranch === null) {
         const branch = runGit(['symbolic-ref', 'HEAD'], { cwd: absWikiDir, allowFailure: true });
