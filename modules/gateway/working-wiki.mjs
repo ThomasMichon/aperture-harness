@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
 // Tier 3 Internal Working Wiki for Aperture Gateway:
@@ -77,8 +77,33 @@ export function openWorkingWiki(repoDir, {
   defaultAuthorEmail = 'wiki@example.invalid',
 } = {}) {
   const absRepoDir = resolve(repoDir);
-  const hasHead = existsSync(join(absRepoDir, 'HEAD'));
-  branch ??= hasHead ? runGit(absRepoDir, ['symbolic-ref', 'HEAD']).stdout.trim() : DEFAULT_BRANCH;
+  const headPath = join(absRepoDir, 'HEAD');
+  const hasHead = existsSync(headPath);
+  if (branch == null) {
+    if (hasHead) {
+      let fastBranch = null;
+      try {
+        if (!existsSync(join(absRepoDir, 'commondir')) && !existsSync(join(absRepoDir, 'reftable')) && !lstatSync(headPath).isSymbolicLink()) {
+          const headRaw = readFileSync(headPath, 'utf8').trim();
+          if (headRaw.startsWith('ref: ')) {
+            const candidate = headRaw.slice(5).trim();
+            if (candidate.startsWith('refs/heads/') && !candidate.includes('..') && /^refs\/heads\/[A-Za-z0-9._/-]{1,64}$/u.test(candidate)) {
+              const targetPath = join(absRepoDir, ...candidate.split('/'));
+              const targetStat = lstatSync(targetPath, { throwIfNoEntry: false });
+              if (!targetStat || (!targetStat.isSymbolicLink() && targetStat.isFile() && OID_RE.test(readFileSync(targetPath, 'utf8').trim()))) {
+                fastBranch = candidate;
+              }
+            }
+          }
+        }
+      } catch {
+        fastBranch = null;
+      }
+      branch = fastBranch ?? runGit(absRepoDir, ['symbolic-ref', 'HEAD']).stdout.trim();
+    } else {
+      branch = DEFAULT_BRANCH;
+    }
+  }
   if (!branch.startsWith('refs/heads/') || !/^refs\/heads\/[A-Za-z0-9._/-]{1,64}$/u.test(branch) || branch.includes('..')) {
     throw new Error(`Invalid wiki branch ref: ${branch}`);
   }
@@ -91,7 +116,25 @@ export function openWorkingWiki(repoDir, {
   }
 
   function assertLocalOnlyNoRemotes() {
-    // Always query Git's effective remote list so remotes added via include/includeIf files can never bypass the guard.
+    // Fast path: buildIsolatedGitEnv() sets GIT_CONFIG_NOSYSTEM=1 and GIT_CONFIG_GLOBAL=/dev/null,
+    // so Git can only learn about remotes from <repo>/config (or included files), config.worktree,
+    // commondir redirects, or legacy remotes/branches dirs. Defer to `git remote` unless none apply.
+    let needsGitCheck = true;
+    try {
+      const cfgPath = join(absRepoDir, 'config');
+      if (existsSync(cfgPath)
+        && !existsSync(join(absRepoDir, 'commondir'))
+        && !existsSync(join(absRepoDir, 'config.worktree'))
+        && !existsSync(join(absRepoDir, 'remotes'))
+        && !existsSync(join(absRepoDir, 'branches'))) {
+        const cfg = readFileSync(cfgPath, 'utf8');
+        if (!/(?:remote|include|worktreeconfig)/iu.test(cfg)) needsGitCheck = false;
+      }
+    } catch {
+      needsGitCheck = true;
+    }
+    if (!needsGitCheck) return;
+    // Always query Git's effective remote list so remotes added via include/includeIf/worktree/commondir can never bypass the guard.
     const out = runGit(absRepoDir, ['remote']).stdout.trim();
     if (out.length > 0) {
       throw new Error(`Working Wiki must remain local-only with zero Git remotes (found: ${out.split(/\r?\n/u).join(', ')})`);
