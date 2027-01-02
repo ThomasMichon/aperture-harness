@@ -18,13 +18,20 @@ import { fileURLToPath } from 'node:url';
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const HYGIENE_SCRIPT = join(REPO_ROOT, 'tools', 'hygiene-lint.mjs');
 const CLI_ENTRY = join(REPO_ROOT, 'modules', 'gateway', 'cli.mjs');
-// Heavy OS-process/disk suites that run uncontended on Windows to avoid per-test I/O budget contention,
-// while all remaining unit suites run with bounded concurrency.
+// Heavy OS-process/disk suites (synchronous=FULL SQLite, Git, PowerShell ACLs, Named Pipes) that run uncontended
+// on Windows to prevent storage-flush contention, while the 29 remaining suites run with bounded concurrency.
 const WINDOWS_SERIAL_UNIT_FILES = new Set([
   join(REPO_ROOT, 'tools', 'test-whole-system-backups.mjs'),
+  join(REPO_ROOT, 'tools', 'test-fencing-and-broker.mjs'),
   join(REPO_ROOT, 'tools', 'test-control-plane.mjs'),
+  join(REPO_ROOT, 'tools', 'test-agenda-scheduler.mjs'),
+  join(REPO_ROOT, 'tools', 'test-compute-pools.mjs'),
+  join(REPO_ROOT, 'tools', 'test-forum-and-steering-cards.mjs'),
+  join(REPO_ROOT, 'tools', 'test-forge-prs.mjs'),
   join(REPO_ROOT, 'tools', 'test-gateway.mjs'),
   join(REPO_ROOT, 'tools', 'test-gateway-state.mjs'),
+  join(REPO_ROOT, 'tools', 'test-routines-and-inbox.mjs'),
+  join(REPO_ROOT, 'tools', 'test-tier2-tier3-storage.mjs'),
 ]);
 const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-gateway.mjs'),

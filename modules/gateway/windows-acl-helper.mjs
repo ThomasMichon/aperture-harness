@@ -55,6 +55,11 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
           [IO.File]::SetAccessControl($file, $privateFile)
         }
       }
+    } elseif ($op -eq 'verify-file-owner-only') {
+      $rules = [IO.File]::GetAccessControl($path).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+      if (!$rules.Count -or @($rules | Where-Object { $_.IdentityReference -ne $user }).Count) {
+        throw 'File ACL is not owner-only'
+      }
     } else {
       throw 'Unsupported ACL operation'
     }
@@ -69,7 +74,9 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
 const ENCODED_LOOP_SCRIPT = Buffer.from(POWERSHELL_LOOP_SCRIPT, 'utf16le').toString('base64');
 
 function formatRequestLine({ id, op, directoryOnly, pathB64 }) {
-  if (op !== 'staging' && op !== 'database') throw new Error('Unsupported ACL operation');
+  if (op !== 'staging' && op !== 'database' && op !== 'verify-file-owner-only') {
+    throw new Error('Unsupported ACL operation');
+  }
   return `${id}\t${op}\t${directoryOnly ? '1' : '0'}\t${pathB64}\n`;
 }
 

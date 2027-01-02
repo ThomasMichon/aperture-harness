@@ -18,6 +18,7 @@ import {
   snapshotRoutinesDatabase,
 } from '../modules/gateway/routines-and-inbox.mjs';
 import { renderObservatoryHtml } from '../modules/gateway/web-ui.mjs';
+import { runWindowsAclOp } from '../modules/gateway/windows-acl-helper.mjs';
 
 function fixtureDb(t) {
   const dir = mkdtempSync(join(tmpdir(), 'ap-routines-'));
@@ -74,17 +75,7 @@ describe('Routine and Inbox regression cases', () => {
       store.registerRoutine({ routineId: 'snapshotted', title: 'Private routine' });
       store.snapshot(path);
       if (process.platform !== 'win32') assert.equal(statSync(path).mode & 0o777, 0o600);
-      else {
-        const powershell = join(process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows',
-          'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-        const result = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', `
-          $ErrorActionPreference = 'Stop'
-          $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
-          $rules = [IO.File]::GetAccessControl($env:APERTURE_TEST_SNAPSHOT).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
-          if (!$rules.Count -or ($rules | Where-Object { $_.IdentityReference -ne $user })) { exit 1 }
-        `], { env: { ...process.env, APERTURE_TEST_SNAPSHOT: path }, windowsHide: true, timeout: 5000, encoding: 'utf8' });
-        assert.equal(result.status, 0, result.stderr);
-      }
+      else assert.equal(runWindowsAclOp({ op: 'verify-file-owner-only', path }), true, 'Snapshot ACL must be owner-only');
       const saved = readFileSync(path);
       assert.throws(() => store.snapshot(path), { code: 'EEXIST' });
       assert.deepEqual(readFileSync(path), saved);
