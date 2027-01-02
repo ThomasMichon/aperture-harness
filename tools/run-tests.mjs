@@ -196,6 +196,21 @@ function extractStringAndTemplateLiterals(sourceText) {
     return sourceText.slice(start, i);
   }
 
+  function scanRegex() {
+    i++; // consume opening '/'
+    let inClass = false;
+    while (i < n) {
+      const ch = sourceText[i];
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === '\n' || ch === '\r') break;
+      if (ch === '[') inClass = true;
+      else if (ch === ']') inClass = false;
+      else if (ch === '/' && !inClass) { i++; break; }
+      i++;
+    }
+  }
+
+  let prevSig = '';
   while (i < n) {
     const ch = sourceText[i];
     if (ch === '/' && sourceText[i + 1] === '/') {
@@ -209,14 +224,22 @@ function extractStringAndTemplateLiterals(sourceText) {
       i += 2;
       continue;
     }
+    if (ch === '/' && (!prevSig || '=(,:;[!&|?{}~+-*^%'.includes(prevSig))) {
+      scanRegex();
+      prevSig = '/';
+      continue;
+    }
     if (ch === "'" || ch === '"') {
       literals.push(scanQuoted(ch));
+      prevSig = ch;
       continue;
     }
     if (ch === '`') {
       literals.push(scanTemplate());
+      prevSig = '`';
       continue;
     }
+    if (!/\s/u.test(ch)) prevSig = ch;
     i++;
   }
   return literals;

@@ -1643,6 +1643,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       assert.equal(checkWindowsAclPerfAntiPattern(`spawnSync('${psExe}', ['[IO.File]::${gac.toLowerCase()}($p).${gar.toLowerCase()}($true,$true,$t)'])`), true);
       assert.equal(checkWindowsAclPerfAntiPattern(`spawnSync('${psExe}', [\`$a = [IO.File]::${gac}($p); \${\`$a.${gar}($true,$true,$t)\`}\`])`), true);
       assert.equal(checkWindowsAclPerfAntiPattern(`// ${psExe}\nwindowsAcl(p, \`${sac}($p,$a)\`); windowsAcl(p, \`${gac}($p).${gar}($t)\`)`), true);
+      assert.equal(checkWindowsAclPerfAntiPattern(`// ${psExe}\nconst r = /\`/u; windowsAcl(p, \`${gac}($p).${gar}($t)\`)`), true);
       assert.equal(checkWindowsAclPerfAntiPattern(`spawnSync('${psExe}', ['${gac}($p); ${sac.toLowerCase()}($p, $acl)'])`), false);
       assert.equal(checkWindowsAclPerfAntiPattern("runWindowsAclOp({ op: 'verify-file-owner-only', path })"), false);
     } finally {
