@@ -154,11 +154,19 @@ export function resolvePlatformBudget(entry, platform = process.platform, fallba
 }
 
 export function checkWindowsAclPerfAntiPattern(sourceText) {
-  // Read-only NTFS ACL assertions in tests must reuse the warm windows-acl-helper worker
-  // (`runWindowsAclOp({ op: 'verify-file-owner-only' })`) instead of cold-spawning powershell.exe.
-  const hasColdPs = /powershell\.exe/iu.test(sourceText);
-  const hasReadOnlyAcl = /GetAccessControl/u.test(sourceText) && !/SetAccessControl/u.test(sourceText);
-  return hasColdPs && hasReadOnlyAcl;
+  // Read-only NTFS owner-only ACL verification scripts in tests must reuse the warm windows-acl-helper worker
+  // (`runWindowsAclOp({ op: 'verify-file-owner-only' | 'verify-database-owner-only' })`) instead of cold-spawning
+  // powershell.exe. Inspect each string/template literal independently so unrelated SetAccessControl calls
+  // elsewhere in the same file cannot mask a read-only cold PowerShell ACL verification script.
+  if (!/powershell\.exe/iu.test(sourceText)) return false;
+  const literalRe = /`(?:\\.|[^`\\])*`|'(?:\\.|[^'\\\r\n])*'|"(?:\\.|[^"\\\r\n])*"/gu;
+  for (const match of sourceText.matchAll(literalRe)) {
+    const snippet = match[0];
+    if (/GetAccessControl/u.test(snippet) && /GetAccessRules/u.test(snippet) && !/SetAccessControl/u.test(snippet)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function runPerfGuard(repoRoot = REPO_ROOT) {

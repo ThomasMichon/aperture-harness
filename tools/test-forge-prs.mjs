@@ -16,6 +16,7 @@ import { openForgeStore } from '../modules/gateway/forge-store.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateStore, restoreGatewayStateBackup } from '../modules/gateway/state-store.mjs';
 import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
+import { runWindowsAclOp } from '../modules/gateway/windows-acl-helper.mjs';
 
 const github = normalizeForgeRepo('https://github.com/example/app');
 const gitea = normalizeForgeRepo('https://forge.example.org/example/app', { defaultForgeKind: 'gitea' });
@@ -2000,17 +2001,7 @@ test('[os-boundary] Forge secures its Windows database and new sidecars', { skip
   const store = openForgeStore(file);
   try {
     store.upsertRepo(github);
-    assert.equal(windowsAcl(file, `
-      $file = $env:APERTURE_FORGE_ACL_TEST_PATH
-      $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
-      function Check($acl) {
-        $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
-        if ($rules.Count -ne 1 -or $rules[0].IdentityReference -ne $user) { throw 'Expected owner-only storage' }
-      }
-      Check ([IO.Directory]::GetAccessControl([IO.Path]::GetDirectoryName($file)))
-      foreach ($path in @($file, "$file-wal", "$file-shm")) { Check ([IO.File]::GetAccessControl($path)) }
-      'private'
-    `), 'private');
+    assert.equal(runWindowsAclOp({ op: 'verify-database-owner-only', path: file }), true, 'Expected owner-only Forge database and sidecars');
   } finally { store.close(); }
 });
 

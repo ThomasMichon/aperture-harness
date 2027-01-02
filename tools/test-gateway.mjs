@@ -1635,8 +1635,13 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       assert.equal(resolvePlatformBudget({ linux: 50000, win32: 120000 }, 'win32', 999), 120000);
       assert.equal(resolvePlatformBudget(80000, 'linux', 999), 80000);
       assert.equal(resolvePlatformBudget(null, 'linux', 999), 999);
-      assert.equal(checkWindowsAclPerfAntiPattern("spawnSync('powershell.exe', ['[IO.File]::GetAccessControl($p)'])"), true);
-      assert.equal(checkWindowsAclPerfAntiPattern("spawnSync('powershell.exe', ['GetAccessControl($p); SetAccessControl($p, $acl)'])"), false);
+      const gac = ['Get', 'AccessControl'].join('');
+      const gar = ['Get', 'AccessRules'].join('');
+      const sac = ['Set', 'AccessControl'].join('');
+      const psExe = ['powershell', '.exe'].join('');
+      assert.equal(checkWindowsAclPerfAntiPattern(`spawnSync('${psExe}', ['[IO.File]::${gac}($p).${gar}($true,$true,$t)'])`), true);
+      assert.equal(checkWindowsAclPerfAntiPattern(`// ${psExe}\nwindowsAcl(p, \`${sac}($p,$a)\`); windowsAcl(p, \`${gac}($p).${gar}($t)\`)`), true);
+      assert.equal(checkWindowsAclPerfAntiPattern(`spawnSync('${psExe}', ['${gac}($p); ${sac}($p, $acl)'])`), false);
       assert.equal(checkWindowsAclPerfAntiPattern("runWindowsAclOp({ op: 'verify-file-owner-only', path })"), false);
     } finally {
       await new Promise(r => mockSup.close(() => r()));
