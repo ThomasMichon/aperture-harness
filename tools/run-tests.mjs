@@ -153,110 +153,13 @@ export function resolvePlatformBudget(entry, platform = process.platform, fallba
   return fallback;
 }
 
-function extractStringAndTemplateLiterals(sourceText) {
-  const literals = [];
-  const n = sourceText.length;
-  let i = 0;
-
-  function scanQuoted(quote) {
-    const start = i++;
-    while (i < n) {
-      const ch = sourceText[i];
-      if (ch === '\\') { i += 2; continue; }
-      if (ch === quote || ch === '\n' || ch === '\r') {
-        if (ch === quote) i++;
-        break;
-      }
-      i++;
-    }
-    return sourceText.slice(start, i);
-  }
-
-  function scanTemplate() {
-    const start = i++;
-    while (i < n) {
-      const ch = sourceText[i];
-      if (ch === '\\') { i += 2; continue; }
-      if (ch === '`') { i++; break; }
-      if (ch === '$' && sourceText[i + 1] === '{') {
-        i += 2;
-        let depth = 1;
-        while (i < n && depth > 0) {
-          const c = sourceText[i];
-          if (c === "'" || c === '"') { scanQuoted(c); continue; }
-          if (c === '`') { scanTemplate(); continue; }
-          if (c === '{') depth++;
-          else if (c === '}') depth--;
-          i++;
-        }
-        continue;
-      }
-      i++;
-    }
-    return sourceText.slice(start, i);
-  }
-
-  function scanRegex() {
-    i++; // consume opening '/'
-    let inClass = false;
-    while (i < n) {
-      const ch = sourceText[i];
-      if (ch === '\\') { i += 2; continue; }
-      if (ch === '\n' || ch === '\r') break;
-      if (ch === '[') inClass = true;
-      else if (ch === ']') inClass = false;
-      else if (ch === '/' && !inClass) { i++; break; }
-      i++;
-    }
-  }
-
-  let prevSig = '';
-  while (i < n) {
-    const ch = sourceText[i];
-    if (ch === '/' && sourceText[i + 1] === '/') {
-      i += 2;
-      while (i < n && sourceText[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === '/' && sourceText[i + 1] === '*') {
-      i += 2;
-      while (i < n && !(sourceText[i] === '*' && sourceText[i + 1] === '/')) i++;
-      i += 2;
-      continue;
-    }
-    if (ch === '/' && (!prevSig || '=(,:;[!&|?{}~+-*^%'.includes(prevSig))) {
-      scanRegex();
-      prevSig = '/';
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      literals.push(scanQuoted(ch));
-      prevSig = ch;
-      continue;
-    }
-    if (ch === '`') {
-      literals.push(scanTemplate());
-      prevSig = '`';
-      continue;
-    }
-    if (!/\s/u.test(ch)) prevSig = ch;
-    i++;
-  }
-  return literals;
-}
-
 export function checkWindowsAclPerfAntiPattern(sourceText) {
-  // Read-only NTFS owner-only ACL verification scripts in tests must reuse the warm windows-acl-helper worker
-  // (`runWindowsAclOp({ op: 'verify-file-owner-only' | 'verify-database-owner-only' })`) instead of cold-spawning
-  // powershell.exe. Scan complete top-level string/template literals (including nested ${...} interpolations)
-  // independently so unrelated SetAccessControl calls elsewhere in a file cannot mask a read-only cold check.
-  if (!/powershell\.exe/iu.test(sourceText)) return false;
-  for (const snippet of extractStringAndTemplateLiterals(sourceText)) {
-    if (/GetAccessControl/iu.test(snippet) && /GetAccessRules/iu.test(snippet) && !/SetAccessControl/iu.test(snippet)) {
-      return true;
-    }
-  }
-  return false;
+  // Read-only NTFS owner-only ACL verification in tests must reuse the warm windows-acl-helper worker
+  // (`runWindowsAclOp({ op: 'verify-file-owner-only' | 'verify-database-owner-only' })`) instead of
+  // cold-spawning powershell.exe. Since ACL setup writes only need GetAccessControl + SetAccessControl,
+  // forbidding GetAccessRules in any test file referencing powershell.exe catches all cold read-only
+  // ACL checks regardless of string/template structure or unrelated SetAccessControl calls.
+  return /powershell\.exe/iu.test(sourceText) && /GetAccessRules/iu.test(sourceText);
 }
 
 function runPerfGuard(repoRoot = REPO_ROOT) {
