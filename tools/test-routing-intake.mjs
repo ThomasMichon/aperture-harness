@@ -744,7 +744,7 @@ test('Future checkpointed WAL schema is refused without modifying bytes or block
   assert.deepEqual(readdirSync(dir), ['intake.sqlite']);
 });
 
-test('Snapshots capture the committed tuning dataset while the source stays open', {
+test('[os-boundary] Snapshots capture the committed tuning dataset while the source stays open', {
   skip: process.platform === 'win32' && 'Windows snapshot ACLs require the platform helper process',
 }, async t => {
   const dir = fixtureDir(t);

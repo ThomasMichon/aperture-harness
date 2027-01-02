@@ -15,6 +15,7 @@ import {
 } from '../modules/gateway/auth.mjs';
 import { mergeUpgradeHeaders, normalizeUpgradeHeaders } from '../modules/gateway/carriers.mjs';
 import { formatReconcileNudgeOutcome, nudgeLocalSwitchframeSupervisor, parseArgs, resolveSwitchframeRootFromFlags, resolveWsHeadersSpecAsync, watchSwitchframeGeneration } from '../modules/gateway/cli.mjs';
+import { resolvePlatformBudget } from './run-tests.mjs';
 import { createGatewayConnector, defaultConnectorPipe } from '../modules/gateway/connector.mjs';
 import {
   loadGatewayConnectorEntries, openSshTransportWithFallback, resolveConnectorEntryAuthSpec,
@@ -1628,6 +1629,12 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
         formatReconcileNudgeOutcome({ suiteId: 'aperture-harness' }, missingRes),
         { event: 'gateway-connector-reconcile-nudge-skipped', suiteId: 'aperture-harness', branch: null, revision: null, source: null, ok: false, reason: 'supervisor-pipe-not-found' },
       );
+
+      // CI performance bar helper resolves platform-scoped suite/file/startup budgets cleanly.
+      assert.equal(resolvePlatformBudget({ linux: 50000, win32: 120000 }, 'linux', 999), 50000);
+      assert.equal(resolvePlatformBudget({ linux: 50000, win32: 120000 }, 'win32', 999), 120000);
+      assert.equal(resolvePlatformBudget(80000, 'linux', 999), 80000);
+      assert.equal(resolvePlatformBudget(null, 'linux', 999), 999);
     } finally {
       await new Promise(r => mockSup.close(() => r()));
       await connA.close();

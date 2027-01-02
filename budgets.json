@@ -1,7 +1,16 @@
 {
-  "$comment": "Performance and per-test wall-time budgets enforced by tools/run-tests.mjs. cliStartupMaxMs allows 150ms on Linux/macOS and 400ms on Windows (measured Node 22 process spawn baseline on Windows runners).",
+  "$comment": "Performance and per-test wall-time budgets enforced by tools/run-tests.mjs. Platform-scoped suiteMaxMs and fileMaxMs catch slow-creep on fast Linux runners before it can destabilize Windows CI. cliStartupMaxMs allows 150ms on Linux/macOS and 400ms on Windows (measured Node 22 process spawn baseline on Windows runners).",
   "schemaVersion": 1,
-  "suiteMaxMs": 120000,
+  "suiteMaxMs": {
+    "linux": 50000,
+    "darwin": 60000,
+    "win32": 120000
+  },
+  "fileMaxMs": {
+    "linux": 15000,
+    "darwin": 20000,
+    "win32": 45000
+  },
   "unitTestMaxMs": 1000,
   "osBoundaryTestMaxMs": 5000,
   "cliStartupMaxMs": {

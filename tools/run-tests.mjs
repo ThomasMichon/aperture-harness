@@ -144,6 +144,15 @@ function buildSandboxedEnv(sandboxRoot) {
   return env;
 }
 
+export function resolvePlatformBudget(entry, platform = process.platform, fallback = 120000) {
+  if (typeof entry === 'number' && Number.isFinite(entry) && entry > 0) return entry;
+  if (entry && typeof entry === 'object') {
+    const val = entry[platform] ?? entry.default;
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) return val;
+  }
+  return fallback;
+}
+
 function runHygieneLint(env) {
   const t0 = performance.now();
   const res = spawnSync(process.execPath, [HYGIENE_SCRIPT], {
@@ -237,6 +246,8 @@ async function main() {
   const files = opts.inContainer ? [...UNIT_FILES, ...INTEGRATION_FILES, ...CONTAINER_FILES] : UNIT_FILES;
 
   const budgets = JSON.parse(readFileSync(join(REPO_ROOT, 'budgets.json'), 'utf8'));
+  const suiteMaxMs = resolvePlatformBudget(budgets.suiteMaxMs, process.platform, 120000);
+  const fileMaxMs = resolvePlatformBudget(budgets.fileMaxMs, process.platform, 45000);
   const sandboxRoot = mkdtempSync(join(tmpdir(), 'aperture-harness-sandbox-'));
   const sandboxEnv = buildSandboxedEnv(sandboxRoot);
   const savedEnv = { ...process.env };
@@ -263,7 +274,7 @@ async function main() {
 
     for (const batch of batches) {
       const elapsed = performance.now() - startedAt;
-      const remainingTimeout = Math.max(1000, Math.ceil(budgets.suiteMaxMs - elapsed));
+      const remainingTimeout = Math.max(1000, Math.ceil(suiteMaxMs - elapsed));
       const stream = runNodeTests({
         files: batch.files,
         concurrency: batch.concurrency,
@@ -321,8 +332,17 @@ async function main() {
 
     const startup = opts.skipStartup ? null : measureCliStartup(sandboxEnv, sandboxRoot, 3);
     const totalMs = Number((performance.now() - startedAt).toFixed(2));
-    const startupLimit = budgets.cliStartupMaxMs?.[process.platform] ?? 300;
+    const startupLimit = resolvePlatformBudget(budgets.cliStartupMaxMs, process.platform, 300);
     const osBoundaryMax = budgets.osBoundaryTestMaxMs ?? 5000;
+
+    const fileTotalsMap = new Map();
+    for (const tc of leafCases) {
+      if (!expectedFiles.has(tc.file)) continue;
+      fileTotalsMap.set(tc.file, Number(((fileTotalsMap.get(tc.file) || 0) + tc.durationMs).toFixed(2)));
+    }
+    const fileTotals = [...fileTotalsMap.entries()]
+      .map(([file, durationMs]) => ({ file, durationMs }))
+      .sort((a, b) => b.durationMs - a.durationMs);
 
     const violations = [];
     if (leafCases.length <= 1) violations.push('No node:test leaf cases were discovered/executed.');
@@ -334,19 +354,32 @@ async function main() {
         violations.push(`Per-test budget exceeded (${tc.tier}): [${tc.file}] ${tc.name} took ${tc.durationMs} ms > ${limit} ms`);
       }
     }
-    if (totalMs > budgets.suiteMaxMs) {
-      violations.push(`Suite budget exceeded: total ${totalMs} ms > ${budgets.suiteMaxMs} ms`);
+    for (const ft of fileTotals) {
+      if (ft.durationMs > fileMaxMs) {
+        violations.push(`Per-file budget exceeded (${process.platform}): [${ft.file}] summed ${ft.durationMs} ms > ${fileMaxMs} ms`);
+      }
+    }
+    if (totalMs > suiteMaxMs) {
+      violations.push(`Suite budget exceeded (${process.platform}): total ${totalMs} ms > ${suiteMaxMs} ms`);
     }
     if (startup && startup.bestMs > startupLimit) {
       violations.push(`CLI startup budget exceeded (${process.platform}): best ${startup.bestMs} ms > ${startupLimit} ms (samples: ${startup.samples.join(', ')})`);
     }
+
+    const suiteUsagePct = Number(((totalMs / suiteMaxMs) * 100).toFixed(1));
+    const suiteHeadroomMs = Number((suiteMaxMs - totalMs).toFixed(2));
 
     console.log(`\n=== aperture-harness test timings (${opts.tier}, ${process.platform}${opts.inContainer ? ', container' : ''}) ===`);
     for (const tc of leafCases) {
       const icon = tc.status === 'pass' ? 'PASS' : 'FAIL';
       console.log(`  [${icon}] ${String(tc.durationMs.toFixed(1)).padStart(7)} ms  ${tc.file} :: ${tc.name}`);
     }
-    console.log(`Total: ${totalMs} ms / ${budgets.suiteMaxMs} ms (${leafCases.length} checks)`);
+    console.log(`\nTop 10 slowest files (per-file budget: ${fileMaxMs} ms):`);
+    for (const ft of fileTotals.slice(0, 10)) {
+      const pct = ((ft.durationMs / fileMaxMs) * 100).toFixed(0);
+      console.log(`  ${String(ft.durationMs.toFixed(1)).padStart(8)} ms (${pct.padStart(3)}%)  ${ft.file}`);
+    }
+    console.log(`Total: ${totalMs} ms / ${suiteMaxMs} ms (${suiteUsagePct}% used, headroom ${suiteHeadroomMs} ms, ${leafCases.length} checks)`);
     if (startup) {
       console.log(`CLI warm startup (best of ${startup.samples.length}): ${startup.bestMs} ms / ${startupLimit} ms (samples: ${startup.samples.join(', ')} ms)`);
     }
@@ -359,7 +392,11 @@ async function main() {
       inContainer: opts.inContainer,
       passed: violations.length === 0,
       totalMs,
-      suiteMaxMs: budgets.suiteMaxMs,
+      suiteMaxMs,
+      suiteHeadroomMs,
+      suiteUsagePct,
+      fileMaxMs,
+      fileTotals,
       unitTestMaxMs: budgets.unitTestMaxMs,
       startup: startup ? { ...startup, limitMs: startupLimit } : null,
       tests: leafCases,
@@ -375,12 +412,19 @@ async function main() {
       const lines = [
         `### aperture-harness timings (\`${process.platform}\`, \`${opts.tier}\`)`,
         '',
+        `**Total:** ${totalMs} ms / ${suiteMaxMs} ms (${suiteUsagePct}% used, headroom ${suiteHeadroomMs} ms)` +
+          ` · **Per-file cap:** ${fileMaxMs} ms` +
+          (startup ? ` · **CLI startup:** ${startup.bestMs} ms / ${startupLimit} ms` : ''),
+        '',
+        '#### Top 10 slowest files',
+        '',
+        '| File | Sum (ms) | % of file budget |',
+        '|---|---:|---:|',
+        ...fileTotals.slice(0, 10).map(ft => `| \`${ft.file}\` | ${ft.durationMs.toFixed(1)} | ${((ft.durationMs / fileMaxMs) * 100).toFixed(0)}% |`),
+        '',
         '| Status | Tier | Duration (ms) | File | Test |',
         '|---|---|---:|---|---|',
         ...leafCases.map(tc => `| ${tc.status === 'pass' ? 'PASS' : 'FAIL'} | \`${tc.tier}\` | ${tc.durationMs.toFixed(1)} | \`${tc.file}\` | ${tc.name} |`),
-        '',
-        `**Total:** ${totalMs} ms (budget: ${budgets.suiteMaxMs} ms)` +
-          (startup ? ` · **CLI startup:** ${startup.bestMs} ms (budget: ${startupLimit} ms)` : ''),
         '',
       ];
       appendFileSync(savedEnv.GITHUB_STEP_SUMMARY, `${lines.join('\n')}\n`);
@@ -398,7 +442,9 @@ async function main() {
   }
 }
 
-main().catch(err => {
-  console.error(err?.stack || String(err));
-  process.exit(1);
-});
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch(err => {
+    console.error(err?.stack || String(err));
+    process.exit(1);
+  });
+}

@@ -17,6 +17,7 @@ import { createControlPlane, createGatewayControlClient } from '../modules/gatew
 import { listControlMcpTools } from '../modules/gateway/control-mcp.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateStore, StateStoreError } from '../modules/gateway/state-store.mjs';
+import { runWindowsAclOp } from '../modules/gateway/windows-acl-helper.mjs';
 
 function windowsAcl(path, script) {
   const root = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
@@ -1394,17 +1395,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     try {
       pools.upsertProfile({ profileId: 'acl-check' });
       if (process.platform === 'win32') {
-        assert.equal(windowsAcl(path, `
-          $path = $env:APERTURE_ACL_TEST_PATH
-          $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
-          function Check($acl) {
-            $entries = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
-            if ($entries.Count -ne 1 -or $entries[0].IdentityReference -ne $user) { throw 'Expected an owner-only ACL' }
-          }
-          Check ([IO.Directory]::GetAccessControl([IO.Path]::GetDirectoryName($path)))
-          foreach ($file in @($path, "$path-wal", "$path-shm")) { Check ([IO.File]::GetAccessControl($file)) }
-          'private'
-        `), 'private');
+        assert.equal(runWindowsAclOp({ op: 'verify-database-owner-only', path }), true, 'Expected owner-only compute database and sidecars');
       } else {
         for (const file of [path, `${path}-wal`, `${path}-shm`]) assert.equal(statSync(file).mode & 0o777, 0o600);
       }
