@@ -314,12 +314,30 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
     assert.equal(bundled.bundled, true);
     assert.equal(existsSync(bundleOut), true);
 
-    // Guardrail: adding an external Git remote (direct or via [include] config) must fail closed.
+    // Guardrail: adding an external Git remote (direct, [include], config.worktree, or commondir) must fail closed,
+    // and chained symbolic HEAD refs must still resolve recursively to refs/heads/*.
     const includeDir = makeTmp('tier3-wiki-include-');
     const incWiki = openWorkingWiki(join(includeDir, 'wiki.git'));
     writeFileSync(join(includeDir, 'extra.gitconfig'), '[remote "sneaky"]\n\turl = https://example.invalid/sneaky.git\n');
     writeFileSync(join(incWiki.repoDir, 'config'), `${readFileSync(join(incWiki.repoDir, 'config'), 'utf8')}\n[include]\n\tpath = ${join(includeDir, 'extra.gitconfig').replaceAll('\\', '/')}\n`);
     assert.throws(() => incWiki.putPage('topics/other.md', 'nope'), /zero Git remotes/iu);
+
+    const wtCfgDir = makeTmp('tier3-wiki-wtcfg-');
+    const wtWiki = openWorkingWiki(join(wtCfgDir, 'wiki.git'));
+    spawnSync('git', ['--git-dir', wtWiki.repoDir, 'config', 'core.repositoryformatversion', '1'], { windowsHide: true });
+    spawnSync('git', ['--git-dir', wtWiki.repoDir, 'config', 'extensions.worktreeConfig', 'true'], { windowsHide: true });
+    writeFileSync(join(wtWiki.repoDir, 'config.worktree'), '[remote "wt-sneaky"]\n\turl = https://example.invalid/wt.git\n');
+    assert.throws(() => wtWiki.putPage('topics/other.md', 'nope'), /zero Git remotes/iu);
+
+    const chainDir = makeTmp('tier3-wiki-chain-');
+    const chainRepo = join(chainDir, 'wiki.git');
+    const seedChain = openWorkingWiki(chainRepo);
+    seedChain.putPage('topics/chain.md', '# Chained\n');
+    spawnSync('git', ['--git-dir', chainRepo, 'symbolic-ref', 'refs/wiki/current', 'refs/heads/main'], { windowsHide: true });
+    spawnSync('git', ['--git-dir', chainRepo, 'symbolic-ref', 'HEAD', 'refs/wiki/current'], { windowsHide: true });
+    const reopenedChain = openWorkingWiki(chainRepo);
+    assert.equal(reopenedChain.branch, 'refs/heads/main');
+    assert.match(reopenedChain.getPage('topics/chain.md').content, /Chained/u);
 
     spawnSync('git', ['--git-dir', sharedWiki.repoDir, 'remote', 'add', 'origin', 'https://example.invalid/forbidden.git'], { windowsHide: true });
     assert.throws(() => sharedWiki.putPage('topics/other.md', 'nope'), /zero Git remotes/iu);

@@ -81,10 +81,20 @@ export function openWorkingWiki(repoDir, {
   const hasHead = existsSync(headPath);
   if (branch == null) {
     if (hasHead) {
-      const headRaw = readFileSync(headPath, 'utf8').trim();
-      branch = headRaw.startsWith('ref: ')
-        ? headRaw.slice(5).trim()
-        : runGit(absRepoDir, ['symbolic-ref', 'HEAD']).stdout.trim();
+      let fastBranch = null;
+      if (!existsSync(join(absRepoDir, 'commondir'))) {
+        const headRaw = readFileSync(headPath, 'utf8').trim();
+        if (headRaw.startsWith('ref: ')) {
+          const candidate = headRaw.slice(5).trim();
+          if (candidate.startsWith('refs/heads/') && !candidate.includes('..') && /^refs\/heads\/[A-Za-z0-9._/-]{1,64}$/u.test(candidate)) {
+            const targetPath = join(absRepoDir, ...candidate.split('/'));
+            if (!existsSync(targetPath) || OID_RE.test(readFileSync(targetPath, 'utf8').trim())) {
+              fastBranch = candidate;
+            }
+          }
+        }
+      }
+      branch = fastBranch ?? runGit(absRepoDir, ['symbolic-ref', 'HEAD']).stdout.trim();
     } else {
       branch = DEFAULT_BRANCH;
     }
@@ -102,22 +112,24 @@ export function openWorkingWiki(repoDir, {
 
   function assertLocalOnlyNoRemotes() {
     // Fast path: buildIsolatedGitEnv() sets GIT_CONFIG_NOSYSTEM=1 and GIT_CONFIG_GLOBAL=/dev/null,
-    // so Git can only learn about remotes from <repo>/config (or included files) or legacy remotes/branches dirs.
-    // Skip spawning `git remote` only when config is readable, has no remote/include tokens, and neither legacy dir exists.
+    // so Git can only learn about remotes from <repo>/config (or included files), config.worktree,
+    // commondir redirects, or legacy remotes/branches dirs. Defer to `git remote` unless none apply.
     let needsGitCheck = true;
     try {
       const cfgPath = join(absRepoDir, 'config');
       if (existsSync(cfgPath)
+        && !existsSync(join(absRepoDir, 'commondir'))
+        && !existsSync(join(absRepoDir, 'config.worktree'))
         && !existsSync(join(absRepoDir, 'remotes'))
         && !existsSync(join(absRepoDir, 'branches'))) {
         const cfg = readFileSync(cfgPath, 'utf8');
-        if (!/(?:remote|include)/iu.test(cfg)) needsGitCheck = false;
+        if (!/(?:remote|include|worktreeconfig)/iu.test(cfg)) needsGitCheck = false;
       }
     } catch {
       needsGitCheck = true;
     }
     if (!needsGitCheck) return;
-    // Always query Git's effective remote list so remotes added via include/includeIf files can never bypass the guard.
+    // Always query Git's effective remote list so remotes added via include/includeIf/worktree/commondir can never bypass the guard.
     const out = runGit(absRepoDir, ['remote']).stdout.trim();
     if (out.length > 0) {
       throw new Error(`Working Wiki must remain local-only with zero Git remotes (found: ${out.split(/\r?\n/u).join(', ')})`);

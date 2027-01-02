@@ -1598,13 +1598,23 @@ export async function createWholeSystemBackup({
 
     // Recheck the Wiki after all catalog cuts: the bundle pins bytes, not the live branch tip.
     if (capturedWiki) {
-      const headPath = join(resolve(wikiRepoDir), 'HEAD');
-      const headRaw = existsSync(headPath) ? readFileSync(headPath, 'utf8').trim() : '';
+      const absWikiDir = resolve(wikiRepoDir);
       let currentBranch = null;
-      if (headRaw.startsWith('ref: ')) {
-        currentBranch = headRaw.slice(5).trim();
-      } else {
-        const branch = runGit(['symbolic-ref', 'HEAD'], { cwd: resolve(wikiRepoDir), allowFailure: true });
+      if (!existsSync(join(absWikiDir, 'commondir'))) {
+        const headPath = join(absWikiDir, 'HEAD');
+        const headRaw = existsSync(headPath) ? readFileSync(headPath, 'utf8').trim() : '';
+        if (headRaw.startsWith('ref: ')) {
+          const candidate = headRaw.slice(5).trim();
+          if (candidate.startsWith('refs/heads/') && !candidate.includes('..')) {
+            const targetPath = join(absWikiDir, ...candidate.split('/'));
+            if (existsSync(targetPath) && /^[0-9a-f]{40}$/u.test(readFileSync(targetPath, 'utf8').trim())) {
+              currentBranch = candidate;
+            }
+          }
+        }
+      }
+      if (currentBranch === null) {
+        const branch = runGit(['symbolic-ref', 'HEAD'], { cwd: absWikiDir, allowFailure: true });
         if (branch.status === 0) currentBranch = branch.stdout.trim();
       }
       if (currentBranch !== tier3Meta.branch || capturedWiki.headOid() !== tier3Meta.headOid) {
